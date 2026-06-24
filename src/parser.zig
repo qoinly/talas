@@ -1,0 +1,442 @@
+//! Recursive-descent parser. Recursion is depth-capped: every descent checks a
+//! counter against parse_depth_max, so hostile nesting is rejected long before
+//! the native stack is at risk.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const ast = @import("ast.zig");
+const lexer = @import("lexer.zig");
+const limits = @import("limits.zig");
+
+const Token = lexer.Token;
+const TokenKind = lexer.TokenKind;
+
+pub const Error = error{
+    UnexpectedToken,
+    TooManyArgs,
+    TooManyElements,
+    TooManyNodes,
+    NestingTooDeep,
+    OutOfMemory,
+};
+
+const BinInfo = struct { prec: u8, op: ast.Expr.BinaryOp };
+
+// Tightest-binding last: `||` < `&&` < equality < relational < additive.
+fn binop_info(kind: TokenKind) ?BinInfo {
+    return switch (kind) {
+        .or_or => .{ .prec = 1, .op = .or_ },
+        .and_and => .{ .prec = 2, .op = .and_ },
+        .eq => .{ .prec = 3, .op = .eq },
+        .ne => .{ .prec = 3, .op = .ne },
+        .lt => .{ .prec = 4, .op = .lt },
+        .gt => .{ .prec = 4, .op = .gt },
+        .le => .{ .prec = 4, .op = .le },
+        .ge => .{ .prec = 4, .op = .ge },
+        .plus => .{ .prec = 5, .op = .add },
+        else => null,
+    };
+}
+
+const Parser = struct {
+    tokens: []const Token,
+    pos: u32 = 0,
+    node_count: u32 = 0,
+    block_depth: u32 = 0,
+    arena: std.mem.Allocator,
+
+    fn peek(self: *const Parser) Token {
+        assert(self.pos < self.tokens.len);
+        return self.tokens[self.pos];
+    }
+
+    fn advance(self: *Parser) Token {
+        assert(self.pos < self.tokens.len);
+        const token = self.tokens[self.pos];
+        if (self.pos + 1 < self.tokens.len) self.pos += 1;
+        return token;
+    }
+
+    fn expect(self: *Parser, kind: TokenKind) Error!Token {
+        if (self.peek().kind != kind) return error.UnexpectedToken;
+        return self.advance();
+    }
+
+    fn new_expr(self: *Parser, e: ast.Expr) Error!*ast.Expr {
+        if (self.node_count >= limits.ast_node_max) return error.TooManyNodes;
+        self.node_count += 1;
+        assert(self.node_count <= limits.ast_node_max);
+        const node = try self.arena.create(ast.Expr);
+        node.* = e;
+        return node;
+    }
+
+    fn parse_stmt(self: *Parser) Error!ast.Stmt {
+        if (self.block_depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        self.block_depth += 1;
+        defer self.block_depth -= 1;
+        switch (self.peek().kind) {
+            .kw_var => return self.parse_var_decl(),
+            .kw_while => return self.parse_while(),
+            .kw_for => return self.parse_for(),
+            .kw_if => return self.parse_if(),
+            .lbrace => return self.parse_block(),
+            else => {
+                const expr = try self.parse_expr(0);
+                _ = self.eat_semicolon();
+                return .{ .expr = expr };
+            },
+        }
+    }
+
+    fn parse_stmt_ptr(self: *Parser) Error!*ast.Stmt {
+        const node = try self.arena.create(ast.Stmt);
+        node.* = try self.parse_stmt();
+        return node;
+    }
+
+    fn parse_var_decl(self: *Parser) Error!ast.Stmt {
+        _ = self.advance();
+        const name = (try self.expect(.ident)).text;
+        var value: ?*ast.Expr = null;
+        if (self.peek().kind == .assign) {
+            _ = self.advance();
+            value = try self.parse_expr(0);
+        }
+        _ = self.eat_semicolon();
+        return .{ .var_decl = .{ .name = name, .value = value } };
+    }
+
+    fn parse_block(self: *Parser) Error!ast.Stmt {
+        _ = try self.expect(.lbrace);
+        var stmts: std.ArrayList(ast.Stmt) = .empty;
+        while (self.peek().kind != .rbrace and self.peek().kind != .eof) {
+            try stmts.append(self.arena, try self.parse_stmt());
+        }
+        _ = try self.expect(.rbrace);
+        return .{ .block = stmts.items };
+    }
+
+    fn parse_while(self: *Parser) Error!ast.Stmt {
+        _ = self.advance();
+        _ = try self.expect(.lparen);
+        const cond = try self.parse_expr(0);
+        _ = try self.expect(.rparen);
+        const body = try self.parse_stmt_ptr();
+        return .{ .while_ = .{ .cond = cond, .body = body } };
+    }
+
+    fn parse_for(self: *Parser) Error!ast.Stmt {
+        _ = self.advance();
+        _ = try self.expect(.lparen);
+        var init_stmt: ?*ast.Stmt = null;
+        if (self.peek().kind != .semicolon) init_stmt = try self.parse_for_init();
+        _ = try self.expect(.semicolon);
+        var cond: ?*ast.Expr = null;
+        if (self.peek().kind != .semicolon) cond = try self.parse_expr(0);
+        _ = try self.expect(.semicolon);
+        var update: ?*ast.Expr = null;
+        if (self.peek().kind != .rparen) update = try self.parse_expr(0);
+        _ = try self.expect(.rparen);
+        const body = try self.parse_stmt_ptr();
+        return .{ .for_ = .{ .init = init_stmt, .cond = cond, .update = update, .body = body } };
+    }
+
+    // The for-init declaration owns no trailing semicolon; the for loop owns it.
+    fn parse_for_init(self: *Parser) Error!*ast.Stmt {
+        const node = try self.arena.create(ast.Stmt);
+        if (self.peek().kind == .kw_var) {
+            _ = self.advance();
+            const name = (try self.expect(.ident)).text;
+            var value: ?*ast.Expr = null;
+            if (self.peek().kind == .assign) {
+                _ = self.advance();
+                value = try self.parse_expr(0);
+            }
+            node.* = .{ .var_decl = .{ .name = name, .value = value } };
+        } else {
+            node.* = .{ .expr = try self.parse_expr(0) };
+        }
+        return node;
+    }
+
+    fn parse_if(self: *Parser) Error!ast.Stmt {
+        _ = self.advance();
+        _ = try self.expect(.lparen);
+        const cond = try self.parse_expr(0);
+        _ = try self.expect(.rparen);
+        const then = try self.parse_stmt_ptr();
+        var else_: ?*ast.Stmt = null;
+        if (self.peek().kind == .kw_else) {
+            _ = self.advance();
+            else_ = try self.parse_stmt_ptr();
+        }
+        return .{ .if_ = .{ .cond = cond, .then = then, .else_ = else_ } };
+    }
+
+    fn eat_semicolon(self: *Parser) bool {
+        if (self.peek().kind != .semicolon) return false;
+        _ = self.advance();
+        return true;
+    }
+
+    fn parse_expr(self: *Parser, depth: u32) Error!*ast.Expr {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        return self.parse_assign(depth);
+    }
+
+    fn parse_assign(self: *Parser, depth: u32) Error!*ast.Expr {
+        const left = try self.parse_binary(depth, 1);
+        if (self.peek().kind == .assign) {
+            if (left.* != .ident) return error.UnexpectedToken;
+            _ = self.advance();
+            const value = try self.parse_assign(depth);
+            return self.new_expr(.{ .assign = .{ .name = left.ident, .value = value } });
+        }
+        return left;
+    }
+
+    // Precedence climbing: one loop handles every left-associative binary
+    // operator by precedence, in place of a per-level function cascade.
+    fn parse_binary(self: *Parser, depth: u32, min_prec: u8) Error!*ast.Expr {
+        var left = try self.parse_unary(depth);
+        while (binop_info(self.peek().kind)) |info| {
+            if (info.prec < min_prec) break;
+            _ = self.advance();
+            const right = try self.parse_binary(depth, info.prec + 1);
+            left = try self.new_expr(.{
+                .binary = .{ .op = info.op, .left = left, .right = right },
+            });
+        }
+        return left;
+    }
+
+    fn parse_unary(self: *Parser, depth: u32) Error!*ast.Expr {
+        if (self.peek().kind == .bang) {
+            _ = self.advance();
+            const operand = try self.parse_unary(depth);
+            return self.new_expr(.{ .unary = .{ .op = .not, .operand = operand } });
+        }
+        return self.parse_postfix(depth);
+    }
+
+    fn parse_postfix(self: *Parser, depth: u32) Error!*ast.Expr {
+        var expr = try self.parse_primary(depth);
+        while (true) {
+            switch (self.peek().kind) {
+                .dot => {
+                    _ = self.advance();
+                    const name = (try self.expect(.ident)).text;
+                    expr = try self.new_expr(.{ .member = .{ .object = expr, .name = name } });
+                },
+                .lparen => expr = try self.parse_call(expr, depth),
+                .lbracket => {
+                    _ = self.advance();
+                    const key = try self.parse_expr(depth + 1);
+                    _ = try self.expect(.rbracket);
+                    expr = try self.new_expr(.{ .index = .{ .object = expr, .key = key } });
+                },
+                else => break,
+            }
+        }
+        return expr;
+    }
+
+    fn parse_call(self: *Parser, callee: *ast.Expr, depth: u32) Error!*ast.Expr {
+        _ = try self.expect(.lparen);
+        var args: std.ArrayList(*ast.Expr) = .empty;
+        if (self.peek().kind != .rparen) {
+            while (true) {
+                if (args.items.len >= limits.call_args_max) return error.TooManyArgs;
+                try args.append(self.arena, try self.parse_expr(depth + 1));
+                if (self.peek().kind != .comma) break;
+                _ = self.advance();
+            }
+        }
+        _ = try self.expect(.rparen);
+        return self.new_expr(.{ .call = .{ .callee = callee, .args = args.items } });
+    }
+
+    fn parse_array(self: *Parser, depth: u32) Error!*ast.Expr {
+        var items: std.ArrayList(*ast.Expr) = .empty;
+        if (self.peek().kind != .rbracket) {
+            while (true) {
+                if (items.items.len >= limits.array_len_max) return error.TooManyElements;
+                try items.append(self.arena, try self.parse_expr(depth + 1));
+                if (self.peek().kind != .comma) break;
+                _ = self.advance();
+            }
+        }
+        _ = try self.expect(.rbracket);
+        return self.new_expr(.{ .array = items.items });
+    }
+
+    // Decides whether a `(` opens an arrow parameter list or a grouped
+    // expression by scanning ahead, without consuming, for `(idents) =>`.
+    fn arrow_ahead(self: *const Parser) bool {
+        var p = self.pos;
+        if (self.tokens[p].kind == .rparen) return self.tokens[p + 1].kind == .arrow;
+        while (true) {
+            if (self.tokens[p].kind != .ident) return false;
+            p += 1;
+            switch (self.tokens[p].kind) {
+                .comma => p += 1,
+                .rparen => return self.tokens[p + 1].kind == .arrow,
+                else => return false,
+            }
+        }
+    }
+
+    fn parse_arrow(self: *Parser, depth: u32) Error!*ast.Expr {
+        var params: std.ArrayList([]const u8) = .empty;
+        if (self.peek().kind != .rparen) {
+            while (true) {
+                if (params.items.len >= limits.call_args_max) return error.TooManyArgs;
+                try params.append(self.arena, (try self.expect(.ident)).text);
+                if (self.peek().kind != .comma) break;
+                _ = self.advance();
+            }
+        }
+        _ = try self.expect(.rparen);
+        _ = try self.expect(.arrow);
+        const body = try self.parse_expr(depth + 1);
+        return self.new_expr(.{ .arrow = .{ .params = params.items, .body = body } });
+    }
+
+    fn parse_primary(self: *Parser, depth: u32) Error!*ast.Expr {
+        const token = self.advance();
+        return switch (token.kind) {
+            .number => self.new_expr(.{ .number = token.number }),
+            .string => self.new_expr(.{ .string = token.text }),
+            .ident => self.new_expr(.{ .ident = token.text }),
+            .lbracket => self.parse_array(depth),
+            .lparen => blk: {
+                if (self.arrow_ahead()) break :blk try self.parse_arrow(depth);
+                const inner = try self.parse_expr(depth + 1);
+                _ = try self.expect(.rparen);
+                break :blk inner;
+            },
+            else => error.UnexpectedToken,
+        };
+    }
+};
+
+pub fn parse(arena: std.mem.Allocator, tokens: []const Token) Error![]ast.Stmt {
+    assert(tokens.len > 0);
+    assert(tokens[tokens.len - 1].kind == .eof);
+    var parser = Parser{ .tokens = tokens, .arena = arena };
+    var stmts: std.ArrayList(ast.Stmt) = .empty;
+    const stmt_cap = @min(@as(u32, @intCast(tokens.len)) / 4 + 4, limits.ast_node_max);
+    try stmts.ensureTotalCapacityPrecise(arena, stmt_cap);
+    while (parser.peek().kind != .eof) {
+        try stmts.append(arena, try parser.parse_stmt());
+    }
+    return stmts.items;
+}
+
+test "parse: || binds looser than +" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tokens = try lexer.tokenize(a, "x + y || z");
+    const program = try parse(a, tokens);
+    try std.testing.expectEqual(@as(usize, 1), program.len);
+    const stmt = program[0];
+    try std.testing.expect(stmt == .expr);
+    const expr = stmt.expr;
+    try std.testing.expect(expr.* == .binary);
+    try std.testing.expectEqual(ast.Expr.BinaryOp.or_, expr.binary.op);
+    try std.testing.expect(expr.binary.left.* == .binary);
+    try std.testing.expectEqual(ast.Expr.BinaryOp.add, expr.binary.left.binary.op);
+}
+
+test "parse rejects nesting past the depth cap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source: std.ArrayList(u8) = .empty;
+    const depth = limits.parse_depth_max + 5;
+    var i: u32 = 0;
+    while (i < depth) : (i += 1) try source.append(a, '(');
+    try source.append(a, 'x');
+    i = 0;
+    while (i < depth) : (i += 1) try source.append(a, ')');
+    const tokens = try lexer.tokenize(a, source.items);
+    try std.testing.expectError(error.NestingTooDeep, parse(a, tokens));
+}
+
+test "parse rejects too many call arguments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(a, "f(");
+    var i: u32 = 0;
+    while (i <= limits.call_args_max) : (i += 1) try source.appendSlice(a, "1,");
+    try source.appendSlice(a, "1)");
+    const tokens = try lexer.tokenize(a, source.items);
+    try std.testing.expectError(error.TooManyArgs, parse(a, tokens));
+}
+
+test "parse array literal and index" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tokens = try lexer.tokenize(a, "[1, 2][0]");
+    const program = try parse(a, tokens);
+    const stmt = program[0];
+    try std.testing.expect(stmt == .expr);
+    const expr = stmt.expr;
+    try std.testing.expect(expr.* == .index);
+    try std.testing.expect(expr.index.object.* == .array);
+    try std.testing.expectEqual(@as(usize, 2), expr.index.object.array.len);
+}
+
+test "parse rejects an array literal past the element cap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source: std.ArrayList(u8) = .empty;
+    try source.append(a, '[');
+    var i: u32 = 0;
+    while (i <= limits.array_len_max) : (i += 1) try source.appendSlice(a, "1,");
+    try source.append(a, ']');
+    const tokens = try lexer.tokenize(a, source.items);
+    try std.testing.expectError(error.TooManyElements, parse(a, tokens));
+}
+
+test "parse arrow functions and disambiguate from grouping" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        const tokens = try lexer.tokenize(a, "(1 + 2)");
+        const program = try parse(a, tokens);
+        try std.testing.expect(program[0].expr.* == .binary);
+    }
+    {
+        const tokens = try lexer.tokenize(a, "() => 1");
+        const expr = (try parse(a, tokens))[0].expr;
+        try std.testing.expect(expr.* == .arrow);
+        try std.testing.expectEqual(@as(usize, 0), expr.arrow.params.len);
+    }
+    {
+        const tokens = try lexer.tokenize(a, "(x, y) => x + y");
+        const expr = (try parse(a, tokens))[0].expr;
+        try std.testing.expect(expr.* == .arrow);
+        try std.testing.expectEqual(@as(usize, 2), expr.arrow.params.len);
+    }
+}
+
+test "parse while, for, and if statements" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const while_program = try parse(a, try lexer.tokenize(a, "while (i < 3) i = i + 1;"));
+    try std.testing.expect(while_program[0] == .while_);
+    const for_src = "for (var i = 0; i < 3; i = i + 1) x = i;";
+    const for_program = try parse(a, try lexer.tokenize(a, for_src));
+    try std.testing.expect(for_program[0] == .for_);
+    const if_program = try parse(a, try lexer.tokenize(a, "if (x) y = 1; else y = 2;"));
+    try std.testing.expect(if_program[0] == .if_);
+}

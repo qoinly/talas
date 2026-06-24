@@ -1,0 +1,39 @@
+//! The expression and statement nodes the parser produces and the compiler consumes.
+
+pub const Expr = union(enum) {
+    number: f64,
+    string: []const u8,
+    ident: []const u8,
+    array: []const *Expr,
+    arrow: Arrow,
+    assign: Assign,
+    unary: Unary,
+    member: Member,
+    index: Index,
+    call: Call,
+    binary: Binary,
+
+    pub const Member = struct { object: *Expr, name: []const u8 };
+    pub const Index = struct { object: *Expr, key: *Expr };
+    pub const Call = struct { callee: *Expr, args: []const *Expr };
+    pub const Binary = struct { op: BinaryOp, left: *Expr, right: *Expr };
+    pub const BinaryOp = enum { add, or_, and_, lt, gt, le, ge, eq, ne };
+    pub const Arrow = struct { params: []const []const u8, body: *Expr };
+    pub const Assign = struct { name: []const u8, value: *Expr };
+    pub const Unary = struct { op: UnaryOp, operand: *Expr };
+    pub const UnaryOp = enum { not };
+};
+
+pub const Stmt = union(enum) {
+    var_decl: VarDecl,
+    expr: *Expr,
+    block: []const Stmt,
+    while_: While,
+    for_: For,
+    if_: If,
+
+    pub const VarDecl = struct { name: []const u8, value: ?*Expr };
+    pub const While = struct { cond: *Expr, body: *Stmt };
+    pub const For = struct { init: ?*Stmt, cond: ?*Expr, update: ?*Expr, body: *Stmt };
+    pub const If = struct { cond: *Expr, then: *Stmt, else_: ?*Stmt };
+};

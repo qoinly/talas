@@ -1,0 +1,60 @@
+//! Flat bytecode the compiler emits and the VM executes. The VM is a loop over
+//! `code` with no recursion: operands live on the VM value stack, locals on a
+//! windowed locals stack, and nested functions compile to FnProtos. Each op's
+//! stack effect is the contract a reader cannot infer from the name alone.
+
+const value = @import("value.zig");
+
+pub const Op = enum(u8) {
+    push_const, // operand: constant index -> push constants[operand]
+    push_undef,
+    dup,
+    load_local, // operand: slot -> push locals[base + operand]
+    store_local, // operand: slot -> locals[base + operand] = pop
+    load_capture, // operand: capture index -> push captures[operand]
+    load_global, // operand: constant index of name -> push global(name)
+    get_prop, // operand: constant index of name -> obj = pop, push obj[name]
+    get_index, // pop key, pop obj, push obj[key]
+    make_array, // operand: count -> pop count values, push them as an array
+    make_closure, // operand: proto index -> pop captures, push a closure
+    call, // operand: argc -> pop argc args + callee, push result or enter a frame
+    call_method, // operand: argc -> pop args + method + receiver, call the method
+    add, // pop b, pop a, push a + b
+    lt, // pop b, pop a, push a < b
+    gt, // pop b, pop a, push a > b
+    le, // pop b, pop a, push a <= b
+    ge, // pop b, pop a, push a >= b
+    eq, // pop b, pop a, push a === b
+    ne, // pop b, pop a, push a !== b
+    not, // pop a, push !truthy(a)
+    jump, // operand: target ip -> unconditional jump
+    jump_if_false, // operand: target ip -> pop, jump if falsy
+    jump_if_false_peek, // operand: target ip -> if top is falsy, jump and leave top
+    jump_if_true_peek, // operand: target ip -> if top is truthy, jump and leave top
+    pop,
+    return_, // pop the return value, unwind the frame, push it for the caller
+    halt, // stop the top-level frame
+};
+
+pub const Inst = struct {
+    op: Op,
+    operand: u32 = 0,
+};
+
+pub const Chunk = struct {
+    code: []const Inst,
+    constants: []const value.Value,
+    protos: []const FnProto,
+    local_count: u32,
+};
+
+pub const FnProto = struct {
+    chunk: Chunk,
+    param_count: u32,
+    capture_count: u32,
+};
+
+pub const Closure = struct {
+    proto: *const FnProto,
+    captures: []const value.Value,
+};

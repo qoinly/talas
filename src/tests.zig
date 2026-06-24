@@ -1,0 +1,16 @@
+//! Test aggregator. Referencing each file here pulls its co-located test blocks
+//! into the single `zig build test` binary.
+
+test {
+    _ = @import("value.zig");
+    _ = @import("lexer.zig");
+    _ = @import("ast.zig");
+    _ = @import("parser.zig");
+    _ = @import("bytecode.zig");
+    _ = @import("json.zig");
+    _ = @import("compiler.zig");
+    _ = @import("vm.zig");
+    _ = @import("host.zig");
+    _ = @import("engine.zig");
+    _ = @import("root.zig");
+}

@@ -1,0 +1,410 @@
+//! Single-pass AST -> bytecode. Locals resolve to slots at compile time, so the
+//! VM never hashes a script variable. The tree walk is depth-capped recursion,
+//! one shot per run; the resulting execution is recursion-free.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const ast = @import("ast.zig");
+const bc = @import("bytecode.zig");
+const value = @import("value.zig");
+const limits = @import("limits.zig");
+
+pub const Error = error{
+    TooManyConstants,
+    TooManyLocals,
+    TooManyProtos,
+    TooManyCaptures,
+    AssignToNonLocal,
+    CodeTooLong,
+    NestingTooDeep,
+    OutOfMemory,
+};
+
+fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
+    return switch (op) {
+        .add => .add,
+        .lt => .lt,
+        .gt => .gt,
+        .le => .le,
+        .ge => .ge,
+        .eq => .eq,
+        .ne => .ne,
+        .or_, .and_ => unreachable,
+    };
+}
+
+const Resolution = union(enum) { local: u32, capture: u32, global };
+
+const Compiler = struct {
+    arena: std.mem.Allocator,
+    enclosing: ?*Compiler = null,
+    code: std.ArrayList(bc.Inst) = .empty,
+    constants: std.ArrayList(value.Value) = .empty,
+    locals: std.ArrayList([]const u8) = .empty,
+    protos: std.ArrayList(bc.FnProto) = .empty,
+    captures: std.ArrayList(u32) = .empty,
+
+    fn emit(self: *Compiler, op: bc.Op, operand: u32) Error!void {
+        if (self.code.items.len >= limits.code_len_max) return error.CodeTooLong;
+        try self.code.append(self.arena, .{ .op = op, .operand = operand });
+    }
+
+    // The target is patched once the destination ip is known.
+    fn emit_jump(self: *Compiler, op: bc.Op) Error!u32 {
+        const index: u32 = @intCast(self.code.items.len);
+        try self.emit(op, 0);
+        return index;
+    }
+
+    fn patch_jump(self: *Compiler, index: u32) void {
+        assert(index < self.code.items.len);
+        self.code.items[index].operand = @intCast(self.code.items.len);
+    }
+
+    fn add_constant(self: *Compiler, v: value.Value) Error!u32 {
+        if (self.constants.items.len >= limits.const_pool_max) return error.TooManyConstants;
+        const index: u32 = @intCast(self.constants.items.len);
+        try self.constants.append(self.arena, v);
+        return index;
+    }
+
+    fn declare_local(self: *Compiler, name: []const u8) Error!u32 {
+        assert(name.len > 0);
+        if (self.locals.items.len >= limits.local_slot_max) return error.TooManyLocals;
+        const slot: u32 = @intCast(self.locals.items.len);
+        try self.locals.append(self.arena, name);
+        return slot;
+    }
+
+    fn resolve_local(self: *const Compiler, name: []const u8) ?u32 {
+        assert(name.len > 0);
+        var i: u32 = @intCast(self.locals.items.len);
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.locals.items[i], name)) return i;
+        }
+        return null;
+    }
+
+    // Resolves to a local, a capture of an enclosing local (one level out), or a
+    // global. Capturing records the enclosing slot so the outer function pushes
+    // its value when the closure is created.
+    fn resolve(self: *Compiler, name: []const u8) Error!Resolution {
+        if (self.resolve_local(name)) |slot| return .{ .local = slot };
+        if (self.enclosing) |enc| {
+            if (enc.resolve_local(name)) |enc_slot| {
+                return .{ .capture = try self.add_capture(enc_slot) };
+            }
+        }
+        return .global;
+    }
+
+    fn add_capture(self: *Compiler, enclosing_slot: u32) Error!u32 {
+        for (self.captures.items, 0..) |slot, i| {
+            if (slot == enclosing_slot) return @intCast(i);
+        }
+        if (self.captures.items.len >= limits.capture_max) return error.TooManyCaptures;
+        const index: u32 = @intCast(self.captures.items.len);
+        try self.captures.append(self.arena, enclosing_slot);
+        return index;
+    }
+
+    fn add_proto(self: *Compiler, proto: bc.FnProto) Error!u32 {
+        if (self.protos.items.len >= limits.proto_max) return error.TooManyProtos;
+        const index: u32 = @intCast(self.protos.items.len);
+        try self.protos.append(self.arena, proto);
+        return index;
+    }
+
+    fn finish(self: *const Compiler) bc.Chunk {
+        return .{
+            .code = self.code.items,
+            .constants = self.constants.items,
+            .protos = self.protos.items,
+            .local_count = @intCast(self.locals.items.len),
+        };
+    }
+
+    fn compile_stmt(self: *Compiler, stmt: ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (stmt) {
+            .var_decl => |decl| {
+                if (decl.value) |expr| {
+                    try self.compile_expr(expr, 0);
+                } else {
+                    try self.emit(.push_undef, 0);
+                }
+                const slot = try self.declare_local(decl.name);
+                try self.emit(.store_local, slot);
+            },
+            .expr => |expr| {
+                try self.compile_expr(expr, 0);
+                try self.emit(.pop, 0);
+            },
+            .block => |stmts| {
+                for (stmts) |s| try self.compile_stmt(s, depth + 1);
+            },
+            .while_ => |w| try self.compile_while(w, depth),
+            .for_ => |f| try self.compile_for(f, depth),
+            .if_ => |i| try self.compile_if(i, depth),
+        }
+    }
+
+    fn compile_while(self: *Compiler, w: ast.Stmt.While, depth: u32) Error!void {
+        const loop_start: u32 = @intCast(self.code.items.len);
+        try self.compile_expr(w.cond, 0);
+        const exit = try self.emit_jump(.jump_if_false);
+        try self.compile_stmt(w.body.*, depth + 1);
+        try self.emit(.jump, loop_start);
+        self.patch_jump(exit);
+    }
+
+    fn compile_for(self: *Compiler, f: ast.Stmt.For, depth: u32) Error!void {
+        if (f.init) |init_stmt| try self.compile_stmt(init_stmt.*, depth + 1);
+        const loop_start: u32 = @intCast(self.code.items.len);
+        var exit: ?u32 = null;
+        if (f.cond) |cond| {
+            try self.compile_expr(cond, 0);
+            exit = try self.emit_jump(.jump_if_false);
+        }
+        try self.compile_stmt(f.body.*, depth + 1);
+        if (f.update) |update| {
+            try self.compile_expr(update, 0);
+            try self.emit(.pop, 0);
+        }
+        try self.emit(.jump, loop_start);
+        if (exit) |e| self.patch_jump(e);
+    }
+
+    fn compile_if(self: *Compiler, i: ast.Stmt.If, depth: u32) Error!void {
+        try self.compile_expr(i.cond, 0);
+        const else_jump = try self.emit_jump(.jump_if_false);
+        try self.compile_stmt(i.then.*, depth + 1);
+        if (i.else_) |else_stmt| {
+            const end_jump = try self.emit_jump(.jump);
+            self.patch_jump(else_jump);
+            try self.compile_stmt(else_stmt.*, depth + 1);
+            self.patch_jump(end_jump);
+        } else {
+            self.patch_jump(else_jump);
+        }
+    }
+
+    fn compile_expr(self: *Compiler, expr: *const ast.Expr, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (expr.*) {
+            .number => |n| try self.emit(.push_const, try self.add_constant(.{ .number = n })),
+            .string => |s| try self.emit(.push_const, try self.add_constant(.{ .string = s })),
+            .ident => |name| switch (try self.resolve(name)) {
+                .local => |slot| try self.emit(.load_local, slot),
+                .capture => |index| try self.emit(.load_capture, index),
+                .global => try self.emit(.load_global, try self.add_constant(.{ .string = name })),
+            },
+            .array => |elems| {
+                for (elems) |elem| try self.compile_expr(elem, depth + 1);
+                try self.emit(.make_array, @intCast(elems.len));
+            },
+            .member => |m| {
+                try self.compile_expr(m.object, depth + 1);
+                try self.emit(.get_prop, try self.add_constant(.{ .string = m.name }));
+            },
+            .index => |idx| {
+                try self.compile_expr(idx.object, depth + 1);
+                try self.compile_expr(idx.key, depth + 1);
+                try self.emit(.get_index, 0);
+            },
+            .arrow => |arrow| try self.compile_arrow(arrow, depth),
+            .call => |c| {
+                assert(c.args.len <= limits.call_args_max);
+                if (c.callee.* == .member) {
+                    // Method call: keep the receiver for `this` by dup-ing it
+                    // under the looked-up method.
+                    const m = c.callee.member;
+                    try self.compile_expr(m.object, depth + 1);
+                    try self.emit(.dup, 0);
+                    try self.emit(.get_prop, try self.add_constant(.{ .string = m.name }));
+                    for (c.args) |arg| try self.compile_expr(arg, depth + 1);
+                    try self.emit(.call_method, @intCast(c.args.len));
+                } else {
+                    try self.compile_expr(c.callee, depth + 1);
+                    for (c.args) |arg| try self.compile_expr(arg, depth + 1);
+                    try self.emit(.call, @intCast(c.args.len));
+                }
+            },
+            .assign => |a| {
+                try self.compile_expr(a.value, depth + 1);
+                switch (try self.resolve(a.name)) {
+                    // Leave the value on the stack: assignment is an expression.
+                    .local => |slot| {
+                        try self.emit(.dup, 0);
+                        try self.emit(.store_local, slot);
+                    },
+                    .capture, .global => return error.AssignToNonLocal,
+                }
+            },
+            .unary => |u| {
+                try self.compile_expr(u.operand, depth + 1);
+                switch (u.op) {
+                    .not => try self.emit(.not, 0),
+                }
+            },
+            .binary => |b| switch (b.op) {
+                // Short-circuit ops keep the deciding operand via a peek-jump.
+                .or_ => {
+                    try self.compile_expr(b.left, depth + 1);
+                    const jump = try self.emit_jump(.jump_if_true_peek);
+                    try self.emit(.pop, 0);
+                    try self.compile_expr(b.right, depth + 1);
+                    self.patch_jump(jump);
+                },
+                .and_ => {
+                    try self.compile_expr(b.left, depth + 1);
+                    const jump = try self.emit_jump(.jump_if_false_peek);
+                    try self.emit(.pop, 0);
+                    try self.compile_expr(b.right, depth + 1);
+                    self.patch_jump(jump);
+                },
+                .add, .lt, .gt, .le, .ge, .eq, .ne => {
+                    try self.compile_expr(b.left, depth + 1);
+                    try self.compile_expr(b.right, depth + 1);
+                    try self.emit(binary_op_code(b.op), 0);
+                },
+            },
+        }
+    }
+
+    fn compile_arrow(self: *Compiler, arrow: ast.Expr.Arrow, depth: u32) Error!void {
+        var sub = Compiler{ .arena = self.arena, .enclosing = self };
+        try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
+        try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
+        for (arrow.params) |param| _ = try sub.declare_local(param);
+        try sub.compile_expr(arrow.body, depth + 1);
+        try sub.emit(.return_, 0);
+        const proto = bc.FnProto{
+            .chunk = sub.finish(),
+            .param_count = @intCast(arrow.params.len),
+            .capture_count = @intCast(sub.captures.items.len),
+        };
+        const proto_index = try self.add_proto(proto);
+        // The enclosing function pushes each captured local; make_closure then
+        // pops them into the new closure.
+        for (sub.captures.items) |enclosing_slot| try self.emit(.load_local, enclosing_slot);
+        try self.emit(.make_closure, proto_index);
+    }
+};
+
+pub fn compile(arena: std.mem.Allocator, program: []const ast.Stmt) Error!bc.Chunk {
+    var compiler = Compiler{ .arena = arena };
+    // Pre-size the scratch lists from the statement count so the bump arena
+    // keeps no doubled-then-abandoned buffers. Estimates clamp to the caps.
+    const stmt_count: u32 = @intCast(program.len);
+    const code_cap = @min(stmt_count * 8 + 8, limits.code_len_max);
+    const const_cap = @min(stmt_count * 4 + 4, limits.const_pool_max);
+    const local_cap = @min(stmt_count + 4, limits.local_slot_max);
+    try compiler.code.ensureTotalCapacityPrecise(arena, code_cap);
+    try compiler.constants.ensureTotalCapacityPrecise(arena, const_cap);
+    try compiler.locals.ensureTotalCapacityPrecise(arena, local_cap);
+    for (program) |stmt| try compiler.compile_stmt(stmt, 0);
+    try compiler.emit(.halt, 0);
+    assert(compiler.code.items.len > 0);
+    return compiler.finish();
+}
+
+test "compile resolves a declared var to a local slot" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lexer = @import("lexer.zig");
+    const parser = @import("parser.zig");
+    const tokens = try lexer.tokenize(a, "var x = 7; x;");
+    const program = try parser.parse(a, tokens);
+    const chunk = try compile(a, program);
+    try std.testing.expectEqual(@as(u32, 1), chunk.local_count);
+    var saw_load_local = false;
+    for (chunk.code) |inst| {
+        if (inst.op == .load_local and inst.operand == 0) saw_load_local = true;
+    }
+    try std.testing.expect(saw_load_local);
+}
+
+test "compile emits a backpatched peek-jump for ||" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lexer = @import("lexer.zig");
+    const parser = @import("parser.zig");
+    const tokens = try lexer.tokenize(a, "var r = 0 || 1;");
+    const program = try parser.parse(a, tokens);
+    const chunk = try compile(a, program);
+    var jump_index: ?usize = null;
+    for (chunk.code, 0..) |inst, i| {
+        if (inst.op == .jump_if_true_peek) jump_index = i;
+    }
+    try std.testing.expect(jump_index != null);
+    const inst = chunk.code[jump_index.?];
+    try std.testing.expect(@as(usize, inst.operand) > jump_index.?);
+    try std.testing.expect(inst.operand < chunk.code.len);
+}
+
+test "compile array literal and index emit make_array + get_index" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lexer = @import("lexer.zig");
+    const parser = @import("parser.zig");
+    const tokens = try lexer.tokenize(a, "var r = [1, 2, 3][1];");
+    const program = try parser.parse(a, tokens);
+    const chunk = try compile(a, program);
+    var saw_make = false;
+    var saw_index = false;
+    for (chunk.code) |inst| {
+        if (inst.op == .make_array and inst.operand == 3) saw_make = true;
+        if (inst.op == .get_index) saw_index = true;
+    }
+    try std.testing.expect(saw_make);
+    try std.testing.expect(saw_index);
+}
+
+test "compile arrow emits make_closure and a proto" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lexer = @import("lexer.zig");
+    const parser = @import("parser.zig");
+    const tokens = try lexer.tokenize(a, "var f = () => 1;");
+    const chunk = try compile(a, try parser.parse(a, tokens));
+    try std.testing.expectEqual(@as(usize, 1), chunk.protos.len);
+    var saw_make_closure = false;
+    for (chunk.code) |inst| {
+        if (inst.op == .make_closure) saw_make_closure = true;
+    }
+    try std.testing.expect(saw_make_closure);
+}
+
+test "compile arrow capturing an outer local records one capture" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lexer = @import("lexer.zig");
+    const parser = @import("parser.zig");
+    const tokens = try lexer.tokenize(a, "var n = 7; var f = () => n;");
+    const chunk = try compile(a, try parser.parse(a, tokens));
+    try std.testing.expectEqual(@as(u32, 1), chunk.protos[0].capture_count);
+}
+
+test "compile while emits a conditional and a backward jump" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lexer = @import("lexer.zig");
+    const parser = @import("parser.zig");
+    const tokens = try lexer.tokenize(a, "var i = 0; while (i < 3) i = i + 1;");
+    const chunk = try compile(a, try parser.parse(a, tokens));
+    var saw_jif = false;
+    var saw_jump = false;
+    for (chunk.code) |inst| {
+        if (inst.op == .jump_if_false) saw_jif = true;
+        if (inst.op == .jump) saw_jump = true;
+    }
+    try std.testing.expect(saw_jif and saw_jump);
+}
