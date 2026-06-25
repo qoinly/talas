@@ -28,6 +28,7 @@ pub const Value = union(enum) {
     weak_ref: *WeakRef,
     promise: *Promise,
     coroutine: *Coroutine,
+    combinator: *CombinatorState,
 
     pub fn type_name(self: Value) []const u8 {
         return switch (self) {
@@ -36,7 +37,7 @@ pub const Value = union(enum) {
             .boolean => "boolean",
             .number => "number",
             .string => "string",
-            .array, .object, .weak_ref, .promise, .coroutine => "object",
+            .array, .object, .weak_ref, .promise, .coroutine, .combinator => "object",
             .native, .closure => "function",
         };
     }
@@ -47,7 +48,8 @@ pub const Value = union(enum) {
             .boolean => |b| b,
             .number => |n| n != 0 and !std.math.isNan(n),
             .string => |s| s.len != 0,
-            .array, .object, .native, .closure, .weak_ref, .promise, .coroutine => true,
+            .array, .object, .native, .closure => true,
+            .weak_ref, .promise, .coroutine, .combinator => true,
         };
     }
 
@@ -55,7 +57,7 @@ pub const Value = union(enum) {
     /// `native` a bare function pointer, so both are immediates here.
     pub fn is_gc(self: Value) bool {
         return switch (self) {
-            .object, .array, .closure, .weak_ref, .promise, .coroutine => true,
+            .object, .array, .closure, .weak_ref, .promise, .coroutine, .combinator => true,
             .undef, .nul, .boolean, .number, .string, .native => false,
         };
     }
@@ -70,6 +72,7 @@ pub const Value = union(enum) {
             .weak_ref => |w| &w.header,
             .promise => |p| &p.header,
             .coroutine => |c| &c.header,
+            .combinator => |c| &c.header,
             else => null,
         };
     }
@@ -84,7 +87,8 @@ comptime {
     assert(@intFromEnum(Tag.closure) + 1 == @intFromEnum(Tag.weak_ref));
     assert(@intFromEnum(Tag.weak_ref) + 1 == @intFromEnum(Tag.promise));
     assert(@intFromEnum(Tag.promise) + 1 == @intFromEnum(Tag.coroutine));
-    assert(@intFromEnum(Tag.coroutine) + 1 == std.meta.fields(Value).len);
+    assert(@intFromEnum(Tag.coroutine) + 1 == @intFromEnum(Tag.combinator));
+    assert(@intFromEnum(Tag.combinator) + 1 == std.meta.fields(Value).len);
 }
 
 pub const Object = struct {
@@ -124,6 +128,10 @@ pub const Reaction = struct {
     on_rejected: Value,
     result: ?*Promise,
     coro: ?*Coroutine = null,
+    // A combinator reaction updates a shared combinator state at this input index
+    // when the promise settles (Promise.all/race/allSettled/any).
+    combinator: ?*CombinatorState = null,
+    combinator_index: u32 = 0,
 };
 
 /// A Promise: state + the fulfillment value or rejection reason + the reactions
@@ -156,6 +164,21 @@ pub const Coroutine = struct {
     result_promise: ?*Promise = null,
 };
 
+pub const CombinatorKind = enum { all, race, all_settled, any };
+
+/// Shared state for a Promise combinator (all/race/allSettled/any): the result
+/// promise it settles, a slots buffer collecting per-input values/reasons, the
+/// count still pending, and whether it has already settled (race/any/first-
+/// reject settle once). The collector walks result and the slots.
+pub const CombinatorState = struct {
+    header: gc.GCHeader,
+    kind: CombinatorKind,
+    result: *Promise,
+    slots: []Value = &.{},
+    remaining: u32 = 0,
+    settled: bool = false,
+};
+
 /// A weak reference: it points at a target GC object WITHOUT owning a ref, and is
 /// nulled when that target is freed. next_weak/prev_weak thread the heap's weak
 /// list so a target's free can reach every WeakRef pointing at it. The cycle
@@ -178,6 +201,7 @@ pub const WeakRef = struct {
             .weak_ref => .{ .weak_ref = @fieldParentPtr("header", target) },
             .promise => .{ .promise = @fieldParentPtr("header", target) },
             .coroutine => .{ .coroutine = @fieldParentPtr("header", target) },
+            .combinator => .{ .combinator = @fieldParentPtr("header", target) },
             .string => unreachable,
         };
     }
@@ -240,6 +264,25 @@ pub fn new_coroutine(heap: *gc.Heap, closure: *Closure, saved_locals: []Value) g
     return coro;
 }
 
+/// A fresh combinator state owning `result` and the `slots` buffer (sized to the
+/// input count). remaining starts at the slot count; the caller registers a
+/// reaction per input.
+pub fn new_combinator(
+    heap: *gc.Heap,
+    kind: CombinatorKind,
+    result: *Promise,
+    slots: []Value,
+) gc.Error!*CombinatorState {
+    const c = try heap.create(CombinatorState, .combinator);
+    c.kind = kind;
+    c.result = result;
+    c.slots = slots;
+    c.remaining = @intCast(slots.len);
+    c.settled = false;
+    assert(c.header.ref_count == 1);
+    return c;
+}
+
 /// Coerce to a string with JS-ish rules. Allocates in `arena` only for numbers
 /// and arrays; the other cases return borrowed or static text.
 pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]const u8 {
@@ -253,6 +296,7 @@ pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]c
         .object, .weak_ref => "[object Object]",
         .promise => "[object Promise]",
         .coroutine => "[object Generator]",
+        .combinator => "[object Object]",
         .native, .closure => "function",
     };
 }
@@ -293,6 +337,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
         .weak_ref => a.weak_ref == b.weak_ref,
         .promise => a.promise == b.promise,
         .coroutine => a.coroutine == b.coroutine,
+        .combinator => a.combinator == b.combinator,
     };
 }
 

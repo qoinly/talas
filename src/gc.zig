@@ -15,7 +15,16 @@ pub const Color = enum(u2) { white, gray, black, purple };
 
 /// Up to 64 managed object kinds; the kind tells free_object which type to cast
 /// a bare *GCHeader back to.
-pub const ObjKind = enum(u6) { object, array, string, closure, weak_ref, promise, coroutine };
+pub const ObjKind = enum(u6) {
+    object,
+    array,
+    string,
+    closure,
+    weak_ref,
+    promise,
+    coroutine,
+    combinator,
+};
 
 pub const Flags = packed struct(u8) {
     color: Color,
@@ -182,6 +191,13 @@ pub const Heap = struct {
                 self.bytes_allocated -= @sizeOf(value.Coroutine);
                 self.gpa.destroy(coro);
             },
+            .combinator => {
+                const c: *value.CombinatorState = @fieldParentPtr("header", header);
+                self.gpa.free(c.slots);
+                assert(self.bytes_allocated >= @sizeOf(value.CombinatorState));
+                self.bytes_allocated -= @sizeOf(value.CombinatorState);
+                self.gpa.destroy(c);
+            },
             .string => unreachable,
         }
         self.live_count -= 1;
@@ -287,6 +303,7 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
                 decref_child(heap, r.on_rejected, pending);
                 if (r.result) |rp| decref_child(heap, .{ .promise = rp }, pending);
                 if (r.coro) |c| decref_child(heap, .{ .coroutine = c }, pending);
+                if (r.combinator) |cb| decref_child(heap, .{ .combinator = cb }, pending);
             }
         },
         .coroutine => {
@@ -295,6 +312,11 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
             for (coro.saved_locals) |child| decref_child(heap, child, pending);
             for (coro.saved_stack) |child| decref_child(heap, child, pending);
             if (coro.result_promise) |rp| decref_child(heap, .{ .promise = rp }, pending);
+        },
+        .combinator => {
+            const c: *value.CombinatorState = @fieldParentPtr("header", header);
+            decref_child(heap, .{ .promise = c.result }, pending);
+            for (c.slots) |child| decref_child(heap, child, pending);
         },
         .string => unreachable,
     }
@@ -413,6 +435,7 @@ fn decref_internal(header: *GCHeader) void {
                 decref_one(r.on_rejected);
                 if (r.result) |rp| decref_one(.{ .promise = rp });
                 if (r.coro) |c| decref_one(.{ .coroutine = c });
+                if (r.combinator) |cb| decref_one(.{ .combinator = cb });
             }
         },
         .coroutine => {
@@ -421,6 +444,11 @@ fn decref_internal(header: *GCHeader) void {
             for (coro.saved_locals) |child| decref_one(child);
             for (coro.saved_stack) |child| decref_one(child);
             if (coro.result_promise) |rp| decref_one(.{ .promise = rp });
+        },
+        .combinator => {
+            const c: *value.CombinatorState = @fieldParentPtr("header", header);
+            decref_one(.{ .promise = c.result });
+            for (c.slots) |child| decref_one(child);
         },
         .string => unreachable,
     }
@@ -459,6 +487,7 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
                 restore_one(r.on_rejected, worklist, top, cap);
                 if (r.result) |rp| restore_one(.{ .promise = rp }, worklist, top, cap);
                 if (r.coro) |c| restore_one(.{ .coroutine = c }, worklist, top, cap);
+                if (r.combinator) |cb| restore_one(.{ .combinator = cb }, worklist, top, cap);
             }
         },
         .coroutine => {
@@ -467,6 +496,11 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
             for (coro.saved_locals) |child| restore_one(child, worklist, top, cap);
             for (coro.saved_stack) |child| restore_one(child, worklist, top, cap);
             if (coro.result_promise) |rp| restore_one(.{ .promise = rp }, worklist, top, cap);
+        },
+        .combinator => {
+            const c: *value.CombinatorState = @fieldParentPtr("header", header);
+            restore_one(.{ .promise = c.result }, worklist, top, cap);
+            for (c.slots) |child| restore_one(child, worklist, top, cap);
         },
         .string => unreachable,
     }

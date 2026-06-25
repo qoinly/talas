@@ -18,6 +18,7 @@ const Value = value.Value;
 const Promise = value.Promise;
 const Reaction = value.Reaction;
 const Coroutine = value.Coroutine;
+const CombinatorState = value.CombinatorState;
 
 pub const Error = error{
     TooManyJobs,
@@ -30,9 +31,12 @@ pub const Job = struct {
     handler: Value,
     argument: Value,
     // A then job settles `result` with the handler's outcome; an await job
-    // (coro != null) resumes that coroutine with the argument instead.
+    // (coro != null) resumes that coroutine; a combinator job updates that
+    // combinator state at combinator_index with the argument.
     result: ?*Promise,
     coro: ?*Coroutine = null,
+    combinator: ?*CombinatorState = null,
+    combinator_index: u32 = 0,
     is_rejection: bool,
 };
 
@@ -79,6 +83,7 @@ pub fn drop_job(heap: *gc.Heap, job: Job) void {
     gc.drop(heap, job.argument);
     if (job.result) |rp| gc.drop(heap, .{ .promise = rp });
     if (job.coro) |c| gc.drop(heap, .{ .coroutine = c });
+    if (job.combinator) |cb| gc.drop(heap, .{ .combinator = cb });
 }
 
 /// Settle `p` fulfilled with `result`, then schedule its reactions. A no-op if
@@ -208,6 +213,26 @@ fn schedule_one(heap: *gc.Heap, queue: *Queue, p: *Promise, reaction: Reaction) 
         };
         return;
     }
+    // A combinator reaction moves its combinator state into the job; the drain
+    // updates it at combinator_index with the settled value.
+    if (reaction.combinator) |cb| {
+        assert(reaction.on_fulfilled == .undef and reaction.on_rejected == .undef);
+        assert(reaction.result == null);
+        gc.dup(p.result);
+        queue.enqueue(heap.gpa, .{
+            .handler = .undef,
+            .argument = p.result,
+            .result = null,
+            .combinator = cb,
+            .combinator_index = reaction.combinator_index,
+            .is_rejection = !fulfilled,
+        }) catch |err| {
+            gc.drop(heap, p.result);
+            gc.drop(heap, .{ .combinator = cb });
+            return err;
+        };
+        return;
+    }
     assert(reaction.result != null);
     assert(reaction.result.?.header.ref_count > 0);
     const handler = if (fulfilled) reaction.on_fulfilled else reaction.on_rejected;
@@ -257,11 +282,129 @@ pub fn await_on(heap: *gc.Heap, queue: *Queue, awaited: Value, coro: *Coroutine)
     };
 }
 
+/// Registers an input promise for a combinator: when it settles, a job updates
+/// `state` at `index`. Borrows nothing; dups the state it keeps.
+pub fn register_combinator(
+    heap: *gc.Heap,
+    queue: *Queue,
+    input: *Promise,
+    state: *CombinatorState,
+    index: u32,
+) Error!void {
+    gc.dup(.{ .combinator = state });
+    const reaction = Reaction{
+        .on_fulfilled = .undef,
+        .on_rejected = .undef,
+        .result = null,
+        .combinator = state,
+        .combinator_index = index,
+    };
+    try register(heap, queue, input, reaction);
+}
+
+/// Updates a combinator's shared state when one of its inputs settles, settling
+/// the result promise once its condition is met. Borrows `val` (the input's
+/// settled value or reason); dups what it stores.
+pub fn combinator_settle(
+    heap: *gc.Heap,
+    queue: *Queue,
+    state: *CombinatorState,
+    index: u32,
+    val: Value,
+    is_rejection: bool,
+) Error!void {
+    if (state.settled) return;
+    switch (state.kind) {
+        .race => {
+            state.settled = true;
+            if (is_rejection)
+                try reject(heap, queue, state.result, val)
+            else
+                try fulfill(heap, queue, state.result, val);
+        },
+        .all => {
+            if (is_rejection) {
+                state.settled = true;
+                try reject(heap, queue, state.result, val);
+                return;
+            }
+            try store_slot(heap, state, index, val);
+            if (state.remaining == 0) try fulfill_with_slots(heap, queue, state);
+        },
+        .all_settled => {
+            const entry = try make_settled_entry(heap, val, is_rejection);
+            assert(index < state.slots.len);
+            assert(state.remaining > 0);
+            gc.drop(heap, state.slots[index]);
+            state.slots[index] = entry;
+            state.remaining -= 1;
+            if (state.remaining == 0) try fulfill_with_slots(heap, queue, state);
+        },
+        .any => {
+            if (!is_rejection) {
+                state.settled = true;
+                try fulfill(heap, queue, state.result, val);
+                return;
+            }
+            try store_slot(heap, state, index, val);
+            if (state.remaining == 0) {
+                // Every input rejected: reject with the array of reasons.
+                const arr = value.new_array(heap, state.slots) catch return error.OutOfMemory;
+                state.slots = &.{};
+                state.settled = true;
+                reject(heap, queue, state.result, .{ .array = arr }) catch |err| {
+                    gc.drop(heap, .{ .array = arr });
+                    return err;
+                };
+                gc.drop(heap, .{ .array = arr });
+            }
+        },
+    }
+}
+
+fn store_slot(heap: *gc.Heap, state: *CombinatorState, index: u32, val: Value) Error!void {
+    assert(index < state.slots.len);
+    assert(state.remaining > 0);
+    gc.dup(val);
+    gc.drop(heap, state.slots[index]);
+    state.slots[index] = val;
+    state.remaining -= 1;
+}
+
+fn fulfill_with_slots(heap: *gc.Heap, queue: *Queue, state: *CombinatorState) Error!void {
+    assert(!state.settled);
+    assert(state.remaining == 0);
+    const arr = value.new_array(heap, state.slots) catch return error.OutOfMemory;
+    state.slots = &.{};
+    state.settled = true;
+    fulfill(heap, queue, state.result, .{ .array = arr }) catch |err| {
+        gc.drop(heap, .{ .array = arr });
+        return err;
+    };
+    gc.drop(heap, .{ .array = arr });
+}
+
+// A Promise.allSettled entry: { status, value } or { status, reason }.
+fn make_settled_entry(heap: *gc.Heap, val: Value, is_rejection: bool) Error!Value {
+    const obj = try value.new_object(heap);
+    errdefer gc.drop(heap, .{ .object = obj });
+    const status: Value = .{ .string = if (is_rejection) "rejected" else "fulfilled" };
+    try obj.set(heap.gpa, "status", status);
+    gc.dup(val);
+    obj.set(heap.gpa, if (is_rejection) "reason" else "value", val) catch |err| {
+        gc.drop(heap, val);
+        return error_from(err);
+    };
+    assert(obj.props.count() == 2); // status + value/reason
+    return .{ .object = obj };
+}
+
 fn drop_reaction(heap: *gc.Heap, reaction: Reaction) void {
     gc.drop(heap, reaction.on_fulfilled);
     gc.drop(heap, reaction.on_rejected);
     if (reaction.result) |rp| gc.drop(heap, .{ .promise = rp });
     if (reaction.coro) |c| gc.drop(heap, .{ .coroutine = c });
+    if (reaction.combinator) |cb| gc.drop(heap, .{ .combinator = cb });
 }
 
 fn error_from(err: std.mem.Allocator.Error) Error {

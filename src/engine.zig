@@ -196,6 +196,16 @@ pub const Engine = struct {
         defer job.drop_job(&self.heap, j);
         self.err_message = null;
         if (j.coro) |c| return self.run_await_job(c, j.argument, j.is_rejection);
+        if (j.combinator) |cb| {
+            return job.combinator_settle(
+                &self.heap,
+                &self.jobs,
+                cb,
+                j.combinator_index,
+                j.argument,
+                j.is_rejection,
+            );
+        }
         if (j.handler == .undef) {
             const rp = j.result.?;
             if (j.is_rejection)
@@ -373,6 +383,90 @@ fn native_promise_then(ctx: *anyopaque, args: []const Value) Value {
     const result = job.then(host.heap, host.jobs, args[0].promise, args[1], .undef) catch
         return .undef;
     return .{ .promise = result };
+}
+
+// promiseCatch(p, onRejected): registers a rejection handler, returning the
+// chained result promise.
+fn native_promise_catch(ctx: *anyopaque, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (args.len < 2 or args[0] != .promise) return .undef;
+    const result = job.then(host.heap, host.jobs, args[0].promise, .undef, args[1]) catch
+        return .undef;
+    return .{ .promise = result };
+}
+
+// Promise.all/race/allSettled/any: take an array of input promises and settle a
+// result promise by their settlement. The script surface for the combinators.
+fn make_combinator(host: *Host, args: []const Value, kind: value.CombinatorKind) Value {
+    if (args.len < 1 or args[0] != .array) return .undef;
+    const inputs = args[0].array.items;
+    for (inputs) |inp| {
+        if (inp != .promise) return .undef; // inputs must be promises in this build
+    }
+    const result = value.new_promise(host.heap) catch return .undef;
+    if (inputs.len == 0) {
+        settle_empty_combinator(host, result, kind) catch {
+            gc.drop(host.heap, .{ .promise = result });
+            return .undef;
+        };
+        return .{ .promise = result };
+    }
+    const slots = host.heap.gpa.alloc(Value, inputs.len) catch {
+        gc.drop(host.heap, .{ .promise = result });
+        return .undef;
+    };
+    for (slots) |*s| s.* = .undef;
+    // new_combinator takes ownership of result and slots.
+    const state = value.new_combinator(host.heap, kind, result, slots) catch {
+        host.heap.gpa.free(slots);
+        gc.drop(host.heap, .{ .promise = result });
+        return .undef;
+    };
+    gc.dup(.{ .promise = result }); // the script's own ref to the result promise
+    for (inputs, 0..) |inp, i| {
+        job.register_combinator(host.heap, host.jobs, inp.promise, state, @intCast(i)) catch {
+            gc.drop(host.heap, .{ .promise = result });
+            gc.drop(host.heap, .{ .combinator = state });
+            return .undef;
+        };
+    }
+    gc.drop(host.heap, .{ .combinator = state }); // the input reactions now own the state
+    return .{ .promise = result };
+}
+
+fn settle_empty_combinator(host: *Host, result: *value.Promise, kind: value.CombinatorKind) !void {
+    if (kind == .race) return; // race([]) never settles
+    const items = try host.heap.gpa.alloc(Value, 0);
+    const arr = value.new_array(host.heap, items) catch |err| {
+        host.heap.gpa.free(items);
+        return err;
+    };
+    const r: Value = .{ .array = arr };
+    if (kind == .any) {
+        job.reject(host.heap, host.jobs, result, r) catch |err| {
+            gc.drop(host.heap, r);
+            return err;
+        };
+    } else {
+        job.fulfill(host.heap, host.jobs, result, r) catch |err| {
+            gc.drop(host.heap, r);
+            return err;
+        };
+    }
+    gc.drop(host.heap, r);
+}
+
+fn native_promise_all(ctx: *anyopaque, args: []const Value) Value {
+    return make_combinator(@ptrCast(@alignCast(ctx)), args, .all);
+}
+fn native_promise_race(ctx: *anyopaque, args: []const Value) Value {
+    return make_combinator(@ptrCast(@alignCast(ctx)), args, .race);
+}
+fn native_promise_all_settled(ctx: *anyopaque, args: []const Value) Value {
+    return make_combinator(@ptrCast(@alignCast(ctx)), args, .all_settled);
+}
+fn native_promise_any(ctx: *anyopaque, args: []const Value) Value {
+    return make_combinator(@ptrCast(@alignCast(ctx)), args, .any);
 }
 
 // next(gen, sendValue): resumes a generator coroutine and returns a fresh
@@ -838,4 +932,85 @@ test "engine: a retained never-settling async coroutine frees at teardown" {
     // cycle collector at deinit can reclaim it.
     try std.testing.expect(engine.gc_object_count() > 1);
     try std.testing.expectEqual(@as(usize, 0), engine.console.items.len);
+}
+
+fn register_promise_combinators(engine: *Engine) !void {
+    try engine.define_native("promiseResolve", &native_promise_resolve);
+    try engine.define_native("promiseReject", &native_promise_reject);
+    try engine.define_native("promiseThen", &native_promise_then);
+    try engine.define_native("promiseCatch", &native_promise_catch);
+    try engine.define_native("promiseAll", &native_promise_all);
+    try engine.define_native("promiseRace", &native_promise_race);
+    try engine.define_native("promiseAllSettled", &native_promise_all_settled);
+    try engine.define_native("promiseAny", &native_promise_any);
+}
+
+test "engine: promiseAll resolves with the array of values" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try register_promise_combinators(&engine);
+    try engine.run(
+        \\var r = promiseAll([promiseResolve(1), promiseResolve(2), promiseResolve(3)]);
+        \\promiseThen(r, (a) => console.log(a[0] + a[1] + a[2]));
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
+    try std.testing.expectEqualStrings("6", engine.console.items[0]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: promiseAll rejects on the first rejection" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try register_promise_combinators(&engine);
+    try engine.run(
+        \\var r = promiseAll([promiseResolve(1), promiseReject("boom"), promiseResolve(3)]);
+        \\promiseCatch(r, (reason) => console.log(reason));
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
+    try std.testing.expectEqualStrings("boom", engine.console.items[0]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: promiseRace settles with the first input" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try register_promise_combinators(&engine);
+    try engine.run(
+        \\var r = promiseRace([promiseResolve(10), promiseResolve(20)]);
+        \\promiseThen(r, (v) => console.log(v));
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
+    try std.testing.expectEqualStrings("10", engine.console.items[0]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: promiseAllSettled reports each status" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try register_promise_combinators(&engine);
+    try engine.run(
+        \\var r = promiseAllSettled([promiseResolve(1), promiseReject(2)]);
+        \\promiseThen(r, (a) => console.log(a[0].status + a[1].status));
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
+    try std.testing.expectEqualStrings("fulfilledrejected", engine.console.items[0]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: promiseAny fulfills with the first fulfillment" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try register_promise_combinators(&engine);
+    try engine.run(
+        \\var r = promiseAny([promiseReject(1), promiseResolve(2)]);
+        \\promiseThen(r, (v) => console.log(v));
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
+    try std.testing.expectEqualStrings("2", engine.console.items[0]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
 }
