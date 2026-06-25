@@ -3,6 +3,7 @@
 
 test {
     _ = @import("value.zig");
+    _ = @import("gc.zig");
     _ = @import("lexer.zig");
     _ = @import("ast.zig");
     _ = @import("parser.zig");

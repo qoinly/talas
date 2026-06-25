@@ -42,6 +42,16 @@ pub const Value = union(enum) {
             .array, .object, .native, .closure => true,
         };
     }
+
+    /// The reference kinds the GC manages, as opposed to immediates that are
+    /// copied by value and never refcounted. `native` is a bare function
+    /// pointer, not a heap object, so it is an immediate.
+    pub fn is_gc(self: Value) bool {
+        return switch (self) {
+            .object, .array, .string, .closure => true,
+            .undef, .nul, .boolean, .number, .native => false,
+        };
+    }
 };
 
 pub const Object = struct {
@@ -138,6 +148,15 @@ test "is_truthy follows JS truthiness" {
     try std.testing.expect(one.is_truthy());
     try std.testing.expect(!empty.is_truthy());
     try std.testing.expect(text.is_truthy());
+}
+
+test "is_gc separates heap references from immediates" {
+    try std.testing.expect((Value{ .object = undefined }).is_gc());
+    try std.testing.expect((Value{ .array = &.{} }).is_gc());
+    try std.testing.expect((Value{ .string = "x" }).is_gc());
+    try std.testing.expect(!(Value{ .number = 1 }).is_gc());
+    try std.testing.expect(!(@as(Value, .undef)).is_gc());
+    try std.testing.expect(!(Value{ .boolean = true }).is_gc());
 }
 
 test "array to_string joins with commas and is truthy" {

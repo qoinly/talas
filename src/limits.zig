@@ -20,6 +20,10 @@ pub const call_args_max: u32 = 16;
 pub const call_depth_max: u32 = 64;
 pub const locals_total_max: u32 = 2048;
 
+/// Fail-fast ceiling on live GC objects. A bound on the heap, not a target; a
+/// runaway allocation loop hits this instead of exhausting memory.
+pub const gc_object_max: u32 = 1 << 20;
+
 /// One fuel unit per instruction. A deterministic budget bounds an infinite
 /// loop without a wall clock.
 pub const instruction_budget: u64 = 10_000_000;
