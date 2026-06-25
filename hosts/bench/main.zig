@@ -30,6 +30,21 @@ const script_gc =
     \\console.log(sum);
 ;
 
+// The same arithmetic loop as xbench_loop.js, but the counter and accumulator are
+// FUNCTION LOCALS (load_local/store_local) rather than top-level globals. This is
+// the realistic hot path - real loops live in functions - and it is unaffected by
+// persistent global scope. The async wrapper runs synchronously (no await) so the
+// 500k local-variable iterations dominate its one-time setup. Pairs with the
+// top-level loop below to make the global-access cost visible, not hidden.
+const script_loop_local =
+    \\var run = async function() {
+    \\  var sum = 0;
+    \\  for (var i = 0; i < 500000; i = i + 1) sum = sum + i;
+    \\  console.log(sum);
+    \\};
+    \\run();
+;
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = std.heap.smp_allocator;
@@ -46,11 +61,22 @@ pub fn main(init: std.process.Init) !void {
 
     try bench_one(io, gpa, "gc-churn", script_gc, 50_000);
 
-    // loop_n must match the iteration count baked into xbench_loop.js.
-    try bench_hot(io, gpa, @embedFile("xbench_loop.js"), 500_000);
+    // Two 500k-iteration loops, side by side. The in-function one keeps its
+    // counter/accumulator as locals (the realistic hot path, unaffected by
+    // persistent global scope); the top-level one resolves them as globals, whose
+    // uncached hashmap access is the VM-perf phase's global-inline-cache target.
+    // loop_n must match the iteration count baked into each script.
+    try bench_hot(io, gpa, "hot-loop (in-fn)", script_loop_local, 500_000);
+    try bench_hot(io, gpa, "hot-loop (global)", @embedFile("xbench_loop.js"), 500_000);
 }
 
-fn bench_hot(io: std.Io, gpa: std.mem.Allocator, source: []const u8, loop_n: u64) !void {
+fn bench_hot(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    name: []const u8,
+    source: []const u8,
+    loop_n: u64,
+) !void {
     var engine = try Engine.init(gpa);
     defer engine.deinit();
     var w: u64 = 0;
@@ -67,8 +93,8 @@ fn bench_hot(io: std.Io, gpa: std.mem.Allocator, source: []const u8, loop_n: u64
     }
     std.mem.doNotOptimizeAway(sink);
     std.debug.print(
-        "hot-loop       iters={d:>7}  min={d:>6} ns/iter  (compile+execute per run)\n",
-        .{ loop_n, min_ns / loop_n },
+        "{s:<18} iters={d:>7}  min={d:>6} ns/iter  (compile+execute per run)\n",
+        .{ name, loop_n, min_ns / loop_n },
     );
 }
 

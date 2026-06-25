@@ -140,8 +140,14 @@ const Compiler = struct {
                 } else {
                     try self.emit(.push_undef, 0);
                 }
-                const slot = try self.declare_local(decl.name);
-                try self.emit(.store_local, slot);
+                // A top-level `var` is a global (spec-correct, and it persists
+                // across REPL lines); inside a function it stays a frame local.
+                if (self.enclosing == null) {
+                    try self.emit(.store_global, try self.add_constant(.{ .string = decl.name }));
+                } else {
+                    const slot = try self.declare_local(decl.name);
+                    try self.emit(.store_local, slot);
+                }
             },
             .expr => |expr| {
                 try self.compile_expr(expr, 0);
@@ -260,7 +266,11 @@ const Compiler = struct {
                         try self.emit(.dup, 0);
                         try self.emit(.store_local, slot);
                     },
-                    .capture, .global => return error.AssignToNonLocal,
+                    .global => {
+                        try self.emit(.dup, 0);
+                        try self.emit(.store_global, try self.add_constant(.{ .string = a.name }));
+                    },
+                    .capture => return error.AssignToNonLocal,
                 }
             },
             .unary => |u| {
@@ -359,21 +369,43 @@ pub fn compile(arena: std.mem.Allocator, program: []const ast.Stmt) Error!bc.Chu
     return compiler.finish();
 }
 
-test "compile resolves a declared var to a local slot" {
+test "compile resolves a top-level var as a global, a function var as a local" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
-    const tokens = try lexer.tokenize(a, "var x = 7; x;");
-    const program = try parser.parse(a, tokens);
-    const chunk = try compile(a, program);
-    try std.testing.expectEqual(@as(u32, 1), chunk.local_count);
-    var saw_load_local = false;
-    for (chunk.code) |inst| {
-        if (inst.op == .load_local and inst.operand == 0) saw_load_local = true;
+    // A top-level `var` is a global, so it stores/loads via the globals map
+    // and reserves no top-frame local slot.
+    {
+        const tokens = try lexer.tokenize(a, "var x = 7; x;");
+        const program = try parser.parse(a, tokens);
+        const chunk = try compile(a, program);
+        try std.testing.expectEqual(@as(u32, 0), chunk.local_count);
+        var saw_store_global = false;
+        var saw_load_global = false;
+        for (chunk.code) |inst| {
+            if (inst.op == .store_global) saw_store_global = true;
+            if (inst.op == .load_global) saw_load_global = true;
+        }
+        try std.testing.expect(saw_store_global);
+        try std.testing.expect(saw_load_global);
     }
-    try std.testing.expect(saw_load_local);
+    // A `var` inside a function (here the arrow's param) is still a frame local:
+    // the arrow body loads its param via load_local.
+    {
+        const tokens = try lexer.tokenize(a, "var f = (p) => p;");
+        const program = try parser.parse(a, tokens);
+        const chunk = try compile(a, program);
+        try std.testing.expectEqual(@as(usize, 1), chunk.protos.len);
+        const proto = chunk.protos[0];
+        try std.testing.expectEqual(@as(u32, 1), proto.param_count);
+        var saw_load_local = false;
+        for (proto.chunk.code) |inst| {
+            if (inst.op == .load_local and inst.operand == 0) saw_load_local = true;
+        }
+        try std.testing.expect(saw_load_local);
+    }
 }
 
 test "compile emits a backpatched peek-jump for ||" {
@@ -430,15 +462,23 @@ test "compile arrow emits make_closure and a proto" {
     try std.testing.expect(saw_make_closure);
 }
 
-test "compile arrow capturing an outer local records one capture" {
+test "compile arrow capturing an enclosing-function local records one capture" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
-    const tokens = try lexer.tokenize(a, "var n = 7; var f = () => n;");
+    // Capturing happens only across function scopes, not for top-level vars
+    // (those are globals, loaded via load_global, never captured). The inner
+    // arrow captures `x`, which is the OUTER arrow's param (an enclosing local).
+    const tokens = try lexer.tokenize(a, "var outer = (x) => (() => x);");
     const chunk = try compile(a, try parser.parse(a, tokens));
-    try std.testing.expectEqual(@as(u32, 1), chunk.protos[0].capture_count);
+    // Top chunk: protos[0] is `outer`. The outer arrow takes no captures.
+    const outer = chunk.protos[0];
+    try std.testing.expectEqual(@as(u32, 0), outer.capture_count);
+    // The inner arrow is outer's only nested proto and captures its one local.
+    try std.testing.expectEqual(@as(usize, 1), outer.chunk.protos.len);
+    try std.testing.expectEqual(@as(u32, 1), outer.chunk.protos[0].capture_count);
 }
 
 test "compile while emits a conditional and a backward jump" {

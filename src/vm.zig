@@ -184,6 +184,7 @@ pub const Vm = struct {
                     self.push(v);
                 },
                 .load_global => try self.exec_load_global(frame.chunk, inst.operand),
+                .store_global => try self.exec_store_global(frame.chunk, inst.operand),
                 .get_prop => try self.exec_get_prop(frame.chunk, inst.operand),
                 .get_index => try self.exec_get_index(),
                 .make_array => try self.exec_make_array(inst.operand),
@@ -256,6 +257,12 @@ pub const Vm = struct {
         }
         self.err_message = std.fmt.allocPrint(self.arena, "{s} is not defined", .{name}) catch null;
         return error.ReferenceError;
+    }
+
+    // The popped value's ref is transferred to the globals map (set_global drops
+    // any previous binding); a top-level `var` or assignment lands here.
+    fn exec_store_global(self: *Vm, chunk: *const bc.Chunk, name_index: u32) Error!void {
+        try self.host.set_global(const_name(chunk, name_index), self.pop());
     }
 
     fn exec_get_prop(self: *Vm, chunk: *const bc.Chunk, name_index: u32) Error!void {

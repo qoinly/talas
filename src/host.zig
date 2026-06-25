@@ -17,7 +17,7 @@ const Object = value.Object;
 pub const NativeFn = value.NativeFn;
 
 pub const Host = struct {
-    globals: *const std.StringHashMapUnmanaged(Value),
+    globals: *std.StringHashMapUnmanaged(Value),
     console: *std.ArrayList([]const u8),
     heap: *gc.Heap,
     jobs: *job.Queue,
@@ -28,6 +28,30 @@ pub const Host = struct {
     pub fn global(self: *const Host, name: []const u8) ?Value {
         assert(name.len > 0);
         return self.globals.get(name);
+    }
+
+    /// Stores `v` under a global name (a top-level `var` or assignment). The
+    /// engine owns a persistent copy of the name; the value's ref is transferred
+    /// in, the previous value (if any) is dropped, and `v` is dropped on the
+    /// allocation-failure paths so ownership never leaks.
+    pub fn set_global(self: *Host, name: []const u8, v: Value) !void {
+        assert(name.len > 0);
+        const gop = self.globals.getOrPut(self.persist, name) catch |err| {
+            gc.drop(self.heap, v);
+            return err;
+        };
+        if (gop.found_existing) {
+            gc.drop(self.heap, gop.value_ptr.*);
+            gop.value_ptr.* = v;
+            return;
+        }
+        const owned = self.persist.dupe(u8, name) catch |err| {
+            _ = self.globals.remove(name);
+            gc.drop(self.heap, v);
+            return err;
+        };
+        gop.key_ptr.* = owned;
+        gop.value_ptr.* = v;
     }
 };
 

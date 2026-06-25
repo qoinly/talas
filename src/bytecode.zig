@@ -13,6 +13,7 @@ pub const Op = enum(u8) {
     store_local, // operand: slot -> locals[base + operand] = pop
     load_capture, // operand: capture index -> push captures[operand]
     load_global, // operand: constant index of name -> push global(name)
+    store_global, // operand: constant index of name -> set global(name) = pop
     get_prop, // operand: constant index of name -> obj = pop, push obj[name]
     get_index, // pop key, pop obj, push obj[key]
     make_array, // operand: count -> pop count values, push them as an array
