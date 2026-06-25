@@ -1121,3 +1121,60 @@ test "host loop: the engine queues microtasks but the host drives the drain" {
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
     try std.testing.expectEqualStrings("7", engine.console.items[0]);
 }
+
+// An unreachable async cycle is reclaimed only by the collector; refcounting
+// alone cannot. These exercise the promise/coroutine/combinator collector arms
+// mid-run via engine.collect(). (Property assignment is not in the subset, so the
+// cycles close through closure self-capture.)
+fn setup_async_engine(engine: *Engine) !void {
+    try engine.define_native("pending", &native_pending);
+    try register_promise_natives(engine);
+}
+
+test "collect frees an unreachable promise-reaction closure cycle" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try setup_async_engine(&engine);
+    // p -> reaction -> on_fulfilled closure -> captures p. Pending keeps it parked.
+    try engine.run(
+        \\var p = pending();
+        \\promiseThen(p, (v) => p);
+    );
+    try std.testing.expect(engine.gc_object_count() > 1); // refcount cannot free it
+    engine.collect();
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "collect frees an unreachable cycle through a combinator" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try setup_async_engine(&engine);
+    // p -> (combinator reaction) -> CombinatorState -> result r -> (then reaction)
+    // -> closure -> captures p. The combinator sits inside the cycle.
+    try engine.run(
+        \\var p = pending();
+        \\var r = promiseAll([p]);
+        \\promiseThen(r, (v) => p);
+    );
+    try std.testing.expect(engine.gc_object_count() > 1);
+    engine.collect();
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "collect frees an unreachable async-coroutine cycle through its result" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try setup_async_engine(&engine);
+    // f awaits p (a parked await reaction on p holds the coroutine); a then on p
+    // captures r (the coroutine's discarded result promise), closing p -> coro ->
+    // result r -> closure -> p through the coroutine arm.
+    try engine.run(
+        \\var p = pending();
+        \\var f = async function() { await p; };
+        \\var r = f();
+        \\promiseThen(p, (v) => r);
+    );
+    try std.testing.expect(engine.gc_object_count() > 1);
+    engine.collect();
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
