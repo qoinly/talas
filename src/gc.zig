@@ -50,6 +50,17 @@ pub const GCHeader = struct {
     }
 };
 
+/// Recovers the owning object from a bare *GCHeader off the intrusive live list.
+/// `header` is field 0 of every object and the heap allocates each at its natural
+/// alignment, so the @alignCast is sound. It is needed because a 32-bit target
+/// types the list pointer below the object's alignment (the embeddable wedge
+/// requires wasm32 to compile).
+pub fn parent_of(comptime T: type, header: *GCHeader) *T {
+    assert(@intFromPtr(header) % @alignOf(T) == 0);
+    const aligned: *align(@alignOf(T)) GCHeader = @alignCast(header);
+    return @fieldParentPtr("header", aligned);
+}
+
 comptime {
     assert(@bitSizeOf(Flags) == 8);
     assert(@sizeOf(GCHeader) <= 24);
@@ -149,42 +160,42 @@ pub const Heap = struct {
         }
         switch (header.kind()) {
             .object => {
-                const obj: *value.Object = @fieldParentPtr("header", header);
+                const obj: *value.Object = parent_of(value.Object, header);
                 obj.props.deinit(self.gpa);
                 assert(self.bytes_allocated >= @sizeOf(value.Object));
                 self.bytes_allocated -= @sizeOf(value.Object);
                 self.gpa.destroy(obj);
             },
             .array => {
-                const arr: *value.Array = @fieldParentPtr("header", header);
+                const arr: *value.Array = parent_of(value.Array, header);
                 self.gpa.free(arr.items);
                 assert(self.bytes_allocated >= @sizeOf(value.Array));
                 self.bytes_allocated -= @sizeOf(value.Array);
                 self.gpa.destroy(arr);
             },
             .closure => {
-                const clo: *value.Closure = @fieldParentPtr("header", header);
+                const clo: *value.Closure = parent_of(value.Closure, header);
                 self.gpa.free(clo.captures);
                 assert(self.bytes_allocated >= @sizeOf(value.Closure));
                 self.bytes_allocated -= @sizeOf(value.Closure);
                 self.gpa.destroy(clo);
             },
             .weak_ref => {
-                const wr: *value.WeakRef = @fieldParentPtr("header", header);
+                const wr: *value.WeakRef = parent_of(value.WeakRef, header);
                 self.unlink_weak(wr);
                 assert(self.bytes_allocated >= @sizeOf(value.WeakRef));
                 self.bytes_allocated -= @sizeOf(value.WeakRef);
                 self.gpa.destroy(wr);
             },
             .promise => {
-                const p: *value.Promise = @fieldParentPtr("header", header);
+                const p: *value.Promise = parent_of(value.Promise, header);
                 p.reactions.deinit(self.gpa);
                 assert(self.bytes_allocated >= @sizeOf(value.Promise));
                 self.bytes_allocated -= @sizeOf(value.Promise);
                 self.gpa.destroy(p);
             },
             .coroutine => {
-                const coro: *value.Coroutine = @fieldParentPtr("header", header);
+                const coro: *value.Coroutine = parent_of(value.Coroutine, header);
                 self.gpa.free(coro.saved_locals);
                 self.gpa.free(coro.saved_stack);
                 assert(self.bytes_allocated >= @sizeOf(value.Coroutine));
@@ -192,7 +203,7 @@ pub const Heap = struct {
                 self.gpa.destroy(coro);
             },
             .combinator => {
-                const c: *value.CombinatorState = @fieldParentPtr("header", header);
+                const c: *value.CombinatorState = parent_of(value.CombinatorState, header);
                 self.gpa.free(c.slots);
                 assert(self.bytes_allocated >= @sizeOf(value.CombinatorState));
                 self.bytes_allocated -= @sizeOf(value.CombinatorState);
@@ -281,22 +292,22 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
     assert(header.ref_count == 0);
     switch (header.kind()) {
         .object => {
-            const obj: *value.Object = @fieldParentPtr("header", header);
+            const obj: *value.Object = parent_of(value.Object, header);
             var it = obj.props.valueIterator();
             while (it.next()) |child| decref_child(heap, child.*, pending);
         },
         .array => {
-            const arr: *value.Array = @fieldParentPtr("header", header);
+            const arr: *value.Array = parent_of(value.Array, header);
             for (arr.items) |child| decref_child(heap, child, pending);
         },
         .closure => {
-            const clo: *value.Closure = @fieldParentPtr("header", header);
+            const clo: *value.Closure = parent_of(value.Closure, header);
             for (clo.captures) |child| decref_child(heap, child, pending);
         },
         // A WeakRef's target is a non-owning edge: no owned children to walk.
         .weak_ref => {},
         .promise => {
-            const p: *value.Promise = @fieldParentPtr("header", header);
+            const p: *value.Promise = parent_of(value.Promise, header);
             decref_child(heap, p.result, pending);
             for (p.reactions.items) |r| {
                 decref_child(heap, r.on_fulfilled, pending);
@@ -307,14 +318,14 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
             }
         },
         .coroutine => {
-            const coro: *value.Coroutine = @fieldParentPtr("header", header);
+            const coro: *value.Coroutine = parent_of(value.Coroutine, header);
             decref_child(heap, .{ .closure = coro.closure }, pending);
             for (coro.saved_locals) |child| decref_child(heap, child, pending);
             for (coro.saved_stack) |child| decref_child(heap, child, pending);
             if (coro.result_promise) |rp| decref_child(heap, .{ .promise = rp }, pending);
         },
         .combinator => {
-            const c: *value.CombinatorState = @fieldParentPtr("header", header);
+            const c: *value.CombinatorState = parent_of(value.CombinatorState, header);
             decref_child(heap, .{ .promise = c.result }, pending);
             for (c.slots) |child| decref_child(heap, child, pending);
         },
@@ -413,22 +424,22 @@ pub fn collect_cycles(heap: *Heap) void {
 fn decref_internal(header: *GCHeader) void {
     switch (header.kind()) {
         .object => {
-            const obj: *value.Object = @fieldParentPtr("header", header);
+            const obj: *value.Object = parent_of(value.Object, header);
             var it = obj.props.valueIterator();
             while (it.next()) |child| decref_one(child.*);
         },
         .array => {
-            const arr: *value.Array = @fieldParentPtr("header", header);
+            const arr: *value.Array = parent_of(value.Array, header);
             for (arr.items) |child| decref_one(child);
         },
         .closure => {
-            const clo: *value.Closure = @fieldParentPtr("header", header);
+            const clo: *value.Closure = parent_of(value.Closure, header);
             for (clo.captures) |child| decref_one(child);
         },
         // A WeakRef's target is a non-owning edge, so it has no children to walk.
         .weak_ref => {},
         .promise => {
-            const p: *value.Promise = @fieldParentPtr("header", header);
+            const p: *value.Promise = parent_of(value.Promise, header);
             decref_one(p.result);
             for (p.reactions.items) |r| {
                 decref_one(r.on_fulfilled);
@@ -439,14 +450,14 @@ fn decref_internal(header: *GCHeader) void {
             }
         },
         .coroutine => {
-            const coro: *value.Coroutine = @fieldParentPtr("header", header);
+            const coro: *value.Coroutine = parent_of(value.Coroutine, header);
             decref_one(.{ .closure = coro.closure });
             for (coro.saved_locals) |child| decref_one(child);
             for (coro.saved_stack) |child| decref_one(child);
             if (coro.result_promise) |rp| decref_one(.{ .promise = rp });
         },
         .combinator => {
-            const c: *value.CombinatorState = @fieldParentPtr("header", header);
+            const c: *value.CombinatorState = parent_of(value.CombinatorState, header);
             decref_one(.{ .promise = c.result });
             for (c.slots) |child| decref_one(child);
         },
@@ -466,21 +477,21 @@ fn decref_one(child: Value) void {
 fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u32) void {
     switch (header.kind()) {
         .object => {
-            const obj: *value.Object = @fieldParentPtr("header", header);
+            const obj: *value.Object = parent_of(value.Object, header);
             var it = obj.props.valueIterator();
             while (it.next()) |child| restore_one(child.*, worklist, top, cap);
         },
         .array => {
-            const arr: *value.Array = @fieldParentPtr("header", header);
+            const arr: *value.Array = parent_of(value.Array, header);
             for (arr.items) |child| restore_one(child, worklist, top, cap);
         },
         .closure => {
-            const clo: *value.Closure = @fieldParentPtr("header", header);
+            const clo: *value.Closure = parent_of(value.Closure, header);
             for (clo.captures) |child| restore_one(child, worklist, top, cap);
         },
         .weak_ref => {},
         .promise => {
-            const p: *value.Promise = @fieldParentPtr("header", header);
+            const p: *value.Promise = parent_of(value.Promise, header);
             restore_one(p.result, worklist, top, cap);
             for (p.reactions.items) |r| {
                 restore_one(r.on_fulfilled, worklist, top, cap);
@@ -491,14 +502,14 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
             }
         },
         .coroutine => {
-            const coro: *value.Coroutine = @fieldParentPtr("header", header);
+            const coro: *value.Coroutine = parent_of(value.Coroutine, header);
             restore_one(.{ .closure = coro.closure }, worklist, top, cap);
             for (coro.saved_locals) |child| restore_one(child, worklist, top, cap);
             for (coro.saved_stack) |child| restore_one(child, worklist, top, cap);
             if (coro.result_promise) |rp| restore_one(.{ .promise = rp }, worklist, top, cap);
         },
         .combinator => {
-            const c: *value.CombinatorState = @fieldParentPtr("header", header);
+            const c: *value.CombinatorState = parent_of(value.CombinatorState, header);
             restore_one(.{ .promise = c.result }, worklist, top, cap);
             for (c.slots) |child| restore_one(child, worklist, top, cap);
         },

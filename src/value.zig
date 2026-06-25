@@ -13,6 +13,12 @@ const gc = @import("gc.zig");
 /// free of any VM or host import cycle.
 pub const NativeFn = *const fn (ctx: *anyopaque, args: []const Value) Value;
 
+/// Each object over-aligns its `header` to the widest value alignment so Zig's
+/// field-reordering layout keeps it at offset 0 (which @fieldParentPtr and the
+/// intrusive list require). On a 32-bit target a bare GCHeader (4-byte pointers)
+/// would otherwise sort after an 8-byte Value field; on 64-bit this is a no-op.
+const header_align = @alignOf(Value);
+
 pub const Value = union(enum) {
     undef,
     nul,
@@ -92,7 +98,7 @@ comptime {
 }
 
 pub const Object = struct {
-    header: gc.GCHeader,
+    header: gc.GCHeader align(header_align),
     props: std.StringHashMapUnmanaged(Value) = .{},
 
     pub fn get(self: *const Object, name: []const u8) Value {
@@ -107,12 +113,12 @@ pub const Object = struct {
 };
 
 pub const Array = struct {
-    header: gc.GCHeader,
+    header: gc.GCHeader align(header_align),
     items: []Value = &.{},
 };
 
 pub const Closure = struct {
-    header: gc.GCHeader,
+    header: gc.GCHeader align(header_align),
     proto: *const bc.FnProto,
     captures: []Value = &.{},
 };
@@ -139,7 +145,7 @@ pub const Reaction = struct {
 /// of result and the reactions' values are owned (GC) references, so the cycle
 /// collector walks them; Promise graphs commonly form cycles.
 pub const Promise = struct {
-    header: gc.GCHeader,
+    header: gc.GCHeader align(header_align),
     state: PromiseState = .pending,
     result: Value = .undef,
     reactions: std.ArrayListUnmanaged(Reaction) = .empty,
@@ -155,7 +161,7 @@ pub const CoroStatus = enum { suspended_start, suspended, running, completed };
 /// the shared VM stacks. While running these slices are emptied (the live state
 /// is back on the VM). The collector walks the closure and both saved slices.
 pub const Coroutine = struct {
-    header: gc.GCHeader,
+    header: gc.GCHeader align(header_align),
     closure: *Closure,
     status: CoroStatus = .suspended_start,
     ip: u32 = 0,
@@ -174,7 +180,7 @@ pub const CombinatorKind = enum { all, race, all_settled, any };
 /// count still pending, and whether it has already settled (race/any/first-
 /// reject settle once). The collector walks result and the slots.
 pub const CombinatorState = struct {
-    header: gc.GCHeader,
+    header: gc.GCHeader align(header_align),
     kind: CombinatorKind,
     result: *Promise,
     slots: []Value = &.{},
@@ -188,7 +194,7 @@ pub const CombinatorState = struct {
 /// collector treats the target edge as non-owning (it neither decrefs nor marks
 /// through it).
 pub const WeakRef = struct {
-    header: gc.GCHeader,
+    header: gc.GCHeader align(header_align),
     target: ?*gc.GCHeader = null,
     next_weak: ?*WeakRef = null,
     prev_weak: ?*WeakRef = null,
@@ -198,13 +204,13 @@ pub const WeakRef = struct {
         const target = self.target orelse return .undef;
         assert(target.kind() != .string);
         return switch (target.kind()) {
-            .object => .{ .object = @fieldParentPtr("header", target) },
-            .array => .{ .array = @fieldParentPtr("header", target) },
-            .closure => .{ .closure = @fieldParentPtr("header", target) },
-            .weak_ref => .{ .weak_ref = @fieldParentPtr("header", target) },
-            .promise => .{ .promise = @fieldParentPtr("header", target) },
-            .coroutine => .{ .coroutine = @fieldParentPtr("header", target) },
-            .combinator => .{ .combinator = @fieldParentPtr("header", target) },
+            .object => .{ .object = gc.parent_of(Object, target) },
+            .array => .{ .array = gc.parent_of(Array, target) },
+            .closure => .{ .closure = gc.parent_of(Closure, target) },
+            .weak_ref => .{ .weak_ref = gc.parent_of(WeakRef, target) },
+            .promise => .{ .promise = gc.parent_of(Promise, target) },
+            .coroutine => .{ .coroutine = gc.parent_of(Coroutine, target) },
+            .combinator => .{ .combinator = gc.parent_of(CombinatorState, target) },
             .string => unreachable,
         };
     }
