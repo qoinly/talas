@@ -21,6 +21,15 @@ const limits = @import("limits.zig");
 const Value = value.Value;
 const Closure = value.Closure;
 
+/// A placeholder entry chunk for a Vm that only runs a job handler via call_value;
+/// its entry frame is never pushed, so the chunk is never executed.
+pub const empty_chunk = bc.Chunk{
+    .code = &.{},
+    .constants = &.{},
+    .protos = &.{},
+    .local_count = 0,
+};
+
 pub const Error = error{
     FuelExhausted,
     CallDepthExceeded,
@@ -120,6 +129,14 @@ pub const Vm = struct {
     fn unwind_all(self: *Vm) void {
         while (self.sp > 0) gc.drop(self.heap, self.pop());
         while (self.fp > 0) self.pop_frame();
+    }
+
+    // Runs a microtask handler (a closure or native) with one argument and yields
+    // its result. There is no top-level frame; call_value drives directly. On
+    // error the state is already unwound by call_value.
+    pub fn run_job(self: *Vm, handler: Value, argument: Value) Error!Value {
+        self.host.vm = self;
+        return self.call_value(handler, &.{argument});
     }
 
     // Runs frames until the stack unwinds to `min_fp`. run() drives from 0; a

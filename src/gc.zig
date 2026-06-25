@@ -15,7 +15,7 @@ pub const Color = enum(u2) { white, gray, black, purple };
 
 /// Up to 64 managed object kinds; the kind tells free_object which type to cast
 /// a bare *GCHeader back to.
-pub const ObjKind = enum(u6) { object, array, string, closure, weak_ref };
+pub const ObjKind = enum(u6) { object, array, string, closure, weak_ref, promise };
 
 pub const Flags = packed struct(u8) {
     color: Color,
@@ -167,6 +167,13 @@ pub const Heap = struct {
                 self.bytes_allocated -= @sizeOf(value.WeakRef);
                 self.gpa.destroy(wr);
             },
+            .promise => {
+                const p: *value.Promise = @fieldParentPtr("header", header);
+                p.reactions.deinit(self.gpa);
+                assert(self.bytes_allocated >= @sizeOf(value.Promise));
+                self.bytes_allocated -= @sizeOf(value.Promise);
+                self.gpa.destroy(p);
+            },
             .string => unreachable,
         }
         self.live_count -= 1;
@@ -264,6 +271,15 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
         },
         // A WeakRef's target is a non-owning edge: no owned children to walk.
         .weak_ref => {},
+        .promise => {
+            const p: *value.Promise = @fieldParentPtr("header", header);
+            decref_child(heap, p.result, pending);
+            for (p.reactions.items) |r| {
+                decref_child(heap, r.on_fulfilled, pending);
+                decref_child(heap, r.on_rejected, pending);
+                decref_child(heap, .{ .promise = r.result }, pending);
+            }
+        },
         .string => unreachable,
     }
 }
@@ -373,6 +389,15 @@ fn decref_internal(header: *GCHeader) void {
         },
         // A WeakRef's target is a non-owning edge, so it has no children to walk.
         .weak_ref => {},
+        .promise => {
+            const p: *value.Promise = @fieldParentPtr("header", header);
+            decref_one(p.result);
+            for (p.reactions.items) |r| {
+                decref_one(r.on_fulfilled);
+                decref_one(r.on_rejected);
+                decref_one(.{ .promise = r.result });
+            }
+        },
         .string => unreachable,
     }
 }
@@ -402,6 +427,15 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
             for (clo.captures) |child| restore_one(child, worklist, top, cap);
         },
         .weak_ref => {},
+        .promise => {
+            const p: *value.Promise = @fieldParentPtr("header", header);
+            restore_one(p.result, worklist, top, cap);
+            for (p.reactions.items) |r| {
+                restore_one(r.on_fulfilled, worklist, top, cap);
+                restore_one(r.on_rejected, worklist, top, cap);
+                restore_one(.{ .promise = r.result }, worklist, top, cap);
+            }
+        },
         .string => unreachable,
     }
 }
@@ -745,4 +779,31 @@ test "freeing a WeakRef nulls another WeakRef that targets it" {
     try std.testing.expect(outer.deref() == .undef);
     drop(&heap, .{ .weak_ref = outer });
     drop(&heap, .{ .object = obj });
+}
+
+test "dropping a promise drops its result" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const child = try value.new_object(&heap);
+    const p = try value.new_promise(&heap);
+    p.state = .fulfilled;
+    p.result = .{ .object = child };
+    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    drop(&heap, .{ .promise = p });
+    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+}
+
+test "collect_cycles frees a promise <-> object cycle" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const obj = try value.new_object(&heap);
+    const p = try value.new_promise(&heap);
+    p.state = .fulfilled;
+    p.result = .{ .object = obj };
+    try obj.set(heap.gpa, "p", .{ .promise = p });
+    dup(.{ .promise = p });
+    drop(&heap, .{ .promise = p });
+    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
 }

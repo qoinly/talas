@@ -7,6 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("value.zig");
 const gc = @import("gc.zig");
+const job = @import("job.zig");
 const limits = @import("limits.zig");
 const Vm = @import("vm.zig").Vm;
 
@@ -19,6 +20,7 @@ pub const Host = struct {
     globals: *const std.StringHashMapUnmanaged(Value),
     console: *std.ArrayList([]const u8),
     heap: *gc.Heap,
+    jobs: *job.Queue,
     persist: std.mem.Allocator,
     arena: std.mem.Allocator,
     vm: *Vm = undefined,

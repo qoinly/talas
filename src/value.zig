@@ -26,6 +26,7 @@ pub const Value = union(enum) {
     object: *Object,
     closure: *Closure,
     weak_ref: *WeakRef,
+    promise: *Promise,
 
     pub fn type_name(self: Value) []const u8 {
         return switch (self) {
@@ -34,7 +35,7 @@ pub const Value = union(enum) {
             .boolean => "boolean",
             .number => "number",
             .string => "string",
-            .array, .object, .weak_ref => "object",
+            .array, .object, .weak_ref, .promise => "object",
             .native, .closure => "function",
         };
     }
@@ -45,7 +46,7 @@ pub const Value = union(enum) {
             .boolean => |b| b,
             .number => |n| n != 0 and !std.math.isNan(n),
             .string => |s| s.len != 0,
-            .array, .object, .native, .closure, .weak_ref => true,
+            .array, .object, .native, .closure, .weak_ref, .promise => true,
         };
     }
 
@@ -53,7 +54,7 @@ pub const Value = union(enum) {
     /// `native` a bare function pointer, so both are immediates here.
     pub fn is_gc(self: Value) bool {
         return switch (self) {
-            .object, .array, .closure, .weak_ref => true,
+            .object, .array, .closure, .weak_ref, .promise => true,
             .undef, .nul, .boolean, .number, .string, .native => false,
         };
     }
@@ -66,6 +67,7 @@ pub const Value = union(enum) {
             .array => |a| &a.header,
             .closure => |c| &c.header,
             .weak_ref => |w| &w.header,
+            .promise => |p| &p.header,
             else => null,
         };
     }
@@ -78,7 +80,8 @@ comptime {
     assert(@intFromEnum(Tag.array) + 1 == @intFromEnum(Tag.object));
     assert(@intFromEnum(Tag.object) + 1 == @intFromEnum(Tag.closure));
     assert(@intFromEnum(Tag.closure) + 1 == @intFromEnum(Tag.weak_ref));
-    assert(@intFromEnum(Tag.weak_ref) + 1 == std.meta.fields(Value).len);
+    assert(@intFromEnum(Tag.weak_ref) + 1 == @intFromEnum(Tag.promise));
+    assert(@intFromEnum(Tag.promise) + 1 == std.meta.fields(Value).len);
 }
 
 pub const Object = struct {
@@ -107,6 +110,28 @@ pub const Closure = struct {
     captures: []Value = &.{},
 };
 
+pub const PromiseState = enum { pending, fulfilled, rejected };
+
+/// One then()-registered reaction: the handlers to run when the promise settles
+/// and the promise to settle with their outcome. Each Value is owned by the
+/// reaction (and the owning promise) until the reaction is enqueued as a job.
+pub const Reaction = struct {
+    on_fulfilled: Value,
+    on_rejected: Value,
+    result: *Promise,
+};
+
+/// A Promise: state + the fulfillment value or rejection reason + the reactions
+/// awaiting settlement (cleared once settled - they become microtask jobs). All
+/// of result and the reactions' values are owned (GC) references, so the cycle
+/// collector walks them; Promise graphs commonly form cycles.
+pub const Promise = struct {
+    header: gc.GCHeader,
+    state: PromiseState = .pending,
+    result: Value = .undef,
+    reactions: std.ArrayListUnmanaged(Reaction) = .empty,
+};
+
 /// A weak reference: it points at a target GC object WITHOUT owning a ref, and is
 /// nulled when that target is freed. next_weak/prev_weak thread the heap's weak
 /// list so a target's free can reach every WeakRef pointing at it. The cycle
@@ -127,6 +152,7 @@ pub const WeakRef = struct {
             .array => .{ .array = @fieldParentPtr("header", target) },
             .closure => .{ .closure = @fieldParentPtr("header", target) },
             .weak_ref => .{ .weak_ref = @fieldParentPtr("header", target) },
+            .promise => .{ .promise = @fieldParentPtr("header", target) },
             .string => unreachable,
         };
     }
@@ -166,6 +192,15 @@ pub fn new_weak_ref(heap: *gc.Heap, target: Value) gc.Error!*WeakRef {
     return wr;
 }
 
+pub fn new_promise(heap: *gc.Heap) gc.Error!*Promise {
+    const p = try heap.create(Promise, .promise);
+    p.state = .pending;
+    p.result = .undef;
+    p.reactions = .empty;
+    assert(p.header.ref_count == 1);
+    return p;
+}
+
 /// Coerce to a string with JS-ish rules. Allocates in `arena` only for numbers
 /// and arrays; the other cases return borrowed or static text.
 pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]const u8 {
@@ -177,6 +212,7 @@ pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]c
         .nul => "null",
         .undef => "undefined",
         .object, .weak_ref => "[object Object]",
+        .promise => "[object Promise]",
         .native, .closure => "function",
     };
 }
@@ -215,6 +251,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
         .native => a.native == b.native,
         .closure => a.closure == b.closure,
         .weak_ref => a.weak_ref == b.weak_ref,
+        .promise => a.promise == b.promise,
     };
 }
 

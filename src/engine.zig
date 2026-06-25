@@ -14,6 +14,7 @@ const Host = @import("host.zig").Host;
 const build_console = @import("host.zig").build_console;
 const value = @import("value.zig");
 const gc = @import("gc.zig");
+const job = @import("job.zig");
 const limits = @import("limits.zig");
 
 const Value = value.Value;
@@ -21,13 +22,20 @@ const Object = value.Object;
 
 pub const NativeFn = value.NativeFn;
 
-pub const RunError = error{SourceTooLarge} ||
-    lexer.Error || parser.Error || compiler.Error || @import("vm.zig").Error;
+pub const RunError = error{ SourceTooLarge, PendingJobs } ||
+    lexer.Error || parser.Error || compiler.Error || @import("vm.zig").Error || job.Error;
 
 pub const Engine = struct {
     base: std.mem.Allocator,
     scratch: []u8,
+    // The scratch arena spans a tick (a run plus its microtask drain), reset at
+    // the start of the next run, so promise results stay valid across the drain.
+    fba: std.heap.FixedBufferAllocator,
     heap: gc.Heap,
+    jobs: job.Queue = .{},
+    // Instruction fuel for the current tick, shared across the top-level run and
+    // every microtask drained after it, so the whole tick has one budget.
+    tick_fuel: u64 = limits.instruction_budget,
     globals: std.StringHashMapUnmanaged(Value) = .{},
     console: std.ArrayList([]const u8) = .empty,
     // The persistent console object, owned by one engine-held reference. The
@@ -45,6 +53,7 @@ pub const Engine = struct {
         var engine = Engine{
             .base = base,
             .scratch = scratch,
+            .fba = std.heap.FixedBufferAllocator.init(scratch),
             .heap = gc.Heap.init(base),
             .console_obj = undefined,
         };
@@ -60,6 +69,8 @@ pub const Engine = struct {
 
     pub fn deinit(self: *Engine) void {
         assert(self.scratch.len == limits.arena_bytes);
+        // Drop any undrained jobs (and their promises) before the heap is torn down.
+        self.jobs.deinit(self.base, &self.heap);
         gc.drop(&self.heap, .{ .object = self.console_obj });
 
         var it = self.globals.iterator();
@@ -97,15 +108,34 @@ pub const Engine = struct {
         try self.define_global(name, .{ .native = function });
     }
 
+    // The Host wiring shared by a top-level run and every drained microtask: the
+    // same engine state, over the given (tick) arena.
+    fn make_host(self: *Engine, arena: std.mem.Allocator) Host {
+        return .{
+            .globals = &self.globals,
+            .console = &self.console,
+            .heap = &self.heap,
+            .jobs = &self.jobs,
+            .persist = self.base,
+            .arena = arena,
+        };
+    }
+
     pub fn run(self: *Engine, source: []const u8) RunError!void {
+        // The host must drain the microtask queue before the next run: a pending
+        // job can hold an arena reference, and the reset below would dangle it.
+        // Checked before any state change so a rejected run mutates nothing.
+        if (self.jobs.has_pending()) return error.PendingJobs;
         self.err_message = null;
         self.reset_console();
         if (source.len > limits.source_bytes_max) return error.SourceTooLarge;
         assert(source.len <= limits.source_bytes_max);
 
-        var fba = std.heap.FixedBufferAllocator.init(self.scratch);
-        const arena = fba.allocator();
-        defer self.scratch_used = fba.end_index;
+        // A run starts a new tick: a fresh fuel budget and a discarded arena.
+        self.tick_fuel = limits.instruction_budget;
+        self.fba.reset();
+        const arena = self.fba.allocator();
+        defer self.scratch_used = self.fba.end_index;
         // Cycle collection runs only at this run boundary, a safe point where the
         // VM stack and locals have unwound.
         defer gc.maybe_collect(&self.heap);
@@ -116,23 +146,19 @@ pub const Engine = struct {
         const chunk = try compiler.compile(arena, program);
         assert(chunk.code.len > 0);
 
-        var host = Host{
-            .globals = &self.globals,
-            .console = &self.console,
-            .heap = &self.heap,
-            .persist = self.base,
-            .arena = arena,
-        };
+        var host = self.make_host(arena);
 
         var vm: Vm = .{
             .entry_chunk = &chunk,
             .host = &host,
             .heap = &self.heap,
             .arena = arena,
+            .fuel = self.tick_fuel,
             .stack = undefined,
             .locals = undefined,
             .frames = undefined,
         };
+        defer self.tick_fuel = vm.fuel;
         vm.run() catch |err| {
             self.err_message = vm.err_message;
             return err;
@@ -149,6 +175,60 @@ pub const Engine = struct {
     /// refcount; this reclaims unreachable reference cycles.
     pub fn collect(self: *Engine) void {
         gc.collect(&self.heap);
+    }
+
+    /// Whether any microtask is queued. The host's drain loop polls this.
+    pub fn has_pending_jobs(self: *const Engine) bool {
+        return self.jobs.has_pending();
+    }
+
+    /// Runs the next queued microtask: calls its handler with the settled value
+    /// and settles the reaction's result promise with the outcome. A pass-through
+    /// reaction (no handler) just propagates the value. A no-op if the queue is
+    /// empty. The handler runs on a fresh per-job Vm sharing the tick arena.
+    pub fn run_one_job(self: *Engine) RunError!void {
+        const j = self.jobs.dequeue() orelse return;
+        defer job.drop_job(&self.heap, j);
+        self.err_message = null;
+        if (j.handler == .undef) {
+            if (j.is_rejection)
+                try job.reject(&self.heap, &self.jobs, j.result, j.argument)
+            else
+                try job.fulfill(&self.heap, &self.jobs, j.result, j.argument);
+            return;
+        }
+
+        const arena = self.fba.allocator();
+        var host = self.make_host(arena);
+        var vm: Vm = .{
+            .entry_chunk = &@import("vm.zig").empty_chunk,
+            .host = &host,
+            .heap = &self.heap,
+            .arena = arena,
+            .fuel = self.tick_fuel,
+            .stack = undefined,
+            .locals = undefined,
+            .frames = undefined,
+        };
+        defer self.tick_fuel = vm.fuel;
+        const outcome = vm.run_job(j.handler, j.argument) catch |err| {
+            self.err_message = vm.err_message;
+            return err;
+        };
+        defer gc.drop(&self.heap, outcome);
+        try job.resolve(&self.heap, &self.jobs, j.result, outcome);
+    }
+
+    /// Drains the microtask queue to completion - ECMAScript runs microtasks to
+    /// empty after each macrotask. Bounded against an unbounded then-chain.
+    pub fn run_pending_jobs(self: *Engine) RunError!void {
+        var drained: u64 = 0;
+        while (self.jobs.has_pending()) {
+            if (drained >= limits.microtask_drain_max) return error.TooManyJobs;
+            try self.run_one_job();
+            drained += 1;
+        }
+        assert(!self.jobs.has_pending());
     }
 
     // Console output is per-run. Free the previous run's lines but keep the
@@ -202,6 +282,29 @@ fn native_deref(ctx: *anyopaque, args: []const Value) Value {
     const target = args[0].weak_ref.deref();
     gc.dup(target);
     return target;
+}
+
+// A fresh promise already resolved with the first argument. The script surface
+// for testing Promises until a Promise global with methods lands.
+fn native_promise_resolve(ctx: *anyopaque, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const p = value.new_promise(host.heap) catch return .undef;
+    const val: Value = if (args.len > 0) args[0] else .undef;
+    job.resolve(host.heap, host.jobs, p, val) catch {
+        gc.drop(host.heap, .{ .promise = p });
+        return .undef;
+    };
+    return .{ .promise = p };
+}
+
+// promiseThen(p, onFulfilled): registers the fulfillment handler and returns the
+// chained result promise.
+fn native_promise_then(ctx: *anyopaque, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (args.len < 2 or args[0] != .promise) return .undef;
+    const result = job.then(host.heap, host.jobs, args[0].promise, args[1], .undef) catch
+        return .undef;
+    return .{ .promise = result };
 }
 
 test "engine runs arithmetic, concat, and || through console" {
@@ -399,4 +502,74 @@ test "engine: the cross-engine compute script yields the expected line" {
         \\console.log(label);
     );
     try std.testing.expectEqualStrings("user_alice:1815:10:600", engine.console.items[0]);
+}
+
+test "engine: a Promise reaction runs as a microtask after sync code" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.define_native("promiseResolve", &native_promise_resolve);
+    try engine.define_native("promiseThen", &native_promise_then);
+    try engine.run(
+        \\var p = promiseResolve(10);
+        \\promiseThen(p, (v) => console.log(v + 1));
+        \\console.log("sync");
+    );
+    try std.testing.expect(engine.has_pending_jobs());
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 2), engine.console.items.len);
+    try std.testing.expectEqualStrings("sync", engine.console.items[0]);
+    try std.testing.expectEqualStrings("11", engine.console.items[1]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: microtasks run in FIFO registration order, after sync" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.define_native("promiseResolve", &native_promise_resolve);
+    try engine.define_native("promiseThen", &native_promise_then);
+    try engine.run(
+        \\promiseThen(promiseResolve(1), (v) => console.log(v));
+        \\promiseThen(promiseResolve(2), (v) => console.log(v));
+        \\console.log("sync");
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 3), engine.console.items.len);
+    try std.testing.expectEqualStrings("sync", engine.console.items[0]);
+    try std.testing.expectEqualStrings("1", engine.console.items[1]);
+    try std.testing.expectEqualStrings("2", engine.console.items[2]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: a then-chain threads the value through each microtask" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.define_native("promiseResolve", &native_promise_resolve);
+    try engine.define_native("promiseThen", &native_promise_then);
+    try engine.run(
+        \\var p = promiseThen(promiseResolve(5), (v) => v + 10);
+        \\promiseThen(p, (v) => console.log(v));
+        \\console.log("sync");
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 2), engine.console.items.len);
+    try std.testing.expectEqualStrings("sync", engine.console.items[0]);
+    try std.testing.expectEqualStrings("15", engine.console.items[1]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: run() with an undrained microtask queue fails fast" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.define_native("promiseResolve", &native_promise_resolve);
+    try engine.define_native("promiseThen", &native_promise_then);
+    try engine.run("promiseThen(promiseResolve(1), (v) => console.log(v));");
+    try std.testing.expect(engine.has_pending_jobs());
+    // A second run before draining must fail fast, never silently corrupt the
+    // arena the pending job still references.
+    try std.testing.expectError(error.PendingJobs, engine.run("console.log(2);"));
+    // Draining, then running, succeeds.
+    try engine.run_pending_jobs();
+    try engine.run("console.log(2);");
+    try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
+    try std.testing.expectEqualStrings("2", engine.console.items[0]);
 }

@@ -24,6 +24,18 @@ pub const locals_total_max: u32 = 2048;
 /// runaway allocation loop hits this instead of exhausting memory.
 pub const gc_object_max: u32 = 1 << 20;
 
+/// Fail-fast ceiling on queued microtask jobs. A runaway job-enqueuing chain
+/// hits this instead of growing the queue without bound.
+pub const job_queue_max: u32 = 1 << 16;
+
+/// Fail-fast ceiling on reactions parked on one pending promise. Kept below
+/// job_queue_max so settling a promise can never overflow the job queue.
+pub const promise_reactions_max: u32 = 1 << 14;
+
+/// Fail-fast ceiling on microtasks drained in one tick. A job may enqueue more
+/// jobs, so an unbounded chain (or an infinite then-loop) hits this.
+pub const microtask_drain_max: u64 = 1 << 20;
+
 /// One fuel unit per instruction. A deterministic budget bounds an infinite
 /// loop without a wall clock.
 pub const instruction_budget: u64 = 10_000_000;
