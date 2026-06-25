@@ -20,7 +20,9 @@ const key = struct {
     const ctrl_d = 4;
     const ctrl_e = 5;
     const ctrl_h = 8;
+    const tab = 9;
     const ctrl_k = 11;
+    const ctrl_l = 12;
     const cr = '\r';
     const lf = '\n';
     const esc = 27;
@@ -38,6 +40,12 @@ pub const Editor = struct {
 
     history: [history_max][]u8 = undefined,
     hist_count: usize = 0,
+
+    // Set by the host: the banner reprinted on Ctrl-L, and the word lists Tab
+    // completes against (keywords, or dot-commands when the word starts with '.').
+    header: []const u8 = "",
+    keywords: []const []const u8 = &.{},
+    dot_commands: []const []const u8 = &.{},
 
     pub fn init(in: *std.Io.Reader, out: *std.Io.Writer, gpa: std.mem.Allocator) Editor {
         return .{ .in = in, .out = out, .gpa = gpa };
@@ -80,6 +88,8 @@ pub const Editor = struct {
                 key.ctrl_a => self.move_home(prompt),
                 key.ctrl_e => self.move_end(prompt),
                 key.ctrl_k => self.kill_to_end(prompt),
+                key.ctrl_l => self.clear_screen(prompt),
+                key.tab => self.complete(prompt),
                 key.esc => self.escape(prompt, &hist_view),
                 else => if (b >= 32 and b < 127) self.insert(prompt, b),
             }
@@ -136,6 +146,33 @@ pub const Editor = struct {
         assert(self.pos <= self.len);
         self.pos = self.len;
         self.refresh(prompt);
+    }
+
+    // Ctrl-L: clear the screen, reprint the banner, redraw the current line.
+    fn clear_screen(self: *Editor, prompt: []const u8) void {
+        self.write("\x1b[2J\x1b[H"); // erase display, cursor home
+        self.write(self.header);
+        self.refresh(prompt);
+    }
+
+    // Tab: complete the word before the cursor against the keyword list (or the
+    // dot-command list when it starts with '.'), advancing to the longest common
+    // prefix of the matches. Allocates nothing.
+    fn complete(self: *Editor, prompt: []const u8) void {
+        var start = self.pos;
+        while (start > 0 and is_word_byte(self.buf[start - 1])) start -= 1;
+        const word = self.buf[start..self.pos];
+        if (word.len == 0) return;
+        const list = if (word[0] == '.') self.dot_commands else self.keywords;
+        var lcp: ?[]const u8 = null;
+        for (list) |cand| {
+            if (!std.mem.startsWith(u8, cand, word)) continue;
+            lcp = if (lcp) |p| common_prefix(p, cand) else cand;
+        }
+        const target = lcp orelse return;
+        assert(target.len >= word.len);
+        var i = word.len;
+        while (i < target.len) : (i += 1) self.insert(prompt, target[i]);
     }
 
     // Parses a CSI escape sequence, bounded so a malformed one cannot spin.
@@ -248,6 +285,20 @@ pub const Editor = struct {
     }
 };
 
+// A byte that belongs to a completable token: an identifier char, or '.' so a
+// dot-command (".help") completes as one word.
+fn is_word_byte(b: u8) bool {
+    return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or
+        (b >= '0' and b <= '9') or b == '_' or b == '.';
+}
+
+fn common_prefix(a: []const u8, b: []const u8) []const u8 {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i < n and a[i] == b[i]) : (i += 1) {}
+    return a[0..i];
+}
+
 test "type a line and submit" {
     var in = std.Io.Reader.fixed("hello\r");
     var obuf: [1024]u8 = undefined;
@@ -292,4 +343,34 @@ test "up arrow recalls the previous line" {
     defer ed.deinit();
     try std.testing.expectEqualStrings("first", ed.read_line("> ").?);
     try std.testing.expectEqualStrings("first", ed.read_line("> ").?);
+}
+
+test "tab completes a unique keyword" {
+    var in = std.Io.Reader.fixed("functio\t\r"); // "functio" + Tab -> "function"
+    var obuf: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&obuf);
+    var ed = Editor.init(&in, &out, std.testing.allocator);
+    ed.keywords = &.{ "function", "for", "while" };
+    defer ed.deinit();
+    try std.testing.expectEqualStrings("function", ed.read_line("> ").?);
+}
+
+test "tab completes a dot-command" {
+    var in = std.Io.Reader.fixed(".he\t\r"); // ".he" + Tab -> ".help"
+    var obuf: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&obuf);
+    var ed = Editor.init(&in, &out, std.testing.allocator);
+    ed.dot_commands = &.{ ".help", ".clear", ".exit", ".load" };
+    defer ed.deinit();
+    try std.testing.expectEqualStrings(".help", ed.read_line("> ").?);
+}
+
+test "tab advances only to the common prefix when several match" {
+    var in = std.Io.Reader.fixed("fo\t\r"); // "fo" + Tab -> "foo" (prefix of foo/food)
+    var obuf: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&obuf);
+    var ed = Editor.init(&in, &out, std.testing.allocator);
+    ed.keywords = &.{ "foo", "food" };
+    defer ed.deinit();
+    try std.testing.expectEqualStrings("foo", ed.read_line("> ").?);
 }

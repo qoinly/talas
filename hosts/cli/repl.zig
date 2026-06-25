@@ -15,6 +15,27 @@ const prompt = "talas> ";
 // The fallback reader's line buffer; a longer line is reported, not run.
 const fallback_line_max = 4096;
 
+// The interactive banner and help, built from the read-only facade info. CRLF
+// line endings so they render correctly in raw mode (OPOST is off) and remain
+// correct in the cooked fallback.
+const banner = std.fmt.comptimePrint(
+    "talas {s}  ({d} MiB scratch, {d} instr fuel/run)\r\n" ++
+        "  .help for commands  -  Ctrl-D to exit\r\n",
+    .{ talas.info.version, talas.info.arena_bytes >> 20, talas.info.instruction_budget },
+);
+const help_text =
+    "  .help          show this help\r\n" ++
+    "  .clear         clear the screen\r\n" ++
+    "  .load <file>   run a file in this session\r\n" ++
+    "  .exit          leave the repl (or Ctrl-D)\r\n";
+
+// Tab-completion sets: language keywords + built-in globals, and the dot-commands.
+const keywords = [_][]const u8{
+    "var", "function", "async", "await", "yield", "for",       "while",
+    "if",  "else",     "true",  "false", "null",  "undefined", "console",
+};
+const dot_command_names = [_][]const u8{ ".help", ".clear", ".exit", ".load" };
+
 // Targets whose std exposes POSIX termios; everything else takes the fallback,
 // which keeps wasm and windows compiling and running.
 const tty_capable = switch (builtin.os.tag) {
@@ -65,7 +86,7 @@ fn buffered_repl(init: std.process.Init, engine: *talas.Engine) u8 {
             write(io, out, "\n"); // EOF: a newline after the dangling prompt
             return 0;
         };
-        if (eval_line(io, engine, line, "\n")) |code| return code;
+        if (eval_line(init, engine, line, "\n")) |code| return code;
     }
 }
 
@@ -124,11 +145,16 @@ fn raw_repl(init: std.process.Init, engine: *talas.Engine) u8 {
     var outbuf: [256]u8 = undefined;
     var ow = std.Io.File.stdout().writer(io, &outbuf);
     var editor = LineEditor.init(&fr.interface, &ow.interface, init.gpa);
+    editor.header = banner;
+    editor.keywords = &keywords;
+    editor.dot_commands = &dot_command_names;
     defer editor.deinit();
+
+    write(io, std.Io.File.stdout(), banner);
 
     while (true) {
         const line = editor.read_line(prompt) orelse return 0; // EOF / Ctrl-D
-        if (eval_line(io, engine, line, "\r\n")) |code| return code;
+        if (eval_line(init, engine, line, "\r\n")) |code| return code;
     }
 }
 
@@ -149,23 +175,82 @@ fn install_signal_handlers() void {
 // an error). `nl` is the line ending the current terminal mode needs ("\n" in
 // cooked mode, "\r\n" in raw mode where OPOST is off). Returns an exit code only
 // on a fatal condition; null means "keep looping".
-fn eval_line(io: std.Io, engine: *talas.Engine, line: []const u8, nl: []const u8) ?u8 {
+fn eval_line(init: std.process.Init, engine: *talas.Engine, line: []const u8, nl: []const u8) ?u8 {
     if (line.len == 0) return null;
-    engine.run(line) catch {
+    if (line[0] == '.') return handle_dot(init, engine, line, nl);
+    run_and_print(init, engine, line, nl);
+    return null;
+}
+
+// A REPL meta-command, dispatched instead of evaluated. Returns an exit code only
+// for .exit; every other command returns null (keep looping).
+fn handle_dot(init: std.process.Init, engine: *talas.Engine, line: []const u8, nl: []const u8) ?u8 {
+    const io = init.io;
+    const out = std.Io.File.stdout();
+    const sp = std.mem.indexOfScalar(u8, line, ' ');
+    const cmd = if (sp) |i| line[0..i] else line;
+    const arg = if (sp) |i| std.mem.trim(u8, line[i + 1 ..], " ") else "";
+    if (eql(cmd, ".exit")) return 0;
+    if (eql(cmd, ".help")) {
+        write(io, out, help_text);
+        return null;
+    }
+    if (eql(cmd, ".clear")) {
+        write(io, out, "\x1b[2J\x1b[H");
+        write(io, out, banner);
+        return null;
+    }
+    if (eql(cmd, ".load")) {
+        load_file(init, engine, arg, nl);
+        return null;
+    }
+    const e = std.Io.File.stderr();
+    write(io, e, "unknown command (try .help)");
+    write(io, e, nl);
+    return null;
+}
+
+fn load_file(init: std.process.Init, engine: *talas.Engine, path: []const u8, nl: []const u8) void {
+    const io = init.io;
+    const e = std.Io.File.stderr();
+    if (path.len == 0) {
+        write(io, e, "usage: .load <file>");
+        write(io, e, nl);
+        return;
+    }
+    const src = std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(1 << 20)) catch {
+        write(io, e, "cannot read ");
+        write(io, e, path);
+        write(io, e, nl);
+        return;
+    };
+    defer init.gpa.free(src);
+    run_and_print(init, engine, src, nl);
+}
+
+// The flat drain shared by a typed line and .load: run, drain microtasks once,
+// then print the console tail (or the error).
+fn run_and_print(
+    init: std.process.Init,
+    engine: *talas.Engine,
+    src: []const u8,
+    nl: []const u8,
+) void {
+    const io = init.io;
+    engine.run(src) catch {
         report(io, engine, nl);
         engine.run_pending_jobs() catch {}; // clear the queue for the next line
-        return null;
+        return;
     };
     engine.run_pending_jobs() catch {
         report(io, engine, nl);
-        return null;
+        return;
     };
     const out = std.Io.File.stdout();
     for (engine.console.items) |item| {
         write(io, out, item);
         write(io, out, nl);
     }
-    return null;
 }
 
 fn report(io: std.Io, engine: *talas.Engine, nl: []const u8) void {

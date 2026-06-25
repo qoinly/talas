@@ -3,12 +3,22 @@
 
 const engine = @import("engine.zig");
 const value = @import("value.zig");
+const limits = @import("limits.zig");
 
 pub const Engine = engine.Engine;
 pub const RunError = engine.RunError;
 pub const NativeFn = value.NativeFn;
 pub const Value = value.Value;
 pub const Object = value.Object;
+
+/// Read-only build and resource facts for a host banner. A host reads these
+/// through the facade rather than importing limits.zig, keeping the engine/host
+/// wall intact. All comptime-known, so the banner costs no runtime work.
+pub const info = struct {
+    pub const version = "0.0.0";
+    pub const arena_bytes: u32 = limits.arena_bytes;
+    pub const instruction_budget: u64 = limits.instruction_budget;
+};
 
 /// The C ABI export surface. Re-exported here so a Zig consumer can reach it.
 pub const c_abi = @import("c_abi.zig");
