@@ -963,7 +963,10 @@ test "engine: a retained never-settling async coroutine frees at teardown" {
     try std.testing.expectEqual(@as(usize, 0), engine.console.items.len);
 }
 
-fn register_promise_combinators(engine: *Engine) !void {
+/// Installs the promise surface (resolve/reject/then/catch + the four
+/// combinators) as globals. The embedding C ABI calls this so a hosted script
+/// can build promise graphs the host then drains.
+pub fn register_promise_natives(engine: *Engine) !void {
     try engine.define_native("promiseResolve", &native_promise_resolve);
     try engine.define_native("promiseReject", &native_promise_reject);
     try engine.define_native("promiseThen", &native_promise_then);
@@ -977,7 +980,7 @@ fn register_promise_combinators(engine: *Engine) !void {
 test "engine: promiseAll resolves with the array of values" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
-    try register_promise_combinators(&engine);
+    try register_promise_natives(&engine);
     try engine.run(
         \\var r = promiseAll([promiseResolve(1), promiseResolve(2), promiseResolve(3)]);
         \\promiseThen(r, (a) => console.log(a[0] + a[1] + a[2]));
@@ -991,7 +994,7 @@ test "engine: promiseAll resolves with the array of values" {
 test "engine: promiseAll rejects on the first rejection" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
-    try register_promise_combinators(&engine);
+    try register_promise_natives(&engine);
     try engine.run(
         \\var r = promiseAll([promiseResolve(1), promiseReject("boom"), promiseResolve(3)]);
         \\promiseCatch(r, (reason) => console.log(reason));
@@ -1005,7 +1008,7 @@ test "engine: promiseAll rejects on the first rejection" {
 test "engine: promiseRace settles with the first input" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
-    try register_promise_combinators(&engine);
+    try register_promise_natives(&engine);
     try engine.run(
         \\var r = promiseRace([promiseResolve(10), promiseResolve(20)]);
         \\promiseThen(r, (v) => console.log(v));
@@ -1019,7 +1022,7 @@ test "engine: promiseRace settles with the first input" {
 test "engine: promiseAllSettled reports each status" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
-    try register_promise_combinators(&engine);
+    try register_promise_natives(&engine);
     try engine.run(
         \\var r = promiseAllSettled([promiseResolve(1), promiseReject(2)]);
         \\promiseThen(r, (a) => console.log(a[0].status + a[1].status));
@@ -1033,7 +1036,7 @@ test "engine: promiseAllSettled reports each status" {
 test "engine: promiseAny fulfills with the first fulfillment" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
-    try register_promise_combinators(&engine);
+    try register_promise_natives(&engine);
     try engine.run(
         \\var r = promiseAny([promiseReject(1), promiseResolve(2)]);
         \\promiseThen(r, (v) => console.log(v));
@@ -1057,7 +1060,7 @@ const UnhandledRecorder = struct {
 test "engine: an unhandled rejection fires the host hook once" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
-    try register_promise_combinators(&engine);
+    try register_promise_natives(&engine);
     var rec = UnhandledRecorder{};
     engine.set_unhandled_rejection_handler(&UnhandledRecorder.cb, &rec);
     try engine.run("promiseReject(42);");
@@ -1070,7 +1073,7 @@ test "engine: an unhandled rejection fires the host hook once" {
 test "engine: a caught rejection does not fire the hook" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
-    try register_promise_combinators(&engine);
+    try register_promise_natives(&engine);
     var rec = UnhandledRecorder{};
     engine.set_unhandled_rejection_handler(&UnhandledRecorder.cb, &rec);
     try engine.run(
@@ -1085,7 +1088,7 @@ test "engine: a caught rejection does not fire the hook" {
 test "engine: a discarded async rejection is reported" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
-    try register_promise_combinators(&engine);
+    try register_promise_natives(&engine);
     var rec = UnhandledRecorder{};
     engine.set_unhandled_rejection_handler(&UnhandledRecorder.cb, &rec);
     // p is awaited (handled), but g's result rejects with 5 and is discarded.
@@ -1103,7 +1106,7 @@ test "engine: a discarded async rejection is reported" {
 test "host loop: the engine queues microtasks but the host drives the drain" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
-    try register_promise_combinators(&engine);
+    try register_promise_natives(&engine);
     // run() parks the reaction and queues its job, but never runs it: the engine
     // owns the microtask layer, not the outer loop.
     try engine.run(
