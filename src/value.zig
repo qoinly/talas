@@ -35,6 +35,7 @@ pub const Value = union(enum) {
     promise: *Promise,
     coroutine: *Coroutine,
     combinator: *CombinatorState,
+    finalization_registry: *FinalizationRegistry,
 
     pub fn type_name(self: Value) []const u8 {
         return switch (self) {
@@ -43,7 +44,8 @@ pub const Value = union(enum) {
             .boolean => "boolean",
             .number => "number",
             .string => "string",
-            .array, .object, .weak_ref, .promise, .coroutine, .combinator => "object",
+            .array, .object, .weak_ref, .promise => "object",
+            .coroutine, .combinator, .finalization_registry => "object",
             .native, .closure => "function",
         };
     }
@@ -55,7 +57,7 @@ pub const Value = union(enum) {
             .number => |n| n != 0 and !std.math.isNan(n),
             .string => |s| s.len != 0,
             .array, .object, .native, .closure => true,
-            .weak_ref, .promise, .coroutine, .combinator => true,
+            .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
         };
     }
 
@@ -63,7 +65,8 @@ pub const Value = union(enum) {
     /// `native` a bare function pointer, so both are immediates here.
     pub fn is_gc(self: Value) bool {
         return switch (self) {
-            .object, .array, .closure, .weak_ref, .promise, .coroutine, .combinator => true,
+            .object, .array, .closure, .weak_ref, .promise => true,
+            .coroutine, .combinator, .finalization_registry => true,
             .undef, .nul, .boolean, .number, .string, .native => false,
         };
     }
@@ -79,6 +82,7 @@ pub const Value = union(enum) {
             .promise => |p| &p.header,
             .coroutine => |c| &c.header,
             .combinator => |c| &c.header,
+            .finalization_registry => |f| &f.header,
             else => null,
         };
     }
@@ -94,7 +98,8 @@ comptime {
     assert(@intFromEnum(Tag.weak_ref) + 1 == @intFromEnum(Tag.promise));
     assert(@intFromEnum(Tag.promise) + 1 == @intFromEnum(Tag.coroutine));
     assert(@intFromEnum(Tag.coroutine) + 1 == @intFromEnum(Tag.combinator));
-    assert(@intFromEnum(Tag.combinator) + 1 == std.meta.fields(Value).len);
+    assert(@intFromEnum(Tag.combinator) + 1 == @intFromEnum(Tag.finalization_registry));
+    assert(@intFromEnum(Tag.finalization_registry) + 1 == std.meta.fields(Value).len);
 }
 
 pub const Object = struct {
@@ -188,6 +193,28 @@ pub const CombinatorState = struct {
     settled: bool = false,
 };
 
+/// One registration in a FinalizationRegistry: a WEAK reference to a target (a
+/// bare header, non-owning, like WeakRef.target) plus an owned held value handed
+/// to the cleanup callback. `target` is nulled once the target dies - on fire or
+/// when a collection reclaims it - so a reused address can never re-match it.
+pub const FinCell = struct {
+    target: ?*gc.GCHeader,
+    held: Value,
+};
+
+/// A FinalizationRegistry: a cleanup callback plus the cells it watches. When a
+/// cell's target is freed, the cell fires (its held value is queued for the
+/// callback) - the heap threads every registry on its fin_list, mirroring how the
+/// weak_list watches WeakRef targets. The collector walks cleanup and each held
+/// value (owned); targets are weak and not walked.
+pub const FinalizationRegistry = struct {
+    header: gc.GCHeader align(header_align),
+    cleanup: Value,
+    cells: std.ArrayListUnmanaged(FinCell) = .empty,
+    next_fin: ?*FinalizationRegistry = null,
+    prev_fin: ?*FinalizationRegistry = null,
+};
+
 /// A weak reference: it points at a target GC object WITHOUT owning a ref, and is
 /// nulled when that target is freed. next_weak/prev_weak thread the heap's weak
 /// list so a target's free can reach every WeakRef pointing at it. The cycle
@@ -211,6 +238,9 @@ pub const WeakRef = struct {
             .promise => .{ .promise = gc.parent_of(Promise, target) },
             .coroutine => .{ .coroutine = gc.parent_of(Coroutine, target) },
             .combinator => .{ .combinator = gc.parent_of(CombinatorState, target) },
+            .finalization_registry => .{
+                .finalization_registry = gc.parent_of(FinalizationRegistry, target),
+            },
             .string => unreachable,
         };
     }
@@ -293,6 +323,19 @@ pub fn new_combinator(
     return c;
 }
 
+/// A fresh FinalizationRegistry owning `cleanup` (the callback). It enters the
+/// heap's fin_list so a freed target can find and fire its cells.
+pub fn new_finalization_registry(heap: *gc.Heap, cleanup: Value) gc.Error!*FinalizationRegistry {
+    const reg = try heap.create(FinalizationRegistry, .finalization_registry);
+    reg.cleanup = cleanup;
+    reg.cells = .empty;
+    reg.next_fin = null;
+    reg.prev_fin = null;
+    heap.register_fin(reg);
+    assert(reg.header.ref_count == 1);
+    return reg;
+}
+
 /// Coerce to a string with JS-ish rules. Allocates in `arena` only for numbers
 /// and arrays; the other cases return borrowed or static text.
 pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]const u8 {
@@ -307,6 +350,7 @@ pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]c
         .promise => "[object Promise]",
         .coroutine => "[object Generator]",
         .combinator => "[object Object]",
+        .finalization_registry => "[object FinalizationRegistry]",
         .native, .closure => "function",
     };
 }
@@ -348,6 +392,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
         .promise => a.promise == b.promise,
         .coroutine => a.coroutine == b.coroutine,
         .combinator => a.combinator == b.combinator,
+        .finalization_registry => a.finalization_registry == b.finalization_registry,
     };
 }
 

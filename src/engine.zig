@@ -238,7 +238,9 @@ pub const Engine = struct {
             return err;
         };
         defer gc.drop(&self.heap, outcome);
-        try job.resolve(&self.heap, &self.jobs, j.result.?, outcome);
+        // A finalizer job has no chained promise (result == null): run the
+        // callback for its effect and discard the outcome.
+        if (j.result) |rp| try job.resolve(&self.heap, &self.jobs, rp, outcome);
     }
 
     // Resumes an async coroutine when an awaited promise fulfills, settling its
@@ -286,13 +288,41 @@ pub const Engine = struct {
     /// empty after each macrotask. Bounded against an unbounded then-chain.
     pub fn run_pending_jobs(self: *Engine) RunError!void {
         var drained: u64 = 0;
+        self.flush_finalizers();
         while (self.jobs.has_pending()) {
             if (drained >= limits.microtask_drain_max) return error.TooManyJobs;
             try self.run_one_job();
+            // A job may have freed objects and fired finalizers; queue them.
+            self.flush_finalizers();
             drained += 1;
         }
         assert(!self.jobs.has_pending());
         self.report_unhandled_rejections();
+    }
+
+    // Moves finalizers the GC queued (a freed target's cleanup + held value) onto
+    // the job queue, each a handler job with no chained promise. Best-effort: a
+    // full job queue drops the finalizer rather than failing the drain.
+    fn flush_finalizers(self: *Engine) void {
+        // Forward order so finalizers dispatch as they fired. Re-read the list
+        // each step rather than capturing a slice: an enqueue-failure drop can
+        // free an object whose own finalizer appends here, which would dangle a
+        // captured slice or strand the new entry. Bounded by the cells that fire.
+        var i: usize = 0;
+        while (i < self.heap.pending_finalizers.items.len) : (i += 1) {
+            assert(i < limits.gc_object_max);
+            const pf = self.heap.pending_finalizers.items[i];
+            self.jobs.enqueue(self.heap.gpa, .{
+                .handler = pf.cleanup,
+                .argument = pf.held,
+                .result = null,
+                .is_rejection = false,
+            }) catch {
+                gc.drop(&self.heap, pf.cleanup);
+                gc.drop(&self.heap, pf.held);
+            };
+        }
+        self.heap.pending_finalizers.clearRetainingCapacity();
     }
 
     /// Registers a host callback fired once per still-unhandled rejected promise
@@ -496,6 +526,35 @@ fn native_promise_all_settled(ctx: *anyopaque, args: []const Value) Value {
 }
 fn native_promise_any(ctx: *anyopaque, args: []const Value) Value {
     return make_combinator(@ptrCast(@alignCast(ctx)), args, .any);
+}
+
+// finalizationRegistry(cleanup): a registry whose cleanup callback fires (with a
+// registered held value) once a registered target is collected.
+fn native_finalization_registry(ctx: *anyopaque, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (args.len < 1) return .undef;
+    gc.dup(args[0]); // the registry owns the callback
+    const reg = value.new_finalization_registry(host.heap, args[0]) catch {
+        gc.drop(host.heap, args[0]);
+        return .undef;
+    };
+    return .{ .finalization_registry = reg };
+}
+
+// registryRegister(reg, target, held): watch `target` weakly; when it is freed,
+// `held` is handed to the registry's cleanup callback. A non-GC target (which can
+// never be collected) is rejected.
+fn native_registry_register(ctx: *anyopaque, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (args.len < 3 or args[0] != .finalization_registry) return .undef;
+    if (!args[1].is_gc()) return .undef;
+    const reg = args[0].finalization_registry;
+    gc.dup(args[2]); // the cell owns the held value
+    reg.cells.append(host.heap.gpa, .{ .target = args[1].header().?, .held = args[2] }) catch {
+        gc.drop(host.heap, args[2]);
+        return .undef;
+    };
+    return .undef;
 }
 
 // next(gen, sendValue): resumes a generator coroutine and returns a fresh
@@ -1176,5 +1235,63 @@ test "collect frees an unreachable async-coroutine cycle through its result" {
     );
     try std.testing.expect(engine.gc_object_count() > 1);
     engine.collect();
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+fn setup_finalization_engine(engine: *Engine) !void {
+    try engine.define_native("finalizationRegistry", &native_finalization_registry);
+    try engine.define_native("registryRegister", &native_registry_register);
+}
+
+test "a collected target fires the finalizer with its held value" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try setup_finalization_engine(&engine);
+    // Reassigning t frees its array while reg is still live, so the cell fires;
+    // the queued finalizer runs at the drain and calls cleanup(99).
+    try engine.run(
+        \\var reg = finalizationRegistry((held) => console.log(held));
+        \\var t = [1];
+        \\registryRegister(reg, t, 99);
+        \\t = 0;
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
+    try std.testing.expectEqualStrings("99", engine.console.items[0]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "a registry with no matching registration does not fire" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try setup_finalization_engine(&engine);
+    // x is freed but was never registered, so the registry stays silent.
+    try engine.run(
+        \\var reg = finalizationRegistry((held) => console.log(held));
+        \\var x = [1];
+        \\x = 0;
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 0), engine.console.items.len);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "two registered targets each fire their own held value" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try setup_finalization_engine(&engine);
+    try engine.run(
+        \\var reg = finalizationRegistry((held) => console.log(held));
+        \\var a = [1];
+        \\var b = [2];
+        \\registryRegister(reg, a, 10);
+        \\registryRegister(reg, b, 20);
+        \\a = 0;
+        \\b = 0;
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 2), engine.console.items.len);
+    try std.testing.expectEqualStrings("10", engine.console.items[0]);
+    try std.testing.expectEqualStrings("20", engine.console.items[1]);
     try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
 }

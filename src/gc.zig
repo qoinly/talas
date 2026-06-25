@@ -24,6 +24,7 @@ pub const ObjKind = enum(u6) {
     promise,
     coroutine,
     combinator,
+    finalization_registry,
 };
 
 pub const Flags = packed struct(u8) {
@@ -77,10 +78,28 @@ pub const Error = error{
 pub const gc_threshold_min: u64 = 1 << 20;
 pub const gc_threshold_max: u64 = 256 << 20;
 
+/// A fired finalizer awaiting dispatch: the registry's callback (an owned ref)
+/// and the registered held value (moved out of the cell). Both are owned by the
+/// heap until the engine drains them into the job queue, which makes them
+/// EXTERNAL roots - the trial-deletion collector never decrements them, so a
+/// queued finalizer's callback and held value cannot be collected mid-flight.
+pub const PendingFinalizer = struct {
+    cleanup: Value,
+    held: Value,
+};
+
 pub const Heap = struct {
     gpa: std.mem.Allocator,
     list: ?*GCHeader = null,
     weak_list: ?*value.WeakRef = null,
+    // Every FinalizationRegistry, threaded so a freed object can find the cells
+    // watching it (mirrors weak_list).
+    fin_list: ?*value.FinalizationRegistry = null,
+    // Finalizers that fired and await the engine draining them into jobs.
+    pending_finalizers: std.ArrayListUnmanaged(PendingFinalizer) = .empty,
+    // True during the cycle collector's free phase, when finalizers are not
+    // fired (a cycle-collected target is best-effort - see free_cell).
+    collecting: bool = false,
     live_count: u32 = 0,
     bytes_allocated: u64 = 0,
     gc_threshold: u64 = gc_threshold_min,
@@ -92,8 +111,20 @@ pub const Heap = struct {
 
     /// A non-empty list at teardown is a leaked object - a missing drop.
     pub fn deinit(self: *Heap) void {
+        // Drop queued finalizers the host never drained. Dropping a callback or
+        // held value can free more objects and fire further finalizers, so loop
+        // until the queue stays empty (bounded by the objects that can fire).
+        var drained: u32 = 0;
+        while (self.pending_finalizers.pop()) |pf| {
+            assert(drained < limits.gc_object_max);
+            drained += 1;
+            drop(self, pf.cleanup);
+            drop(self, pf.held);
+        }
+        self.pending_finalizers.deinit(self.gpa);
         assert(self.list == null);
         assert(self.weak_list == null);
+        assert(self.fin_list == null);
         assert(self.live_count == 0);
         assert(self.bytes_allocated == 0);
     }
@@ -158,6 +189,17 @@ pub const Heap = struct {
         if (self.weak_list != null) {
             self.null_weak_refs_to(header);
         }
+        // A watched object dies: on the refcount path fire its finalizers; during
+        // a collection only null the watching cells (best-effort: a callback/held
+        // freed in the same pass cannot run). Either way the cell.target must stop
+        // pointing at the freed header, or a reused address could spuriously match
+        // it - the same invariant null_weak_refs_to keeps for weak refs.
+        if (self.fin_list != null) {
+            if (self.collecting)
+                self.clear_fin_cells_for(header)
+            else
+                self.fire_finalizers_for(header);
+        }
         switch (header.kind()) {
             .object => {
                 const obj: *value.Object = parent_of(value.Object, header);
@@ -209,6 +251,17 @@ pub const Heap = struct {
                 self.bytes_allocated -= @sizeOf(value.CombinatorState);
                 self.gpa.destroy(c);
             },
+            .finalization_registry => {
+                const Reg = value.FinalizationRegistry;
+                const reg: *Reg = parent_of(Reg, header);
+                self.unlink_fin(reg);
+                // The caller already decremented cleanup and each held value; only
+                // the cells buffer (and the cell itself) remain to reclaim.
+                reg.cells.deinit(self.gpa);
+                assert(self.bytes_allocated >= @sizeOf(value.FinalizationRegistry));
+                self.bytes_allocated -= @sizeOf(value.FinalizationRegistry);
+                self.gpa.destroy(reg);
+            },
             .string => unreachable,
         }
         self.live_count -= 1;
@@ -237,6 +290,87 @@ pub const Heap = struct {
         if (wr.next_weak) |n| n.prev_weak = wr.prev_weak;
         wr.next_weak = null;
         wr.prev_weak = null;
+    }
+
+    /// Threads a FinalizationRegistry onto fin_list. The heap owns the link
+    /// fields, set here from a fresh (unlinked) registry.
+    pub fn register_fin(self: *Heap, reg: *value.FinalizationRegistry) void {
+        assert(reg != self.fin_list);
+        reg.prev_fin = null;
+        reg.next_fin = self.fin_list;
+        if (self.fin_list) |head| head.prev_fin = reg;
+        self.fin_list = reg;
+        assert(self.fin_list == reg);
+    }
+
+    fn unlink_fin(self: *Heap, reg: *value.FinalizationRegistry) void {
+        assert(reg != reg.next_fin);
+        assert(reg != reg.prev_fin);
+        if (reg.prev_fin) |p| {
+            p.next_fin = reg.next_fin;
+        } else {
+            assert(self.fin_list == reg);
+            self.fin_list = reg.next_fin;
+        }
+        if (reg.next_fin) |n| n.prev_fin = reg.prev_fin;
+        reg.next_fin = null;
+        reg.prev_fin = null;
+    }
+
+    /// When `target` is freed on the refcount path, fire the cells watching it:
+    /// queue each registry's cleanup with the cell's held value and null the cell
+    /// (fire-once, and the callback is never handed the dead target). Called only
+    /// when not collecting, so the queued callback and held - now external roots -
+    /// cannot be collected mid-flight.
+    fn fire_finalizers_for(self: *Heap, target: *GCHeader) void {
+        assert(self.fin_list != null);
+        assert(!self.collecting);
+        var node = self.fin_list;
+        var seen: u32 = 0;
+        while (node) |reg| : (node = reg.next_fin) {
+            assert(seen < self.live_count);
+            seen += 1;
+            for (reg.cells.items) |*cell| {
+                if (cell.target != target) continue;
+                // Move held into the queue only if it was taken; on OOM the cell
+                // keeps held (freed when the registry frees), so nothing is freed
+                // mid-walk - a reentrant free here could free this very registry.
+                if (self.queue_finalizer(reg.cleanup, cell.held)) cell.held = .undef;
+                cell.target = null;
+            }
+        }
+    }
+
+    // Nulls every cell watching `target` without firing - used during a
+    // collection, where the target dies but its finalizer is best-effort skipped.
+    // Nulling keeps the cell from later matching a reused address (the held value
+    // stays owned by the cell and is dropped when the registry frees).
+    fn clear_fin_cells_for(self: *Heap, target: *GCHeader) void {
+        assert(self.fin_list != null);
+        assert(self.collecting);
+        var node = self.fin_list;
+        var seen: u32 = 0;
+        while (node) |reg| : (node = reg.next_fin) {
+            assert(seen < self.live_count);
+            seen += 1;
+            for (reg.cells.items) |*cell| {
+                if (cell.target == target) cell.target = null;
+            }
+        }
+    }
+
+    // Queues a fired finalizer (the registry's cleanup + the cell's held value),
+    // returning true once the queue OWNS held. Appends first, then dups cleanup -
+    // so on OOM nothing is dropped (a drop here could reenter free_subgraph and
+    // free the registry being walked). The finalizer is then lost (best-effort)
+    // and held stays owned by its cell.
+    fn queue_finalizer(self: *Heap, cleanup: Value, held: Value) bool {
+        assert(!self.collecting);
+        const entry: PendingFinalizer = .{ .cleanup = cleanup, .held = held };
+        self.pending_finalizers.append(self.gpa, entry) catch return false;
+        dup(cleanup);
+        assert(self.pending_finalizers.items.len > 0);
+        return true;
     }
 
     // Nulls every WeakRef whose target is the object about to be freed. The weak
@@ -329,6 +463,11 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
             decref_child(heap, .{ .promise = c.result }, pending);
             for (c.slots) |child| decref_child(heap, child, pending);
         },
+        .finalization_registry => {
+            const reg: *value.FinalizationRegistry = parent_of(value.FinalizationRegistry, header);
+            decref_child(heap, reg.cleanup, pending);
+            for (reg.cells.items) |cell| decref_child(heap, cell.held, pending);
+        },
         .string => unreachable,
     }
 }
@@ -416,7 +555,10 @@ pub fn collect_cycles(heap: *Heap) void {
     }
     assert(top == 0);
 
+    // While freeing white cells, a white (garbage) registry must not fire.
+    heap.collecting = true;
     collect_white(heap);
+    heap.collecting = false;
 }
 
 // Phase 1: subtract one ref per internal GC edge, leaving each node's ref_count
@@ -460,6 +602,11 @@ fn decref_internal(header: *GCHeader) void {
             const c: *value.CombinatorState = parent_of(value.CombinatorState, header);
             decref_one(.{ .promise = c.result });
             for (c.slots) |child| decref_one(child);
+        },
+        .finalization_registry => {
+            const reg: *value.FinalizationRegistry = parent_of(value.FinalizationRegistry, header);
+            decref_one(reg.cleanup);
+            for (reg.cells.items) |cell| decref_one(cell.held);
         },
         .string => unreachable,
     }
@@ -512,6 +659,11 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
             const c: *value.CombinatorState = parent_of(value.CombinatorState, header);
             restore_one(.{ .promise = c.result }, worklist, top, cap);
             for (c.slots) |child| restore_one(child, worklist, top, cap);
+        },
+        .finalization_registry => {
+            const reg: *value.FinalizationRegistry = parent_of(value.FinalizationRegistry, header);
+            restore_one(reg.cleanup, worklist, top, cap);
+            for (reg.cells.items) |cell| restore_one(cell.held, worklist, top, cap);
         },
         .string => unreachable,
     }
@@ -827,6 +979,29 @@ test "the cycle collector nulls a weak_ref into a collected cycle" {
     try std.testing.expect(wr.deref() == .undef);
     try std.testing.expectEqual(@as(u32, 1), heap.live_count);
     drop(&heap, .{ .weak_ref = wr });
+}
+
+test "the cycle collector nulls a finalization cell into a collected cycle" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const a = try value.new_object(&heap);
+    const b = try value.new_object(&heap);
+    try a.set(heap.gpa, "b", .{ .object = b });
+    dup(.{ .object = b });
+    try b.set(heap.gpa, "a", .{ .object = a });
+    dup(.{ .object = a });
+    // A registry weakly watches `a`; the registry survives the collection (we
+    // hold the only reference), so its cell must not be left dangling at a's
+    // freed address - otherwise a reused address would spuriously match it.
+    const reg = try value.new_finalization_registry(&heap, .undef);
+    try reg.cells.append(heap.gpa, .{ .target = &a.header, .held = .undef });
+    drop(&heap, .{ .object = a });
+    drop(&heap, .{ .object = b });
+    try std.testing.expect(reg.cells.items[0].target != null);
+    collect_cycles(&heap);
+    try std.testing.expect(reg.cells.items[0].target == null);
+    try std.testing.expectEqual(@as(u32, 1), heap.live_count);
+    drop(&heap, .{ .finalization_registry = reg });
 }
 
 test "a weak back-edge breaks a would-be cycle so refcount alone frees it" {
