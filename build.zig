@@ -42,14 +42,16 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tests.step);
 
     // The CLI host's own unit tests (std-only, no engine import).
-    const cli_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("hosts/cli/args.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    test_step.dependOn(&b.addRunArtifact(cli_tests).step);
+    for ([_][]const u8{ "hosts/cli/args.zig", "hosts/cli/line_editor.zig" }) |src| {
+        const host_test = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(src),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(host_test).step);
+    }
 
     // The bench host, ReleaseFast regardless of the top-level optimize flag so the
     // numbers always reflect optimized code. The .js fixtures live in testdata/

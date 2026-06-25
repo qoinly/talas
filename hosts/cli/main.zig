@@ -6,6 +6,15 @@ const talas = @import("talas");
 const args = @import("args.zig");
 const repl = @import("repl.zig");
 
+// Restore the terminal to cooked mode before a crash dump, so a panic while the
+// REPL holds raw mode never leaves the user's terminal wedged.
+pub const panic = std.debug.FullPanic(on_panic);
+
+fn on_panic(msg: []const u8, first_trace_addr: ?usize) noreturn {
+    repl.restore_tty();
+    std.debug.defaultPanic(msg, first_trace_addr);
+}
+
 const version_line = "talas 0.0.0\n";
 const usage =
     \\usage:

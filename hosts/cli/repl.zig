@@ -1,28 +1,55 @@
-//! Line-buffered single-line REPL: the portable fallback that runs on every
-//! target, including the no-tty wasm and windows builds. One persistent engine
-//! across lines, so globals and the heap accumulate (run resets only the scratch
-//! arena and the console). Multiline needs an engine incomplete-input signal, so
-//! there is no brace scanner here.
+//! The REPL host. On an interactive Unix tty it takes raw mode and drives the
+//! line editor (arrow keys, history, in-line editing); everywhere else - piped
+//! input, wasm, windows, a non-ansi terminal - it uses a line-buffered fallback.
+//! The raw-mode termios sits behind a comptime os-tag guard so it never compiles
+//! into a target that cannot run it. Multiline needs an engine incomplete-input
+//! signal, so there is no brace scanner here.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const talas = @import("talas");
+const LineEditor = @import("line_editor.zig").Editor;
 
+const assert = std.debug.assert;
 const prompt = "talas> ";
-// A line longer than this is reported, not run - the reader buffer bounds it.
-const line_max = 4096;
+// The fallback reader's line buffer; a longer line is reported, not run.
+const fallback_line_max = 4096;
 
-/// Reads a line, runs it, prints the console tail; EOF exits. Each iteration
-/// consumes a line or reaches EOF, so the read loop always makes progress.
+// Targets whose std exposes POSIX termios; everything else takes the fallback,
+// which keeps wasm and windows compiling and running.
+const tty_capable = switch (builtin.os.tag) {
+    .linux, .macos, .freebsd, .netbsd, .openbsd, .dragonfly => true,
+    else => false,
+};
+
 pub fn run(init: std.process.Init) u8 {
     const io = init.io;
-    const out = std.Io.File.stdout();
     var engine = talas.Engine.init(init.gpa) catch {
         write(io, std.Io.File.stderr(), "talas: out of memory\n");
         return 1;
     };
     defer engine.deinit();
 
-    var buf: [line_max]u8 = undefined;
+    if (comptime tty_capable) {
+        if (want_raw(init)) return raw_repl(init, &engine);
+    }
+    return buffered_repl(init, &engine);
+}
+
+// Take raw mode only for an interactive ansi tty: stdin isTty and TERM is not a
+// known non-ansi terminal. (No termios here, so this compiles on every target.)
+fn want_raw(init: std.process.Init) bool {
+    if (!(std.Io.File.stdin().isTty(init.io) catch false)) return false;
+    const term = init.environ_map.get("TERM") orelse return true;
+    return !(eql(term, "dumb") or eql(term, "cons25") or eql(term, "emacs"));
+}
+
+// --- the line-buffered fallback (every non-raw path) ---
+
+fn buffered_repl(init: std.process.Init, engine: *talas.Engine) u8 {
+    const io = init.io;
+    const out = std.Io.File.stdout();
+    var buf: [fallback_line_max]u8 = undefined;
     var fr = std.Io.File.stdin().reader(io, &buf);
 
     while (true) {
@@ -38,35 +65,120 @@ pub fn run(init: std.process.Init) u8 {
             write(io, out, "\n"); // EOF: a newline after the dangling prompt
             return 0;
         };
-        if (line.len == 0) continue; // a blank line; EOF is the null case above
-        engine.run(line) catch {
-            report(io, &engine);
-            engine.run_pending_jobs() catch {}; // clear the queue for the next line
-            continue;
-        };
-        engine.run_pending_jobs() catch {
-            report(io, &engine);
-            continue;
-        };
-        print_console(io, &engine);
+        if (eval_line(io, engine, line, "\n")) |code| return code;
     }
+}
+
+// --- the raw-mode editor (Unix tty only; behind comptime tty_capable) ---
+
+// The active terminal, file-scope so the signal and panic restore paths can
+// reach it (a signal handler takes no context). Set on enable, cleared on
+// restore - so restore runs exactly once per enable.
+const ActiveTty = struct { fd: std.posix.fd_t, orig: std.posix.termios };
+var active_tty: ?ActiveTty = null;
+
+/// Restores the terminal to cooked mode if raw mode is active. Idempotent. Safe
+/// to call from the panic hook on any target - it is a no-op where termios does
+/// not exist.
+pub fn restore_tty() void {
+    if (comptime !tty_capable) return;
+    if (active_tty) |a| {
+        assert(a.fd == std.posix.STDIN_FILENO); // raw mode is only ever taken on stdin
+        active_tty = null;
+        std.posix.tcsetattr(a.fd, .FLUSH, a.orig) catch {};
+    }
+}
+
+fn on_signal(sig: std.posix.SIG) callconv(.c) void {
+    restore_tty();
+    std.process.exit(128 +| @as(u8, @truncate(@intFromEnum(sig))));
+}
+
+fn raw_repl(init: std.process.Init, engine: *talas.Engine) u8 {
+    const io = init.io;
+    const fd = std.posix.STDIN_FILENO;
+    const orig = std.posix.tcgetattr(fd) catch return buffered_repl(init, engine);
+
+    var raw = orig;
+    raw.lflag.ECHO = false;
+    raw.lflag.ICANON = false;
+    raw.lflag.ISIG = false;
+    raw.lflag.IEXTEN = false;
+    raw.iflag.IXON = false;
+    raw.iflag.ICRNL = false;
+    raw.iflag.BRKINT = false;
+    raw.iflag.INPCK = false;
+    raw.iflag.ISTRIP = false;
+    raw.oflag.OPOST = false;
+    raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+    raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+    std.posix.tcsetattr(fd, .FLUSH, raw) catch return buffered_repl(init, engine);
+
+    assert(active_tty == null); // raw mode is entered once; restore clears it
+    active_tty = .{ .fd = fd, .orig = orig };
+    install_signal_handlers();
+    defer restore_tty();
+
+    var inbuf: [64]u8 = undefined;
+    var fr = std.Io.File.stdin().reader(io, &inbuf);
+    var outbuf: [256]u8 = undefined;
+    var ow = std.Io.File.stdout().writer(io, &outbuf);
+    var editor = LineEditor.init(&fr.interface, &ow.interface, init.gpa);
+    defer editor.deinit();
+
+    while (true) {
+        const line = editor.read_line(prompt) orelse return 0; // EOF / Ctrl-D
+        if (eval_line(io, engine, line, "\r\n")) |code| return code;
+    }
+}
+
+fn install_signal_handlers() void {
+    const act = std.posix.Sigaction{
+        .handler = .{ .handler = on_signal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.HUP, &act, null);
+    std.posix.sigaction(.TERM, &act, null);
+    std.posix.sigaction(.QUIT, &act, null);
+}
+
+// --- shared per-line evaluation ---
+
+// Runs one non-empty line through the flat drain, printing the console tail (or
+// an error). `nl` is the line ending the current terminal mode needs ("\n" in
+// cooked mode, "\r\n" in raw mode where OPOST is off). Returns an exit code only
+// on a fatal condition; null means "keep looping".
+fn eval_line(io: std.Io, engine: *talas.Engine, line: []const u8, nl: []const u8) ?u8 {
+    if (line.len == 0) return null;
+    engine.run(line) catch {
+        report(io, engine, nl);
+        engine.run_pending_jobs() catch {}; // clear the queue for the next line
+        return null;
+    };
+    engine.run_pending_jobs() catch {
+        report(io, engine, nl);
+        return null;
+    };
+    const out = std.Io.File.stdout();
+    for (engine.console.items) |item| {
+        write(io, out, item);
+        write(io, out, nl);
+    }
+    return null;
+}
+
+fn report(io: std.Io, engine: *talas.Engine, nl: []const u8) void {
+    const e = std.Io.File.stderr();
+    write(io, e, "talas: ");
+    write(io, e, engine.err_message orelse "error");
+    write(io, e, nl);
 }
 
 fn write(io: std.Io, file: std.Io.File, bytes: []const u8) void {
     file.writeStreamingAll(io, bytes) catch {};
 }
 
-fn print_console(io: std.Io, engine: *talas.Engine) void {
-    const out = std.Io.File.stdout();
-    for (engine.console.items) |line| {
-        write(io, out, line);
-        write(io, out, "\n");
-    }
-}
-
-fn report(io: std.Io, engine: *talas.Engine) void {
-    const e = std.Io.File.stderr();
-    write(io, e, "talas: ");
-    write(io, e, engine.err_message orelse "error");
-    write(io, e, "\n");
+fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
 }
