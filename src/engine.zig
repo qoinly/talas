@@ -46,6 +46,10 @@ pub const Engine = struct {
     // Exact scratch bytes the last run consumed. Free telemetry: the bump arena's
     // end offset is the precise per-run footprint.
     scratch_used: usize = 0,
+    // Optional host callback fired (with its registered context) for every promise
+    // that rejected with no handler, at the end of a microtask drain.
+    on_unhandled_rejection: ?*const fn (ctx: *anyopaque, reason: Value) void = null,
+    unhandled_ctx: *anyopaque = undefined,
 
     pub fn init(base: std.mem.Allocator) !Engine {
         const scratch = try base.alloc(u8, limits.arena_bytes);
@@ -127,10 +131,11 @@ pub const Engine = struct {
     }
 
     pub fn run(self: *Engine, source: []const u8) RunError!void {
-        // The host must drain the microtask queue before the next run: a pending
-        // job can hold an arena reference, and the reset below would dangle it.
-        // Checked before any state change so a rejected run mutates nothing.
-        if (self.jobs.has_pending()) return error.PendingJobs;
+        // The host must drain the microtask queue (and let any unhandled rejection
+        // be reported) before the next run: a pending job or an unreported rejected
+        // promise can hold an arena reference the reset below would dangle. Checked
+        // before any state change so a rejected run mutates nothing.
+        if (self.jobs.has_pending() or self.jobs.unhandled.items.len > 0) return error.PendingJobs;
         self.err_message = null;
         self.reset_console();
         if (source.len > limits.source_bytes_max) return error.SourceTooLarge;
@@ -287,6 +292,30 @@ pub const Engine = struct {
             drained += 1;
         }
         assert(!self.jobs.has_pending());
+        self.report_unhandled_rejections();
+    }
+
+    /// Registers a host callback fired once per still-unhandled rejected promise
+    /// at the end of each drain. `ctx` is passed back to the callback.
+    pub fn set_unhandled_rejection_handler(
+        self: *Engine,
+        callback: *const fn (ctx: *anyopaque, reason: Value) void,
+        ctx: *anyopaque,
+    ) void {
+        self.on_unhandled_rejection = callback;
+        self.unhandled_ctx = ctx;
+    }
+
+    // Fires the host hook for promises that rejected with no handler this drain,
+    // dropping each list reference. Pop-fire-drop one at a time so a callback that
+    // itself surfaces a new unhandled rejection is still reported, not lost.
+    fn report_unhandled_rejections(self: *Engine) void {
+        assert(self.jobs.unhandled.items.len <= limits.unhandled_max);
+        while (self.jobs.unhandled.pop()) |p| {
+            assert(p.state == .rejected);
+            if (self.on_unhandled_rejection) |cb| cb(self.unhandled_ctx, p.result);
+            gc.drop(&self.heap, .{ .promise = p });
+        }
     }
 
     // Console output is per-run. Free the previous run's lines but keep the
@@ -1012,5 +1041,61 @@ test "engine: promiseAny fulfills with the first fulfillment" {
     try engine.run_pending_jobs();
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
     try std.testing.expectEqualStrings("2", engine.console.items[0]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+const UnhandledRecorder = struct {
+    count: u32 = 0,
+    last: f64 = -1,
+    fn cb(ctx: *anyopaque, reason: Value) void {
+        const self: *UnhandledRecorder = @ptrCast(@alignCast(ctx));
+        self.count += 1;
+        if (reason == .number) self.last = reason.number;
+    }
+};
+
+test "engine: an unhandled rejection fires the host hook once" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try register_promise_combinators(&engine);
+    var rec = UnhandledRecorder{};
+    engine.set_unhandled_rejection_handler(&UnhandledRecorder.cb, &rec);
+    try engine.run("promiseReject(42);");
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(u32, 1), rec.count);
+    try std.testing.expectEqual(@as(f64, 42), rec.last);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: a caught rejection does not fire the hook" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try register_promise_combinators(&engine);
+    var rec = UnhandledRecorder{};
+    engine.set_unhandled_rejection_handler(&UnhandledRecorder.cb, &rec);
+    try engine.run(
+        \\var p = promiseReject(7);
+        \\promiseCatch(p, (r) => r);
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(u32, 0), rec.count);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: a discarded async rejection is reported" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try register_promise_combinators(&engine);
+    var rec = UnhandledRecorder{};
+    engine.set_unhandled_rejection_handler(&UnhandledRecorder.cb, &rec);
+    // p is awaited (handled), but g's result rejects with 5 and is discarded.
+    try engine.run(
+        \\var p = promiseReject(5);
+        \\var g = async function() { await p; };
+        \\g();
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(u32, 1), rec.count);
+    try std.testing.expectEqual(@as(f64, 5), rec.last);
     try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
 }

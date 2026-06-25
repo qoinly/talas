@@ -36,6 +36,11 @@ pub const promise_reactions_max: u32 = 1 << 14;
 /// jobs, so an unbounded chain (or an infinite then-loop) hits this.
 pub const microtask_drain_max: u64 = 1 << 20;
 
+/// Ceiling on promises tracked as unhandled rejections awaiting report. Tracking
+/// is best-effort (the rejection itself must still succeed), so at the cap a
+/// further unhandled rejection goes unreported rather than growing the list.
+pub const unhandled_max: u32 = job_queue_max;
+
 /// One fuel unit per instruction. A deterministic budget bounds an infinite
 /// loop without a wall clock.
 pub const instruction_budget: u64 = 10_000_000;

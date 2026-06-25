@@ -143,6 +143,9 @@ pub const Promise = struct {
     state: PromiseState = .pending,
     result: Value = .undef,
     reactions: std.ArrayListUnmanaged(Reaction) = .empty,
+    // Set once any reaction is registered. A promise that rejects while still
+    // unhandled is reported to the host's unhandled-rejection hook.
+    handled: bool = false,
 };
 
 pub const CoroStatus = enum { suspended_start, suspended, running, completed };
@@ -246,6 +249,7 @@ pub fn new_promise(heap: *gc.Heap) gc.Error!*Promise {
     p.state = .pending;
     p.result = .undef;
     p.reactions = .empty;
+    p.handled = false;
     assert(p.header.ref_count == 1);
     return p;
 }

@@ -43,6 +43,9 @@ pub const Job = struct {
 pub const Queue = struct {
     jobs: std.ArrayListUnmanaged(Job) = .empty,
     head: u32 = 0,
+    // Promises that rejected with no handler; the engine reports them to the host
+    // at the end of a drain. Each holds an owned reference.
+    unhandled: std.ArrayListUnmanaged(*Promise) = .empty,
 
     pub fn has_pending(self: *const Queue) bool {
         assert(self.head <= self.jobs.items.len);
@@ -74,6 +77,21 @@ pub const Queue = struct {
     pub fn deinit(self: *Queue, gpa: std.mem.Allocator, heap: *gc.Heap) void {
         while (self.dequeue()) |job| drop_job(heap, job);
         self.jobs.deinit(gpa);
+        for (self.unhandled.items) |p| gc.drop(heap, .{ .promise = p });
+        self.unhandled.deinit(gpa);
+    }
+
+    // Removes a promise from the unhandled list (a handler attached after it
+    // rejected), dropping the list's reference. A no-op if it is not present.
+    fn unmark_unhandled(self: *Queue, heap: *gc.Heap, p: *Promise) void {
+        assert(p.state == .rejected);
+        for (self.unhandled.items, 0..) |q, i| {
+            if (q == p) {
+                _ = self.unhandled.swapRemove(i);
+                gc.drop(heap, .{ .promise = p });
+                return;
+            }
+        }
     }
 };
 
@@ -106,6 +124,14 @@ pub fn reject(heap: *gc.Heap, queue: *Queue, p: *Promise, reason: Value) Error!v
     assert(p.state == .rejected);
     assert(std.meta.activeTag(p.result) == std.meta.activeTag(reason));
     try schedule_reactions(heap, queue, p);
+    // A rejection with no handler is reported to the host at the drain's end.
+    // Tracking is best-effort and bounded: the rejection itself must succeed, so a
+    // full list (or an OOM) just leaves this one unreported rather than failing.
+    if (!p.handled and queue.unhandled.items.len < limits.unhandled_max) {
+        gc.dup(.{ .promise = p });
+        queue.unhandled.append(heap.gpa, p) catch gc.drop(heap, .{ .promise = p });
+    }
+    assert(queue.unhandled.items.len <= limits.unhandled_max);
 }
 
 /// The promise resolution procedure: resolving with a promise adopts its state;
@@ -153,6 +179,11 @@ pub fn then(
 // Either parks the reaction on a pending promise, or schedules it now if the
 // promise is already settled. Takes ownership of the reaction's three refs.
 fn register(heap: *gc.Heap, queue: *Queue, p: *Promise, reaction: Reaction) Error!void {
+    if (!p.handled) {
+        p.handled = true;
+        // A handler attaching after the promise already rejected reclaims it.
+        if (p.state == .rejected) queue.unmark_unhandled(heap, p);
+    }
     switch (p.state) {
         .pending => {
             if (p.reactions.items.len >= limits.promise_reactions_max) {
