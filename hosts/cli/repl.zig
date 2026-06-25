@@ -36,6 +36,13 @@ const keywords = [_][]const u8{
 };
 const dot_command_names = [_][]const u8{ ".help", ".clear", ".exit", ".load" };
 
+// History file: the interactive REPL persists typed lines here across sessions.
+// The whole-file read is bounded so a hostile file cannot exhaust memory; the
+// editor re-caps each individual line.
+const history_env = "TALAS_REPL_HISTORY";
+const history_basename = ".talas_repl_history";
+const history_bytes_max = 256 * 1024;
+
 // Targets whose std exposes POSIX termios; everything else takes the fallback,
 // which keeps wasm and windows compiling and running.
 const tty_capable = switch (builtin.os.tag) {
@@ -150,10 +157,14 @@ fn raw_repl(init: std.process.Init, engine: *talas.Engine) u8 {
     editor.dot_commands = &dot_command_names;
     defer editor.deinit();
 
+    const hist_path = history_path(init);
+    if (hist_path) |p| load_history_file(init, p, &editor);
+
     write(io, std.Io.File.stdout(), banner);
 
     while (true) {
         const line = editor.read_line(prompt) orelse return 0; // EOF / Ctrl-D
+        if (hist_path) |p| append_history(io, p, line); // crash-safe: record before eval
         if (eval_line(init, engine, line, "\r\n")) |code| return code;
     }
 }
@@ -167,6 +178,43 @@ fn install_signal_handlers() void {
     std.posix.sigaction(.HUP, &act, null);
     std.posix.sigaction(.TERM, &act, null);
     std.posix.sigaction(.QUIT, &act, null);
+}
+
+// Resolves the history file path (arena-owned, process-lived): the
+// TALAS_REPL_HISTORY override, else $HOME/.talas_repl_history. Null if neither.
+fn history_path(init: std.process.Init) ?[]const u8 {
+    if (init.environ_map.get(history_env)) |p| {
+        if (p.len > 0) return p;
+    }
+    const home = init.environ_map.get("HOME") orelse return null;
+    if (home.len == 0) return null;
+    const arena = init.arena.allocator();
+    return std.fmt.allocPrint(arena, "{s}/{s}", .{ home, history_basename }) catch null;
+}
+
+// Loads the history file into the editor at startup. Best-effort: a missing or
+// unreadable file is fine. The whole-file read is bounded, and the editor's
+// push_history re-caps each line, so a hostile file cannot blow the buffers.
+fn load_history_file(init: std.process.Init, path: []const u8, editor: *LineEditor) void {
+    const cwd = std.Io.Dir.cwd();
+    const limit: std.Io.Limit = .limited(history_bytes_max);
+    const data = cwd.readFileAlloc(init.io, path, init.gpa, limit) catch return;
+    defer init.gpa.free(data);
+    assert(data.len <= history_bytes_max);
+    editor.load_history_lines(data);
+}
+
+// Appends a typed line to the history file BEFORE it is evaluated, so a crash
+// mid-eval still records what was typed. Best-effort: any error is skipped, and
+// the open+stat+write is non-atomic, so two REPLs sharing a file may interleave a
+// line - benign for a personal history.
+fn append_history(io: std.Io, path: []const u8, line: []const u8) void {
+    if (line.len == 0) return;
+    var file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) catch return;
+    defer file.close(io);
+    const end = (file.stat(io) catch return).size;
+    file.writePositionalAll(io, line, end) catch return;
+    file.writePositionalAll(io, "\n", end + line.len) catch {};
 }
 
 // --- shared per-line evaluation ---

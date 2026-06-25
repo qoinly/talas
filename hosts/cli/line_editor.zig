@@ -243,6 +243,28 @@ pub const Editor = struct {
     fn remember(self: *Editor) void {
         if (self.len == 0) return;
         const copy = self.gpa.dupe(u8, self.buf[0..self.len]) catch return;
+        self.ring_push(copy);
+    }
+
+    /// Loads a history line (e.g. from a saved file) into the ring. Skips an empty
+    /// line or one longer than the edit buffer, so a hostile history file cannot
+    /// blow the buffers. Dups into the editor's allocator.
+    pub fn push_history(self: *Editor, line: []const u8) void {
+        if (line.len == 0 or line.len > line_max) return;
+        const copy = self.gpa.dupe(u8, line) catch return;
+        self.ring_push(copy);
+    }
+
+    /// Loads a newline-separated history blob, oldest first. Each line passes the
+    /// push_history guards (empty / oversized skipped), so a hostile file is safe.
+    pub fn load_history_lines(self: *Editor, data: []const u8) void {
+        var it = std.mem.splitScalar(u8, data, '\n');
+        while (it.next()) |line| self.push_history(line);
+    }
+
+    // Inserts an owned copy into the bounded ring, evicting the oldest at the cap.
+    fn ring_push(self: *Editor, copy: []u8) void {
+        assert(copy.len <= line_max); // load_history relies on this to bound its memcpy
         if (self.hist_count < history_max) {
             self.history[self.hist_count] = copy;
             self.hist_count += 1;
@@ -373,4 +395,36 @@ test "tab advances only to the common prefix when several match" {
     ed.keywords = &.{ "foo", "food" };
     defer ed.deinit();
     try std.testing.expectEqualStrings("foo", ed.read_line("> ").?);
+}
+
+test "push_history makes a loaded line recallable" {
+    var in = std.Io.Reader.fixed("\x1b[A\r"); // up-arrow recalls the loaded line, enter
+    var obuf: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&obuf);
+    var ed = Editor.init(&in, &out, std.testing.allocator);
+    defer ed.deinit();
+    ed.push_history("loaded");
+    try std.testing.expectEqualStrings("loaded", ed.read_line("> ").?);
+}
+
+test "push_history skips an oversized line (hostile-file guard)" {
+    var in = std.Io.Reader.fixed("\x1b[A\r"); // nothing to recall -> empty line submitted
+    var obuf: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&obuf);
+    var ed = Editor.init(&in, &out, std.testing.allocator);
+    defer ed.deinit();
+    ed.push_history("x" ** (line_max + 1)); // too long: skipped, not stored
+    try std.testing.expect(ed.hist_count == 0);
+    try std.testing.expectEqualStrings("", ed.read_line("> ").?);
+}
+
+test "load_history_lines loads a blob, newest recallable first" {
+    var in = std.Io.Reader.fixed("\x1b[A\r"); // up-arrow recalls the newest, enter
+    var obuf: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&obuf);
+    var ed = Editor.init(&in, &out, std.testing.allocator);
+    defer ed.deinit();
+    ed.load_history_lines("first\nsecond\nthird\n"); // trailing newline -> empty tail skipped
+    try std.testing.expect(ed.hist_count == 3);
+    try std.testing.expectEqualStrings("third", ed.read_line("> ").?);
 }
