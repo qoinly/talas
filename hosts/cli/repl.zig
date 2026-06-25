@@ -27,6 +27,7 @@ const help_text =
     "  .help          show this help\r\n" ++
     "  .clear         clear the screen\r\n" ++
     "  .load <file>   run a file in this session\r\n" ++
+    "  .tokens EXPR   show the lexer's tokens for EXPR\r\n" ++
     "  .exit          leave the repl (or Ctrl-D)\r\n";
 
 // Tab-completion sets: language keywords + built-in globals, and the dot-commands.
@@ -34,7 +35,16 @@ const keywords = [_][]const u8{
     "var", "function", "async", "await", "yield", "for",       "while",
     "if",  "else",     "true",  "false", "null",  "undefined", "console",
 };
-const dot_command_names = [_][]const u8{ ".help", ".clear", ".exit", ".load" };
+const dot_command_names = [_][]const u8{ ".help", ".clear", ".exit", ".load", ".tokens" };
+
+// Multiline continuation: an incomplete line (error.UnexpectedEof) accumulates
+// here until it parses or errors for real. Both caps are asserted at the append
+// site so a runaway entry cannot grow without bound.
+const continuation_prompt = "... ";
+const repl_multiline_bytes_max = 16 * 1024;
+const repl_continuation_max = 64;
+// The .tokens x-ray caps its span dump; a longer line is truncated, not unbounded.
+const tokens_span_max = 256;
 
 // History file: the interactive REPL persists typed lines here across sessions.
 // The whole-file read is bounded so a hostile file cannot exhaust memory; the
@@ -79,9 +89,10 @@ fn buffered_repl(init: std.process.Init, engine: *talas.Engine) u8 {
     const out = std.Io.File.stdout();
     var buf: [fallback_line_max]u8 = undefined;
     var fr = std.Io.File.stdin().reader(io, &buf);
+    var ml: Multiline = .{};
 
     while (true) {
-        write(io, out, prompt);
+        write(io, out, if (ml.active()) continuation_prompt else prompt);
         const maybe = fr.interface.takeDelimiter('\n') catch |e| switch (e) {
             error.StreamTooLong => {
                 write(io, std.Io.File.stderr(), "talas: line too long\n");
@@ -93,7 +104,7 @@ fn buffered_repl(init: std.process.Init, engine: *talas.Engine) u8 {
             write(io, out, "\n"); // EOF: a newline after the dangling prompt
             return 0;
         };
-        if (eval_line(init, engine, line, "\n")) |code| return code;
+        if (ml.feed(init, engine, line, "\n")) return 0;
     }
 }
 
@@ -165,10 +176,12 @@ fn raw_repl(init: std.process.Init, engine: *talas.Engine) u8 {
 
     write(io, std.Io.File.stdout(), banner);
 
+    var ml: Multiline = .{};
     while (true) {
-        const line = editor.read_line(prompt) orelse return 0; // EOF / Ctrl-D
-        if (hist_path) |p| append_history(io, p, line); // crash-safe: record before eval
-        if (eval_line(init, engine, line, "\r\n")) |code| return code;
+        const p = if (ml.active()) continuation_prompt else prompt;
+        const line = editor.read_line(p) orelse return 0; // EOF / Ctrl-D
+        if (hist_path) |hp| append_history(io, hp, line); // crash-safe: record before eval
+        if (ml.feed(init, engine, line, "\r\n")) return 0;
     }
 }
 
@@ -222,16 +235,80 @@ fn append_history(io: std.Io, path: []const u8, line: []const u8) void {
 
 // --- shared per-line evaluation ---
 
-// Runs one non-empty line through the flat drain, printing the console tail (or
-// an error). `nl` is the line ending the current terminal mode needs ("\n" in
-// cooked mode, "\r\n" in raw mode where OPOST is off). Returns an exit code only
-// on a fatal condition; null means "keep looping".
-fn eval_line(init: std.process.Init, engine: *talas.Engine, line: []const u8, nl: []const u8) ?u8 {
-    if (line.len == 0) return null;
-    if (line[0] == '.') return handle_dot(init, engine, line, nl);
-    run_and_print(init, engine, line, nl);
-    return null;
-}
+// Accumulates typed lines into one source until it is complete. A line that
+// parses to error.UnexpectedEof (an open bracket, a trailing operator) is held
+// for the next line; anything else runs/reports and resets. A dot-command is
+// honored only on a fresh line, never mid-continuation.
+const Multiline = struct {
+    buf: [repl_multiline_bytes_max]u8 = undefined,
+    len: usize = 0,
+    lines: u32 = 0,
+
+    fn active(self: *const Multiline) bool {
+        return self.len > 0;
+    }
+
+    fn reset(self: *Multiline) void {
+        self.len = 0;
+        self.lines = 0;
+    }
+
+    // Feeds one typed line; returns true to exit the REPL (only via .exit).
+    fn feed(
+        self: *Multiline,
+        init: std.process.Init,
+        engine: *talas.Engine,
+        line: []const u8,
+        nl: []const u8,
+    ) bool {
+        const io = init.io;
+        assert(self.len <= repl_multiline_bytes_max); // the buffer never exceeds the cap
+        if (!self.active()) {
+            if (line.len == 0) return false; // empty fresh line: nothing to do
+            if (line[0] == '.') {
+                // A dot-command that returns a code wants to exit (.exit today).
+                if (handle_dot(init, engine, line, nl)) |_| return true;
+                return false;
+            }
+        }
+        if (!self.append(io, line, nl)) return false; // capped: reported + reset
+        engine.run(self.buf[0..self.len]) catch |err| {
+            if (err == error.UnexpectedEof) return false; // incomplete: keep reading
+            report(io, engine, nl);
+            engine.run_pending_jobs() catch {}; // clear the queue for the next entry
+            self.reset();
+            return false;
+        };
+        engine.run_pending_jobs() catch {
+            report(io, engine, nl);
+            self.reset();
+            return false;
+        };
+        print_console(io, engine, nl);
+        self.reset();
+        return false;
+    }
+
+    fn append(self: *Multiline, io: std.Io, line: []const u8, nl: []const u8) bool {
+        if (self.lines >= repl_continuation_max or
+            self.len + line.len + 1 > repl_multiline_bytes_max)
+        {
+            const e = std.Io.File.stderr();
+            write(io, e, "talas: input too long");
+            write(io, e, nl);
+            self.reset();
+            return false;
+        }
+        @memcpy(self.buf[self.len..][0..line.len], line);
+        self.len += line.len;
+        self.buf[self.len] = '\n';
+        self.len += 1;
+        self.lines += 1;
+        assert(self.len <= repl_multiline_bytes_max);
+        assert(self.lines <= repl_continuation_max);
+        return true;
+    }
+};
 
 // A REPL meta-command, dispatched instead of evaluated. Returns an exit code only
 // for .exit; every other command returns null (keep looping).
@@ -255,10 +332,29 @@ fn handle_dot(init: std.process.Init, engine: *talas.Engine, line: []const u8, n
         load_file(init, engine, arg, nl);
         return null;
     }
+    if (eql(cmd, ".tokens")) {
+        print_tokens(io, arg, nl);
+        return null;
+    }
     const e = std.Io.File.stderr();
     write(io, e, "unknown command (try .help)");
     write(io, e, nl);
     return null;
+}
+
+// The engine x-ray: print the lexer's own token kind and source slice for each
+// token in EXPR, riding the same span pass the highlighter uses.
+fn print_tokens(io: std.Io, source: []const u8, nl: []const u8) void {
+    const out = std.Io.File.stdout();
+    var spans: [tokens_span_max]talas.Span = undefined;
+    const n = talas.tokenize_spans(source, &spans);
+    assert(n <= tokens_span_max);
+    for (spans[0..n]) |s| {
+        write(io, out, @tagName(s.kind));
+        write(io, out, "  ");
+        write(io, out, source[s.start .. s.start + s.len]);
+        write(io, out, nl);
+    }
 }
 
 fn load_file(init: std.process.Init, engine: *talas.Engine, path: []const u8, nl: []const u8) void {
@@ -297,6 +393,10 @@ fn run_and_print(
         report(io, engine, nl);
         return;
     };
+    print_console(io, engine, nl);
+}
+
+fn print_console(io: std.Io, engine: *talas.Engine, nl: []const u8) void {
     const out = std.Io.File.stdout();
     for (engine.console.items) |item| {
         write(io, out, item);
