@@ -41,6 +41,16 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(&run_tests.step);
 
+    // The CLI host's own unit tests (std-only, no engine import).
+    const cli_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("hosts/cli/args.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(cli_tests).step);
+
     // The bench host, ReleaseFast regardless of the top-level optimize flag so the
     // numbers always reflect optimized code. The .js fixtures live in testdata/
     // (outside the host's package tree), so they are supplied as named embeds.

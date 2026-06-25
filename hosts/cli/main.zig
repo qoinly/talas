@@ -1,42 +1,111 @@
-//! Demo harness exercised by `zig build run`. Shows the public facade: build an
-//! engine, register a native, run a script, read back the console output.
+//! The talas CLI host: a file runner, `-e` eval, piped-stdin, and a REPL. It
+//! imports the `talas` module ONLY - it never reaches an engine-core file.
 
 const std = @import("std");
 const talas = @import("talas");
+const args = @import("args.zig");
+const repl = @import("repl.zig");
 
-const demo_script =
-    \\var nums = [3, 4, 5];
-    \\var total = sum(nums[0], nums[1], nums[2]);
-    \\console.log("total is " + total);
+const version_line = "talas 0.0.0\n";
+const usage =
+    \\usage:
+    \\  talas <file.js>     run a file as top-level
+    \\  talas -e EXPR       evaluate EXPR
+    \\  talas -i            start the REPL
+    \\  talas               REPL on a tty, else run piped stdin
+    \\  talas --version     print the version
+    \\  talas -h, --help    print this help
+    \\
 ;
 
-fn native_sum(ctx: *anyopaque, args: []const talas.Value) talas.Value {
-    _ = ctx;
-    var total: f64 = 0;
-    for (args) |arg| {
-        if (arg == .number) total += arg.number;
-    }
-    return .{ .number = total };
-}
+// Source files and stdin scripts cap here; the engine caps source independently.
+const source_max = 1 << 20;
 
 pub fn main(init: std.process.Init) !void {
-    _ = init;
-
-    var gpa_state = std.heap.DebugAllocator(.{}){};
-    defer _ = gpa_state.deinit();
-    const gpa = gpa_state.allocator();
-
-    var engine = try talas.Engine.init(gpa);
-    defer engine.deinit();
-    try engine.define_native("sum", &native_sum);
-
-    engine.run(demo_script) catch |err| {
-        std.debug.print("script error: {s}: {s}\n", .{
-            @errorName(err),
-            engine.err_message orelse "",
-        });
-        return;
+    const io = init.io;
+    const stdin_tty = std.Io.File.stdin().isTty(io) catch false;
+    const cmd = args.parse(init.minimal.args, init.gpa, init.arena.allocator(), stdin_tty);
+    const code: u8 = switch (cmd) {
+        .version => write_ok(io, version_line),
+        .help => write_ok(io, usage),
+        .usage_error => |msg| usage_error(io, msg),
+        .run_file => |path| run_file(init, path),
+        .eval => |expr| run_source(init, expr),
+        .stdin_script => run_stdin(init),
+        .repl => repl.run(init),
     };
+    std.process.exit(code);
+}
 
-    for (engine.console.items) |line| std.debug.print("{s}\n", .{line});
+fn write(io: std.Io, file: std.Io.File, bytes: []const u8) void {
+    file.writeStreamingAll(io, bytes) catch {};
+}
+
+fn write_ok(io: std.Io, bytes: []const u8) u8 {
+    write(io, std.Io.File.stdout(), bytes);
+    return 0;
+}
+
+fn err_line(io: std.Io, detail: []const u8) void {
+    const e = std.Io.File.stderr();
+    write(io, e, "talas: ");
+    write(io, e, detail);
+    write(io, e, "\n");
+}
+
+fn usage_error(io: std.Io, msg: []const u8) u8 {
+    err_line(io, msg);
+    return 2;
+}
+
+fn run_file(init: std.process.Init, path: []const u8) u8 {
+    const io = init.io;
+    const src = std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(source_max)) catch {
+        err_line(io, path);
+        return 1;
+    };
+    defer init.gpa.free(src);
+    return run_source(init, src);
+}
+
+fn run_stdin(init: std.process.Init) u8 {
+    const io = init.io;
+    var buf: [4096]u8 = undefined;
+    var fr = std.Io.File.stdin().reader(io, &buf);
+    const src = fr.interface.allocRemaining(init.gpa, .limited(source_max)) catch {
+        err_line(io, "cannot read stdin");
+        return 1;
+    };
+    defer init.gpa.free(src);
+    return run_source(init, src);
+}
+
+/// The flat host drain: run, then drain the microtask queue once. run_pending_
+/// jobs drains to completion internally, so there is no outer loop until the host
+/// owns macrotasks (timers).
+fn run_source(init: std.process.Init, src: []const u8) u8 {
+    const io = init.io;
+    var engine = talas.Engine.init(init.gpa) catch {
+        err_line(io, "out of memory");
+        return 1;
+    };
+    defer engine.deinit();
+    engine.run(src) catch |e| return report(io, &engine, e);
+    engine.run_pending_jobs() catch |e| return report(io, &engine, e);
+    print_console(io, &engine);
+    return 0;
+}
+
+fn print_console(io: std.Io, engine: *talas.Engine) void {
+    const out = std.Io.File.stdout();
+    for (engine.console.items) |line| {
+        write(io, out, line);
+        write(io, out, "\n");
+    }
+}
+
+fn report(io: std.Io, engine: *talas.Engine, e: talas.RunError) u8 {
+    print_console(io, engine); // surface whatever ran before the error
+    err_line(io, engine.err_message orelse @errorName(e));
+    return 1;
 }
