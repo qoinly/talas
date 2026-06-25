@@ -23,6 +23,8 @@ pub const TokenKind = enum {
     kw_else,
     kw_function,
     kw_yield,
+    kw_async,
+    kw_await,
     plus,
     star,
     or_or,
@@ -195,12 +197,19 @@ const Lexer = struct {
             else
                 .ident,
             4 => if (eql(u8, text, "else")) .kw_else else .ident,
-            5 => if (eql(u8, text, "while"))
-                .kw_while
-            else if (eql(u8, text, "yield"))
-                .kw_yield
-            else
-                .ident,
+            // Four length-5 keywords; dispatch on the first byte so a non-keyword
+            // identifier (the common case) does at most one full compare.
+            5 => switch (text[0]) {
+                'w' => if (eql(u8, text, "while")) .kw_while else .ident,
+                'y' => if (eql(u8, text, "yield")) .kw_yield else .ident,
+                'a' => if (eql(u8, text, "async"))
+                    .kw_async
+                else if (eql(u8, text, "await"))
+                    .kw_await
+                else
+                    .ident,
+                else => .ident,
+            },
             8 => if (eql(u8, text, "function")) .kw_function else .ident,
             else => .ident,
         };

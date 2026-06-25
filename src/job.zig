@@ -17,6 +17,7 @@ const limits = @import("limits.zig");
 const Value = value.Value;
 const Promise = value.Promise;
 const Reaction = value.Reaction;
+const Coroutine = value.Coroutine;
 
 pub const Error = error{
     TooManyJobs,
@@ -28,7 +29,10 @@ pub const Error = error{
 pub const Job = struct {
     handler: Value,
     argument: Value,
-    result: *Promise,
+    // A then job settles `result` with the handler's outcome; an await job
+    // (coro != null) resumes that coroutine with the argument instead.
+    result: ?*Promise,
+    coro: ?*Coroutine = null,
     is_rejection: bool,
 };
 
@@ -73,7 +77,8 @@ pub const Queue = struct {
 pub fn drop_job(heap: *gc.Heap, job: Job) void {
     gc.drop(heap, job.handler);
     gc.drop(heap, job.argument);
-    gc.drop(heap, .{ .promise = job.result });
+    if (job.result) |rp| gc.drop(heap, .{ .promise = rp });
+    if (job.coro) |c| gc.drop(heap, .{ .coroutine = c });
 }
 
 /// Settle `p` fulfilled with `result`, then schedule its reactions. A no-op if
@@ -182,8 +187,29 @@ fn schedule_reactions(heap: *gc.Heap, queue: *Queue, p: *Promise) Error!void {
 // a fresh dup of the settled value.
 fn schedule_one(heap: *gc.Heap, queue: *Queue, p: *Promise, reaction: Reaction) Error!void {
     assert(p.state != .pending);
-    assert(reaction.result.header.ref_count > 0);
     const fulfilled = p.state == .fulfilled;
+    // An await reaction has no handlers and no chained result; it moves its
+    // coroutine into the job, which the drain resumes (or whose async result it
+    // rejects when the promise rejected).
+    if (reaction.coro) |c| {
+        assert(reaction.on_fulfilled == .undef and reaction.on_rejected == .undef);
+        assert(reaction.result == null);
+        gc.dup(p.result);
+        queue.enqueue(heap.gpa, .{
+            .handler = .undef,
+            .argument = p.result,
+            .result = null,
+            .coro = c,
+            .is_rejection = !fulfilled,
+        }) catch |err| {
+            gc.drop(heap, p.result);
+            gc.drop(heap, .{ .coroutine = c });
+            return err;
+        };
+        return;
+    }
+    assert(reaction.result != null);
+    assert(reaction.result.?.header.ref_count > 0);
     const handler = if (fulfilled) reaction.on_fulfilled else reaction.on_rejected;
     const unused = if (fulfilled) reaction.on_rejected else reaction.on_fulfilled;
     gc.drop(heap, unused);
@@ -196,7 +222,37 @@ fn schedule_one(heap: *gc.Heap, queue: *Queue, p: *Promise, reaction: Reaction) 
     }) catch |err| {
         gc.drop(heap, handler);
         gc.drop(heap, p.result);
-        gc.drop(heap, .{ .promise = reaction.result });
+        if (reaction.result) |rp| gc.drop(heap, .{ .promise = rp });
+        return err;
+    };
+}
+
+// Registers an await: when `awaited` settles, resume `coro` (or reject its async
+// result if `awaited` rejects). A non-promise awaited resumes coro on the next
+// microtask tick. Borrows `awaited`; dups what it keeps.
+pub fn await_on(heap: *gc.Heap, queue: *Queue, awaited: Value, coro: *Coroutine) Error!void {
+    assert(coro.status == .running); // await runs inside the coroutine being suspended
+    gc.dup(.{ .coroutine = coro });
+    if (awaited == .promise) {
+        const reaction = Reaction{
+            .on_fulfilled = .undef,
+            .on_rejected = .undef,
+            .result = null,
+            .coro = coro,
+        };
+        try register(heap, queue, awaited.promise, reaction);
+        return;
+    }
+    gc.dup(awaited);
+    queue.enqueue(heap.gpa, .{
+        .handler = .undef,
+        .argument = awaited,
+        .result = null,
+        .coro = coro,
+        .is_rejection = false,
+    }) catch |err| {
+        gc.drop(heap, awaited);
+        gc.drop(heap, .{ .coroutine = coro });
         return err;
     };
 }
@@ -204,7 +260,8 @@ fn schedule_one(heap: *gc.Heap, queue: *Queue, p: *Promise, reaction: Reaction) 
 fn drop_reaction(heap: *gc.Heap, reaction: Reaction) void {
     gc.drop(heap, reaction.on_fulfilled);
     gc.drop(heap, reaction.on_rejected);
-    gc.drop(heap, .{ .promise = reaction.result });
+    if (reaction.result) |rp| gc.drop(heap, .{ .promise = rp });
+    if (reaction.coro) |c| gc.drop(heap, .{ .coroutine = c });
 }
 
 fn error_from(err: std.mem.Allocator.Error) Error {

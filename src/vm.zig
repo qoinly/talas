@@ -41,6 +41,8 @@ pub const Error = error{
     NotCallable,
     CoroutineRunning,
     TooManyObjects,
+    TooManyJobs,
+    TooManyReactions,
     OutOfMemory,
 };
 
@@ -230,6 +232,7 @@ pub const Vm = struct {
                     self.push(ret);
                 },
                 .yield => try self.exec_yield(frame),
+                .await_ => try self.exec_await(frame),
                 .halt => {
                     while (self.sp > frame.value_base) gc.drop(self.heap, self.pop());
                     self.pop_frame();
@@ -354,7 +357,11 @@ pub const Vm = struct {
                 gc.drop(self.heap, callee);
                 self.push(result);
             },
-            .closure => |clo| if (clo.proto.is_generator) {
+            .closure => |clo| if (clo.proto.is_async) {
+                // An async call builds the coroutine + result promise; call_async
+                // consumes the callee and args on every path.
+                try self.call_async(clo, args[0..argc]);
+            } else if (clo.proto.is_generator) {
                 // A generator call builds a coroutine that owns the callee ref.
                 const coro = self.create_coroutine(clo, args[0..argc]) catch |err| {
                     gc.drop(self.heap, callee);
@@ -476,7 +483,7 @@ pub const Vm = struct {
     // it. The params move into the saved-locals window; on success the coroutine
     // owns `clo`, on failure `clo` is left for the caller. args are consumed.
     fn create_coroutine(self: *Vm, clo: *Closure, args: []const Value) Error!*value.Coroutine {
-        assert(clo.proto.is_generator);
+        assert(clo.proto.is_generator or clo.proto.is_async);
         assert(clo.proto.param_count <= clo.proto.chunk.local_count);
         assert(args.len <= limits.call_args_max);
         const local_count = clo.proto.chunk.local_count;
@@ -597,6 +604,51 @@ pub const Vm = struct {
         self.locals_top = frame.locals_base;
         self.fp -= 1;
         self.push(yielded);
+    }
+
+    // await: register a resume of this async frame for when the awaited value
+    // settles, then suspend (reusing the yield machinery). The placeholder is
+    // replaced by the settled value when the coroutine resumes.
+    fn exec_await(self: *Vm, frame: *Frame) Error!void {
+        const coro = frame.coro.?;
+        assert(coro.result_promise != null); // await only runs in an async frame
+        const awaited = self.pop();
+        defer gc.drop(self.heap, awaited);
+        try job.await_on(self.heap, self.host.jobs, awaited, coro);
+        self.push(.undef);
+        try self.exec_yield(frame);
+    }
+
+    // An async call builds a coroutine that owns a fresh result promise, drives it
+    // to the first await (or completion - then the promise resolves), and pushes
+    // the promise. Consumes `clo` and `args` like create_coroutine.
+    fn call_async(self: *Vm, clo: *Closure, args: []const Value) Error!void {
+        assert(clo.proto.is_async);
+        const coro = self.create_coroutine(clo, args) catch |err| {
+            gc.drop(self.heap, .{ .closure = clo });
+            return err;
+        };
+        errdefer gc.drop(self.heap, .{ .coroutine = coro });
+        const promise = try value.new_promise(self.heap);
+        coro.result_promise = promise;
+        gc.dup(.{ .promise = promise });
+        errdefer gc.drop(self.heap, .{ .promise = promise });
+        try self.drive_async(coro);
+        self.push(.{ .promise = promise });
+        // The coroutine is now owned by its await reaction (if suspended) or has
+        // already completed; drop the creation reference.
+        gc.drop(self.heap, .{ .coroutine = coro });
+    }
+
+    // Resumes a freshly-created async coroutine once: it runs to its first await
+    // (suspends, an await reaction now holds it) or completes (resolve its result
+    // promise). The settled value is consumed.
+    fn drive_async(self: *Vm, coro: *value.Coroutine) Error!void {
+        const outcome = try self.resume_coroutine(coro, .undef);
+        defer gc.drop(self.heap, outcome.value);
+        if (outcome.done) {
+            try job.resolve(self.heap, self.host.jobs, coro.result_promise.?, outcome.value);
+        }
     }
 
     fn exec_add(self: *Vm) Error!void {

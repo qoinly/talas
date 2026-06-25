@@ -189,8 +189,9 @@ const Parser = struct {
         // Bound native recursion here too: yield and assign chains re-enter this
         // function with a grown depth, so the cap is enforced at every entry.
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
-        // `yield expr` binds loosest, like assignment; only valid in a generator,
-        // which the compiler enforces.
+        // `yield expr` binds loosest, like assignment, and is valid only in a
+        // generator (the compiler enforces it). `await` binds tighter (a unary,
+        // see parse_unary).
         if (self.peek().kind == .kw_yield) {
             _ = self.advance();
             const value = try self.parse_assign(depth + 1);
@@ -222,12 +223,19 @@ const Parser = struct {
     }
 
     fn parse_unary(self: *Parser, depth: u32) Error!*ast.Expr {
-        // A `!` chain re-enters here; bound it against the nesting cap.
+        // A `!` or `await` chain re-enters here; bound it against the nesting cap.
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         if (self.peek().kind == .bang) {
             _ = self.advance();
             const operand = try self.parse_unary(depth + 1);
             return self.new_expr(.{ .unary = .{ .op = .not, .operand = operand } });
+        }
+        // await is a unary operator: it binds tighter than every binary operator,
+        // so `await a + b` is `(await a) + b`.
+        if (self.peek().kind == .kw_await) {
+            _ = self.advance();
+            const operand = try self.parse_unary(depth + 1);
+            return self.new_expr(.{ .await_ = operand });
         }
         return self.parse_postfix(depth);
     }
@@ -321,8 +329,8 @@ const Parser = struct {
         return self.new_expr(.{ .arrow = .{ .params = params, .body = body } });
     }
 
-    // `function* (params) { body }` - the only function-keyword form in this
-    // subset; the `*` is required (non-generator functions use arrows).
+    // `function* (params) { body }` - a generator; the `*` is required (plain
+    // non-generator functions use arrows).
     fn parse_gen_fn(self: *Parser) Error!*ast.Expr {
         _ = try self.expect(.star);
         _ = try self.expect(.lparen);
@@ -333,6 +341,17 @@ const Parser = struct {
         return self.new_expr(.{ .gen_fn = gen });
     }
 
+    // `async function (params) { body }` - an async function (no `*`).
+    fn parse_async_fn(self: *Parser) Error!*ast.Expr {
+        _ = try self.expect(.kw_function);
+        _ = try self.expect(.lparen);
+        const params = try self.parse_params();
+        const block = try self.parse_block();
+        const gen = try self.arena.create(ast.Expr.GenFn);
+        gen.* = .{ .params = params, .body = block.block, .is_async = true };
+        return self.new_expr(.{ .gen_fn = gen });
+    }
+
     fn parse_primary(self: *Parser, depth: u32) Error!*ast.Expr {
         const token = self.advance();
         return switch (token.kind) {
@@ -340,6 +359,7 @@ const Parser = struct {
             .string => self.new_expr(.{ .string = token.text }),
             .ident => self.new_expr(.{ .ident = token.text }),
             .kw_function => self.parse_gen_fn(),
+            .kw_async => self.parse_async_fn(),
             .lbracket => self.parse_array(depth),
             .lparen => blk: {
                 if (self.arrow_ahead()) break :blk try self.parse_arrow(depth);

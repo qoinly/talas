@@ -34,6 +34,7 @@ pub const Op = enum(u8) {
     pop,
     return_, // pop the return value, unwind the frame, push it for the caller
     yield, // pop the yielded value, suspend the generator frame to its coroutine
+    await_, // pop the awaited value, suspend the async frame until it settles
     halt, // stop the top-level frame
 };
 
@@ -56,4 +57,7 @@ pub const FnProto = struct {
     // A generator function's call builds a suspendable coroutine instead of
     // running the body; its frame can yield.
     is_generator: bool = false,
+    // An async function's call builds a coroutine + a result promise; its frame
+    // can await, and falling off resolves the promise.
+    is_async: bool = false,
 };

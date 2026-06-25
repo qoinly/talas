@@ -285,7 +285,8 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
             for (p.reactions.items) |r| {
                 decref_child(heap, r.on_fulfilled, pending);
                 decref_child(heap, r.on_rejected, pending);
-                decref_child(heap, .{ .promise = r.result }, pending);
+                if (r.result) |rp| decref_child(heap, .{ .promise = rp }, pending);
+                if (r.coro) |c| decref_child(heap, .{ .coroutine = c }, pending);
             }
         },
         .coroutine => {
@@ -293,6 +294,7 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
             decref_child(heap, .{ .closure = coro.closure }, pending);
             for (coro.saved_locals) |child| decref_child(heap, child, pending);
             for (coro.saved_stack) |child| decref_child(heap, child, pending);
+            if (coro.result_promise) |rp| decref_child(heap, .{ .promise = rp }, pending);
         },
         .string => unreachable,
     }
@@ -409,7 +411,8 @@ fn decref_internal(header: *GCHeader) void {
             for (p.reactions.items) |r| {
                 decref_one(r.on_fulfilled);
                 decref_one(r.on_rejected);
-                decref_one(.{ .promise = r.result });
+                if (r.result) |rp| decref_one(.{ .promise = rp });
+                if (r.coro) |c| decref_one(.{ .coroutine = c });
             }
         },
         .coroutine => {
@@ -417,6 +420,7 @@ fn decref_internal(header: *GCHeader) void {
             decref_one(.{ .closure = coro.closure });
             for (coro.saved_locals) |child| decref_one(child);
             for (coro.saved_stack) |child| decref_one(child);
+            if (coro.result_promise) |rp| decref_one(.{ .promise = rp });
         },
         .string => unreachable,
     }
@@ -453,7 +457,8 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
             for (p.reactions.items) |r| {
                 restore_one(r.on_fulfilled, worklist, top, cap);
                 restore_one(r.on_rejected, worklist, top, cap);
-                restore_one(.{ .promise = r.result }, worklist, top, cap);
+                if (r.result) |rp| restore_one(.{ .promise = rp }, worklist, top, cap);
+                if (r.coro) |c| restore_one(.{ .coroutine = c }, worklist, top, cap);
             }
         },
         .coroutine => {
@@ -461,6 +466,7 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
             restore_one(.{ .closure = coro.closure }, worklist, top, cap);
             for (coro.saved_locals) |child| restore_one(child, worklist, top, cap);
             for (coro.saved_stack) |child| restore_one(child, worklist, top, cap);
+            if (coro.result_promise) |rp| restore_one(.{ .promise = rp }, worklist, top, cap);
         },
         .string => unreachable,
     }

@@ -10,6 +10,7 @@ const lexer = @import("lexer.zig");
 const parser = @import("parser.zig");
 const compiler = @import("compiler.zig");
 const Vm = @import("vm.zig").Vm;
+const empty_chunk = @import("vm.zig").empty_chunk;
 const Host = @import("host.zig").Host;
 const build_console = @import("host.zig").build_console;
 const value = @import("value.zig");
@@ -77,6 +78,10 @@ pub const Engine = struct {
         while (it.next()) |entry| self.base.free(entry.key_ptr.*);
         self.globals.deinit(self.base);
 
+        // With the engine-held roots gone, a final collection reclaims any
+        // unreachable cycle (e.g. an async coroutine suspended on a promise it
+        // transitively keeps alive) that refcounting alone cannot free.
+        gc.collect(&self.heap);
         self.heap.deinit();
 
         for (self.console.items) |line| self.base.free(line);
@@ -190,18 +195,20 @@ pub const Engine = struct {
         const j = self.jobs.dequeue() orelse return;
         defer job.drop_job(&self.heap, j);
         self.err_message = null;
+        if (j.coro) |c| return self.run_await_job(c, j.argument, j.is_rejection);
         if (j.handler == .undef) {
+            const rp = j.result.?;
             if (j.is_rejection)
-                try job.reject(&self.heap, &self.jobs, j.result, j.argument)
+                try job.reject(&self.heap, &self.jobs, rp, j.argument)
             else
-                try job.fulfill(&self.heap, &self.jobs, j.result, j.argument);
+                try job.fulfill(&self.heap, &self.jobs, rp, j.argument);
             return;
         }
 
         const arena = self.fba.allocator();
         var host = self.make_host(arena);
         var vm: Vm = .{
-            .entry_chunk = &@import("vm.zig").empty_chunk,
+            .entry_chunk = &empty_chunk,
             .host = &host,
             .heap = &self.heap,
             .arena = arena,
@@ -216,7 +223,48 @@ pub const Engine = struct {
             return err;
         };
         defer gc.drop(&self.heap, outcome);
-        try job.resolve(&self.heap, &self.jobs, j.result, outcome);
+        try job.resolve(&self.heap, &self.jobs, j.result.?, outcome);
+    }
+
+    // Resumes an async coroutine when an awaited promise fulfills, settling its
+    // result promise once it completes; if the awaited promise rejected, rejects
+    // the result promise and abandons the coroutine (no try/catch in this subset).
+    fn run_await_job(
+        self: *Engine,
+        coro: *value.Coroutine,
+        arg: Value,
+        is_rejection: bool,
+    ) RunError!void {
+        assert(coro.status != .running); // a resumed coroutine is suspended, not live
+        if (is_rejection) {
+            coro.status = .completed;
+            if (coro.result_promise) |rp| try job.reject(&self.heap, &self.jobs, rp, arg);
+            return;
+        }
+        const arena = self.fba.allocator();
+        var host = self.make_host(arena);
+        var vm: Vm = .{
+            .entry_chunk = &empty_chunk,
+            .host = &host,
+            .heap = &self.heap,
+            .arena = arena,
+            .fuel = self.tick_fuel,
+            .stack = undefined,
+            .locals = undefined,
+            .frames = undefined,
+        };
+        defer self.tick_fuel = vm.fuel;
+        gc.dup(arg); // resume_coroutine consumes the sent value
+        const outcome = vm.resume_coroutine(coro, arg) catch |err| {
+            self.err_message = vm.err_message;
+            return err;
+        };
+        defer gc.drop(&self.heap, outcome.value);
+        if (outcome.done) {
+            if (coro.result_promise) |rp| {
+                try job.resolve(&self.heap, &self.jobs, rp, outcome.value);
+            }
+        }
     }
 
     /// Drains the microtask queue to completion - ECMAScript runs microtasks to
@@ -291,6 +339,26 @@ fn native_promise_resolve(ctx: *anyopaque, args: []const Value) Value {
     const p = value.new_promise(host.heap) catch return .undef;
     const val: Value = if (args.len > 0) args[0] else .undef;
     job.resolve(host.heap, host.jobs, p, val) catch {
+        gc.drop(host.heap, .{ .promise = p });
+        return .undef;
+    };
+    return .{ .promise = p };
+}
+
+// A fresh promise that never settles - for exercising suspended-forever async.
+fn native_pending(ctx: *anyopaque, args: []const Value) Value {
+    _ = args;
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const p = value.new_promise(host.heap) catch return .undef;
+    return .{ .promise = p };
+}
+
+// A fresh promise already rejected with the first argument.
+fn native_promise_reject(ctx: *anyopaque, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const p = value.new_promise(host.heap) catch return .undef;
+    const reason: Value = if (args.len > 0) args[0] else .undef;
+    job.reject(host.heap, host.jobs, p, reason) catch {
         gc.drop(host.heap, .{ .promise = p });
         return .undef;
     };
@@ -669,4 +737,105 @@ test "engine: deep expression chains hit the nesting cap, not native recursion" 
     while (i < 300) : (i += 1) try buf.appendSlice(ta, "!");
     try buf.appendSlice(ta, "1;");
     try std.testing.expectError(error.NestingTooDeep, engine.run(buf.items));
+}
+
+test "engine: async/await resumes after the awaited promise, as a microtask" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.define_native("promiseResolve", &native_promise_resolve);
+    try engine.run(
+        \\var p = promiseResolve(10);
+        \\var f = async function() { var x = await p; console.log(x); console.log("done"); };
+        \\f();
+        \\console.log("sync");
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 3), engine.console.items.len);
+    try std.testing.expectEqualStrings("sync", engine.console.items[0]);
+    try std.testing.expectEqualStrings("10", engine.console.items[1]);
+    try std.testing.expectEqualStrings("done", engine.console.items[2]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: an await chain threads values through microtasks" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.define_native("promiseResolve", &native_promise_resolve);
+    try engine.run(
+        \\var f = async function() {
+        \\  var a = await promiseResolve(1);
+        \\  var b = await promiseResolve(a + 10);
+        \\  console.log(b);
+        \\};
+        \\f();
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
+    try std.testing.expectEqualStrings("11", engine.console.items[0]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: awaiting a non-promise resumes on the next tick" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.run(
+        \\var f = async function() { var x = await 7; console.log(x); };
+        \\f();
+        \\console.log("sync");
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 2), engine.console.items.len);
+    try std.testing.expectEqualStrings("sync", engine.console.items[0]);
+    try std.testing.expectEqualStrings("7", engine.console.items[1]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: a rejected await abandons the async body, leak-free" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.define_native("promiseReject", &native_promise_reject);
+    try engine.run(
+        \\var p = promiseReject(0);
+        \\var f = async function() { await p; console.log("unreached"); };
+        \\f();
+    );
+    try engine.run_pending_jobs();
+    try std.testing.expectEqual(@as(usize, 0), engine.console.items.len);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: await outside an async function is a compile error" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try std.testing.expectError(error.AwaitOutsideAsync, engine.run("var x = await 1;"));
+}
+
+test "engine: await binds tighter than binary operators" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.define_native("promiseResolve", &native_promise_resolve);
+    try engine.run(
+        \\var f = async function() { console.log(await promiseResolve(2) + 1); };
+        \\f();
+    );
+    try engine.run_pending_jobs();
+    // (await p) + 1 = 3, not "[object Promise]1".
+    try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
+    try std.testing.expectEqualStrings("3", engine.console.items[0]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: a retained never-settling async coroutine frees at teardown" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit(); // the teardown collection must reclaim the cycle, no panic
+    try engine.define_native("pending", &native_pending);
+    try engine.run(
+        \\var p = pending();
+        \\var f = async function() { await p; console.log("never"); };
+        \\var keep = f();
+    );
+    // p <-> coroutine is a live, unreachable cycle (p never settles); only the
+    // cycle collector at deinit can reclaim it.
+    try std.testing.expect(engine.gc_object_count() > 1);
+    try std.testing.expectEqual(@as(usize, 0), engine.console.items.len);
 }

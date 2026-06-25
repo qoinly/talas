@@ -16,6 +16,7 @@ pub const Error = error{
     TooManyCaptures,
     AssignToNonLocal,
     YieldOutsideGenerator,
+    AwaitOutsideAsync,
     CodeTooLong,
     NestingTooDeep,
     OutOfMemory,
@@ -44,8 +45,10 @@ const Compiler = struct {
     locals: std.ArrayList([]const u8) = .empty,
     protos: std.ArrayList(bc.FnProto) = .empty,
     captures: std.ArrayList(u32) = .empty,
-    // Only a generator body may yield; the compiler rejects yield elsewhere.
+    // Only a generator body may yield, only an async body may await; the compiler
+    // rejects each elsewhere.
     in_generator: bool = false,
+    in_async: bool = false,
 
     fn emit(self: *Compiler, op: bc.Op, operand: u32) Error!void {
         if (self.code.items.len >= limits.code_len_max) return error.CodeTooLong;
@@ -225,6 +228,13 @@ const Compiler = struct {
                 try self.compile_expr(operand, depth + 1);
                 try self.emit(.yield, 0);
             },
+            .await_ => |operand| {
+                if (!self.in_async) return error.AwaitOutsideAsync;
+                // await suspends until the value settles; the resume pushes the
+                // settled value, so the await expression's result is it.
+                try self.compile_expr(operand, depth + 1);
+                try self.emit(.await_, 0);
+            },
             .call => |c| {
                 assert(c.args.len <= limits.call_args_max);
                 if (c.callee.* == .member) {
@@ -303,9 +313,15 @@ const Compiler = struct {
         try self.emit(.make_closure, proto_index);
     }
 
+    // Generators and async functions are both coroutines; is_async picks which.
     fn compile_gen_fn(self: *Compiler, gen: ast.Expr.GenFn, depth: u32) Error!void {
         assert(gen.params.len <= limits.call_args_max);
-        var sub = Compiler{ .arena = self.arena, .enclosing = self, .in_generator = true };
+        var sub = Compiler{
+            .arena = self.arena,
+            .enclosing = self,
+            .in_generator = !gen.is_async,
+            .in_async = gen.is_async,
+        };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
         for (gen.params) |param| _ = try sub.declare_local(param);
@@ -317,7 +333,8 @@ const Compiler = struct {
             .chunk = sub.finish(),
             .param_count = @intCast(gen.params.len),
             .capture_count = @intCast(sub.captures.items.len),
-            .is_generator = true,
+            .is_generator = !gen.is_async,
+            .is_async = gen.is_async,
         };
         const proto_index = try self.add_proto(proto);
         for (sub.captures.items) |enclosing_slot| try self.emit(.load_local, enclosing_slot);

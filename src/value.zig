@@ -115,13 +115,15 @@ pub const Closure = struct {
 
 pub const PromiseState = enum { pending, fulfilled, rejected };
 
-/// One then()-registered reaction: the handlers to run when the promise settles
-/// and the promise to settle with their outcome. Each Value is owned by the
-/// reaction (and the owning promise) until the reaction is enqueued as a job.
+/// One reaction parked on a promise. A then() reaction runs its handlers and
+/// settles `result` with their outcome. An await reaction (coro != null) instead
+/// resumes a suspended async coroutine when the promise settles, with no chained
+/// result. Each owned reference is held until the reaction becomes a job.
 pub const Reaction = struct {
     on_fulfilled: Value,
     on_rejected: Value,
-    result: *Promise,
+    result: ?*Promise,
+    coro: ?*Coroutine = null,
 };
 
 /// A Promise: state + the fulfillment value or rejection reason + the reactions
@@ -148,6 +150,10 @@ pub const Coroutine = struct {
     ip: u32 = 0,
     saved_locals: []Value = &.{},
     saved_stack: []Value = &.{},
+    // For an async function: the promise its call returned, resolved when the
+    // coroutine completes and rejected if an awaited promise rejects. Null for a
+    // plain generator. The coroutine owns this reference.
+    result_promise: ?*Promise = null,
 };
 
 /// A weak reference: it points at a target GC object WITHOUT owning a ref, and is
@@ -229,6 +235,7 @@ pub fn new_coroutine(heap: *gc.Heap, closure: *Closure, saved_locals: []Value) g
     coro.ip = 0;
     coro.saved_locals = saved_locals;
     coro.saved_stack = &.{};
+    coro.result_promise = null;
     assert(coro.header.ref_count == 1);
     return coro;
 }
