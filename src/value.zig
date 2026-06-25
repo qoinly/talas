@@ -19,10 +19,13 @@ pub const Value = union(enum) {
     boolean: bool,
     number: f64,
     string: []const u8,
+    native: NativeFn,
+    // The GC reference kinds are kept last and contiguous so header()/is_gc reduce
+    // to a tag range check; the comptime block below locks that layout.
     array: *Array,
     object: *Object,
-    native: NativeFn,
     closure: *Closure,
+    weak_ref: *WeakRef,
 
     pub fn type_name(self: Value) []const u8 {
         return switch (self) {
@@ -31,8 +34,7 @@ pub const Value = union(enum) {
             .boolean => "boolean",
             .number => "number",
             .string => "string",
-            .array => "object",
-            .object => "object",
+            .array, .object, .weak_ref => "object",
             .native, .closure => "function",
         };
     }
@@ -43,7 +45,7 @@ pub const Value = union(enum) {
             .boolean => |b| b,
             .number => |n| n != 0 and !std.math.isNan(n),
             .string => |s| s.len != 0,
-            .array, .object, .native, .closure => true,
+            .array, .object, .native, .closure, .weak_ref => true,
         };
     }
 
@@ -51,7 +53,7 @@ pub const Value = union(enum) {
     /// `native` a bare function pointer, so both are immediates here.
     pub fn is_gc(self: Value) bool {
         return switch (self) {
-            .object, .array, .closure => true,
+            .object, .array, .closure, .weak_ref => true,
             .undef, .nul, .boolean, .number, .string, .native => false,
         };
     }
@@ -63,10 +65,21 @@ pub const Value = union(enum) {
             .object => |o| &o.header,
             .array => |a| &a.header,
             .closure => |c| &c.header,
+            .weak_ref => |w| &w.header,
             else => null,
         };
     }
 };
+
+comptime {
+    // header()/is_gc compile to a tag range check only while the GC reference
+    // kinds stay the last contiguous tags of the union.
+    const Tag = std.meta.Tag(Value);
+    assert(@intFromEnum(Tag.array) + 1 == @intFromEnum(Tag.object));
+    assert(@intFromEnum(Tag.object) + 1 == @intFromEnum(Tag.closure));
+    assert(@intFromEnum(Tag.closure) + 1 == @intFromEnum(Tag.weak_ref));
+    assert(@intFromEnum(Tag.weak_ref) + 1 == std.meta.fields(Value).len);
+}
 
 pub const Object = struct {
     header: gc.GCHeader,
@@ -94,6 +107,31 @@ pub const Closure = struct {
     captures: []Value = &.{},
 };
 
+/// A weak reference: it points at a target GC object WITHOUT owning a ref, and is
+/// nulled when that target is freed. next_weak/prev_weak thread the heap's weak
+/// list so a target's free can reach every WeakRef pointing at it. The cycle
+/// collector treats the target edge as non-owning (it neither decrefs nor marks
+/// through it).
+pub const WeakRef = struct {
+    header: gc.GCHeader,
+    target: ?*gc.GCHeader = null,
+    next_weak: ?*WeakRef = null,
+    prev_weak: ?*WeakRef = null,
+
+    /// The live target, or undefined once it has been collected.
+    pub fn deref(self: *const WeakRef) Value {
+        const target = self.target orelse return .undef;
+        assert(target.kind() != .string);
+        return switch (target.kind()) {
+            .object => .{ .object = @fieldParentPtr("header", target) },
+            .array => .{ .array = @fieldParentPtr("header", target) },
+            .closure => .{ .closure = @fieldParentPtr("header", target) },
+            .weak_ref => .{ .weak_ref = @fieldParentPtr("header", target) },
+            .string => unreachable,
+        };
+    }
+};
+
 // create() only initializes the header, so each constructor sets the payload.
 // A fresh object enters at ref_count 1, owned by the caller.
 
@@ -119,6 +157,15 @@ pub fn new_closure(heap: *gc.Heap, proto: *const bc.FnProto, captures: []Value) 
     return clo;
 }
 
+pub fn new_weak_ref(heap: *gc.Heap, target: Value) gc.Error!*WeakRef {
+    assert(target.is_gc());
+    const wr = try heap.create(WeakRef, .weak_ref);
+    wr.target = target.header();
+    heap.register_weak(wr);
+    assert(wr.header.ref_count == 1);
+    return wr;
+}
+
 /// Coerce to a string with JS-ish rules. Allocates in `arena` only for numbers
 /// and arrays; the other cases return borrowed or static text.
 pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]const u8 {
@@ -129,7 +176,7 @@ pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]c
         .boolean => |b| if (b) "true" else "false",
         .nul => "null",
         .undef => "undefined",
-        .object => "[object Object]",
+        .object, .weak_ref => "[object Object]",
         .native, .closure => "function",
     };
 }
@@ -167,6 +214,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
         .object => a.object == b.object,
         .native => a.native == b.native,
         .closure => a.closure == b.closure,
+        .weak_ref => a.weak_ref == b.weak_ref,
     };
 }
 

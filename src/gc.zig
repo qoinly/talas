@@ -15,7 +15,7 @@ pub const Color = enum(u2) { white, gray, black, purple };
 
 /// Up to 64 managed object kinds; the kind tells free_object which type to cast
 /// a bare *GCHeader back to.
-pub const ObjKind = enum(u6) { object, array, string, closure };
+pub const ObjKind = enum(u6) { object, array, string, closure, weak_ref };
 
 pub const Flags = packed struct(u8) {
     color: Color,
@@ -60,6 +60,7 @@ pub const gc_threshold_max: u64 = 256 << 20;
 pub const Heap = struct {
     gpa: std.mem.Allocator,
     list: ?*GCHeader = null,
+    weak_list: ?*value.WeakRef = null,
     live_count: u32 = 0,
     bytes_allocated: u64 = 0,
     gc_threshold: u64 = gc_threshold_min,
@@ -72,6 +73,7 @@ pub const Heap = struct {
     /// A non-empty list at teardown is a leaked object - a missing drop.
     pub fn deinit(self: *Heap) void {
         assert(self.list == null);
+        assert(self.weak_list == null);
         assert(self.live_count == 0);
         assert(self.bytes_allocated == 0);
     }
@@ -130,6 +132,12 @@ pub const Heap = struct {
     /// unlinked it and decremented its children; this only reclaims memory.
     fn free_cell(self: *Heap, header: *GCHeader) void {
         assert(self.live_count > 0);
+        // Null any weak references to this object before its memory is reclaimed.
+        // A weak_ref can itself be the target of another weak_ref, so it is not
+        // exempt from this pass.
+        if (self.weak_list != null) {
+            self.null_weak_refs_to(header);
+        }
         switch (header.kind()) {
             .object => {
                 const obj: *value.Object = @fieldParentPtr("header", header);
@@ -152,9 +160,54 @@ pub const Heap = struct {
                 self.bytes_allocated -= @sizeOf(value.Closure);
                 self.gpa.destroy(clo);
             },
+            .weak_ref => {
+                const wr: *value.WeakRef = @fieldParentPtr("header", header);
+                self.unlink_weak(wr);
+                assert(self.bytes_allocated >= @sizeOf(value.WeakRef));
+                self.bytes_allocated -= @sizeOf(value.WeakRef);
+                self.gpa.destroy(wr);
+            },
             .string => unreachable,
         }
         self.live_count -= 1;
+    }
+
+    // Links a WeakRef onto the heap's weak list (newest first) so a target free
+    // can reach it. register_weak owns the link fields.
+    pub fn register_weak(self: *Heap, wr: *value.WeakRef) void {
+        assert(wr != self.weak_list);
+        wr.prev_weak = null;
+        wr.next_weak = self.weak_list;
+        if (self.weak_list) |head| head.prev_weak = wr;
+        self.weak_list = wr;
+        assert(self.weak_list == wr);
+    }
+
+    fn unlink_weak(self: *Heap, wr: *value.WeakRef) void {
+        assert(wr != wr.next_weak);
+        assert(wr != wr.prev_weak);
+        if (wr.prev_weak) |p| {
+            p.next_weak = wr.next_weak;
+        } else {
+            assert(self.weak_list == wr);
+            self.weak_list = wr.next_weak;
+        }
+        if (wr.next_weak) |n| n.prev_weak = wr.prev_weak;
+        wr.next_weak = null;
+        wr.prev_weak = null;
+    }
+
+    // Nulls every WeakRef whose target is the object about to be freed. The weak
+    // list is a subset of live cells, so it is bounded by live_count.
+    fn null_weak_refs_to(self: *Heap, target: *GCHeader) void {
+        assert(self.weak_list != null);
+        var node = self.weak_list;
+        var seen: u32 = 0;
+        while (node) |wr| : (node = wr.next_weak) {
+            assert(seen < self.live_count);
+            seen += 1;
+            if (wr.target == target) wr.target = null;
+        }
     }
 };
 
@@ -209,6 +262,8 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
             const clo: *value.Closure = @fieldParentPtr("header", header);
             for (clo.captures) |child| decref_child(heap, child, pending);
         },
+        // A WeakRef's target is a non-owning edge: no owned children to walk.
+        .weak_ref => {},
         .string => unreachable,
     }
 }
@@ -316,6 +371,8 @@ fn decref_internal(header: *GCHeader) void {
             const clo: *value.Closure = @fieldParentPtr("header", header);
             for (clo.captures) |child| decref_one(child);
         },
+        // A WeakRef's target is a non-owning edge, so it has no children to walk.
+        .weak_ref => {},
         .string => unreachable,
     }
 }
@@ -344,6 +401,7 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
             const clo: *value.Closure = @fieldParentPtr("header", header);
             for (clo.captures) |child| restore_one(child, worklist, top, cap);
         },
+        .weak_ref => {},
         .string => unreachable,
     }
 }
@@ -623,4 +681,68 @@ test "maybe_collect does not underflow when live bytes drop below the watermark"
     drop(&heap, .{ .object = keep });
     maybe_collect(&heap);
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+}
+
+test "weak_ref derefs its target and is nulled when the target is freed" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const obj = try value.new_object(&heap);
+    const wr = try value.new_weak_ref(&heap, .{ .object = obj });
+    // The weak ref does not bump the target's refcount.
+    try std.testing.expectEqual(@as(u32, 1), obj.header.ref_count);
+    try std.testing.expect(wr.deref() == .object);
+    try std.testing.expect(wr.deref().object == obj);
+    // Dropping the only strong ref frees the target, which nulls the weak ref.
+    drop(&heap, .{ .object = obj });
+    try std.testing.expect(wr.deref() == .undef);
+    drop(&heap, .{ .weak_ref = wr });
+}
+
+test "the cycle collector nulls a weak_ref into a collected cycle" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const a = try value.new_object(&heap);
+    const b = try value.new_object(&heap);
+    try a.set(heap.gpa, "b", .{ .object = b });
+    dup(.{ .object = b });
+    try b.set(heap.gpa, "a", .{ .object = a });
+    dup(.{ .object = a });
+    // A weak ref to `a` does not keep the cycle alive.
+    const wr = try value.new_weak_ref(&heap, .{ .object = a });
+    drop(&heap, .{ .object = a });
+    drop(&heap, .{ .object = b });
+    try std.testing.expect(wr.deref() == .object);
+    collect_cycles(&heap);
+    try std.testing.expect(wr.deref() == .undef);
+    try std.testing.expectEqual(@as(u32, 1), heap.live_count);
+    drop(&heap, .{ .weak_ref = wr });
+}
+
+test "a weak back-edge breaks a would-be cycle so refcount alone frees it" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const obj = try value.new_object(&heap);
+    const wr = try value.new_weak_ref(&heap, .{ .object = obj });
+    try obj.set(heap.gpa, "wr", .{ .weak_ref = wr });
+    dup(.{ .weak_ref = wr });
+    // obj -> wr is strong, wr -> obj is weak, so this is not a refcount cycle.
+    drop(&heap, .{ .object = obj });
+    try std.testing.expectEqual(@as(u32, 1), heap.live_count);
+    drop(&heap, .{ .weak_ref = wr });
+    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+}
+
+test "freeing a WeakRef nulls another WeakRef that targets it" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const obj = try value.new_object(&heap);
+    const inner = try value.new_weak_ref(&heap, .{ .object = obj });
+    const outer = try value.new_weak_ref(&heap, .{ .weak_ref = inner });
+    try std.testing.expect(outer.deref() == .weak_ref);
+    try std.testing.expect(outer.deref().weak_ref == inner);
+    // Freeing the inner weak ref must null the outer one, not leave it dangling.
+    drop(&heap, .{ .weak_ref = inner });
+    try std.testing.expect(outer.deref() == .undef);
+    drop(&heap, .{ .weak_ref = outer });
+    drop(&heap, .{ .object = obj });
 }

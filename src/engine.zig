@@ -188,6 +188,22 @@ fn native_array_len(ctx: *anyopaque, args: []const Value) Value {
     return .{ .number = @floatFromInt(args[0].array.items.len) };
 }
 
+fn native_weak_ref(ctx: *anyopaque, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (args.len < 1 or !args[0].is_gc()) return .undef;
+    const wr = value.new_weak_ref(host.heap, args[0]) catch return .undef;
+    return .{ .weak_ref = wr };
+}
+
+fn native_deref(ctx: *anyopaque, args: []const Value) Value {
+    _ = ctx;
+    if (args.len < 1 or args[0] != .weak_ref) return .undef;
+    // deref borrows the target; dup it so the VM owns the returned reference.
+    const target = args[0].weak_ref.deref();
+    gc.dup(target);
+    return target;
+}
+
 test "engine runs arithmetic, concat, and || through console" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
@@ -349,6 +365,22 @@ test "engine: the GC object count returns to baseline after each run" {
 
     // A manual collection on an acyclic heap reclaims nothing and keeps the baseline.
     engine.collect();
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: a WeakRef is created, dereferenced, and freed via the VM" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try engine.define_native("weakRef", &native_weak_ref);
+    try engine.define_native("deref", &native_deref);
+    try engine.run(
+        \\var o = [10, 20, 30];
+        \\var w = weakRef(o);
+        \\console.log(deref(w).length);
+    );
+    try std.testing.expectEqualStrings("3", engine.console.items[0]);
+    // The array and the weak ref both unwind to the baseline at run end.
     try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
 }
 
