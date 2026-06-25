@@ -15,7 +15,7 @@ pub const Color = enum(u2) { white, gray, black, purple };
 
 /// Up to 64 managed object kinds; the kind tells free_object which type to cast
 /// a bare *GCHeader back to.
-pub const ObjKind = enum(u6) { object, array, string, closure, weak_ref, promise };
+pub const ObjKind = enum(u6) { object, array, string, closure, weak_ref, promise, coroutine };
 
 pub const Flags = packed struct(u8) {
     color: Color,
@@ -174,6 +174,14 @@ pub const Heap = struct {
                 self.bytes_allocated -= @sizeOf(value.Promise);
                 self.gpa.destroy(p);
             },
+            .coroutine => {
+                const coro: *value.Coroutine = @fieldParentPtr("header", header);
+                self.gpa.free(coro.saved_locals);
+                self.gpa.free(coro.saved_stack);
+                assert(self.bytes_allocated >= @sizeOf(value.Coroutine));
+                self.bytes_allocated -= @sizeOf(value.Coroutine);
+                self.gpa.destroy(coro);
+            },
             .string => unreachable,
         }
         self.live_count -= 1;
@@ -279,6 +287,12 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
                 decref_child(heap, r.on_rejected, pending);
                 decref_child(heap, .{ .promise = r.result }, pending);
             }
+        },
+        .coroutine => {
+            const coro: *value.Coroutine = @fieldParentPtr("header", header);
+            decref_child(heap, .{ .closure = coro.closure }, pending);
+            for (coro.saved_locals) |child| decref_child(heap, child, pending);
+            for (coro.saved_stack) |child| decref_child(heap, child, pending);
         },
         .string => unreachable,
     }
@@ -398,6 +412,12 @@ fn decref_internal(header: *GCHeader) void {
                 decref_one(.{ .promise = r.result });
             }
         },
+        .coroutine => {
+            const coro: *value.Coroutine = @fieldParentPtr("header", header);
+            decref_one(.{ .closure = coro.closure });
+            for (coro.saved_locals) |child| decref_one(child);
+            for (coro.saved_stack) |child| decref_one(child);
+        },
         .string => unreachable,
     }
 }
@@ -435,6 +455,12 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
                 restore_one(r.on_rejected, worklist, top, cap);
                 restore_one(.{ .promise = r.result }, worklist, top, cap);
             }
+        },
+        .coroutine => {
+            const coro: *value.Coroutine = @fieldParentPtr("header", header);
+            restore_one(.{ .closure = coro.closure }, worklist, top, cap);
+            for (coro.saved_locals) |child| restore_one(child, worklist, top, cap);
+            for (coro.saved_stack) |child| restore_one(child, worklist, top, cap);
         },
         .string => unreachable,
     }

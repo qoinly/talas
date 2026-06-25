@@ -27,6 +27,7 @@ pub const Value = union(enum) {
     closure: *Closure,
     weak_ref: *WeakRef,
     promise: *Promise,
+    coroutine: *Coroutine,
 
     pub fn type_name(self: Value) []const u8 {
         return switch (self) {
@@ -35,7 +36,7 @@ pub const Value = union(enum) {
             .boolean => "boolean",
             .number => "number",
             .string => "string",
-            .array, .object, .weak_ref, .promise => "object",
+            .array, .object, .weak_ref, .promise, .coroutine => "object",
             .native, .closure => "function",
         };
     }
@@ -46,7 +47,7 @@ pub const Value = union(enum) {
             .boolean => |b| b,
             .number => |n| n != 0 and !std.math.isNan(n),
             .string => |s| s.len != 0,
-            .array, .object, .native, .closure, .weak_ref, .promise => true,
+            .array, .object, .native, .closure, .weak_ref, .promise, .coroutine => true,
         };
     }
 
@@ -54,7 +55,7 @@ pub const Value = union(enum) {
     /// `native` a bare function pointer, so both are immediates here.
     pub fn is_gc(self: Value) bool {
         return switch (self) {
-            .object, .array, .closure, .weak_ref, .promise => true,
+            .object, .array, .closure, .weak_ref, .promise, .coroutine => true,
             .undef, .nul, .boolean, .number, .string, .native => false,
         };
     }
@@ -68,6 +69,7 @@ pub const Value = union(enum) {
             .closure => |c| &c.header,
             .weak_ref => |w| &w.header,
             .promise => |p| &p.header,
+            .coroutine => |c| &c.header,
             else => null,
         };
     }
@@ -81,7 +83,8 @@ comptime {
     assert(@intFromEnum(Tag.object) + 1 == @intFromEnum(Tag.closure));
     assert(@intFromEnum(Tag.closure) + 1 == @intFromEnum(Tag.weak_ref));
     assert(@intFromEnum(Tag.weak_ref) + 1 == @intFromEnum(Tag.promise));
-    assert(@intFromEnum(Tag.promise) + 1 == std.meta.fields(Value).len);
+    assert(@intFromEnum(Tag.promise) + 1 == @intFromEnum(Tag.coroutine));
+    assert(@intFromEnum(Tag.coroutine) + 1 == std.meta.fields(Value).len);
 }
 
 pub const Object = struct {
@@ -132,6 +135,21 @@ pub const Promise = struct {
     reactions: std.ArrayListUnmanaged(Reaction) = .empty,
 };
 
+pub const CoroStatus = enum { suspended_start, suspended, running, completed };
+
+/// A suspended generator's saved frame: the closure it runs, the saved ip, and -
+/// while suspended - the owned locals window and value-stack segment copied off
+/// the shared VM stacks. While running these slices are emptied (the live state
+/// is back on the VM). The collector walks the closure and both saved slices.
+pub const Coroutine = struct {
+    header: gc.GCHeader,
+    closure: *Closure,
+    status: CoroStatus = .suspended_start,
+    ip: u32 = 0,
+    saved_locals: []Value = &.{},
+    saved_stack: []Value = &.{},
+};
+
 /// A weak reference: it points at a target GC object WITHOUT owning a ref, and is
 /// nulled when that target is freed. next_weak/prev_weak thread the heap's weak
 /// list so a target's free can reach every WeakRef pointing at it. The cycle
@@ -153,6 +171,7 @@ pub const WeakRef = struct {
             .closure => .{ .closure = @fieldParentPtr("header", target) },
             .weak_ref => .{ .weak_ref = @fieldParentPtr("header", target) },
             .promise => .{ .promise = @fieldParentPtr("header", target) },
+            .coroutine => .{ .coroutine = @fieldParentPtr("header", target) },
             .string => unreachable,
         };
     }
@@ -201,6 +220,19 @@ pub fn new_promise(heap: *gc.Heap) gc.Error!*Promise {
     return p;
 }
 
+/// A fresh coroutine that owns `closure` and `saved_locals` (the param window).
+/// It enters suspended at the start; the first resume runs the body from ip 0.
+pub fn new_coroutine(heap: *gc.Heap, closure: *Closure, saved_locals: []Value) gc.Error!*Coroutine {
+    const coro = try heap.create(Coroutine, .coroutine);
+    coro.closure = closure;
+    coro.status = .suspended_start;
+    coro.ip = 0;
+    coro.saved_locals = saved_locals;
+    coro.saved_stack = &.{};
+    assert(coro.header.ref_count == 1);
+    return coro;
+}
+
 /// Coerce to a string with JS-ish rules. Allocates in `arena` only for numbers
 /// and arrays; the other cases return borrowed or static text.
 pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]const u8 {
@@ -213,6 +245,7 @@ pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]c
         .undef => "undefined",
         .object, .weak_ref => "[object Object]",
         .promise => "[object Promise]",
+        .coroutine => "[object Generator]",
         .native, .closure => "function",
     };
 }
@@ -252,6 +285,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
         .closure => a.closure == b.closure,
         .weak_ref => a.weak_ref == b.weak_ref,
         .promise => a.promise == b.promise,
+        .coroutine => a.coroutine == b.coroutine,
     };
 }
 

@@ -33,6 +33,7 @@ pub const Op = enum(u8) {
     jump_if_true_peek, // operand: target ip -> if top is truthy, jump and leave top
     pop,
     return_, // pop the return value, unwind the frame, push it for the caller
+    yield, // pop the yielded value, suspend the generator frame to its coroutine
     halt, // stop the top-level frame
 };
 
@@ -52,4 +53,7 @@ pub const FnProto = struct {
     chunk: Chunk,
     param_count: u32,
     capture_count: u32,
+    // A generator function's call builds a suspendable coroutine instead of
+    // running the body; its frame can yield.
+    is_generator: bool = false,
 };
