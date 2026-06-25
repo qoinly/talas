@@ -307,6 +307,31 @@ fn native_promise_then(ctx: *anyopaque, args: []const Value) Value {
     return .{ .promise = result };
 }
 
+// next(gen, sendValue): resumes a generator coroutine and returns a fresh
+// { value, done } object - the script surface for iterating a generator.
+fn native_next(ctx: *anyopaque, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (args.len < 1 or args[0] != .coroutine) return .undef;
+    assert(args[0] == .coroutine);
+    const send: Value = if (args.len > 1) args[1] else .undef;
+    gc.dup(send); // resume_coroutine consumes the sent value
+    const outcome = host.vm.resume_coroutine(args[0].coroutine, send) catch return .undef;
+    defer gc.drop(host.heap, outcome.value);
+    return make_iter_result(host, outcome.value, outcome.done) catch return .undef;
+}
+
+fn make_iter_result(host: *Host, val: Value, done: bool) gc.Error!Value {
+    const obj = try value.new_object(host.heap);
+    errdefer gc.drop(host.heap, .{ .object = obj });
+    gc.dup(val); // the result object owns its own copy of the value
+    obj.set(host.heap.gpa, "value", val) catch |err| {
+        gc.drop(host.heap, val);
+        return err;
+    };
+    try obj.set(host.heap.gpa, "done", .{ .boolean = done });
+    return .{ .object = obj };
+}
+
 test "engine runs arithmetic, concat, and || through console" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
@@ -572,4 +597,76 @@ test "engine: run() with an undrained microtask queue fails fast" {
     try engine.run("console.log(2);");
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
     try std.testing.expectEqualStrings("2", engine.console.items[0]);
+}
+
+test "engine: a generator yields its values through next()" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.define_native("next", &native_next);
+    try engine.run(
+        \\var g = function*() { yield 1; yield 2; };
+        \\var it = g();
+        \\var a = next(it);
+        \\var b = next(it);
+        \\var c = next(it);
+        \\console.log(a.value);
+        \\console.log(a.done);
+        \\console.log(b.value);
+        \\console.log(c.done);
+    );
+    try std.testing.expectEqual(@as(usize, 4), engine.console.items.len);
+    try std.testing.expectEqualStrings("1", engine.console.items[0]);
+    try std.testing.expectEqualStrings("false", engine.console.items[1]);
+    try std.testing.expectEqualStrings("2", engine.console.items[2]);
+    try std.testing.expectEqualStrings("true", engine.console.items[3]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: a generator threads the sent value through yield" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.define_native("next", &native_next);
+    try engine.run(
+        \\var g = function*(x) { var y = yield x + 1; yield y + 1; };
+        \\var it = g(10);
+        \\var a = next(it);
+        \\var b = next(it, 100);
+        \\console.log(a.value);
+        \\console.log(b.value);
+    );
+    try std.testing.expectEqual(@as(usize, 2), engine.console.items.len);
+    try std.testing.expectEqualStrings("11", engine.console.items[0]);
+    try std.testing.expectEqualStrings("101", engine.console.items[1]);
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+}
+
+test "engine: yield outside a generator is a compile error" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try std.testing.expectError(error.YieldOutsideGenerator, engine.run("var x = yield 1;"));
+}
+
+test "engine: deep expression chains hit the nesting cap, not native recursion" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(ta);
+
+    // 300 nested yields exceed parse_depth_max (128) at PARSE time, before the
+    // compiler's yield-outside-generator check - so the parser, not the compiler,
+    // must reject it (the parser's recursion is the unbounded one).
+    try buf.appendSlice(ta, "var x = ");
+    var i: u32 = 0;
+    while (i < 300) : (i += 1) try buf.appendSlice(ta, "yield ");
+    try buf.appendSlice(ta, "1;");
+    try std.testing.expectError(error.NestingTooDeep, engine.run(buf.items));
+
+    // A deep `!` chain re-enters parse_unary; it must hit the cap too.
+    buf.clearRetainingCapacity();
+    try buf.appendSlice(ta, "var y = ");
+    i = 0;
+    while (i < 300) : (i += 1) try buf.appendSlice(ta, "!");
+    try buf.appendSlice(ta, "1;");
+    try std.testing.expectError(error.NestingTooDeep, engine.run(buf.items));
 }

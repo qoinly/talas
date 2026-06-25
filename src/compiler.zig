@@ -15,6 +15,7 @@ pub const Error = error{
     TooManyProtos,
     TooManyCaptures,
     AssignToNonLocal,
+    YieldOutsideGenerator,
     CodeTooLong,
     NestingTooDeep,
     OutOfMemory,
@@ -43,6 +44,8 @@ const Compiler = struct {
     locals: std.ArrayList([]const u8) = .empty,
     protos: std.ArrayList(bc.FnProto) = .empty,
     captures: std.ArrayList(u32) = .empty,
+    // Only a generator body may yield; the compiler rejects yield elsewhere.
+    in_generator: bool = false,
 
     fn emit(self: *Compiler, op: bc.Op, operand: u32) Error!void {
         if (self.code.items.len >= limits.code_len_max) return error.CodeTooLong;
@@ -214,6 +217,14 @@ const Compiler = struct {
                 try self.emit(.get_index, 0);
             },
             .arrow => |arrow| try self.compile_arrow(arrow, depth),
+            .gen_fn => |gen| try self.compile_gen_fn(gen.*, depth),
+            .yield_ => |operand| {
+                if (!self.in_generator) return error.YieldOutsideGenerator;
+                // The yield op pops the value to the resumer; the resume pushes
+                // the sent value back, so the yield expression's result is it.
+                try self.compile_expr(operand, depth + 1);
+                try self.emit(.yield, 0);
+            },
             .call => |c| {
                 assert(c.args.len <= limits.call_args_max);
                 if (c.callee.* == .member) {
@@ -288,6 +299,27 @@ const Compiler = struct {
         const proto_index = try self.add_proto(proto);
         // The enclosing function pushes each captured local; make_closure then
         // pops them into the new closure.
+        for (sub.captures.items) |enclosing_slot| try self.emit(.load_local, enclosing_slot);
+        try self.emit(.make_closure, proto_index);
+    }
+
+    fn compile_gen_fn(self: *Compiler, gen: ast.Expr.GenFn, depth: u32) Error!void {
+        assert(gen.params.len <= limits.call_args_max);
+        var sub = Compiler{ .arena = self.arena, .enclosing = self, .in_generator = true };
+        try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
+        try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
+        for (gen.params) |param| _ = try sub.declare_local(param);
+        for (gen.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
+        // Falling off the end returns undefined.
+        try sub.emit(.push_undef, 0);
+        try sub.emit(.return_, 0);
+        const proto = bc.FnProto{
+            .chunk = sub.finish(),
+            .param_count = @intCast(gen.params.len),
+            .capture_count = @intCast(sub.captures.items.len),
+            .is_generator = true,
+        };
+        const proto_index = try self.add_proto(proto);
         for (sub.captures.items) |enclosing_slot| try self.emit(.load_local, enclosing_slot);
         try self.emit(.make_closure, proto_index);
     }

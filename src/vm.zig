@@ -39,6 +39,7 @@ pub const Error = error{
     ReferenceError,
     TypeError,
     NotCallable,
+    CoroutineRunning,
     TooManyObjects,
     OutOfMemory,
 };
@@ -544,6 +545,12 @@ pub const Vm = struct {
             gc.drop(self.heap, send);
             return .{ .value = .undef, .done = true };
         }
+        // A generator that resumes itself (directly or transitively) is a hard
+        // error now that scripts can reach .next(), not just a debug assert.
+        if (coro.status == .running) {
+            gc.drop(self.heap, send);
+            return error.CoroutineRunning;
+        }
         assert(coro.status == .suspended or coro.status == .suspended_start);
         const at_yield = coro.status == .suspended;
         const base_fp = self.fp;
@@ -895,5 +902,20 @@ test "coroutine: create_coroutine pads missing params and drops extras" {
     const r = try h.vm.resume_coroutine(coro2, .undef);
     try std.testing.expect(!r.done and r.value == .undef);
     gc.drop(&h.heap, .{ .coroutine = coro2 });
+    try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
+}
+
+test "coroutine: resuming a running coroutine is a hard error" {
+    const ta = std.testing.allocator;
+    var h: TestVm = undefined;
+    h.init(ta);
+    defer h.deinit(ta);
+    const code = [_]bc.Inst{ .{ .op = .push_undef }, .{ .op = .return_ } };
+    const proto = gen_proto(&code, &.{}, 0, 0);
+    const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
+    const coro = try h.vm.create_coroutine(clo, &.{});
+    coro.status = .running; // the state a generator resuming itself would reach
+    try std.testing.expectError(error.CoroutineRunning, h.vm.resume_coroutine(coro, .undef));
+    gc.drop(&h.heap, .{ .coroutine = coro });
     try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
 }

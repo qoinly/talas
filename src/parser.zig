@@ -186,11 +186,21 @@ const Parser = struct {
     }
 
     fn parse_assign(self: *Parser, depth: u32) Error!*ast.Expr {
+        // Bound native recursion here too: yield and assign chains re-enter this
+        // function with a grown depth, so the cap is enforced at every entry.
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        // `yield expr` binds loosest, like assignment; only valid in a generator,
+        // which the compiler enforces.
+        if (self.peek().kind == .kw_yield) {
+            _ = self.advance();
+            const value = try self.parse_assign(depth + 1);
+            return self.new_expr(.{ .yield_ = value });
+        }
         const left = try self.parse_binary(depth, 1);
         if (self.peek().kind == .assign) {
             if (left.* != .ident) return error.UnexpectedToken;
             _ = self.advance();
-            const value = try self.parse_assign(depth);
+            const value = try self.parse_assign(depth + 1);
             return self.new_expr(.{ .assign = .{ .name = left.ident, .value = value } });
         }
         return left;
@@ -212,9 +222,11 @@ const Parser = struct {
     }
 
     fn parse_unary(self: *Parser, depth: u32) Error!*ast.Expr {
+        // A `!` chain re-enters here; bound it against the nesting cap.
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         if (self.peek().kind == .bang) {
             _ = self.advance();
-            const operand = try self.parse_unary(depth);
+            const operand = try self.parse_unary(depth + 1);
             return self.new_expr(.{ .unary = .{ .op = .not, .operand = operand } });
         }
         return self.parse_postfix(depth);
@@ -287,7 +299,8 @@ const Parser = struct {
         }
     }
 
-    fn parse_arrow(self: *Parser, depth: u32) Error!*ast.Expr {
+    // Parses an identifier parameter list up to and including the closing `)`.
+    fn parse_params(self: *Parser) Error![]const []const u8 {
         var params: std.ArrayList([]const u8) = .empty;
         if (self.peek().kind != .rparen) {
             while (true) {
@@ -298,9 +311,26 @@ const Parser = struct {
             }
         }
         _ = try self.expect(.rparen);
+        return params.items;
+    }
+
+    fn parse_arrow(self: *Parser, depth: u32) Error!*ast.Expr {
+        const params = try self.parse_params();
         _ = try self.expect(.arrow);
         const body = try self.parse_expr(depth + 1);
-        return self.new_expr(.{ .arrow = .{ .params = params.items, .body = body } });
+        return self.new_expr(.{ .arrow = .{ .params = params, .body = body } });
+    }
+
+    // `function* (params) { body }` - the only function-keyword form in this
+    // subset; the `*` is required (non-generator functions use arrows).
+    fn parse_gen_fn(self: *Parser) Error!*ast.Expr {
+        _ = try self.expect(.star);
+        _ = try self.expect(.lparen);
+        const params = try self.parse_params();
+        const block = try self.parse_block();
+        const gen = try self.arena.create(ast.Expr.GenFn);
+        gen.* = .{ .params = params, .body = block.block };
+        return self.new_expr(.{ .gen_fn = gen });
     }
 
     fn parse_primary(self: *Parser, depth: u32) Error!*ast.Expr {
@@ -309,6 +339,7 @@ const Parser = struct {
             .number => self.new_expr(.{ .number = token.number }),
             .string => self.new_expr(.{ .string = token.text }),
             .ident => self.new_expr(.{ .ident = token.text }),
+            .kw_function => self.parse_gen_fn(),
             .lbracket => self.parse_array(depth),
             .lparen => blk: {
                 if (self.arrow_ahead()) break :blk try self.parse_arrow(depth);

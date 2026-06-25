@@ -12,6 +12,9 @@ pub const Expr = union(enum) {
     index: Index,
     call: Call,
     binary: Binary,
+    // Boxed: GenFn is two slices; inlining it would widen every Expr node.
+    gen_fn: *const GenFn,
+    yield_: *Expr,
 
     pub const Member = struct { object: *Expr, name: []const u8 };
     pub const Index = struct { object: *Expr, key: *Expr };
@@ -19,6 +22,8 @@ pub const Expr = union(enum) {
     pub const Binary = struct { op: BinaryOp, left: *Expr, right: *Expr };
     pub const BinaryOp = enum { add, or_, and_, lt, gt, le, ge, eq, ne };
     pub const Arrow = struct { params: []const []const u8, body: *Expr };
+    // A generator function expression; falling off the end returns undefined.
+    pub const GenFn = struct { params: []const []const u8, body: []const Stmt };
     pub const Assign = struct { name: []const u8, value: *Expr };
     pub const Unary = struct { op: UnaryOp, operand: *Expr };
     pub const UnaryOp = enum { not };

@@ -21,7 +21,10 @@ pub const TokenKind = enum {
     kw_for,
     kw_if,
     kw_else,
+    kw_function,
+    kw_yield,
     plus,
+    star,
     or_or,
     and_and,
     bang,
@@ -71,6 +74,7 @@ const Lexer = struct {
         const c = self.source[self.pos];
         switch (c) {
             '+' => return self.punct(.plus),
+            '*' => return self.punct(.star),
             '=' => return self.read_eq(),
             '.' => return self.punct(.dot),
             '(' => return self.punct(.lparen),
@@ -175,12 +179,31 @@ const Lexer = struct {
         while (self.pos < self.len and is_ident_part(self.source[self.pos])) self.pos += 1;
         const text = self.source[start..self.pos];
         assert(text.len > 0);
-        if (std.mem.eql(u8, text, "var")) return .{ .kind = .kw_var, .text = text };
-        if (std.mem.eql(u8, text, "while")) return .{ .kind = .kw_while, .text = text };
-        if (std.mem.eql(u8, text, "for")) return .{ .kind = .kw_for, .text = text };
-        if (std.mem.eql(u8, text, "if")) return .{ .kind = .kw_if, .text = text };
-        if (std.mem.eql(u8, text, "else")) return .{ .kind = .kw_else, .text = text };
-        return .{ .kind = .ident, .text = text };
+        return .{ .kind = keyword_kind(text), .text = text };
+    }
+
+    // Keywords are matched by length first, so an identifier whose length matches
+    // no keyword (the common case) skips every string compare.
+    fn keyword_kind(text: []const u8) TokenKind {
+        const eql = std.mem.eql;
+        return switch (text.len) {
+            2 => if (eql(u8, text, "if")) .kw_if else .ident,
+            3 => if (eql(u8, text, "var"))
+                .kw_var
+            else if (eql(u8, text, "for"))
+                .kw_for
+            else
+                .ident,
+            4 => if (eql(u8, text, "else")) .kw_else else .ident,
+            5 => if (eql(u8, text, "while"))
+                .kw_while
+            else if (eql(u8, text, "yield"))
+                .kw_yield
+            else
+                .ident,
+            8 => if (eql(u8, text, "function")) .kw_function else .ident,
+            else => .ident,
+        };
     }
 
     fn read_number(self: *Lexer) Token {
