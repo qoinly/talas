@@ -19,6 +19,17 @@ const script_small =
     \\console.log(label);
 ;
 
+// Object churn: 200 arrays created and dropped per run. Unlike the immediate-only
+// loops, this stresses the refcount alloc/dup/drop/free path the GC added.
+const script_gc =
+    \\var sum = 0;
+    \\for (var i = 0; i < 200; i = i + 1) {
+    \\  var a = [i, i + 1, i + 2];
+    \\  sum = sum + a[0] + a[2];
+    \\}
+    \\console.log(sum);
+;
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = std.heap.smp_allocator;
@@ -32,6 +43,8 @@ pub fn main(init: std.process.Init) !void {
     try bench_one(io, gpa, "big 200-stmt", script_big, 50_000);
 
     try bench_one(io, gpa, "xbench script", @embedFile("xbench_script.js"), 200_000);
+
+    try bench_one(io, gpa, "gc-churn", script_gc, 50_000);
 
     // loop_n must match the iteration count baked into xbench_loop.js.
     try bench_hot(io, gpa, @embedFile("xbench_loop.js"), 500_000);
