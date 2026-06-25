@@ -1,8 +1,12 @@
-//! The runtime value model shared by the compiler, VM, and host bindings.
+//! The runtime value model shared by the compiler, VM, and host bindings. The
+//! reference kinds (Object, Array, Closure) each embed a GCHeader as their first
+//! field so the heap can thread and refcount them; strings are borrowed slices,
+//! not GC-managed, since a string holds no GC child and so needs no header.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const bc = @import("bytecode.zig");
+const gc = @import("gc.zig");
 
 /// A host function callable from script. `ctx` is an opaque pointer the VM
 /// passes through (the host casts it back to its own type), so this file stays
@@ -15,10 +19,10 @@ pub const Value = union(enum) {
     boolean: bool,
     number: f64,
     string: []const u8,
-    array: []const Value,
+    array: *Array,
     object: *Object,
     native: NativeFn,
-    closure: *bc.Closure,
+    closure: *Closure,
 
     pub fn type_name(self: Value) []const u8 {
         return switch (self) {
@@ -43,18 +47,29 @@ pub const Value = union(enum) {
         };
     }
 
-    /// The reference kinds the GC manages, as opposed to immediates that are
-    /// copied by value and never refcounted. `native` is a bare function
-    /// pointer, not a heap object, so it is an immediate.
+    /// The reference kinds the GC manages. `string` is a borrowed slice and
+    /// `native` a bare function pointer, so both are immediates here.
     pub fn is_gc(self: Value) bool {
         return switch (self) {
-            .object, .array, .string, .closure => true,
-            .undef, .nul, .boolean, .number, .native => false,
+            .object, .array, .closure => true,
+            .undef, .nul, .boolean, .number, .string, .native => false,
+        };
+    }
+
+    /// The shared header behind a GC value, or null for an immediate. The header
+    /// is field 0 of each reference kind, so this aliases the object itself.
+    pub fn header(self: Value) ?*gc.GCHeader {
+        return switch (self) {
+            .object => |o| &o.header,
+            .array => |a| &a.header,
+            .closure => |c| &c.header,
+            else => null,
         };
     }
 };
 
 pub const Object = struct {
+    header: gc.GCHeader,
     props: std.StringHashMapUnmanaged(Value) = .{},
 
     pub fn get(self: *const Object, name: []const u8) Value {
@@ -68,12 +83,48 @@ pub const Object = struct {
     }
 };
 
+pub const Array = struct {
+    header: gc.GCHeader,
+    items: []Value = &.{},
+};
+
+pub const Closure = struct {
+    header: gc.GCHeader,
+    proto: *const bc.FnProto,
+    captures: []Value = &.{},
+};
+
+// create() only initializes the header, so each constructor sets the payload.
+// A fresh object enters at ref_count 1, owned by the caller.
+
+pub fn new_object(heap: *gc.Heap) gc.Error!*Object {
+    const obj = try heap.create(Object, .object);
+    obj.props = .{};
+    assert(obj.header.ref_count == 1);
+    return obj;
+}
+
+pub fn new_array(heap: *gc.Heap, items: []Value) gc.Error!*Array {
+    const arr = try heap.create(Array, .array);
+    arr.items = items;
+    assert(arr.header.ref_count == 1);
+    return arr;
+}
+
+pub fn new_closure(heap: *gc.Heap, proto: *const bc.FnProto, captures: []Value) gc.Error!*Closure {
+    const clo = try heap.create(Closure, .closure);
+    clo.proto = proto;
+    clo.captures = captures;
+    assert(clo.header.ref_count == 1);
+    return clo;
+}
+
 /// Coerce to a string with JS-ish rules. Allocates in `arena` only for numbers
 /// and arrays; the other cases return borrowed or static text.
 pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]const u8 {
     return switch (v) {
         .string => |s| s,
-        .array => |items| try array_to_string(arena, items),
+        .array => |a| try array_to_string(arena, a.items),
         .number => |n| try number_to_string(arena, n),
         .boolean => |b| if (b) "true" else "false",
         .nul => "null",
@@ -112,7 +163,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
         .boolean => a.boolean == b.boolean,
         .number => a.number == b.number,
         .string => std.mem.eql(u8, a.string, b.string),
-        .array => a.array.ptr == b.array.ptr,
+        .array => a.array == b.array,
         .object => a.object == b.object,
         .native => a.native == b.native,
         .closure => a.closure == b.closure,
@@ -152,19 +203,19 @@ test "is_truthy follows JS truthiness" {
 
 test "is_gc separates heap references from immediates" {
     try std.testing.expect((Value{ .object = undefined }).is_gc());
-    try std.testing.expect((Value{ .array = &.{} }).is_gc());
-    try std.testing.expect((Value{ .string = "x" }).is_gc());
+    try std.testing.expect((Value{ .array = undefined }).is_gc());
+    try std.testing.expect((Value{ .closure = undefined }).is_gc());
+    try std.testing.expect(!(Value{ .string = "x" }).is_gc());
     try std.testing.expect(!(Value{ .number = 1 }).is_gc());
     try std.testing.expect(!(@as(Value, .undef)).is_gc());
-    try std.testing.expect(!(Value{ .boolean = true }).is_gc());
 }
 
 test "array to_string joins with commas and is truthy" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const items = [_]Value{ .{ .number = 1 }, .{ .string = "a" }, .{ .number = 2 } };
-    const s = try to_string(arena.allocator(), .{ .array = &items });
+    var items = [_]Value{ .{ .number = 1 }, .{ .string = "a" }, .{ .number = 2 } };
+    var array = Array{ .header = undefined, .items = &items };
+    const s = try to_string(arena.allocator(), .{ .array = &array });
     try std.testing.expectEqualStrings("1,a,2", s);
-    const arr: Value = .{ .array = &items };
-    try std.testing.expect(arr.is_truthy());
+    try std.testing.expect((Value{ .array = &array }).is_truthy());
 }

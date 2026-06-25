@@ -2,15 +2,24 @@
 //! on top. Working values live on a shared value stack; each frame's locals
 //! occupy a window of a shared locals stack (locals_base + slot), so deep calls
 //! cost only the slots they use. Fuel bounds total instructions.
+//!
+//! Refcount discipline: a stack slot, a local, and a capture each OWN a
+//! reference. A value copied into the stack is dup'd (loads, dup); a value moved
+//! into storage is transferred without a dup (store_local after dropping the old
+//! value, make_array/make_closure, return); a value that leaves the stack
+//! discarded is dropped (pop, consumed operands, frame-unwind locals). A native
+//! borrows its args and returns a fresh owned reference.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
+const gc = @import("gc.zig");
 const Host = @import("host.zig").Host;
 const limits = @import("limits.zig");
 
 const Value = value.Value;
+const Closure = value.Closure;
 
 pub const Error = error{
     FuelExhausted,
@@ -19,10 +28,12 @@ pub const Error = error{
     ReferenceError,
     TypeError,
     NotCallable,
+    TooManyObjects,
     OutOfMemory,
 };
 
 const Frame = struct {
+    closure: ?*Closure,
     chunk: *const bc.Chunk,
     captures: []const Value,
     ip: u32,
@@ -33,6 +44,7 @@ const Frame = struct {
 pub const Vm = struct {
     entry_chunk: *const bc.Chunk,
     host: *Host,
+    heap: *gc.Heap,
     arena: std.mem.Allocator,
     stack: [limits.value_stack_max]Value,
     sp: u32 = 0,
@@ -55,7 +67,12 @@ pub const Vm = struct {
         return self.stack[self.sp];
     }
 
-    fn push_frame(self: *Vm, chunk: *const bc.Chunk, captures: []const Value) Error!void {
+    fn push_frame(
+        self: *Vm,
+        chunk: *const bc.Chunk,
+        captures: []const Value,
+        closure: ?*Closure,
+    ) Error!void {
         if (self.fp >= limits.call_depth_max) return error.CallDepthExceeded;
         if (self.locals_top + chunk.local_count > limits.locals_total_max) {
             return error.LocalsOverflow;
@@ -65,6 +82,7 @@ pub const Vm = struct {
         while (i < chunk.local_count) : (i += 1) self.locals[base + i] = .undef;
         self.locals_top += chunk.local_count;
         self.frames[self.fp] = .{
+            .closure = closure,
             .chunk = chunk,
             .captures = captures,
             .ip = 0,
@@ -74,17 +92,34 @@ pub const Vm = struct {
         self.fp += 1;
     }
 
+    // Unwinds a frame: drops every local it owns and its owning closure, so a
+    // returning or aborting frame leaves no reference behind.
     fn pop_frame(self: *Vm) void {
         assert(self.fp > 0);
-        self.locals_top = self.frames[self.fp - 1].locals_base;
+        const frame = &self.frames[self.fp - 1];
+        var i: u32 = frame.locals_base;
+        while (i < self.locals_top) : (i += 1) gc.drop(self.heap, self.locals[i]);
+        if (frame.closure) |clo| gc.drop(self.heap, .{ .closure = clo });
+        self.locals_top = frame.locals_base;
         self.fp -= 1;
     }
 
     pub fn run(self: *Vm) Error!void {
         self.host.vm = self;
-        try self.push_frame(self.entry_chunk, &.{});
-        try self.run_until(0);
+        try self.push_frame(self.entry_chunk, &.{}, null);
+        self.run_until(0) catch |err| {
+            self.unwind_all();
+            return err;
+        };
         assert(self.sp == 0);
+        assert(self.fp == 0);
+    }
+
+    // Drops the whole stack and every active frame so an aborted run frees all it
+    // created; the leak counter returns to baseline.
+    fn unwind_all(self: *Vm) void {
+        while (self.sp > 0) gc.drop(self.heap, self.pop());
+        while (self.fp > 0) self.pop_frame();
     }
 
     // Runs frames until the stack unwinds to `min_fp`. run() drives from 0; a
@@ -98,15 +133,32 @@ pub const Vm = struct {
             const inst = frame.chunk.code[frame.ip];
             frame.ip += 1;
             switch (inst.op) {
+                // Constants are compile-time literals (number or borrowed string),
+                // never GC, so the stack borrows them without a dup.
                 .push_const => self.push(frame.chunk.constants[inst.operand]),
                 .push_undef => self.push(.undef),
                 .dup => {
                     assert(self.sp > 0);
-                    self.push(self.stack[self.sp - 1]);
+                    const top = self.stack[self.sp - 1];
+                    gc.dup(top);
+                    self.push(top);
                 },
-                .load_local => self.push(self.locals[frame.locals_base + inst.operand]),
-                .store_local => self.locals[frame.locals_base + inst.operand] = self.pop(),
-                .load_capture => self.push(frame.captures[inst.operand]),
+                .load_local => {
+                    const v = self.locals[frame.locals_base + inst.operand];
+                    gc.dup(v);
+                    self.push(v);
+                },
+                .store_local => {
+                    const v = self.pop();
+                    const slot = &self.locals[frame.locals_base + inst.operand];
+                    gc.drop(self.heap, slot.*);
+                    slot.* = v;
+                },
+                .load_capture => {
+                    const v = frame.captures[inst.operand];
+                    gc.dup(v);
+                    self.push(v);
+                },
                 .load_global => try self.exec_load_global(frame.chunk, inst.operand),
                 .get_prop => try self.exec_get_prop(frame.chunk, inst.operand),
                 .get_index => try self.exec_get_index(),
@@ -119,19 +171,12 @@ pub const Vm = struct {
                 .gt => self.exec_compare(.gt),
                 .le => self.exec_compare(.le),
                 .ge => self.exec_compare(.ge),
-                .eq => {
-                    const b = self.pop();
-                    const a = self.pop();
-                    self.push(.{ .boolean = value.strict_equal(a, b) });
-                },
-                .ne => {
-                    const b = self.pop();
-                    const a = self.pop();
-                    self.push(.{ .boolean = !value.strict_equal(a, b) });
-                },
+                .eq => self.exec_equal(false),
+                .ne => self.exec_equal(true),
                 .not => {
                     const a = self.pop();
                     self.push(.{ .boolean = !a.is_truthy() });
+                    gc.drop(self.heap, a);
                 },
                 .jump => {
                     assert(inst.operand < frame.chunk.code.len);
@@ -139,8 +184,12 @@ pub const Vm = struct {
                 },
                 .jump_if_false => {
                     assert(inst.operand < frame.chunk.code.len);
-                    if (!self.pop().is_truthy()) frame.ip = inst.operand;
+                    const v = self.pop();
+                    if (!v.is_truthy()) frame.ip = inst.operand;
+                    gc.drop(self.heap, v);
                 },
+                // Peek-jumps leave the deciding value on the stack (||, &&), so
+                // they neither pop nor drop it.
                 .jump_if_false_peek => {
                     assert(self.sp > 0);
                     assert(inst.operand < frame.chunk.code.len);
@@ -151,14 +200,17 @@ pub const Vm = struct {
                     assert(inst.operand < frame.chunk.code.len);
                     if (self.stack[self.sp - 1].is_truthy()) frame.ip = inst.operand;
                 },
-                .pop => _ = self.pop(),
+                .pop => gc.drop(self.heap, self.pop()),
                 .return_ => {
                     const ret = self.pop();
-                    self.sp = frame.value_base;
+                    while (self.sp > frame.value_base) gc.drop(self.heap, self.pop());
                     self.pop_frame();
                     self.push(ret);
                 },
-                .halt => self.pop_frame(),
+                .halt => {
+                    while (self.sp > frame.value_base) gc.drop(self.heap, self.pop());
+                    self.pop_frame();
+                },
             }
         }
     }
@@ -172,6 +224,7 @@ pub const Vm = struct {
     fn exec_load_global(self: *Vm, chunk: *const bc.Chunk, name_index: u32) Error!void {
         const name = const_name(chunk, name_index);
         if (self.host.global(name)) |v| {
+            gc.dup(v);
             self.push(v);
             return;
         }
@@ -182,9 +235,14 @@ pub const Vm = struct {
     fn exec_get_prop(self: *Vm, chunk: *const bc.Chunk, name_index: u32) Error!void {
         const name = const_name(chunk, name_index);
         const obj = self.pop();
+        defer gc.drop(self.heap, obj);
         switch (obj) {
-            .object => |o| self.push(o.get(name)),
-            .array => |items| self.push(length_or_undef(name, items.len)),
+            .object => |o| {
+                const prop = o.get(name);
+                gc.dup(prop);
+                self.push(prop);
+            },
+            .array => |a| self.push(length_or_undef(name, a.items.len)),
             .string => |s| self.push(length_or_undef(name, s.len)),
             else => {
                 self.err_message = std.fmt.allocPrint(
@@ -205,11 +263,15 @@ pub const Vm = struct {
     fn exec_get_index(self: *Vm) Error!void {
         const key = self.pop();
         const obj = self.pop();
+        defer gc.drop(self.heap, obj);
+        defer gc.drop(self.heap, key);
         if (obj == .array and key == .number) {
-            const items = obj.array;
+            const items = obj.array.items;
             const n = key.number;
             if (n >= 0 and @floor(n) == n and n < @as(f64, @floatFromInt(items.len))) {
-                self.push(items[@as(usize, @intFromFloat(n))]);
+                const elem = items[@as(usize, @intFromFloat(n))];
+                gc.dup(elem);
+                self.push(elem);
                 return;
             }
         }
@@ -218,13 +280,36 @@ pub const Vm = struct {
 
     fn exec_make_array(self: *Vm, count: u32) Error!void {
         assert(count <= self.sp);
-        const items = self.arena.alloc(Value, count) catch return error.OutOfMemory;
+        const items = self.heap.gpa.alloc(Value, count) catch return error.OutOfMemory;
         var i: u32 = count;
         while (i > 0) {
             i -= 1;
             items[i] = self.pop();
         }
-        self.push(.{ .array = items });
+        const arr = value.new_array(self.heap, items) catch |err| {
+            for (items) |v| gc.drop(self.heap, v);
+            self.heap.gpa.free(items);
+            return err;
+        };
+        self.push(.{ .array = arr });
+    }
+
+    fn exec_make_closure(self: *Vm, chunk: *const bc.Chunk, proto_index: u32) Error!void {
+        const proto = &chunk.protos[proto_index];
+        assert(proto.capture_count <= self.sp);
+        const captures = self.heap.gpa.alloc(Value, proto.capture_count) catch
+            return error.OutOfMemory;
+        var i: u32 = proto.capture_count;
+        while (i > 0) {
+            i -= 1;
+            captures[i] = self.pop();
+        }
+        const clo = value.new_closure(self.heap, proto, captures) catch |err| {
+            for (captures) |v| gc.drop(self.heap, v);
+            self.heap.gpa.free(captures);
+            return err;
+        };
+        self.push(.{ .closure = clo });
     }
 
     fn exec_call(self: *Vm, argc: u32) Error!void {
@@ -239,37 +324,24 @@ pub const Vm = struct {
         switch (callee) {
             .native => |fn_ptr| {
                 const ctx: *anyopaque = @ptrCast(self.host);
-                self.push(fn_ptr(ctx, args[0..argc]));
+                // The native borrows the args; we drop what we lent. It returns a
+                // fresh owned reference, so the result is pushed without a dup.
+                const result = fn_ptr(ctx, args[0..argc]);
+                self.drop_slice(args[0..argc]);
+                gc.drop(self.heap, callee);
+                self.push(result);
             },
-            .closure => |clo| try self.enter_closure(clo, args[0..argc]),
-            else => return error.NotCallable,
+            .closure => self.enter_closure(callee, args[0..argc]) catch |err| {
+                self.drop_slice(args[0..argc]);
+                gc.drop(self.heap, callee);
+                return err;
+            },
+            else => {
+                self.drop_slice(args[0..argc]);
+                gc.drop(self.heap, callee);
+                return error.NotCallable;
+            },
         }
-    }
-
-    fn enter_closure(self: *Vm, clo: *const bc.Closure, args: []const Value) Error!void {
-        const proto = clo.proto;
-        assert(proto.param_count <= proto.chunk.local_count);
-        assert(args.len <= limits.call_args_max);
-        try self.push_frame(&proto.chunk, clo.captures);
-        const frame = &self.frames[self.fp - 1];
-        var i: u32 = 0;
-        while (i < proto.param_count) : (i += 1) {
-            self.locals[frame.locals_base + i] = if (i < args.len) args[i] else .undef;
-        }
-    }
-
-    fn exec_make_closure(self: *Vm, chunk: *const bc.Chunk, proto_index: u32) Error!void {
-        const proto = &chunk.protos[proto_index];
-        const captures = self.arena.alloc(Value, proto.capture_count) catch
-            return error.OutOfMemory;
-        var i: u32 = proto.capture_count;
-        while (i > 0) {
-            i -= 1;
-            captures[i] = self.pop();
-        }
-        const clo = self.arena.create(bc.Closure) catch return error.OutOfMemory;
-        clo.* = .{ .proto = proto, .captures = captures };
-        self.push(.{ .closure = clo });
     }
 
     fn exec_call_method(self: *Vm, argc: u32) Error!void {
@@ -281,21 +353,59 @@ pub const Vm = struct {
             args[i] = self.pop();
         }
         const method = self.pop();
-        _ = self.pop();
+        const receiver = self.pop();
         switch (method) {
             .native => |fn_ptr| {
                 const ctx: *anyopaque = @ptrCast(self.host);
-                self.push(fn_ptr(ctx, args[0..argc]));
+                const result = fn_ptr(ctx, args[0..argc]);
+                self.drop_slice(args[0..argc]);
+                gc.drop(self.heap, method);
+                gc.drop(self.heap, receiver);
+                self.push(result);
             },
-            .closure => |clo| try self.enter_closure(clo, args[0..argc]),
-            else => return error.NotCallable,
+            .closure => {
+                // No `this` binding in this subset, so the receiver is discarded.
+                gc.drop(self.heap, receiver);
+                self.enter_closure(method, args[0..argc]) catch |err| {
+                    self.drop_slice(args[0..argc]);
+                    gc.drop(self.heap, method);
+                    return err;
+                };
+            },
+            else => {
+                self.drop_slice(args[0..argc]);
+                gc.drop(self.heap, method);
+                gc.drop(self.heap, receiver);
+                return error.NotCallable;
+            },
         }
     }
 
+    fn drop_slice(self: *Vm, values: []const Value) void {
+        for (values) |v| gc.drop(self.heap, v);
+    }
+
+    // On success the frame takes ownership of `callee` and moves each arg into a
+    // param slot (extras are dropped). On failure it takes nothing and the caller
+    // still owns callee + args.
+    fn enter_closure(self: *Vm, callee: Value, args: []const Value) Error!void {
+        assert(callee == .closure);
+        const clo = callee.closure;
+        assert(clo.proto.param_count <= clo.proto.chunk.local_count);
+        assert(args.len <= limits.call_args_max);
+        try self.push_frame(&clo.proto.chunk, clo.captures, clo);
+        const base = self.frames[self.fp - 1].locals_base;
+        var i: u32 = 0;
+        while (i < clo.proto.param_count) : (i += 1) {
+            self.locals[base + i] = if (i < args.len) args[i] else .undef;
+        }
+        var j: u32 = clo.proto.param_count;
+        while (j < args.len) : (j += 1) gc.drop(self.heap, args[j]);
+    }
+
     // Invokes a callable synchronously from inside a native (e.g. a native that
-    // takes a script callback). For a closure it enters a frame and re-runs the
-    // loop until that frame returns, then yields its result. State is unwound on
-    // error so the caller can continue.
+    // takes a script callback). It borrows callee + args, so it dups them for the
+    // frame; the returned value is owned by the caller. State unwinds on error.
     pub fn call_value(self: *Vm, callee: Value, args: []const Value) Error!Value {
         switch (callee) {
             .native => |fn_ptr| {
@@ -303,19 +413,27 @@ pub const Vm = struct {
                 return fn_ptr(ctx, args);
             },
             .closure => |clo| {
+                assert(args.len <= limits.call_args_max);
                 const base_fp = self.fp;
                 const base_sp = self.sp;
-                const base_locals = self.locals_top;
-                try self.enter_closure(clo, args);
+                var owned: [limits.call_args_max]Value = undefined;
+                for (args, 0..) |a, i| {
+                    gc.dup(a);
+                    owned[i] = a;
+                }
+                gc.dup(.{ .closure = clo });
+                self.enter_closure(.{ .closure = clo }, owned[0..args.len]) catch |err| {
+                    self.drop_slice(owned[0..args.len]);
+                    gc.drop(self.heap, .{ .closure = clo });
+                    return err;
+                };
                 self.run_until(base_fp) catch |err| {
-                    self.fp = base_fp;
-                    self.sp = base_sp;
-                    self.locals_top = base_locals;
+                    while (self.sp > base_sp) gc.drop(self.heap, self.pop());
+                    while (self.fp > base_fp) self.pop_frame();
                     return err;
                 };
                 assert(self.fp == base_fp);
                 assert(self.sp == base_sp + 1);
-                assert(self.locals_top == base_locals);
                 return self.pop();
             },
             else => return error.NotCallable,
@@ -325,6 +443,8 @@ pub const Vm = struct {
     fn exec_add(self: *Vm) Error!void {
         const b = self.pop();
         const a = self.pop();
+        defer gc.drop(self.heap, a);
+        defer gc.drop(self.heap, b);
         if (a == .number and b == .number) {
             self.push(.{ .number = a.number + b.number });
             return;
@@ -335,9 +455,20 @@ pub const Vm = struct {
         self.push(.{ .string = joined });
     }
 
+    fn exec_equal(self: *Vm, negate: bool) void {
+        const b = self.pop();
+        const a = self.pop();
+        const equal = value.strict_equal(a, b);
+        self.push(.{ .boolean = if (negate) !equal else equal });
+        gc.drop(self.heap, a);
+        gc.drop(self.heap, b);
+    }
+
     fn exec_compare(self: *Vm, op: bc.Op) void {
         const b = self.pop();
         const a = self.pop();
+        defer gc.drop(self.heap, a);
+        defer gc.drop(self.heap, b);
         const result = if (value.compare(a, b)) |order| switch (op) {
             .lt => order == .lt,
             .gt => order == .gt,

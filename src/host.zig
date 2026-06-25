@@ -6,6 +6,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("value.zig");
+const gc = @import("gc.zig");
 const limits = @import("limits.zig");
 const Vm = @import("vm.zig").Vm;
 
@@ -17,6 +18,7 @@ pub const NativeFn = value.NativeFn;
 pub const Host = struct {
     globals: *const std.StringHashMapUnmanaged(Value),
     console: *std.ArrayList([]const u8),
+    heap: *gc.Heap,
     persist: std.mem.Allocator,
     arena: std.mem.Allocator,
     vm: *Vm = undefined,
@@ -44,18 +46,12 @@ pub fn console_log(ctx: *anyopaque, args: []const Value) Value {
     return .undef;
 }
 
-/// Builds the console object (`console.log`) in a persistent allocator. The
-/// engine registers it once and shares it across runs.
-pub fn build_console(gpa: std.mem.Allocator) !*Object {
-    const console_obj = try gpa.create(Object);
-    console_obj.* = .{};
-    try console_obj.set(gpa, "log", .{ .native = &console_log });
+/// Builds the persistent console object (`console.log`) on the GC heap. The
+/// engine holds one reference across runs and drops it at teardown.
+pub fn build_console(heap: *gc.Heap) gc.Error!*Object {
+    const console_obj = try value.new_object(heap);
+    errdefer gc.drop(heap, .{ .object = console_obj });
+    try console_obj.set(heap.gpa, "log", .{ .native = &console_log });
     assert(console_obj.props.count() == 1);
     return console_obj;
-}
-
-pub fn free_console(gpa: std.mem.Allocator, console_obj: *Object) void {
-    assert(console_obj.props.count() == 1);
-    console_obj.props.deinit(gpa);
-    gpa.destroy(console_obj);
 }

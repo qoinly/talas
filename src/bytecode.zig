@@ -53,8 +53,3 @@ pub const FnProto = struct {
     param_count: u32,
     capture_count: u32,
 };
-
-pub const Closure = struct {
-    proto: *const FnProto,
-    captures: []const value.Value,
-};

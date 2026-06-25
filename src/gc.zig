@@ -6,6 +6,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const limits = @import("limits.zig");
+const value = @import("value.zig");
+
+const Value = value.Value;
 
 /// Per-object state the cycle collector cycles through during trial deletion.
 pub const Color = enum(u2) { white, gray, black, purple };
@@ -88,9 +91,9 @@ pub const Heap = struct {
         return obj;
     }
 
-    /// The caller has already finalized the object (dropped its children); this
-    /// only unlinks it and reclaims the cell.
-    pub fn destroy(self: *Heap, comptime T: type, obj: *T) void {
+    // Typed cell free for the header-list mechanism tests; the production free
+    // path is drop -> free_subgraph -> free_cell, kind-dispatched off the header.
+    fn destroy(self: *Heap, comptime T: type, obj: *T) void {
         comptime assert_headered(T);
         assert(self.live_count > 0);
         assert(self.bytes_allocated >= @sizeOf(T));
@@ -114,7 +117,105 @@ pub const Heap = struct {
         header.next = null;
         header.prev = null;
     }
+
+    /// Frees a cell's payload and the cell itself. The caller has already
+    /// unlinked it and decremented its children; this only reclaims memory.
+    fn free_cell(self: *Heap, header: *GCHeader) void {
+        assert(self.live_count > 0);
+        switch (header.kind()) {
+            .object => {
+                const obj: *value.Object = @fieldParentPtr("header", header);
+                obj.props.deinit(self.gpa);
+                assert(self.bytes_allocated >= @sizeOf(value.Object));
+                self.bytes_allocated -= @sizeOf(value.Object);
+                self.gpa.destroy(obj);
+            },
+            .array => {
+                const arr: *value.Array = @fieldParentPtr("header", header);
+                self.gpa.free(arr.items);
+                assert(self.bytes_allocated >= @sizeOf(value.Array));
+                self.bytes_allocated -= @sizeOf(value.Array);
+                self.gpa.destroy(arr);
+            },
+            .closure => {
+                const clo: *value.Closure = @fieldParentPtr("header", header);
+                self.gpa.free(clo.captures);
+                assert(self.bytes_allocated >= @sizeOf(value.Closure));
+                self.bytes_allocated -= @sizeOf(value.Closure);
+                self.gpa.destroy(clo);
+            },
+            .string => unreachable,
+        }
+        self.live_count -= 1;
+    }
 };
+
+/// Increment a GC value's refcount; a no-op for an immediate.
+pub fn dup(v: Value) void {
+    if (v.header()) |header| {
+        assert(header.ref_count < std.math.maxInt(u32));
+        header.ref_count += 1;
+    }
+}
+
+/// Decrement a GC value's refcount; at zero, free it and the subgraph it solely
+/// owns. A no-op for an immediate.
+pub fn drop(heap: *Heap, v: Value) void {
+    const header = v.header() orelse return;
+    assert(header.ref_count > 0);
+    header.ref_count -= 1;
+    if (header.ref_count == 0) free_subgraph(heap, header);
+}
+
+// Frees root and every descendant whose refcount reaches zero, iteratively: the
+// pending-free cells are threaded through header.next (free, since they are off
+// the live list), so the object graph is walked with no native recursion.
+fn free_subgraph(heap: *Heap, root: *GCHeader) void {
+    assert(root.ref_count == 0);
+    heap.unlink(root);
+    const live_before = heap.live_count;
+    var freed: u32 = 0;
+    var pending: ?*GCHeader = root;
+    while (pending) |header| {
+        pending = header.next;
+        drop_children(heap, header, &pending);
+        heap.free_cell(header);
+        freed += 1;
+        assert(freed <= live_before);
+    }
+}
+
+fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
+    assert(header.ref_count == 0);
+    switch (header.kind()) {
+        .object => {
+            const obj: *value.Object = @fieldParentPtr("header", header);
+            var it = obj.props.valueIterator();
+            while (it.next()) |child| decref_child(heap, child.*, pending);
+        },
+        .array => {
+            const arr: *value.Array = @fieldParentPtr("header", header);
+            for (arr.items) |child| decref_child(heap, child, pending);
+        },
+        .closure => {
+            const clo: *value.Closure = @fieldParentPtr("header", header);
+            for (clo.captures) |child| decref_child(heap, child, pending);
+        },
+        .string => unreachable,
+    }
+}
+
+fn decref_child(heap: *Heap, child: Value, pending: *?*GCHeader) void {
+    const header = child.header() orelse return;
+    assert(header.ref_count > 0);
+    header.ref_count -= 1;
+    if (header.ref_count == 0) {
+        // Off the live list, then spliced onto the pending-free stack via next.
+        heap.unlink(header);
+        header.next = pending.*;
+        pending.* = header;
+    }
+}
 
 fn assert_headered(comptime T: type) void {
     comptime assert(@offsetOf(T, "header") == 0);
@@ -189,4 +290,44 @@ test "color and kind round-trip through the packed header" {
     header.set_color(.black);
     try std.testing.expectEqual(Color.black, header.color());
     try std.testing.expectEqual(ObjKind.closure, header.kind());
+}
+
+test "dup and drop balance an object's refcount" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const obj = try value.new_object(&heap);
+    try std.testing.expectEqual(@as(u32, 1), heap.live_count);
+    dup(.{ .object = obj });
+    try std.testing.expectEqual(@as(u32, 2), obj.header.ref_count);
+    drop(&heap, .{ .object = obj });
+    try std.testing.expectEqual(@as(u32, 1), heap.live_count);
+    drop(&heap, .{ .object = obj });
+    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+}
+
+test "drop is a no-op for immediates" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    drop(&heap, .{ .number = 7 });
+    drop(&heap, .{ .string = "x" });
+    dup(.{ .boolean = true });
+    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+}
+
+test "dropping a parent cascades through object and array children" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const child = try value.new_object(&heap);
+    const items = try std.testing.allocator.alloc(Value, 1);
+    items[0] = .{ .object = child };
+    const arr = try value.new_array(&heap, items);
+    const parent = try value.new_object(&heap);
+    try parent.set(heap.gpa, "list", .{ .array = arr });
+    try std.testing.expectEqual(@as(u32, 3), heap.live_count);
+
+    // parent solely owns arr, arr solely owns child; one drop frees all three.
+    drop(&heap, .{ .object = parent });
+    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expect(heap.list == null);
+    try std.testing.expectEqual(@as(u64, 0), heap.bytes_allocated);
 }

@@ -1,7 +1,8 @@
-//! Public entry point. Owns the persistent global registry, the captured
-//! console output, and one fixed scratch arena allocated at init and reset
-//! between runs. A run is tokenize -> parse -> compile -> execute, all in the
-//! scratch arena; the runtime object graph lives there too until the GC lands.
+//! Public entry point. Owns the persistent global registry, the captured console
+//! output, the GC heap, and one fixed scratch arena. A run is tokenize -> parse
+//! -> compile -> execute: the compile artifacts (tokens, AST, bytecode) live in
+//! the scratch arena and reset between runs, while the runtime object graph lives
+//! on the refcounted GC heap.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -11,8 +12,8 @@ const compiler = @import("compiler.zig");
 const Vm = @import("vm.zig").Vm;
 const Host = @import("host.zig").Host;
 const build_console = @import("host.zig").build_console;
-const free_console = @import("host.zig").free_console;
 const value = @import("value.zig");
+const gc = @import("gc.zig");
 const limits = @import("limits.zig");
 
 const Value = value.Value;
@@ -26,8 +27,11 @@ pub const RunError = error{SourceTooLarge} ||
 pub const Engine = struct {
     base: std.mem.Allocator,
     scratch: []u8,
+    heap: gc.Heap,
     globals: std.StringHashMapUnmanaged(Value) = .{},
     console: std.ArrayList([]const u8) = .empty,
+    // The persistent console object, owned by one engine-held reference. The
+    // globals map only borrows it for lookup.
     console_obj: *Object,
     err_message: ?[]const u8 = null,
     // Exact scratch bytes the last run consumed. Free telemetry: the bump arena's
@@ -38,22 +42,31 @@ pub const Engine = struct {
         const scratch = try base.alloc(u8, limits.arena_bytes);
         errdefer base.free(scratch);
         assert(scratch.len == limits.arena_bytes);
-        const console_obj = try build_console(base);
-        errdefer free_console(base, console_obj);
-        var engine = Engine{ .base = base, .scratch = scratch, .console_obj = console_obj };
+        var engine = Engine{
+            .base = base,
+            .scratch = scratch,
+            .heap = gc.Heap.init(base),
+            .console_obj = undefined,
+        };
+        errdefer engine.heap.deinit();
+        engine.console_obj = try build_console(&engine.heap);
+        errdefer gc.drop(&engine.heap, .{ .object = engine.console_obj });
         errdefer engine.globals.deinit(base);
-        try engine.define_global("console", .{ .object = console_obj });
+        try engine.define_global("console", .{ .object = engine.console_obj });
         assert(engine.globals.count() == 1);
+        assert(engine.heap.live_count == 1);
         return engine;
     }
 
     pub fn deinit(self: *Engine) void {
         assert(self.scratch.len == limits.arena_bytes);
+        gc.drop(&self.heap, .{ .object = self.console_obj });
+
         var it = self.globals.iterator();
         while (it.next()) |entry| self.base.free(entry.key_ptr.*);
         self.globals.deinit(self.base);
 
-        free_console(self.base, self.console_obj);
+        self.heap.deinit();
 
         for (self.console.items) |line| self.base.free(line);
         self.console.deinit(self.base);
@@ -103,6 +116,7 @@ pub const Engine = struct {
         var host = Host{
             .globals = &self.globals,
             .console = &self.console,
+            .heap = &self.heap,
             .persist = self.base,
             .arena = arena,
         };
@@ -110,6 +124,7 @@ pub const Engine = struct {
         var vm: Vm = .{
             .entry_chunk = &chunk,
             .host = &host,
+            .heap = &self.heap,
             .arena = arena,
             .stack = undefined,
             .locals = undefined,
@@ -119,6 +134,12 @@ pub const Engine = struct {
             self.err_message = vm.err_message;
             return err;
         };
+    }
+
+    /// Live GC objects. After a run of an acyclic script it returns to the
+    /// baseline (the built-in console object), the no-leak invariant.
+    pub fn gc_object_count(self: *const Engine) u32 {
+        return self.heap.live_count;
     }
 
     // Console output is per-run. Free the previous run's lines but keep the
@@ -149,7 +170,13 @@ fn native_apply(ctx: *anyopaque, args: []const Value) Value {
 fn native_parse_json(ctx: *anyopaque, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or args[0] != .string) return .undef;
-    return json.parse(host.arena, args[0].string) catch .undef;
+    return json.parse(host.heap, host.arena, args[0].string) catch .undef;
+}
+
+fn native_array_len(ctx: *anyopaque, args: []const Value) Value {
+    _ = ctx;
+    if (args.len < 1 or args[0] != .array) return .undef;
+    return .{ .number = @floatFromInt(args[0].array.items.len) };
 }
 
 test "engine runs arithmetic, concat, and || through console" {
@@ -275,6 +302,41 @@ test "engine: a native returns a parsed JSON tree the script walks" {
     );
     const want = [_][]const u8{ "2", "1", "alice" };
     for (want, 0..) |w, i| try std.testing.expectEqualStrings(w, engine.console.items[i]);
+}
+
+test "engine: the GC object count returns to baseline after each run" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try engine.define_native("parseJson", &native_parse_json);
+    // Baseline is the one built-in console object.
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+
+    try engine.run("var a = [1, 2, [3, 4]]; console.log(a.length);");
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+
+    try engine.run("var n = 5; var f = () => n + 1; console.log(f());");
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+
+    try engine.run(
+        \\var data = parseJson("{\"items\":[{\"id\":1},{\"id\":2}],\"name\":\"x\"}");
+        \\console.log(data.items.length);
+    );
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+
+    // A heap value passed to a native via a plain call (the native borrows it).
+    try engine.define_native("arrayLen", &native_array_len);
+    try engine.run("console.log(arrayLen([1, 2, 3]));");
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+
+    // A heap value threaded through call_value (apply).
+    try engine.define_native("apply", &native_apply);
+    try engine.run("var f = (a) => a.length; console.log(apply(f, [9, 8]));");
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+
+    // An aborted run must also unwind to the baseline.
+    try std.testing.expectError(error.ReferenceError, engine.run("var x = [1, 2]; missing;"));
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
 }
 
 test "engine: the cross-engine compute script yields the expected line" {
