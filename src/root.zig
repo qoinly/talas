@@ -4,12 +4,20 @@
 const engine = @import("engine.zig");
 const value = @import("value.zig");
 const limits = @import("limits.zig");
+const lexer = @import("lexer.zig");
 
 pub const Engine = engine.Engine;
 pub const RunError = engine.RunError;
 pub const NativeFn = value.NativeFn;
 pub const Value = value.Value;
 pub const Object = value.Object;
+
+/// The lexer oracle a REPL host uses for syntax highlighting and `.tokens`: the
+/// token kinds and a best-effort, allocation-free span pass over source bytes.
+/// Exposed here so a host never imports lexer.zig directly.
+pub const TokenKind = lexer.TokenKind;
+pub const Span = lexer.Span;
+pub const tokenize_spans = lexer.tokenize_spans;
 
 /// Read-only build and resource facts for a host banner. A host reads these
 /// through the facade rather than importing limits.zig, keeping the engine/host

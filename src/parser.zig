@@ -13,6 +13,9 @@ const TokenKind = lexer.TokenKind;
 
 pub const Error = error{
     UnexpectedToken,
+    // The input ended where the grammar expected more (an unclosed bracket, a
+    // trailing operator). The REPL reads this as "incomplete, ask for more".
+    UnexpectedEof,
     TooManyArgs,
     TooManyElements,
     TooManyNodes,
@@ -58,7 +61,9 @@ const Parser = struct {
     }
 
     fn expect(self: *Parser, kind: TokenKind) Error!Token {
-        if (self.peek().kind != kind) return error.UnexpectedToken;
+        if (self.peek().kind != kind) {
+            return if (self.peek().kind == .eof) error.UnexpectedEof else error.UnexpectedToken;
+        }
         return self.advance();
     }
 
@@ -367,7 +372,8 @@ const Parser = struct {
                 _ = try self.expect(.rparen);
                 break :blk inner;
             },
-            else => error.UnexpectedToken,
+            // EOF where a value was expected is incomplete input, not a bad token.
+            else => if (token.kind == .eof) error.UnexpectedEof else error.UnexpectedToken,
         };
     }
 };
@@ -490,4 +496,13 @@ test "parse while, for, and if statements" {
     try std.testing.expect(for_program[0] == .for_);
     const if_program = try parse(a, try lexer.tokenize(a, "if (x) y = 1; else y = 2;"));
     try std.testing.expect(if_program[0] == .if_);
+}
+
+test "parse classifies incomplete input as UnexpectedEof, a bad token as UnexpectedToken" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectError(error.UnexpectedEof, parse(a, try lexer.tokenize(a, "1 +")));
+    try std.testing.expectError(error.UnexpectedEof, parse(a, try lexer.tokenize(a, "(1")));
+    try std.testing.expectError(error.UnexpectedToken, parse(a, try lexer.tokenize(a, ")")));
 }

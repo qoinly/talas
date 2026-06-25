@@ -7,10 +7,16 @@ const limits = @import("limits.zig");
 
 pub const Error = error{
     UnexpectedChar,
-    UnterminatedString,
+    // Input ended inside a token (an unclosed string). The REPL reads this as
+    // "incomplete, ask for more" rather than a syntax error.
+    UnexpectedEof,
     TooManyTokens,
     OutOfMemory,
 };
+
+/// A token's kind and its byte span in the ORIGINAL source. Produced by the
+/// best-effort tokenize_spans pass for syntax highlighting and `.tokens`.
+pub const Span = struct { kind: TokenKind, start: u32, len: u32 };
 
 pub const TokenKind = enum {
     ident,
@@ -61,6 +67,9 @@ const Lexer = struct {
     len: u32,
     pos: u32 = 0,
     arena: std.mem.Allocator,
+    // The span pass scans strings without decoding (zero allocation), so the
+    // per-keystroke highlighter never touches an allocator.
+    scan_only: bool = false,
 
     fn is_ident_start(c: u8) bool {
         return std.ascii.isAlphabetic(c) or c == '_' or c == '$';
@@ -231,6 +240,17 @@ const Lexer = struct {
     fn read_string(self: *Lexer, quote: u8) Error!Token {
         assert(quote == '"' or quote == '\'');
         self.pos += 1;
+        if (self.scan_only) {
+            while (self.pos < self.len) {
+                const c = self.source[self.pos];
+                if (c == quote) {
+                    self.pos += 1;
+                    return .{ .kind = .string };
+                }
+                self.pos += if (c == '\\' and self.pos + 1 < self.len) 2 else 1;
+            }
+            return error.UnexpectedEof;
+        }
         var buf: std.ArrayList(u8) = .empty;
         while (self.pos < self.len) {
             const c = self.source[self.pos];
@@ -247,7 +267,7 @@ const Lexer = struct {
             try buf.append(self.arena, c);
             self.pos += 1;
         }
-        return error.UnterminatedString;
+        return error.UnexpectedEof;
     }
 
     fn decode_escape(e: u8) u8 {
@@ -274,6 +294,44 @@ pub fn tokenize(arena: std.mem.Allocator, source: []const u8) Error![]Token {
     }
     assert(tokens.items.len > 0);
     return tokens.items;
+}
+
+/// Best-effort token spans over the ORIGINAL source, allocation-free, into the
+/// caller's buffer; returns the count (<= out.len). An open string yields an
+/// in-progress span instead of an error, and an unexpected byte is skipped (a gap
+/// the caller renders in the default color). REPL-only (highlighting, `.tokens`);
+/// the run() path uses `tokenize`, which decodes and rejects bad input.
+pub fn tokenize_spans(source: []const u8, out: []Span) usize {
+    assert(source.len <= limits.source_bytes_max);
+    var lexer = Lexer{
+        .source = source,
+        .len = @intCast(source.len),
+        .arena = undefined, // scan_only never allocates
+        .scan_only = true,
+    };
+    var n: usize = 0;
+    while (n < out.len) {
+        lexer.skip_trivia();
+        const start = lexer.pos;
+        if (start >= lexer.len) break;
+        const tok = lexer.next() catch |err| switch (err) {
+            error.UnexpectedEof => {
+                // An open string: emit the in-progress span (quote to EOF), done.
+                out[n] = .{ .kind = .string, .start = start, .len = lexer.len - start };
+                n += 1;
+                break;
+            },
+            else => {
+                lexer.pos = start + 1; // skip the unexpected byte; no span for it
+                continue;
+            },
+        };
+        if (tok.kind == .eof) break;
+        assert(lexer.pos > start);
+        out[n] = .{ .kind = tok.kind, .start = start, .len = lexer.pos - start };
+        n += 1;
+    }
+    return n;
 }
 
 test "tokenize maps punctuation and keywords" {
@@ -311,4 +369,31 @@ test "tokenize maps brackets" {
     const want = [_]TokenKind{ .ident, .lbracket, .number, .rbracket, .eof };
     try std.testing.expectEqual(want.len, tokens.len);
     for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+}
+
+test "an unterminated string is UnexpectedEof, not a syntax error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.UnexpectedEof, tokenize(arena.allocator(), "\"abc"));
+}
+
+test "tokenize_spans records byte spans best-effort, no allocation" {
+    var buf: [16]Span = undefined;
+    const n = tokenize_spans("var x = 12;", &buf);
+    try std.testing.expectEqual(@as(usize, 5), n);
+    try std.testing.expectEqual(TokenKind.kw_var, buf[0].kind);
+    try std.testing.expectEqual(@as(u32, 0), buf[0].start);
+    try std.testing.expectEqual(@as(u32, 3), buf[0].len);
+    try std.testing.expectEqual(TokenKind.number, buf[3].kind);
+    try std.testing.expectEqual(@as(u32, 8), buf[3].start);
+    try std.testing.expectEqual(@as(u32, 2), buf[3].len);
+}
+
+test "tokenize_spans yields an in-progress span for an open string" {
+    var buf: [16]Span = undefined;
+    const n = tokenize_spans("x + \"abc", &buf); // the string is never closed
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqual(TokenKind.string, buf[2].kind);
+    try std.testing.expectEqual(@as(u32, 4), buf[2].start);
+    try std.testing.expectEqual(@as(u32, 4), buf[2].len);
 }
