@@ -3,7 +3,7 @@
 //! same way it measures the other engines.
 
 const std = @import("std");
-const Engine = @import("engine.zig").Engine;
+const Engine = @import("talas").Engine;
 
 const script = @embedFile("xbench_script.js");
 

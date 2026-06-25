@@ -4,7 +4,7 @@
 //! `zig build bench`. min-of-N with consumed results; no chunk caching.
 
 const std = @import("std");
-const Engine = @import("engine.zig").Engine;
+const Engine = @import("talas").Engine;
 
 const warmup_iters: u64 = 2_000;
 // Each measured workload runs `trials` times; we report the minimum (the least

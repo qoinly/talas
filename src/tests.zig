@@ -14,4 +14,5 @@ test {
     _ = @import("host.zig");
     _ = @import("engine.zig");
     _ = @import("root.zig");
+    _ = @import("c_abi.zig");
 }

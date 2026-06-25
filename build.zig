@@ -4,15 +4,18 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // The engine library: hosts import this `talas` module, never a core file by
+    // relative path (the engine/host wall is structural).
     const mod = b.addModule("talas", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
     });
 
+    // The CLI host.
     const exe = b.addExecutable(.{
         .name = "talas",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
+            .root_source_file = b.path("hosts/cli/main.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "talas", .module = mod }},
@@ -26,6 +29,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the demo harness");
     run_step.dependOn(&run_cmd.step);
 
+    // The engine-core test aggregator.
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/tests.zig"),
@@ -37,28 +41,48 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(&run_tests.step);
 
-    // ReleaseFast regardless of the top-level optimize flag, so the numbers
-    // always reflect optimized code.
-    const bench_exe = b.addExecutable(.{
-        .name = "bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench.zig"),
-            .target = target,
-            .optimize = .ReleaseFast,
-        }),
+    // The bench host, ReleaseFast regardless of the top-level optimize flag so the
+    // numbers always reflect optimized code. The .js fixtures live in testdata/
+    // (outside the host's package tree), so they are supplied as named embeds.
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("hosts/bench/main.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "talas", .module = mod }},
     });
+    bench_mod.addAnonymousImport("xbench_script.js", .{
+        .root_source_file = b.path("testdata/bench/xbench_script.js"),
+    });
+    bench_mod.addAnonymousImport("xbench_loop.js", .{
+        .root_source_file = b.path("testdata/bench/xbench_loop.js"),
+    });
+    const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = bench_mod });
     const run_bench = b.addRunArtifact(bench_exe);
     const bench_step = b.step("bench", "Run engine benchmarks (ReleaseFast)");
     bench_step.dependOn(&run_bench.step);
 
-    const xbench = b.addExecutable(.{
-        .name = "xbench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/xbench_runner.zig"),
-            .target = target,
-            .optimize = .ReleaseFast,
-        }),
+    const xbench_mod = b.createModule(.{
+        .root_source_file = b.path("hosts/bench/xbench.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "talas", .module = mod }},
     });
+    xbench_mod.addAnonymousImport("xbench_script.js", .{
+        .root_source_file = b.path("testdata/bench/xbench_script.js"),
+    });
+    const xbench = b.addExecutable(.{ .name = "xbench", .root_module = xbench_mod });
     const xbench_step = b.step("xbench", "Build the cross-engine bench runner (ReleaseFast)");
     xbench_step.dependOn(&b.addInstallArtifact(xbench, .{}).step);
+
+    // The test262 conformance runner host.
+    const test262 = b.addExecutable(.{
+        .name = "test262",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/test262/main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const test262_step = b.step("test262", "Build the test262 conformance runner");
+    test262_step.dependOn(&b.addInstallArtifact(test262, .{}).step);
 }
