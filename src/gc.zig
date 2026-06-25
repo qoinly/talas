@@ -51,11 +51,19 @@ pub const Error = error{
     OutOfMemory,
 };
 
+/// The collection trigger floor: cycle collection runs once the live cell bytes
+/// have grown this far above their level at the last collection. It adapts upward
+/// when a collection frees little and back down when it frees a lot.
+pub const gc_threshold_min: u64 = 1 << 20;
+pub const gc_threshold_max: u64 = 256 << 20;
+
 pub const Heap = struct {
     gpa: std.mem.Allocator,
     list: ?*GCHeader = null,
     live_count: u32 = 0,
     bytes_allocated: u64 = 0,
+    gc_threshold: u64 = gc_threshold_min,
+    bytes_at_last_collection: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) Heap {
         return .{ .gpa = gpa };
@@ -217,6 +225,156 @@ fn decref_child(heap: *Heap, child: Value, pending: *?*GCHeader) void {
     }
 }
 
+/// Runs a cycle collection, then records the new high-water mark and adapts the
+/// threshold. The manual gc() entry and the auto-trigger both route through here.
+pub fn collect(heap: *Heap) void {
+    const before = heap.bytes_allocated;
+    collect_cycles(heap);
+    assert(heap.bytes_allocated <= before);
+    adapt_threshold(heap, before, before - heap.bytes_allocated);
+    heap.bytes_at_last_collection = heap.bytes_allocated;
+}
+
+/// Collects when the live set has grown past the threshold above its level at the
+/// last collection - the sign that unreachable cycles may be accumulating. Acyclic
+/// churn returns the live set below that level and never triggers. bytes_allocated
+/// is a live gauge that frees lower, so the growth check is guarded against
+/// underflow. The caller invokes this only at a safe point (a run boundary).
+pub fn maybe_collect(heap: *Heap) void {
+    if (heap.bytes_allocated <= heap.bytes_at_last_collection) return;
+    assert(heap.bytes_allocated > heap.bytes_at_last_collection);
+    if (heap.bytes_allocated - heap.bytes_at_last_collection > heap.gc_threshold) {
+        collect(heap);
+    }
+}
+
+// Grows the threshold when a collection freed little (collect less often) and
+// shrinks it when it freed a lot, within fixed bounds.
+fn adapt_threshold(heap: *Heap, before: u64, freed: u64) void {
+    assert(freed <= before);
+    if (before == 0) return;
+    const freed_quarters = (freed * 4) / before;
+    if (freed_quarters < 1) {
+        heap.gc_threshold = @min(heap.gc_threshold * 2, gc_threshold_max);
+    } else if (freed_quarters >= 3) {
+        heap.gc_threshold = @max(heap.gc_threshold / 2, gc_threshold_min);
+    }
+}
+
+// Synchronous trial deletion (Bacon-Rajan / CPython style) over the whole live
+// list. Phase 1 subtracts internal edges, so a refcount left > 0 marks an
+// external root. Phase 2 marks everything reachable from a root, restoring the
+// surviving edges. Phase 3 frees the still-white objects: unreachable cycles.
+// A garbage edge is subtracted in phase 1 and never restored, so a survivor's
+// refcount ends exactly correct once the garbage that referenced it is freed.
+pub fn collect_cycles(heap: *Heap) void {
+    if (heap.list == null) return;
+    // One pre-sized scratch stack sized to live_count, so marking never
+    // reallocates; an upfront OOM aborts the collection with no state changed.
+    const worklist = heap.gpa.alloc(*GCHeader, heap.live_count) catch return;
+    defer heap.gpa.free(worklist);
+
+    var node = heap.list;
+    while (node) |header| : (node = header.next) header.set_color(.white);
+
+    node = heap.list;
+    while (node) |header| : (node = header.next) decref_internal(header);
+
+    var top: u32 = 0;
+    node = heap.list;
+    while (node) |header| : (node = header.next) {
+        if (header.ref_count > 0 and header.color() == .white) {
+            header.set_color(.black);
+            assert(top < heap.live_count);
+            worklist[top] = header;
+            top += 1;
+        }
+    }
+    while (top > 0) {
+        top -= 1;
+        restore_children(worklist[top], worklist, &top, heap.live_count);
+    }
+    assert(top == 0);
+
+    collect_white(heap);
+}
+
+// Phase 1: subtract one ref per internal GC edge, leaving each node's ref_count
+// equal to its external (root) references.
+fn decref_internal(header: *GCHeader) void {
+    switch (header.kind()) {
+        .object => {
+            const obj: *value.Object = @fieldParentPtr("header", header);
+            var it = obj.props.valueIterator();
+            while (it.next()) |child| decref_one(child.*);
+        },
+        .array => {
+            const arr: *value.Array = @fieldParentPtr("header", header);
+            for (arr.items) |child| decref_one(child);
+        },
+        .closure => {
+            const clo: *value.Closure = @fieldParentPtr("header", header);
+            for (clo.captures) |child| decref_one(child);
+        },
+        .string => unreachable,
+    }
+}
+
+fn decref_one(child: Value) void {
+    if (child.header()) |header| {
+        assert(header.ref_count > 0);
+        header.ref_count -= 1;
+    }
+}
+
+// Phase 2: header is reachable; restore each surviving edge out of it, and mark
+// plus enqueue any child still white.
+fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u32) void {
+    switch (header.kind()) {
+        .object => {
+            const obj: *value.Object = @fieldParentPtr("header", header);
+            var it = obj.props.valueIterator();
+            while (it.next()) |child| restore_one(child.*, worklist, top, cap);
+        },
+        .array => {
+            const arr: *value.Array = @fieldParentPtr("header", header);
+            for (arr.items) |child| restore_one(child, worklist, top, cap);
+        },
+        .closure => {
+            const clo: *value.Closure = @fieldParentPtr("header", header);
+            for (clo.captures) |child| restore_one(child, worklist, top, cap);
+        },
+        .string => unreachable,
+    }
+}
+
+fn restore_one(child: Value, worklist: []*GCHeader, top: *u32, cap: u32) void {
+    const header = child.header() orelse return;
+    header.ref_count += 1;
+    if (header.color() == .white) {
+        header.set_color(.black);
+        assert(top.* < cap);
+        worklist[top.*] = header;
+        top.* += 1;
+    }
+}
+
+// Phase 3: free every still-white object. They form unreachable cycles, so each
+// cell is freed without dropping its children (they are freed in this same pass).
+fn collect_white(heap: *Heap) void {
+    var node = heap.list;
+    while (node) |header| {
+        const next = header.next;
+        if (header.color() == .white) {
+            heap.unlink(header);
+            heap.free_cell(header);
+        } else {
+            assert(header.color() == .black);
+        }
+        node = next;
+    }
+}
+
 fn assert_headered(comptime T: type) void {
     comptime assert(@offsetOf(T, "header") == 0);
     comptime assert(@FieldType(T, "header") == GCHeader);
@@ -330,4 +488,139 @@ test "dropping a parent cascades through object and array children" {
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
     try std.testing.expect(heap.list == null);
     try std.testing.expectEqual(@as(u64, 0), heap.bytes_allocated);
+}
+
+test "collect_cycles frees an unreachable object cycle" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const a = try value.new_object(&heap);
+    const b = try value.new_object(&heap);
+    try a.set(heap.gpa, "b", .{ .object = b });
+    dup(.{ .object = b });
+    try b.set(heap.gpa, "a", .{ .object = a });
+    dup(.{ .object = a });
+    // Drop the local refs; a <-> b is now an unreachable cycle refcount cannot free.
+    drop(&heap, .{ .object = a });
+    drop(&heap, .{ .object = b });
+    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expect(heap.list == null);
+}
+
+test "collect_cycles frees a longer unreachable cycle" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const a = try value.new_object(&heap);
+    const b = try value.new_object(&heap);
+    const c = try value.new_object(&heap);
+    try a.set(heap.gpa, "n", .{ .object = b });
+    dup(.{ .object = b });
+    try b.set(heap.gpa, "n", .{ .object = c });
+    dup(.{ .object = c });
+    try c.set(heap.gpa, "n", .{ .object = a });
+    dup(.{ .object = a });
+    drop(&heap, .{ .object = a });
+    drop(&heap, .{ .object = b });
+    drop(&heap, .{ .object = c });
+    try std.testing.expectEqual(@as(u32, 3), heap.live_count);
+    collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+}
+
+test "collect_cycles keeps a cycle reachable from an external root" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const a = try value.new_object(&heap);
+    const b = try value.new_object(&heap);
+    try a.set(heap.gpa, "b", .{ .object = b });
+    dup(.{ .object = b });
+    try b.set(heap.gpa, "a", .{ .object = a });
+    dup(.{ .object = a });
+    // Drop only b's local ref; `a` stays externally referenced (this test holds it),
+    // so the whole cycle is reachable and must survive with refcounts restored.
+    drop(&heap, .{ .object = b });
+    collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 2), a.header.ref_count);
+    try std.testing.expectEqual(@as(u32, 1), b.header.ref_count);
+    // Now drop the external ref and collect again: the cycle is unreachable.
+    drop(&heap, .{ .object = a });
+    collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+}
+
+test "collect_cycles reclaims nothing when nothing is cyclic" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const a = try value.new_object(&heap);
+    const items = try heap.gpa.alloc(Value, 1);
+    items[0] = .{ .object = a };
+    const arr = try value.new_array(&heap, items);
+    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    drop(&heap, .{ .array = arr });
+    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+}
+
+test "the collection threshold grows when a collection frees little" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const keep = try value.new_object(&heap);
+    const before = heap.gc_threshold;
+    collect(&heap);
+    try std.testing.expect(heap.gc_threshold > before);
+    drop(&heap, .{ .object = keep });
+}
+
+test "collect_cycles frees a cycle through array items" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const obj = try value.new_object(&heap);
+    const items = try heap.gpa.alloc(Value, 1);
+    items[0] = .{ .object = obj };
+    const arr = try value.new_array(&heap, items);
+    try obj.set(heap.gpa, "arr", .{ .array = arr });
+    dup(.{ .array = arr });
+    // arr's item owns obj, obj's prop owns arr; dropping the local ref leaves an
+    // unreachable cycle through the array.
+    drop(&heap, .{ .array = arr });
+    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+}
+
+test "collect_cycles frees garbage but keeps a node it shares with a root" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const shared = try value.new_object(&heap);
+    const a = try value.new_object(&heap);
+    const b = try value.new_object(&heap);
+    try a.set(heap.gpa, "b", .{ .object = b });
+    dup(.{ .object = b });
+    try b.set(heap.gpa, "a", .{ .object = a });
+    dup(.{ .object = a });
+    try a.set(heap.gpa, "s", .{ .object = shared });
+    dup(.{ .object = shared });
+    // a <-> b is an unreachable cycle; `shared` is kept by this test (a root) even
+    // though the garbage cycle also references it.
+    drop(&heap, .{ .object = a });
+    drop(&heap, .{ .object = b });
+    try std.testing.expectEqual(@as(u32, 3), heap.live_count);
+    collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 1), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 1), shared.header.ref_count);
+    drop(&heap, .{ .object = shared });
+    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+}
+
+test "maybe_collect does not underflow when live bytes drop below the watermark" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const keep = try value.new_object(&heap);
+    collect(&heap);
+    drop(&heap, .{ .object = keep });
+    maybe_collect(&heap);
+    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
 }

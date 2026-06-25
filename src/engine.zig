@@ -106,6 +106,9 @@ pub const Engine = struct {
         var fba = std.heap.FixedBufferAllocator.init(self.scratch);
         const arena = fba.allocator();
         defer self.scratch_used = fba.end_index;
+        // Cycle collection runs only at this run boundary, a safe point where the
+        // VM stack and locals have unwound.
+        defer gc.maybe_collect(&self.heap);
 
         const tokens = try lexer.tokenize(arena, source);
         assert(tokens.len > 0);
@@ -140,6 +143,12 @@ pub const Engine = struct {
     /// baseline (the built-in console object), the no-leak invariant.
     pub fn gc_object_count(self: *const Engine) u32 {
         return self.heap.live_count;
+    }
+
+    /// Forces a cycle collection now. Acyclic garbage is already freed by
+    /// refcount; this reclaims unreachable reference cycles.
+    pub fn collect(self: *Engine) void {
+        gc.collect(&self.heap);
     }
 
     // Console output is per-run. Free the previous run's lines but keep the
@@ -336,6 +345,10 @@ test "engine: the GC object count returns to baseline after each run" {
 
     // An aborted run must also unwind to the baseline.
     try std.testing.expectError(error.ReferenceError, engine.run("var x = [1, 2]; missing;"));
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+
+    // A manual collection on an acyclic heap reclaims nothing and keeps the baseline.
+    engine.collect();
     try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
 }
 
