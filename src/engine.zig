@@ -1099,3 +1099,22 @@ test "engine: a discarded async rejection is reported" {
     try std.testing.expectEqual(@as(f64, 5), rec.last);
     try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
 }
+
+test "host loop: the engine queues microtasks but the host drives the drain" {
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    try register_promise_combinators(&engine);
+    // run() parks the reaction and queues its job, but never runs it: the engine
+    // owns the microtask layer, not the outer loop.
+    try engine.run(
+        \\var p = promiseResolve(7);
+        \\promiseThen(p, (v) => console.log(v));
+    );
+    try std.testing.expect(engine.has_pending_jobs());
+    try std.testing.expectEqual(@as(usize, 0), engine.console.items.len);
+    // The host drives the drain - the contract a C embedder follows via
+    // talas_has_pending + talas_run_pending.
+    while (engine.has_pending_jobs()) try engine.run_one_job();
+    try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
+    try std.testing.expectEqualStrings("7", engine.console.items[0]);
+}
