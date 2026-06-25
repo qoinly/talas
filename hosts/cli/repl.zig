@@ -155,6 +155,9 @@ fn raw_repl(init: std.process.Init, engine: *talas.Engine) u8 {
     editor.header = banner;
     editor.keywords = &keywords;
     editor.dot_commands = &dot_command_names;
+    // raw_repl is reached only on a tty (want_raw), so color needs just the
+    // NO_COLOR opt-out; the line-buffered fallback never colors.
+    editor.color = init.environ_map.get("NO_COLOR") == null;
     defer editor.deinit();
 
     const hist_path = history_path(init);

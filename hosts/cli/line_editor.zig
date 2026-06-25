@@ -6,9 +6,14 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const talas = @import("talas");
 
 pub const line_max = 4096;
 const history_max = 256;
+// The span buffer for per-keystroke highlighting; a line past this many tokens
+// has its tail rendered in the default color (graceful, never truncates output).
+const highlight_spans_max = 512;
+const sgr_reset = "\x1b[0m";
 // A CSI sequence we recognize is at most ESC [ 3 ~ (4 bytes); cap the parse well
 // above that so a malformed sequence cannot spin.
 const escape_max = 8;
@@ -46,6 +51,8 @@ pub const Editor = struct {
     header: []const u8 = "",
     keywords: []const []const u8 = &.{},
     dot_commands: []const []const u8 = &.{},
+    // Syntax highlighting on redraw, gated by the host (a tty with color allowed).
+    color: bool = false,
 
     pub fn init(in: *std.Io.Reader, out: *std.Io.Writer, gpa: std.mem.Allocator) Editor {
         return .{ .in = in, .out = out, .gpa = gpa };
@@ -283,12 +290,42 @@ pub const Editor = struct {
         assert(self.len <= line_max);
         self.write("\r"); // column 0
         self.write(prompt);
-        self.write(self.buf[0..self.len]);
+        self.write_line();
         self.write("\x1b[K"); // erase to end of line
-        // Move the cursor back to `pos`: go to column 0, then forward.
+        // Reposition on LOGICAL columns (prompt + pos), never the colorized byte
+        // length: SGR escapes are zero-width, so the cursor math is unchanged.
         self.write("\r");
         self.forward(prompt.len + self.pos);
         self.flush();
+    }
+
+    // Writes the edit buffer, syntax-highlighted when color is on. Best-effort:
+    // the span pass never errors, an unrecognized byte is a default-color gap, and
+    // a partial line just colors what lexes - the redraw cannot crash. Allocates
+    // nothing (the span buffer is on the stack).
+    fn write_line(self: *Editor) void {
+        assert(self.len <= line_max); // every slice below is bounded by this
+        if (!self.color) {
+            self.write(self.buf[0..self.len]);
+            return;
+        }
+        var spans: [highlight_spans_max]talas.Span = undefined;
+        const n = talas.tokenize_spans(self.buf[0..self.len], &spans);
+        assert(n <= highlight_spans_max);
+        var last: u32 = 0;
+        for (spans[0..n]) |sp| {
+            if (sp.start > last) self.write(self.buf[last..sp.start]); // gap: default color
+            const sgr = sgr_for(sp.kind);
+            if (sgr.len == 0) {
+                self.write(self.buf[sp.start .. sp.start + sp.len]);
+            } else {
+                self.write(sgr);
+                self.write(self.buf[sp.start .. sp.start + sp.len]);
+                self.write(sgr_reset);
+            }
+            last = sp.start + sp.len;
+        }
+        if (last < self.len) self.write(self.buf[last..self.len]); // trailing gap
     }
 
     fn forward(self: *Editor, cols: usize) void {
@@ -306,6 +343,23 @@ pub const Editor = struct {
         self.out.flush() catch {};
     }
 };
+
+// The SGR color for a token kind, "" for kinds left in the default color. Each
+// string is a short comptime constant, so the per-refresh escape output is
+// bounded by highlight_spans_max colored spans.
+fn sgr_for(kind: talas.TokenKind) []const u8 {
+    return switch (kind) {
+        // keywords: magenta
+        .kw_var, .kw_while, .kw_for, .kw_if, .kw_else => "\x1b[35m",
+        .kw_function, .kw_yield, .kw_async, .kw_await => "\x1b[35m",
+        .string => "\x1b[32m", // strings: green
+        .number => "\x1b[33m", // numbers: yellow
+        // operators: cyan
+        .plus, .star, .or_or, .and_and, .bang => "\x1b[36m",
+        .lt, .gt, .le, .ge, .eq, .ne, .assign, .arrow => "\x1b[36m",
+        else => "", // idents, brackets, punctuation: default
+    };
+}
 
 // A byte that belongs to a completable token: an identifier char, or '.' so a
 // dot-command (".help") completes as one word.
@@ -427,4 +481,25 @@ test "load_history_lines loads a blob, newest recallable first" {
     ed.load_history_lines("first\nsecond\nthird\n"); // trailing newline -> empty tail skipped
     try std.testing.expect(ed.hist_count == 3);
     try std.testing.expectEqualStrings("third", ed.read_line("> ").?);
+}
+
+test "color on wraps a keyword in SGR" {
+    var in = std.Io.Reader.fixed("var\r");
+    var obuf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&obuf);
+    var ed = Editor.init(&in, &out, std.testing.allocator);
+    ed.color = true;
+    defer ed.deinit();
+    _ = ed.read_line("> ");
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\x1b[35mvar" ++ sgr_reset) != null);
+}
+
+test "color off writes the buffer plain (no SGR color codes)" {
+    var in = std.Io.Reader.fixed("var\r");
+    var obuf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&obuf);
+    var ed = Editor.init(&in, &out, std.testing.allocator); // color defaults off
+    defer ed.deinit();
+    _ = ed.read_line("> ");
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\x1b[35m") == null);
 }
