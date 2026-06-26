@@ -41,7 +41,7 @@ const Compiler = struct {
     arena: std.mem.Allocator,
     enclosing: ?*Compiler = null,
     code: std.ArrayList(bc.Inst) = .empty,
-    constants: std.ArrayList(value.Value) = .empty,
+    constants: std.ArrayList(bc.Constant) = .empty,
     locals: std.ArrayList([]const u8) = .empty,
     protos: std.ArrayList(bc.FnProto) = .empty,
     captures: std.ArrayList(u32) = .empty,
@@ -67,10 +67,10 @@ const Compiler = struct {
         self.code.items[index].operand = @intCast(self.code.items.len);
     }
 
-    fn add_constant(self: *Compiler, v: value.Value) Error!u32 {
+    fn add_constant(self: *Compiler, c: bc.Constant) Error!u32 {
         if (self.constants.items.len >= limits.const_pool_max) return error.TooManyConstants;
         const index: u32 = @intCast(self.constants.items.len);
-        try self.constants.append(self.arena, v);
+        try self.constants.append(self.arena, c);
         return index;
     }
 
@@ -143,7 +143,7 @@ const Compiler = struct {
                 // A top-level `var` is a global (spec-correct, and it persists
                 // across REPL lines); inside a function it stays a frame local.
                 if (self.enclosing == null) {
-                    try self.emit(.store_global, try self.add_constant(.{ .string = decl.name }));
+                    try self.emit(.store_global, try self.add_constant(.{ .bytes = decl.name }));
                 } else {
                     const slot = try self.declare_local(decl.name);
                     try self.emit(.store_local, slot);
@@ -206,11 +206,11 @@ const Compiler = struct {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (expr.*) {
             .number => |n| try self.emit(.push_const, try self.add_constant(.{ .number = n })),
-            .string => |s| try self.emit(.push_const, try self.add_constant(.{ .string = s })),
+            .string => |s| try self.emit(.make_string, try self.add_constant(.{ .bytes = s })),
             .ident => |name| switch (try self.resolve(name)) {
                 .local => |slot| try self.emit(.load_local, slot),
                 .capture => |index| try self.emit(.load_capture, index),
-                .global => try self.emit(.load_global, try self.add_constant(.{ .string = name })),
+                .global => try self.emit(.load_global, try self.add_constant(.{ .bytes = name })),
             },
             .array => |elems| {
                 for (elems) |elem| try self.compile_expr(elem, depth + 1);
@@ -218,7 +218,7 @@ const Compiler = struct {
             },
             .member => |m| {
                 try self.compile_expr(m.object, depth + 1);
-                try self.emit(.get_prop, try self.add_constant(.{ .string = m.name }));
+                try self.emit(.get_prop, try self.add_constant(.{ .bytes = m.name }));
             },
             .index => |idx| {
                 try self.compile_expr(idx.object, depth + 1);
@@ -249,7 +249,7 @@ const Compiler = struct {
                     const m = c.callee.member;
                     try self.compile_expr(m.object, depth + 1);
                     try self.emit(.dup, 0);
-                    try self.emit(.get_prop, try self.add_constant(.{ .string = m.name }));
+                    try self.emit(.get_prop, try self.add_constant(.{ .bytes = m.name }));
                     for (c.args) |arg| try self.compile_expr(arg, depth + 1);
                     try self.emit(.call_method, @intCast(c.args.len));
                 } else {
@@ -268,7 +268,7 @@ const Compiler = struct {
                     },
                     .global => {
                         try self.emit(.dup, 0);
-                        try self.emit(.store_global, try self.add_constant(.{ .string = a.name }));
+                        try self.emit(.store_global, try self.add_constant(.{ .bytes = a.name }));
                     },
                     .capture => return error.AssignToNonLocal,
                 }

@@ -6,7 +6,8 @@
 const value = @import("value.zig");
 
 pub const Op = enum(u8) {
-    push_const, // operand: constant index -> push constants[operand]
+    push_const, // operand: constant index -> push the number constants[operand]
+    make_string, // operand: constant index -> push a fresh heap string of constants[operand].bytes
     push_undef,
     dup,
     load_local, // operand: slot -> push locals[base + operand]
@@ -44,9 +45,17 @@ pub const Inst = struct {
     operand: u32 = 0,
 };
 
+// A compile-time constant: a number literal, or the bytes of a string literal /
+// a name (load_global/store_global/get_prop). Strings are no longer Values at
+// compile time (a heap String needs the runtime heap); make_string builds one.
+pub const Constant = union(enum) {
+    number: f64,
+    bytes: []const u8,
+};
+
 pub const Chunk = struct {
     code: []const Inst,
-    constants: []const value.Value,
+    constants: []const Constant,
     protos: []const FnProto,
     local_count: u32,
 };

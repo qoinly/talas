@@ -19,8 +19,9 @@ pub const Error = error{
 };
 
 // Objects and arrays are built on the GC heap (so a script can hold them); their
-// payloads (props, items) use heap.gpa so the collector frees them. Strings stay
-// in the arena, borrowed. A parse failure drops whatever subtree was built.
+// payloads (props, items) use heap.gpa so the collector frees them. A string value
+// is a refcounted heap String (it may be stored and outlive the arena); object keys
+// stay arena-borrowed. A parse failure drops whatever subtree was built.
 const Parser = struct {
     src: []const u8,
     pos: usize = 0,
@@ -47,7 +48,7 @@ const Parser = struct {
         return switch (self.peek()) {
             '{' => self.parse_object(depth),
             '[' => self.parse_array(depth),
-            '"' => .{ .string = try self.parse_string() },
+            '"' => .{ .string = try value.new_string(self.heap, try self.parse_string()) },
             't' => self.parse_literal("true", .{ .boolean = true }),
             'f' => self.parse_literal("false", .{ .boolean = false }),
             'n' => self.parse_literal("null", .nul),
@@ -225,7 +226,7 @@ test "json parses a nested object and array" {
     try std.testing.expectEqual(@as(usize, 1), items.array.items.len);
     const first = items.array.items[0];
     try std.testing.expectEqual(@as(f64, 1), first.object.get("id").number);
-    try std.testing.expectEqualStrings("alice", first.object.get("name").string);
+    try std.testing.expectEqualStrings("alice", first.object.get("name").string.bytes);
     try std.testing.expect(v.object.get("ok").boolean);
 }
 

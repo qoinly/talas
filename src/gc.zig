@@ -102,11 +102,26 @@ pub const Heap = struct {
     collecting: bool = false,
     live_count: u32 = 0,
     bytes_allocated: u64 = 0,
+    // The GC-heap high-water mark. bytes_allocated returns to baseline after a run
+    // frees its garbage, so the peak is the deterministic low-resource signal the
+    // bench reports (a string moved from the arena to the heap shows here, not in
+    // the arena footprint).
+    bytes_allocated_peak: u64 = 0,
     gc_threshold: u64 = gc_threshold_min,
     bytes_at_last_collection: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) Heap {
         return .{ .gpa = gpa };
+    }
+
+    /// Charge `extra` newly-allocated bytes against the GC-heap total and advance
+    /// the high-water mark. Used for both the cell (create) and a String's owned
+    /// byte payload, so the peak reflects real heap memory, not just cell counts.
+    pub fn account_alloc(self: *Heap, extra: u64) void {
+        self.bytes_allocated += extra;
+        if (self.bytes_allocated > self.bytes_allocated_peak) {
+            self.bytes_allocated_peak = self.bytes_allocated;
+        }
     }
 
     /// A non-empty list at teardown is a leaked object - a missing drop.
@@ -131,7 +146,8 @@ pub const Heap = struct {
 
     /// A new object enters at ref_count 1 (the creating reference) and at the
     /// list head. T's first field must be `header`, so a bare *GCHeader from the
-    /// list recovers it. bytes_allocated counts the cell only, not its payload.
+    /// list recovers it. This charges the cell only; a String adds its byte
+    /// payload via account_alloc so the heap total reflects real memory.
     pub fn create(self: *Heap, comptime T: type, obj_kind: ObjKind) Error!*T {
         comptime assert_headered(T);
         if (self.live_count >= limits.gc_object_max) return error.TooManyObjects;
@@ -145,7 +161,7 @@ pub const Heap = struct {
         if (self.list) |head| head.prev = &obj.header;
         self.list = &obj.header;
         self.live_count += 1;
-        self.bytes_allocated += @sizeOf(T);
+        self.account_alloc(@sizeOf(T));
         assert(obj.header.ref_count == 1);
         assert(self.list == &obj.header);
         assert(self.live_count <= limits.gc_object_max);
@@ -262,7 +278,14 @@ pub const Heap = struct {
                 self.bytes_allocated -= @sizeOf(value.FinalizationRegistry);
                 self.gpa.destroy(reg);
             },
-            .string => unreachable,
+            .string => {
+                const s: *value.String = parent_of(value.String, header);
+                const payload = s.bytes.len;
+                self.gpa.free(s.bytes);
+                assert(self.bytes_allocated >= @sizeOf(value.String) + payload);
+                self.bytes_allocated -= @sizeOf(value.String) + payload;
+                self.gpa.destroy(s);
+            },
         }
         self.live_count -= 1;
     }
@@ -468,7 +491,7 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
             decref_child(heap, reg.cleanup, pending);
             for (reg.cells.items) |cell| decref_child(heap, cell.held, pending);
         },
-        .string => unreachable,
+        .string => {}, // a string is a leaf: no owned GC children to walk
     }
 }
 
@@ -608,7 +631,7 @@ fn decref_internal(header: *GCHeader) void {
             decref_one(reg.cleanup);
             for (reg.cells.items) |cell| decref_one(cell.held);
         },
-        .string => unreachable,
+        .string => {}, // a string is a leaf: no owned GC children to walk
     }
 }
 
@@ -665,7 +688,7 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
             restore_one(reg.cleanup, worklist, top, cap);
             for (reg.cells.items) |cell| restore_one(cell.held, worklist, top, cap);
         },
-        .string => unreachable,
+        .string => {}, // a string is a leaf: no owned GC children to walk
     }
 }
 
@@ -788,7 +811,7 @@ test "drop is a no-op for immediates" {
     var heap = Heap.init(std.testing.allocator);
     defer heap.deinit();
     drop(&heap, .{ .number = 7 });
-    drop(&heap, .{ .string = "x" });
+    drop(&heap, .undef);
     dup(.{ .boolean = true });
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
 }

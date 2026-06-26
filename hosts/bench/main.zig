@@ -1,6 +1,7 @@
 //! Engine benchmark. Reports end-to-end run() latency (tokenize + parse +
-//! compile + execute, fresh each call) and the exact scratch-arena footprint per
-//! script, plus a hot-loop execute throughput. Built ReleaseFast via
+//! compile + execute, fresh each call), the per-script scratch-arena footprint,
+//! and the GC-heap high-water (so memory that moved from the arena onto the heap
+//! is visible), plus a hot-loop execute throughput. Built ReleaseFast via
 //! `zig build bench`. min-of-N with consumed results; no chunk caching.
 
 const std = @import("std");
@@ -123,6 +124,8 @@ fn bench_one(
     var w: u64 = 0;
     while (w < warmup_iters) : (w += 1) try engine.run(source);
     const scratch_bytes = engine.scratch_used;
+    // The GC-heap high-water over the warmed-up identical runs = the per-run peak.
+    const gc_peak = engine.gc_heap_peak();
 
     var min_ns: u64 = std.math.maxInt(u64);
     var sum_ns: u64 = 0;
@@ -145,7 +148,7 @@ fn bench_one(
     const min_per_op = min_ns / iters;
     const avg_per_op = (sum_ns / trials) / iters;
     std.debug.print(
-        "{s:<14} iters={d:>7}  min={d:>6} ns/op  avg={d:>6} ns/op  scratch={d} B\n",
-        .{ name, iters, min_per_op, avg_per_op, scratch_bytes },
+        "{s:<14} iters={d:>7}  min={d:>6} ns/op  avg={d:>6} ns/op  scratch={d} B  gc-heap={d} B\n",
+        .{ name, iters, min_per_op, avg_per_op, scratch_bytes, gc_peak },
     );
 }

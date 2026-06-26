@@ -1,7 +1,8 @@
 //! The runtime value model shared by the compiler, VM, and host bindings. The
-//! reference kinds (Object, Array, Closure) each embed a GCHeader as their first
-//! field so the heap can thread and refcount them; strings are borrowed slices,
-//! not GC-managed, since a string holds no GC child and so needs no header.
+//! reference kinds (String, Array, Object, Closure) each embed a GCHeader as their
+//! first field so the heap can thread and refcount them. A string is a GC-managed
+//! leaf (no GC children) so one stored in a global or array survives the per-run
+//! scratch-arena reset, freed by refcount like the other reference kinds.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -24,10 +25,12 @@ pub const Value = union(enum) {
     nul,
     boolean: bool,
     number: f64,
-    string: []const u8,
     native: NativeFn,
     // The GC reference kinds are kept last and contiguous so header()/is_gc reduce
-    // to a tag range check; the comptime block below locks that layout.
+    // to a tag range check; the comptime block below locks that layout. A string is
+    // GC-managed (heap-allocated + refcounted) so one stored in a global or array
+    // survives the per-run scratch-arena reset, freed by refcount.
+    string: *String,
     array: *Array,
     object: *Object,
     closure: *Closure,
@@ -55,19 +58,20 @@ pub const Value = union(enum) {
             .undef, .nul => false,
             .boolean => |b| b,
             .number => |n| n != 0 and !std.math.isNan(n),
-            .string => |s| s.len != 0,
+            .string => |s| s.bytes.len != 0,
             .array, .object, .native, .closure => true,
             .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
         };
     }
 
-    /// The reference kinds the GC manages. `string` is a borrowed slice and
-    /// `native` a bare function pointer, so both are immediates here.
+    /// The reference kinds the GC manages. A string is now heap-allocated +
+    /// refcounted; only `native` (a bare function pointer) and the scalars are
+    /// immediates here.
     pub fn is_gc(self: Value) bool {
         return switch (self) {
-            .object, .array, .closure, .weak_ref, .promise => true,
+            .string, .object, .array, .closure, .weak_ref, .promise => true,
             .coroutine, .combinator, .finalization_registry => true,
-            .undef, .nul, .boolean, .number, .string, .native => false,
+            .undef, .nul, .boolean, .number, .native => false,
         };
     }
 
@@ -75,6 +79,7 @@ pub const Value = union(enum) {
     /// is field 0 of each reference kind, so this aliases the object itself.
     pub fn header(self: Value) ?*gc.GCHeader {
         return switch (self) {
+            .string => |s| &s.header,
             .object => |o| &o.header,
             .array => |a| &a.header,
             .closure => |c| &c.header,
@@ -92,6 +97,7 @@ comptime {
     // header()/is_gc compile to a tag range check only while the GC reference
     // kinds stay the last contiguous tags of the union.
     const Tag = std.meta.Tag(Value);
+    assert(@intFromEnum(Tag.string) + 1 == @intFromEnum(Tag.array));
     assert(@intFromEnum(Tag.array) + 1 == @intFromEnum(Tag.object));
     assert(@intFromEnum(Tag.object) + 1 == @intFromEnum(Tag.closure));
     assert(@intFromEnum(Tag.closure) + 1 == @intFromEnum(Tag.weak_ref));
@@ -101,6 +107,14 @@ comptime {
     assert(@intFromEnum(Tag.combinator) + 1 == @intFromEnum(Tag.finalization_registry));
     assert(@intFromEnum(Tag.finalization_registry) + 1 == std.meta.fields(Value).len);
 }
+
+/// A heap-allocated, refcounted string. `bytes` is owned (gpa-allocated) and
+/// freed with the cell. A string holds no GC child, so the collector treats it
+/// as a leaf.
+pub const String = struct {
+    header: gc.GCHeader align(header_align),
+    bytes: []const u8 = &.{},
+};
 
 pub const Object = struct {
     header: gc.GCHeader align(header_align),
@@ -229,8 +243,8 @@ pub const WeakRef = struct {
     /// The live target, or undefined once it has been collected.
     pub fn deref(self: *const WeakRef) Value {
         const target = self.target orelse return .undef;
-        assert(target.kind() != .string);
         return switch (target.kind()) {
+            .string => .{ .string = gc.parent_of(String, target) },
             .object => .{ .object = gc.parent_of(Object, target) },
             .array => .{ .array = gc.parent_of(Array, target) },
             .closure => .{ .closure = gc.parent_of(Closure, target) },
@@ -241,7 +255,6 @@ pub const WeakRef = struct {
             .finalization_registry => .{
                 .finalization_registry = gc.parent_of(FinalizationRegistry, target),
             },
-            .string => unreachable,
         };
     }
 };
@@ -261,6 +274,20 @@ pub fn new_array(heap: *gc.Heap, items: []Value) gc.Error!*Array {
     arr.items = items;
     assert(arr.header.ref_count == 1);
     return arr;
+}
+
+/// A fresh heap String owning a copy of `bytes` (refcount 1). The source may be
+/// freed afterwards; the String keeps its own gpa-owned copy.
+pub fn new_string(heap: *gc.Heap, bytes: []const u8) gc.Error!*String {
+    const owned = try heap.gpa.dupe(u8, bytes);
+    errdefer heap.gpa.free(owned);
+    const s = try heap.create(String, .string);
+    s.bytes = owned;
+    // create charged the cell; charge the owned byte payload too so the GC-heap
+    // high-water reflects the real string memory (freed symmetrically in free_cell).
+    heap.account_alloc(owned.len);
+    assert(s.header.ref_count == 1);
+    return s;
 }
 
 pub fn new_closure(heap: *gc.Heap, proto: *const bc.FnProto, captures: []Value) gc.Error!*Closure {
@@ -340,7 +367,7 @@ pub fn new_finalization_registry(heap: *gc.Heap, cleanup: Value) gc.Error!*Final
 /// and arrays; the other cases return borrowed or static text.
 pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]const u8 {
     return switch (v) {
-        .string => |s| s,
+        .string => |s| s.bytes,
         .array => |a| try array_to_string(arena, a.items),
         .number => |n| try number_to_string(arena, n),
         .boolean => |b| if (b) "true" else "false",
@@ -383,7 +410,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
         .undef, .nul => true,
         .boolean => a.boolean == b.boolean,
         .number => a.number == b.number,
-        .string => std.mem.eql(u8, a.string, b.string),
+        .string => std.mem.eql(u8, a.string.bytes, b.string.bytes),
         .array => a.array == b.array,
         .object => a.object == b.object,
         .native => a.native == b.native,
@@ -400,7 +427,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
 /// string/string; anything else returns null (callers treat null as false).
 pub fn compare(a: Value, b: Value) ?std.math.Order {
     if (a == .number and b == .number) return std.math.order(a.number, b.number);
-    if (a == .string and b == .string) return std.mem.order(u8, a.string, b.string);
+    if (a == .string and b == .string) return std.mem.order(u8, a.string.bytes, b.string.bytes);
     return null;
 }
 
@@ -418,8 +445,10 @@ test "is_truthy follows JS truthiness" {
     const undef: Value = .undef;
     const zero: Value = .{ .number = 0 };
     const one: Value = .{ .number = 1 };
-    const empty: Value = .{ .string = "" };
-    const text: Value = .{ .string = "x" };
+    var empty_str = String{ .header = undefined, .bytes = "" };
+    var text_str = String{ .header = undefined, .bytes = "x" };
+    const empty: Value = .{ .string = &empty_str };
+    const text: Value = .{ .string = &text_str };
     try std.testing.expect(!undef.is_truthy());
     try std.testing.expect(!zero.is_truthy());
     try std.testing.expect(one.is_truthy());
@@ -431,7 +460,7 @@ test "is_gc separates heap references from immediates" {
     try std.testing.expect((Value{ .object = undefined }).is_gc());
     try std.testing.expect((Value{ .array = undefined }).is_gc());
     try std.testing.expect((Value{ .closure = undefined }).is_gc());
-    try std.testing.expect(!(Value{ .string = "x" }).is_gc());
+    try std.testing.expect((Value{ .string = undefined }).is_gc());
     try std.testing.expect(!(Value{ .number = 1 }).is_gc());
     try std.testing.expect(!(@as(Value, .undef)).is_gc());
 }
@@ -439,7 +468,8 @@ test "is_gc separates heap references from immediates" {
 test "array to_string joins with commas and is truthy" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var items = [_]Value{ .{ .number = 1 }, .{ .string = "a" }, .{ .number = 2 } };
+    var a_str = String{ .header = undefined, .bytes = "a" };
+    var items = [_]Value{ .{ .number = 1 }, .{ .string = &a_str }, .{ .number = 2 } };
     var array = Array{ .header = undefined, .items = &items };
     const s = try to_string(arena.allocator(), .{ .array = &array });
     try std.testing.expectEqualStrings("1,a,2", s);

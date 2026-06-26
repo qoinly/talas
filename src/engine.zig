@@ -187,6 +187,13 @@ pub const Engine = struct {
         return self.heap.live_count;
     }
 
+    /// The GC-heap high-water mark in bytes (cells plus owned string payloads).
+    /// The deterministic memory signal for the bench: a value moved from the
+    /// per-run arena onto the GC heap shows here even when arena bytes stay flat.
+    pub fn gc_heap_peak(self: *const Engine) u64 {
+        return self.heap.bytes_allocated_peak;
+    }
+
     /// Forces a cycle collection now. Acyclic garbage is already freed by
     /// refcount; this reclaims unreachable reference cycles.
     pub fn collect(self: *Engine) void {
@@ -382,7 +389,7 @@ fn native_apply(ctx: *anyopaque, args: []const Value) Value {
 fn native_parse_json(ctx: *anyopaque, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or args[0] != .string) return .undef;
-    return json.parse(host.heap, host.arena, args[0].string) catch .undef;
+    return json.parse(host.heap, host.arena, args[0].string.bytes) catch .undef;
 }
 
 fn native_array_len(ctx: *anyopaque, args: []const Value) Value {
@@ -767,6 +774,46 @@ test "engine: a top-level var persists across run() calls in one engine" {
     try std.testing.expectEqualStrings("42", engine.console.items[0]);
 }
 
+test "engine: a heap string in a global or array survives the arena reset" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    // A string is a refcounted heap value, so one stored in a global (or inside a
+    // persisted array) outlives the per-run scratch arena that produced it. Before
+    // strings became GC objects the next run's arena reset dangled the borrowed
+    // bytes - a use-after-free that read back as garbage.
+    try engine.run(
+        \\var s = "hello_world";
+    );
+    try engine.run(
+        \\var a = ["keepme"];
+    );
+    // A concatenation result is itself a heap string and persists as a global.
+    try engine.run(
+        \\var c = "ab" + "cd";
+    );
+    // An intervening allocation-heavy run reuses and overwrites the scratch arena
+    // that produced the strings above.
+    try engine.run(
+        \\var junk = "aaaaaaaaaaaaaaaa" + "bbbbbbbbbbbbbbbb";
+    );
+    // A later run, after every producing arena has reset, reads them all back
+    // intact (the console clears each run, so these three logs accumulate here).
+    try engine.run(
+        \\console.log(s);
+        \\console.log(a[0]);
+        \\console.log(c + a[0]);
+    );
+    try std.testing.expectEqual(@as(usize, 3), engine.console.items.len);
+    try std.testing.expectEqualStrings("hello_world", engine.console.items[0]);
+    try std.testing.expectEqualStrings("keepme", engine.console.items[1]);
+    try std.testing.expectEqualStrings("abcdkeepme", engine.console.items[2]);
+    // Live globals: console, s, the array a plus its element string, c, junk = 6.
+    // They all free at engine.deinit() (the defer's live_count == 0 assert is the
+    // un-gameable no-leak guard for the new refcounted strings).
+    try std.testing.expectEqual(@as(u32, 6), engine.gc_object_count());
+}
+
 test "engine: a var inside a function stays a frame local, not a global" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
@@ -1125,8 +1172,9 @@ test "engine: promiseAll rejects on the first rejection" {
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
     try std.testing.expectEqualStrings("boom", engine.console.items[0]);
     // The top-level var `r` (the combinator's result promise) persists as a
-    // global; its rejection reason is a string, so with console that is 2.
-    try std.testing.expectEqual(@as(u32, 2), engine.gc_object_count());
+    // global; its rejection reason is a heap string, so with console and the
+    // reason that is 3.
+    try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
 }
 
 test "engine: promiseRace settles with the first input" {
@@ -1156,10 +1204,10 @@ test "engine: promiseAllSettled reports each status" {
     try engine.run_pending_jobs();
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
     try std.testing.expectEqualStrings("fulfilledrejected", engine.console.items[0]);
-    // The top-level var `r` (the result promise) persists as a global and
-    // keeps its settled value alive - the result array plus its two status
-    // objects. With console that is 5.
-    try std.testing.expectEqual(@as(u32, 5), engine.gc_object_count());
+    // The top-level var `r` (the result promise) persists as a global and keeps
+    // its settled value alive: the result array, its two status entry objects,
+    // and the two heap status strings. With console that is 7.
+    try std.testing.expectEqual(@as(u32, 7), engine.gc_object_count());
 }
 
 test "engine: promiseAny fulfills with the first fulfillment" {

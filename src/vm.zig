@@ -157,9 +157,19 @@ pub const Vm = struct {
             const inst = frame.chunk.code[frame.ip];
             frame.ip += 1;
             switch (inst.op) {
-                // Constants are compile-time literals (number or borrowed string),
-                // never GC, so the stack borrows them without a dup.
-                .push_const => self.push(frame.chunk.constants[inst.operand]),
+                // A push_const constant is always a number literal; make_string
+                // builds a fresh heap String the stack owns (refcount 1), so a
+                // string stored in a global or array survives the arena reset.
+                .push_const => {
+                    const c = frame.chunk.constants[inst.operand];
+                    assert(c == .number);
+                    self.push(.{ .number = c.number });
+                },
+                .make_string => {
+                    const c = frame.chunk.constants[inst.operand];
+                    assert(c == .bytes);
+                    self.push(.{ .string = try value.new_string(self.heap, c.bytes) });
+                },
                 .push_undef => self.push(.undef),
                 .dup => {
                     assert(self.sp > 0);
@@ -243,9 +253,9 @@ pub const Vm = struct {
     }
 
     fn const_name(chunk: *const bc.Chunk, index: u32) []const u8 {
-        const v = chunk.constants[index];
-        assert(v == .string);
-        return v.string;
+        const c = chunk.constants[index];
+        assert(c == .bytes);
+        return c.bytes;
     }
 
     fn exec_load_global(self: *Vm, chunk: *const bc.Chunk, name_index: u32) Error!void {
@@ -276,7 +286,7 @@ pub const Vm = struct {
                 self.push(prop);
             },
             .array => |a| self.push(length_or_undef(name, a.items.len)),
-            .string => |s| self.push(length_or_undef(name, s.len)),
+            .string => |s| self.push(length_or_undef(name, s.bytes.len)),
             else => {
                 self.err_message = std.fmt.allocPrint(
                     self.arena,
@@ -669,8 +679,11 @@ pub const Vm = struct {
         }
         const as = value.to_string(self.arena, a) catch return error.OutOfMemory;
         const bs = value.to_string(self.arena, b) catch return error.OutOfMemory;
+        // Concatenate in the scratch arena, then copy onto the heap so the result
+        // is a refcounted String that outlives the arena (a global/array may keep it).
         const joined = std.mem.concat(self.arena, u8, &.{ as, bs }) catch return error.OutOfMemory;
-        self.push(.{ .string = joined });
+        const s = value.new_string(self.heap, joined) catch return error.OutOfMemory;
+        self.push(.{ .string = s });
     }
 
     fn exec_equal(self: *Vm, negate: bool) void {
@@ -747,7 +760,7 @@ const TestVm = struct {
 
 fn gen_proto(
     code: []const bc.Inst,
-    consts: []const Value,
+    consts: []const bc.Constant,
     local_count: u32,
     param_count: u32,
 ) bc.FnProto {
@@ -766,7 +779,7 @@ test "coroutine: a generator yields its values then completes" {
     defer h.deinit(ta);
 
     // function* g() { yield 1; yield 2; return 3; }
-    const consts = [_]Value{ .{ .number = 1 }, .{ .number = 2 }, .{ .number = 3 } };
+    const consts = [_]bc.Constant{ .{ .number = 1 }, .{ .number = 2 }, .{ .number = 3 } };
     const code = [_]bc.Inst{
         .{ .op = .push_const, .operand = 0 }, .{ .op = .yield },   .{ .op = .pop },
         .{ .op = .push_const, .operand = 1 }, .{ .op = .yield },   .{ .op = .pop },
@@ -880,7 +893,7 @@ test "coroutine: resume drops the sent value when restore overflows" {
     defer h.deinit(ta);
 
     // function* g() { yield 0; yield 1; }
-    const consts = [_]Value{ .{ .number = 0 }, .{ .number = 1 } };
+    const consts = [_]bc.Constant{ .{ .number = 0 }, .{ .number = 1 } };
     const code = [_]bc.Inst{
         .{ .op = .push_const, .operand = 0 }, .{ .op = .yield },   .{ .op = .pop },
         .{ .op = .push_const, .operand = 1 }, .{ .op = .yield },   .{ .op = .pop },
@@ -910,7 +923,7 @@ test "coroutine: resume reserves the sent-value stack slot" {
     defer h.deinit(ta);
 
     // function* g() { ...; yield 2; } leaving one value below the yield on the stack.
-    const consts = [_]Value{ .{ .number = 1 }, .{ .number = 2 } };
+    const consts = [_]bc.Constant{ .{ .number = 1 }, .{ .number = 2 } };
     const code = [_]bc.Inst{
         .{ .op = .push_const, .operand = 0 }, .{ .op = .push_const, .operand = 1 },
         .{ .op = .yield },                    .{ .op = .pop },

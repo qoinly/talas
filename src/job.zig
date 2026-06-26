@@ -419,8 +419,14 @@ fn fulfill_with_slots(heap: *gc.Heap, queue: *Queue, state: *CombinatorState) Er
 fn make_settled_entry(heap: *gc.Heap, val: Value, is_rejection: bool) Error!Value {
     const obj = try value.new_object(heap);
     errdefer gc.drop(heap, .{ .object = obj });
-    const status: Value = .{ .string = if (is_rejection) "rejected" else "fulfilled" };
-    try obj.set(heap.gpa, "status", status);
+    // status is a fresh heap String (refcount 1); set MOVES it into obj, so drop
+    // it only if the transfer itself fails (obj does not own it yet).
+    const status_text = if (is_rejection) "rejected" else "fulfilled";
+    const status: Value = .{ .string = try value.new_string(heap, status_text) };
+    obj.set(heap.gpa, "status", status) catch |err| {
+        gc.drop(heap, status);
+        return error_from(err);
+    };
     gc.dup(val);
     obj.set(heap.gpa, if (is_rejection) "reason" else "value", val) catch |err| {
         gc.drop(heap, val);
