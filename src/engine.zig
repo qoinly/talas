@@ -460,6 +460,7 @@ fn error_what(e: RunError) []const u8 {
         error.TooManyProtos => "too many functions",
         error.TooManyCaptures => "too many captured variables",
         error.AssignToNonLocal => "cannot assign to a captured variable",
+        error.AssignToConst => "assignment to a constant variable",
         error.YieldOutsideGenerator => "yield outside a generator function",
         error.AwaitOutsideAsync => "await outside an async function",
         error.CodeTooLong => "function body is too long",
@@ -1018,6 +1019,41 @@ test "engine: the top-level completion value is the last statement's value" {
     try std.testing.expect(engine.completion().is(.undef));
     try engine.run("");
     try std.testing.expect(engine.completion().is(.undef));
+}
+
+test "engine: true / false / null literals evaluate and are truthy-correct" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try engine.run("true;");
+    try std.testing.expect(engine.completion().is(.boolean) and engine.completion().as_bool());
+    try engine.run("false;");
+    try std.testing.expect(engine.completion().is(.boolean) and !engine.completion().as_bool());
+    try engine.run("null;");
+    try std.testing.expect(engine.completion().is(.nul));
+    // Truthiness drives control flow: true / a non-null value take the branch, false
+    // and null do not. `_` echoes the taken branch's last value.
+    try engine.run("if (true) { 1; } else { 2; }");
+    try engine.run("var t = 0; if (false) { t = 1; } t;");
+    try std.testing.expectEqual(@as(f64, 0), engine.completion().as_number());
+    try engine.run("var n = 0; if (null) { n = 1; } n;");
+    try std.testing.expectEqual(@as(f64, 0), engine.completion().as_number());
+}
+
+test "engine: const rejects reassignment; let and var allow it" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    // let is reassignable; the declared value reads back.
+    try engine.run("let x = 5; x = 7; x;");
+    try std.testing.expectEqual(@as(f64, 7), engine.completion().as_number());
+    try engine.run("const c = 10; c;");
+    try std.testing.expectEqual(@as(f64, 10), engine.completion().as_number());
+    // Reassigning a const declared in the same run is a compile error (the run
+    // mutates nothing - it never reaches the VM). A local const is rejected too.
+    try std.testing.expectError(error.AssignToConst, engine.run("const k = 1; k = 2;"));
+    const local = "var f = async function() { const j = 1; j = 2; }; f();";
+    try std.testing.expectError(error.AssignToConst, engine.run(local));
 }
 
 test "engine: bind_completion exposes the last value as a global, skipping undefined" {

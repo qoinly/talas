@@ -3,6 +3,8 @@
 pub const Expr = union(enum) {
     number: f64,
     string: []const u8,
+    boolean: bool,
+    null_,
     ident: []const u8,
     array: []const *Expr,
     arrow: Arrow,
@@ -43,7 +45,9 @@ pub const Stmt = union(enum) {
     for_: For,
     if_: If,
 
-    pub const VarDecl = struct { name: []const u8, value: ?*Expr };
+    // var / let / const all declare one binding kind here; only is_const is tracked,
+    // to reject reassignment. Block scoping and TDZ are not modeled.
+    pub const VarDecl = struct { name: []const u8, value: ?*Expr, is_const: bool = false };
     pub const While = struct { cond: *Expr, body: *Stmt };
     pub const For = struct { init: ?*Stmt, cond: ?*Expr, update: ?*Expr, body: *Stmt };
     pub const If = struct { cond: *Expr, then: *Stmt, else_: ?*Stmt };

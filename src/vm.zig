@@ -206,6 +206,21 @@ pub const Vm = struct {
                 inst = try self.step(frame);
                 continue :dispatch inst.op;
             },
+            .push_true => {
+                self.push(Value.from_bool(true));
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .push_false => {
+                self.push(Value.from_bool(false));
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .push_null => {
+                self.push(Value.nul);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
             .dup => {
                 assert(self.sp > 0);
                 const top = self.stack[self.sp - 1];

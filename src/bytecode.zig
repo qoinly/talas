@@ -11,6 +11,9 @@ pub const Op = enum(u8) {
     push_const, // operand: constant index -> push the number constants[operand]
     make_string, // operand: constant index -> push a fresh heap string of constants[operand].bytes
     push_undef,
+    push_true,
+    push_false,
+    push_null,
     dup,
     load_local, // operand: slot -> push locals[base + operand]
     store_local, // operand: slot -> locals[base + operand] = pop

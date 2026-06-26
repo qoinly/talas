@@ -15,6 +15,7 @@ pub const Error = error{
     TooManyProtos,
     TooManyCaptures,
     AssignToNonLocal,
+    AssignToConst,
     YieldOutsideGenerator,
     AwaitOutsideAsync,
     CodeTooLong,
@@ -51,6 +52,11 @@ const Compiler = struct {
     code: std.ArrayList(bc.Inst) = .empty,
     constants: std.ArrayList(bc.Constant) = .empty,
     locals: std.ArrayList([]const u8) = .empty,
+    // Parallel to `locals`: whether each slot was declared `const` (rejects a later
+    // store_local to it). Top-level `const` names live in const_globals on the root
+    // compiler instead (a global has no slot); a nested scope reaches them via root().
+    local_const: std.ArrayList(bool) = .empty,
+    const_globals: std.ArrayList([]const u8) = .empty,
     protos: std.ArrayList(bc.FnProto) = .empty,
     captures: std.ArrayList(u32) = .empty,
     // Only a generator body may yield, only an async body may await; the compiler
@@ -90,12 +96,29 @@ const Compiler = struct {
         return index;
     }
 
-    fn declare_local(self: *Compiler, name: []const u8) Error!u32 {
+    fn declare_local(self: *Compiler, name: []const u8, is_const: bool) Error!u32 {
         assert(name.len > 0);
         if (self.locals.items.len >= limits.local_slot_max) return error.TooManyLocals;
         const slot: u32 = @intCast(self.locals.items.len);
         try self.locals.append(self.arena, name);
+        try self.local_const.append(self.arena, is_const);
+        assert(self.local_const.items.len == self.locals.items.len);
         return slot;
+    }
+
+    // The outermost compiler (the top-level program), which owns const_globals; a
+    // nested function reaches it through the enclosing chain.
+    fn root(self: *Compiler) *Compiler {
+        var c: *Compiler = self;
+        while (c.enclosing) |e| c = e;
+        return c;
+    }
+
+    fn is_const_global(self: *Compiler, name: []const u8) bool {
+        for (self.root().const_globals.items) |n| {
+            if (std.mem.eql(u8, n, name)) return true;
+        }
+        return false;
     }
 
     fn resolve_local(self: *const Compiler, name: []const u8) ?u32 {
@@ -165,9 +188,10 @@ const Compiler = struct {
                 // A top-level `var` is a global (spec-correct, and it persists
                 // across REPL lines); inside a function it stays a frame local.
                 if (self.enclosing == null) {
+                    if (decl.is_const) try self.const_globals.append(self.arena, decl.name);
                     try self.emit(.store_global, try self.add_constant(.{ .bytes = decl.name }));
                 } else {
-                    const slot = try self.declare_local(decl.name);
+                    const slot = try self.declare_local(decl.name, decl.is_const);
                     try self.emit(.store_local, slot);
                 }
             },
@@ -250,6 +274,8 @@ const Compiler = struct {
         switch (expr.*) {
             .number => |n| try self.emit(.push_const, try self.add_constant(.{ .number = n })),
             .string => |s| try self.emit(.make_string, try self.add_constant(.{ .bytes = s })),
+            .boolean => |b| try self.emit(if (b) .push_true else .push_false, 0),
+            .null_ => try self.emit(.push_null, 0),
             .ident => |name| switch (try self.resolve(name)) {
                 .local => |slot| try self.emit(.load_local, slot),
                 .capture => |index| try self.emit(.load_capture, index),
@@ -304,12 +330,15 @@ const Compiler = struct {
             .assign => |a| {
                 try self.compile_expr(a.value, depth + 1);
                 switch (try self.resolve(a.name)) {
-                    // Leave the value on the stack: assignment is an expression.
+                    // Leave the value on the stack: assignment is an expression. A
+                    // `const` binding rejects the store.
                     .local => |slot| {
+                        if (self.local_const.items[slot]) return error.AssignToConst;
                         try self.emit(.dup, 0);
                         try self.emit(.store_local, slot);
                     },
                     .global => {
+                        if (self.is_const_global(a.name)) return error.AssignToConst;
                         try self.emit(.dup, 0);
                         try self.emit(.store_global, try self.add_constant(.{ .bytes = a.name }));
                     },
@@ -356,7 +385,7 @@ const Compiler = struct {
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
-        for (arrow.params) |param| _ = try sub.declare_local(param);
+        for (arrow.params) |param| _ = try sub.declare_local(param, false);
         try sub.compile_expr(arrow.body, depth + 1);
         try sub.emit(.return_, 0);
         const proto = bc.FnProto{
@@ -383,7 +412,7 @@ const Compiler = struct {
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
-        for (gen.params) |param| _ = try sub.declare_local(param);
+        for (gen.params) |param| _ = try sub.declare_local(param, false);
         for (gen.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
         // Falling off the end returns undefined.
         try sub.emit(.push_undef, 0);

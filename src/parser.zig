@@ -93,7 +93,7 @@ const Parser = struct {
         self.block_depth += 1;
         defer self.block_depth -= 1;
         switch (self.peek().kind) {
-            .kw_var => return self.parse_var_decl(),
+            .kw_var, .kw_let, .kw_const => return self.parse_var_decl(),
             .kw_while => return self.parse_while(),
             .kw_for => return self.parse_for(),
             .kw_if => return self.parse_if(),
@@ -113,7 +113,7 @@ const Parser = struct {
     }
 
     fn parse_var_decl(self: *Parser) Error!ast.Stmt {
-        _ = self.advance();
+        const is_const = self.advance().kind == .kw_const;
         const name = (try self.expect(.ident)).text;
         var value: ?*ast.Expr = null;
         if (self.peek().kind == .assign) {
@@ -121,7 +121,7 @@ const Parser = struct {
             value = try self.parse_expr(0);
         }
         _ = self.eat_semicolon();
-        return .{ .var_decl = .{ .name = name, .value = value } };
+        return .{ .var_decl = .{ .name = name, .value = value, .is_const = is_const } };
     }
 
     fn parse_block(self: *Parser) Error!ast.Stmt {
@@ -382,6 +382,9 @@ const Parser = struct {
         return switch (token.kind) {
             .number => self.new_expr(.{ .number = token.number }),
             .string => self.new_expr(.{ .string = token.text }),
+            .kw_true => self.new_expr(.{ .boolean = true }),
+            .kw_false => self.new_expr(.{ .boolean = false }),
+            .kw_null => self.new_expr(.null_),
             .ident => self.new_expr(.{ .ident = token.text }),
             .kw_function => self.parse_gen_fn(),
             .kw_async => self.parse_async_fn(),
