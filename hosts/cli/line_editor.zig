@@ -355,7 +355,7 @@ fn sgr_for(kind: talas.TokenKind) []const u8 {
         .string => "\x1b[32m", // strings: green
         .number => "\x1b[33m", // numbers: yellow
         // operators: cyan
-        .plus, .star, .or_or, .and_and, .bang => "\x1b[36m",
+        .plus, .minus, .star, .slash, .percent, .or_or, .and_and, .bang => "\x1b[36m",
         .lt, .gt, .le, .ge, .eq, .ne, .assign, .arrow => "\x1b[36m",
         else => "", // idents, brackets, punctuation: default
     };

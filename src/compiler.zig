@@ -25,6 +25,10 @@ pub const Error = error{
 fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
     return switch (op) {
         .add => .add,
+        .sub => .sub,
+        .mul => .mul,
+        .div => .div,
+        .mod => .mod,
         .lt => .lt,
         .gt => .gt,
         .le => .le,
@@ -298,6 +302,7 @@ const Compiler = struct {
                 try self.compile_expr(u.operand, depth + 1);
                 switch (u.op) {
                     .not => try self.emit(.not, 0),
+                    .neg => try self.emit(.neg, 0),
                 }
             },
             .binary => |b| switch (b.op) {
@@ -316,7 +321,7 @@ const Compiler = struct {
                     try self.compile_expr(b.right, depth + 1);
                     self.patch_jump(jump);
                 },
-                .add, .lt, .gt, .le, .ge, .eq, .ne => {
+                .add, .sub, .mul, .div, .mod, .lt, .gt, .le, .ge, .eq, .ne => {
                     try self.compile_expr(b.left, depth + 1);
                     try self.compile_expr(b.right, depth + 1);
                     try self.emit(binary_op_code(b.op), 0);

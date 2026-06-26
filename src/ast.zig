@@ -21,7 +21,7 @@ pub const Expr = union(enum) {
     pub const Index = struct { object: *Expr, key: *Expr };
     pub const Call = struct { callee: *Expr, args: []const *Expr };
     pub const Binary = struct { op: BinaryOp, left: *Expr, right: *Expr };
-    pub const BinaryOp = enum { add, or_, and_, lt, gt, le, ge, eq, ne };
+    pub const BinaryOp = enum { add, sub, mul, div, mod, or_, and_, lt, gt, le, ge, eq, ne };
     pub const Arrow = struct { params: []const []const u8, body: *Expr };
     // A generator (is_async false) or async (true) function expression; both are
     // coroutines and fall off the end returning undefined.
@@ -32,7 +32,7 @@ pub const Expr = union(enum) {
     };
     pub const Assign = struct { name: []const u8, value: *Expr };
     pub const Unary = struct { op: UnaryOp, operand: *Expr };
-    pub const UnaryOp = enum { not };
+    pub const UnaryOp = enum { not, neg };
 };
 
 pub const Stmt = union(enum) {

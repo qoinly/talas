@@ -922,6 +922,69 @@ test "engine: bind_completion exposes the last value as a global, skipping undef
     try std.testing.expectEqualStrings("keep", engine.completion().string.bytes);
 }
 
+test "engine: binary arithmetic, precedence, unary minus, and IEEE edge cases" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    const cases = [_]struct { src: []const u8, want: f64 }{
+        .{ .src = "7 - 3;", .want = 4 },
+        .{ .src = "8 / 2;", .want = 4 },
+        .{ .src = "9 % 4;", .want = 1 },
+        .{ .src = "10 % 3;", .want = 1 },
+        .{ .src = "2 + 3 * 4;", .want = 14 }, // * binds tighter than +
+        .{ .src = "20 - 12 / 3;", .want = 16 }, // / binds tighter than -
+        .{ .src = "-7 % 3;", .want = -1 }, // truncated remainder keeps the sign
+        .{ .src = "(1 < 2) * 5;", .want = 5 }, // ToNumber coercion (boolean -> 1)
+    };
+    for (cases) |c| {
+        try engine.run(c.src);
+        try std.testing.expectEqual(c.want, engine.completion().number);
+    }
+    // Unary minus binds tighter than the binary operators: (-x) + 2.
+    try engine.run("var x = 5;");
+    try engine.run("-x + 2;");
+    try std.testing.expectEqual(@as(f64, -3), engine.completion().number);
+    // A numeric string coerces; a non-numeric one is NaN.
+    try engine.run(
+        \\"3" * 2;
+    );
+    try std.testing.expectEqual(@as(f64, 6), engine.completion().number);
+    // f64 IEEE: x/0 is Infinity, 0/0 and n%0 are NaN.
+    try engine.run("10 / 0;");
+    try std.testing.expectEqual(std.math.inf(f64), engine.completion().number);
+    try engine.run("-10 / 0;");
+    try std.testing.expectEqual(-std.math.inf(f64), engine.completion().number);
+    try engine.run("0 / 0;");
+    try std.testing.expect(std.math.isNan(engine.completion().number));
+    try engine.run("5 % 0;");
+    try std.testing.expect(std.math.isNan(engine.completion().number));
+    try engine.run(
+        \\"abc" * 2;
+    );
+    try std.testing.expect(std.math.isNan(engine.completion().number));
+    // String ToNumber tracks JS where it diverges from Zig's parseFloat: a `_`
+    // separator is NaN, the capitalized Infinity word coerces, lowercase is NaN.
+    try engine.run(
+        \\"1_000" * 1;
+    );
+    try std.testing.expect(std.math.isNan(engine.completion().number));
+    try engine.run(
+        \\"Infinity" * 1;
+    );
+    try std.testing.expectEqual(std.math.inf(f64), engine.completion().number);
+    try engine.run(
+        \\"inf" * 1;
+    );
+    try std.testing.expect(std.math.isNan(engine.completion().number));
+    // Non-finite results print the JS spellings, not Zig's inf / nan.
+    try engine.run("console.log(1 / 0);");
+    try std.testing.expectEqualStrings("Infinity", engine.console.items[0]);
+    try engine.run("console.log(-1 / 0);");
+    try std.testing.expectEqualStrings("-Infinity", engine.console.items[0]);
+    try engine.run("console.log(0 / 0);");
+    try std.testing.expectEqualStrings("NaN", engine.console.items[0]);
+}
+
 test "engine: a var inside a function stays a frame local, not a global" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);

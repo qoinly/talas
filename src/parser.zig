@@ -25,7 +25,8 @@ pub const Error = error{
 
 const BinInfo = struct { prec: u8, op: ast.Expr.BinaryOp };
 
-// Tightest-binding last: `||` < `&&` < equality < relational < additive.
+// Tightest-binding last: `||` < `&&` < equality < relational < additive <
+// multiplicative. So `*` `/` `%` (prec 6) bind tighter than `+` `-` (prec 5).
 fn binop_info(kind: TokenKind) ?BinInfo {
     return switch (kind) {
         .or_or => .{ .prec = 1, .op = .or_ },
@@ -37,6 +38,10 @@ fn binop_info(kind: TokenKind) ?BinInfo {
         .le => .{ .prec = 4, .op = .le },
         .ge => .{ .prec = 4, .op = .ge },
         .plus => .{ .prec = 5, .op = .add },
+        .minus => .{ .prec = 5, .op = .sub },
+        .star => .{ .prec = 6, .op = .mul },
+        .slash => .{ .prec = 6, .op = .div },
+        .percent => .{ .prec = 6, .op = .mod },
         else => null,
     };
 }
@@ -234,6 +239,11 @@ const Parser = struct {
             _ = self.advance();
             const operand = try self.parse_unary(depth + 1);
             return self.new_expr(.{ .unary = .{ .op = .not, .operand = operand } });
+        }
+        if (self.peek().kind == .minus) {
+            _ = self.advance();
+            const operand = try self.parse_unary(depth + 1);
+            return self.new_expr(.{ .unary = .{ .op = .neg, .operand = operand } });
         }
         // await is a unary operator: it binds tighter than every binary operator,
         // so `await a + b` is `(await a) + b`.

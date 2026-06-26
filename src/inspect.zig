@@ -32,6 +32,10 @@ fn put(buf: []u8, len: *usize, bytes: []const u8) void {
 }
 
 fn put_number(buf: []u8, len: *usize, n: f64) void {
+    // JS spells the non-finite values Infinity / -Infinity / NaN (matching
+    // number_to_string so the echo agrees with console.log).
+    if (std.math.isNan(n)) return put(buf, len, "NaN");
+    if (std.math.isInf(n)) return put(buf, len, if (n < 0) "-Infinity" else "Infinity");
     // Sized to the worst-case f64 decimal width (a tiny subnormal is ~326 bytes),
     // so every finite value's full form fits and the catch below is a true no-op;
     // render's own put still caps total output at buf.len.

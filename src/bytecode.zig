@@ -21,7 +21,12 @@ pub const Op = enum(u8) {
     make_closure, // operand: proto index -> pop captures, push a closure
     call, // operand: argc -> pop argc args + callee, push result or enter a frame
     call_method, // operand: argc -> pop args + method + receiver, call the method
-    add, // pop b, pop a, push a + b
+    add, // pop b, pop a, push a + b (number add, else string concat)
+    sub, // pop b, pop a, push toNumber(a) - toNumber(b)
+    mul, // pop b, pop a, push toNumber(a) * toNumber(b)
+    div, // pop b, pop a, push toNumber(a) / toNumber(b) (IEEE: x/0 -> Infinity)
+    mod, // pop b, pop a, push toNumber(a) % toNumber(b) (truncated remainder)
+    neg, // pop a, push -toNumber(a)
     lt, // pop b, pop a, push a < b
     gt, // pop b, pop a, push a > b
     le, // pop b, pop a, push a <= b

@@ -32,7 +32,10 @@ pub const TokenKind = enum {
     kw_async,
     kw_await,
     plus,
+    minus,
     star,
+    slash,
+    percent,
     or_or,
     and_and,
     bang,
@@ -85,7 +88,12 @@ const Lexer = struct {
         const c = self.source[self.pos];
         switch (c) {
             '+' => return self.punct(.plus),
+            '-' => return self.punct(.minus),
             '*' => return self.punct(.star),
+            // A `//` comment was already consumed by skip_trivia, so a `/` here
+            // is the division operator.
+            '/' => return self.punct(.slash),
+            '%' => return self.punct(.percent),
             '=' => return self.read_eq(),
             '.' => return self.punct(.dot),
             '(' => return self.punct(.lparen),

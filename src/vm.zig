@@ -206,6 +206,11 @@ pub const Vm = struct {
                 .call => try self.exec_call(inst.operand),
                 .call_method => try self.exec_call_method(inst.operand),
                 .add => try self.exec_add(),
+                .sub => self.exec_arith(.sub),
+                .mul => self.exec_arith(.mul),
+                .div => self.exec_arith(.div),
+                .mod => self.exec_arith(.mod),
+                .neg => self.exec_neg(),
                 .lt => self.exec_compare(.lt),
                 .gt => self.exec_compare(.gt),
                 .le => self.exec_compare(.le),
@@ -693,6 +698,34 @@ pub const Vm = struct {
         const joined = std.mem.concat(self.arena, u8, &.{ as, bs }) catch return error.OutOfMemory;
         const s = value.new_string(self.heap, joined) catch return error.OutOfMemory;
         self.push(.{ .string = s });
+    }
+
+    // The numeric binary operators (sub/mul/div/mod). Unlike add they never
+    // concatenate: both operands coerce through JS ToNumber, so the result is
+    // always a number (an immediate - no allocation, no heap value to manage).
+    fn exec_arith(self: *Vm, op: bc.Op) void {
+        const b = self.pop();
+        const a = self.pop();
+        defer gc.drop(self.heap, a);
+        defer gc.drop(self.heap, b);
+        const an = value.to_number(a);
+        const bn = value.to_number(b);
+        const result = switch (op) {
+            .sub => an - bn,
+            .mul => an * bn,
+            .div => an / bn, // IEEE: x/0 is +/-Infinity, 0/0 is NaN (no trap on f64)
+            // JS `%` is the truncated remainder (sign of the dividend); the zero
+            // divisor is guarded to NaN so no build traps on the remainder.
+            .mod => if (bn == 0) std.math.nan(f64) else @rem(an, bn),
+            else => unreachable,
+        };
+        self.push(.{ .number = result });
+    }
+
+    fn exec_neg(self: *Vm) void {
+        const a = self.pop();
+        defer gc.drop(self.heap, a);
+        self.push(.{ .number = -value.to_number(a) });
     }
 
     fn exec_equal(self: *Vm, negate: bool) void {

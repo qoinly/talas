@@ -397,6 +397,10 @@ fn array_to_string(
 
 // JS prints integral, in-range floats without a trailing ".0".
 fn number_to_string(arena: std.mem.Allocator, n: f64) std.mem.Allocator.Error![]const u8 {
+    // JS spells the non-finite values Infinity / -Infinity / NaN, not Zig's
+    // inf / nan; match it so arithmetic results (x/0, 0/0) print as a script expects.
+    if (std.math.isNan(n)) return "NaN";
+    if (std.math.isInf(n)) return if (n < 0) "-Infinity" else "Infinity";
     const integral = std.math.isFinite(n) and @floor(n) == n and @abs(n) < 1e15;
     if (integral) return std.fmt.allocPrint(arena, "{d}", .{@as(i64, @intFromFloat(n))});
     return std.fmt.allocPrint(arena, "{d}", .{n});
@@ -429,6 +433,41 @@ pub fn compare(a: Value, b: Value) ?std.math.Order {
     if (a == .number and b == .number) return std.math.order(a.number, b.number);
     if (a == .string and b == .string) return std.mem.order(u8, a.string.bytes, b.string.bytes);
     return null;
+}
+
+/// JS ToNumber, used by the numeric operators (`-` `*` `/` `%` and unary minus,
+/// which coerce rather than concatenate like `+`). A number is itself; a boolean
+/// is 1/0; null is 0; a string parses (blank is 0, non-numeric is NaN - an
+/// approximation of the JS grammar, see string_to_number); undefined and every
+/// reference kind are NaN (an array's exotic 0/element coercion is out of subset).
+pub fn to_number(v: Value) f64 {
+    return switch (v) {
+        .number => |n| n,
+        .boolean => |b| if (b) 1 else 0,
+        .nul => 0,
+        .string => |s| string_to_number(s.bytes),
+        .undef, .native, .array, .object, .closure => std.math.nan(f64),
+        .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => std.math.nan(f64),
+    };
+}
+
+fn string_to_number(bytes: []const u8) f64 {
+    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    if (trimmed.len == 0) return 0;
+    // Zig's parseFloat accepts forms JS ToNumber rejects: `_` digit separators
+    // ("1_000" is NaN in JS) and the lowercase inf/infinity/nan words (only the
+    // capitalized "Infinity" is a numeric string in JS). Reject those so a
+    // plausible-looking string NaNs the way JS does. The full StringNumericLiteral
+    // grammar (hex p-exponents, 0b/0o, the exotic whitespace set) stays best-effort.
+    if (std.mem.indexOfScalar(u8, trimmed, '_') != null) return std.math.nan(f64);
+    const n = std.fmt.parseFloat(f64, trimmed) catch return std.math.nan(f64);
+    if (!std.math.isFinite(n) and !is_infinity_word(trimmed)) return std.math.nan(f64);
+    return n;
+}
+
+fn is_infinity_word(s: []const u8) bool {
+    const body = if (s.len > 0 and (s[0] == '+' or s[0] == '-')) s[1..] else s;
+    return std.mem.eql(u8, body, "Infinity");
 }
 
 test "to_string formats integral and fractional numbers" {
