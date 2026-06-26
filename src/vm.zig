@@ -150,119 +150,264 @@ pub const Vm = struct {
         return self.call_value(handler, &.{argument});
     }
 
+    // The per-instruction fetch every handler ends with: spend one fuel unit, read
+    // the next instruction, advance ip. A small out-of-line helper the optimizer
+    // inlines under ReleaseFast, while ReleaseSmall keeps one copy (a smaller binary).
+    fn step(self: *Vm, frame: *Frame) Error!bc.Inst {
+        if (self.fuel == 0) return error.FuelExhausted;
+        self.fuel -= 1;
+        assert(frame.ip < frame.chunk.code.len);
+        const inst = frame.chunk.code[frame.ip];
+        frame.ip += 1;
+        return inst;
+    }
+
     // Runs frames until the stack unwinds to `min_fp`. run() drives from 0; a
     // native re-enters here (via call_value) to run a script callback to return.
+    // Dispatch is THREADED: each handler jumps straight to the next via the labeled
+    // switch (`continue :dispatch`, a computed goto), so only the frame-changing ops
+    // (call/return/yield/await/halt) reload `frame` - the common ops keep it.
     fn run_until(self: *Vm, min_fp: u32) Error!void {
-        while (self.fp > min_fp) {
-            const frame = &self.frames[self.fp - 1];
-            if (self.fuel == 0) return error.FuelExhausted;
-            self.fuel -= 1;
-            assert(frame.ip < frame.chunk.code.len);
-            const inst = frame.chunk.code[frame.ip];
-            frame.ip += 1;
-            switch (inst.op) {
-                // A push_const constant is always a number literal; make_string
-                // builds a fresh heap String the stack owns (refcount 1), so a
-                // string stored in a global or array survives the arena reset.
-                .push_const => {
-                    const c = frame.chunk.constants[inst.operand];
-                    assert(c == .number);
-                    self.push(.{ .number = c.number });
-                },
-                .make_string => {
-                    const c = frame.chunk.constants[inst.operand];
-                    assert(c == .bytes);
-                    self.push(.{ .string = try value.new_string(self.heap, c.bytes) });
-                },
-                .push_undef => self.push(.undef),
-                .dup => {
-                    assert(self.sp > 0);
-                    const top = self.stack[self.sp - 1];
-                    gc.dup(top);
-                    self.push(top);
-                },
-                .load_local => {
-                    const v = self.locals[frame.locals_base + inst.operand];
-                    gc.dup(v);
-                    self.push(v);
-                },
-                .store_local => {
-                    const v = self.pop();
-                    const slot = &self.locals[frame.locals_base + inst.operand];
-                    gc.drop(self.heap, slot.*);
-                    slot.* = v;
-                },
-                .load_capture => {
-                    const v = frame.captures[inst.operand];
-                    gc.dup(v);
-                    self.push(v);
-                },
-                .load_global => try self.exec_load_global(frame.chunk, inst.operand),
-                .store_global => try self.exec_store_global(frame.chunk, inst.operand),
-                .get_prop => try self.exec_get_prop(frame.chunk, inst.operand),
-                .get_index => try self.exec_get_index(),
-                .make_array => try self.exec_make_array(inst.operand),
-                .make_closure => try self.exec_make_closure(frame.chunk, inst.operand),
-                .call => try self.exec_call(inst.operand),
-                .call_method => try self.exec_call_method(inst.operand),
-                .add => try self.exec_add(),
-                .sub => self.exec_arith(.sub),
-                .mul => self.exec_arith(.mul),
-                .div => self.exec_arith(.div),
-                .mod => self.exec_arith(.mod),
-                .neg => self.exec_neg(),
-                .lt => self.exec_compare(.lt),
-                .gt => self.exec_compare(.gt),
-                .le => self.exec_compare(.le),
-                .ge => self.exec_compare(.ge),
-                .eq => self.exec_equal(false),
-                .ne => self.exec_equal(true),
-                .not => {
-                    const a = self.pop();
-                    self.push(.{ .boolean = !a.is_truthy() });
-                    gc.drop(self.heap, a);
-                },
-                .jump => {
-                    assert(inst.operand < frame.chunk.code.len);
-                    frame.ip = inst.operand;
-                },
-                .jump_if_false => {
-                    assert(inst.operand < frame.chunk.code.len);
-                    const v = self.pop();
-                    if (!v.is_truthy()) frame.ip = inst.operand;
-                    gc.drop(self.heap, v);
-                },
-                // Peek-jumps leave the deciding value on the stack (||, &&), so
-                // they neither pop nor drop it.
-                .jump_if_false_peek => {
-                    assert(self.sp > 0);
-                    assert(inst.operand < frame.chunk.code.len);
-                    if (!self.stack[self.sp - 1].is_truthy()) frame.ip = inst.operand;
-                },
-                .jump_if_true_peek => {
-                    assert(self.sp > 0);
-                    assert(inst.operand < frame.chunk.code.len);
-                    if (self.stack[self.sp - 1].is_truthy()) frame.ip = inst.operand;
-                },
-                .pop => gc.drop(self.heap, self.pop()),
-                .return_ => {
-                    const ret = self.pop();
-                    while (self.sp > frame.value_base) gc.drop(self.heap, self.pop());
-                    self.pop_frame();
-                    self.push(ret);
-                },
-                .yield => try self.exec_yield(frame),
-                .await_ => try self.exec_await(frame),
-                .halt => {
-                    // The compiler leaves exactly one value before halt: the
-                    // top-level completion (push_undef stands in for a declaration,
-                    // loop, or empty program). Move it into completion.
-                    assert(self.sp == frame.value_base + 1);
-                    self.sp -= 1;
-                    self.completion = self.stack[self.sp];
-                    self.pop_frame();
-                },
-            }
+        if (self.fp <= min_fp) return;
+        var frame = &self.frames[self.fp - 1];
+        var inst = try self.step(frame);
+        dispatch: switch (inst.op) {
+            // A push_const constant is always a number literal; make_string builds a
+            // fresh heap String the stack owns (refcount 1), so a string stored in a
+            // global or array survives the arena reset.
+            .push_const => {
+                const c = frame.chunk.constants[inst.operand];
+                assert(c == .number);
+                self.push(.{ .number = c.number });
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .make_string => {
+                const c = frame.chunk.constants[inst.operand];
+                assert(c == .bytes);
+                self.push(.{ .string = try value.new_string(self.heap, c.bytes) });
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .push_undef => {
+                self.push(.undef);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .dup => {
+                assert(self.sp > 0);
+                const top = self.stack[self.sp - 1];
+                gc.dup(top);
+                self.push(top);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .load_local => {
+                const v = self.locals[frame.locals_base + inst.operand];
+                gc.dup(v);
+                self.push(v);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .store_local => {
+                const v = self.pop();
+                const slot = &self.locals[frame.locals_base + inst.operand];
+                gc.drop(self.heap, slot.*);
+                slot.* = v;
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .load_capture => {
+                const v = frame.captures[inst.operand];
+                gc.dup(v);
+                self.push(v);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .load_global => {
+                try self.exec_load_global(frame.chunk, inst.operand);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .store_global => {
+                try self.exec_store_global(frame.chunk, inst.operand);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .get_prop => {
+                try self.exec_get_prop(frame.chunk, inst.operand);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .get_index => {
+                try self.exec_get_index();
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .make_array => {
+                try self.exec_make_array(inst.operand);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .make_closure => {
+                try self.exec_make_closure(frame.chunk, inst.operand);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            // call/call_method may enter a new frame (a closure) or stay (a native),
+            // so reload `frame` to the current top afterward.
+            .call => {
+                try self.exec_call(inst.operand);
+                frame = &self.frames[self.fp - 1];
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .call_method => {
+                try self.exec_call_method(inst.operand);
+                frame = &self.frames[self.fp - 1];
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .add => {
+                try self.exec_add();
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .sub => {
+                self.exec_arith(.sub);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .mul => {
+                self.exec_arith(.mul);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .div => {
+                self.exec_arith(.div);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .mod => {
+                self.exec_arith(.mod);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .neg => {
+                self.exec_neg();
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .lt => {
+                self.exec_compare(.lt);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .gt => {
+                self.exec_compare(.gt);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .le => {
+                self.exec_compare(.le);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .ge => {
+                self.exec_compare(.ge);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .eq => {
+                self.exec_equal(false);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .ne => {
+                self.exec_equal(true);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .not => {
+                const a = self.pop();
+                self.push(.{ .boolean = !a.is_truthy() });
+                gc.drop(self.heap, a);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .jump => {
+                assert(inst.operand < frame.chunk.code.len);
+                frame.ip = inst.operand;
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .jump_if_false => {
+                assert(inst.operand < frame.chunk.code.len);
+                const v = self.pop();
+                if (!v.is_truthy()) frame.ip = inst.operand;
+                gc.drop(self.heap, v);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            // Peek-jumps leave the deciding value on the stack (||, &&), so they
+            // neither pop nor drop it.
+            .jump_if_false_peek => {
+                assert(self.sp > 0);
+                assert(inst.operand < frame.chunk.code.len);
+                if (!self.stack[self.sp - 1].is_truthy()) frame.ip = inst.operand;
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .jump_if_true_peek => {
+                assert(self.sp > 0);
+                assert(inst.operand < frame.chunk.code.len);
+                if (self.stack[self.sp - 1].is_truthy()) frame.ip = inst.operand;
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .pop => {
+                gc.drop(self.heap, self.pop());
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            // return_ unwinds one frame and resumes the caller; if that was the
+            // bottom frame for this run, we are done.
+            .return_ => {
+                const ret = self.pop();
+                while (self.sp > frame.value_base) gc.drop(self.heap, self.pop());
+                self.pop_frame();
+                self.push(ret);
+                if (self.fp <= min_fp) return;
+                frame = &self.frames[self.fp - 1];
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            // yield/await suspend the frame into its coroutine (fp shrinks); control
+            // returns to whoever drove this run unless a caller frame remains.
+            .yield => {
+                try self.exec_yield(frame);
+                if (self.fp <= min_fp) return;
+                frame = &self.frames[self.fp - 1];
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .await_ => {
+                try self.exec_await(frame);
+                if (self.fp <= min_fp) return;
+                frame = &self.frames[self.fp - 1];
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            // halt ends the top-level frame: capture the completion (the compiler
+            // leaves exactly one value, push_undef standing in for a declaration,
+            // loop, or empty program) and stop.
+            .halt => {
+                assert(self.sp == frame.value_base + 1);
+                self.sp -= 1;
+                self.completion = self.stack[self.sp];
+                self.pop_frame();
+                return;
+            },
         }
     }
 
