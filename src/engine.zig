@@ -152,7 +152,10 @@ pub const Engine = struct {
         if (self.jobs.has_pending() or self.jobs.unhandled.items.len > 0) return error.PendingJobs;
         self.err_message = null;
         self.reset_console();
-        if (source.len > limits.source_bytes_max) return error.SourceTooLarge;
+        if (source.len > limits.source_bytes_max) {
+            self.err_message = error_what(error.SourceTooLarge); // a static string
+            return error.SourceTooLarge;
+        }
         assert(source.len <= limits.source_bytes_max);
 
         // A run starts a new tick: a fresh fuel budget and a discarded arena.
@@ -164,10 +167,24 @@ pub const Engine = struct {
         // VM stack and locals have unwound.
         defer gc.maybe_collect(&self.heap);
 
-        const tokens = try lexer.tokenize(arena, source);
+        // The front end reports WHAT and (for lex/parse) WHERE: a positioned
+        // message so the REPL/CLI shows real diagnostics, not a bare error name.
+        var diag: lexer.Diagnostic = .{};
+        const tokens = lexer.tokenize_diag(arena, source, &diag) catch |err| {
+            self.err_message = positioned_error(arena, err, source, diag.pos);
+            return err;
+        };
         assert(tokens.len > 0);
-        const program = try parser.parse(arena, tokens);
-        const chunk = try compiler.compile(arena, program);
+        const program = parser.parse_diag(arena, tokens, &diag) catch |err| {
+            self.err_message = positioned_error(arena, err, source, diag.pos);
+            return err;
+        };
+        // A compile error has no precise source position (the AST carries none);
+        // report WHAT only.
+        const chunk = compiler.compile(arena, program) catch |err| {
+            self.err_message = error_what(err);
+            return err;
+        };
         assert(chunk.code.len > 0);
 
         var host = self.make_host(arena);
@@ -184,7 +201,9 @@ pub const Engine = struct {
         };
         defer self.tick_fuel = vm.fuel;
         vm.run() catch |err| {
-            self.err_message = vm.err_message;
+            // The VM sets a specific message for a runtime error (a ReferenceError
+            // names the variable); the resource/control errors fall back to a WHAT.
+            self.err_message = vm.err_message orelse error_what(err);
             return err;
         };
         // Take the run's completion value (the REPL echoes it). Replacing the
@@ -302,7 +321,7 @@ pub const Engine = struct {
         };
         defer self.tick_fuel = vm.fuel;
         const outcome = vm.run_job(j.handler, j.argument) catch |err| {
-            self.err_message = vm.err_message;
+            self.err_message = vm.err_message orelse error_what(err);
             return err;
         };
         defer gc.drop(&self.heap, outcome);
@@ -341,7 +360,7 @@ pub const Engine = struct {
         defer self.tick_fuel = vm.fuel;
         gc.dup(arg); // resume_coroutine consumes the sent value
         const outcome = vm.resume_coroutine(coro, arg) catch |err| {
-            self.err_message = vm.err_message;
+            self.err_message = vm.err_message orelse error_what(err);
             return err;
         };
         defer gc.drop(&self.heap, outcome.value);
@@ -358,7 +377,10 @@ pub const Engine = struct {
         var drained: u64 = 0;
         self.flush_finalizers();
         while (self.jobs.has_pending()) {
-            if (drained >= limits.microtask_drain_max) return error.TooManyJobs;
+            if (drained >= limits.microtask_drain_max) {
+                self.err_message = error_what(error.TooManyJobs);
+                return error.TooManyJobs;
+            }
             try self.run_one_job();
             // A job may have freed objects and fired finalizers; queue them.
             self.flush_finalizers();
@@ -423,6 +445,73 @@ pub const Engine = struct {
         self.console.clearRetainingCapacity();
     }
 };
+
+// A plain-English WHAT for an error, so the REPL/CLI shows a real message instead
+// of a bare name. The front-end errors get friendly text; runtime/control errors
+// either carry their own VM message (a ReferenceError) or fall back to the name.
+fn error_what(e: RunError) []const u8 {
+    return switch (e) {
+        error.UnexpectedChar => "unexpected character",
+        error.UnexpectedToken => "unexpected token",
+        error.UnexpectedEof => "unexpected end of input",
+        error.TooManyTokens => "too many tokens",
+        error.TooManyArgs => "too many call arguments",
+        error.TooManyElements => "too many array elements",
+        error.TooManyNodes => "expression is too large",
+        error.NestingTooDeep => "nesting is too deep",
+        error.TooManyJobs => "too many queued microtasks",
+        error.TooManyConstants => "too many constants",
+        error.TooManyLocals => "too many local variables",
+        error.TooManyProtos => "too many functions",
+        error.TooManyCaptures => "too many captured variables",
+        error.AssignToNonLocal => "cannot assign to a captured variable",
+        error.YieldOutsideGenerator => "yield outside a generator function",
+        error.AwaitOutsideAsync => "await outside an async function",
+        error.CodeTooLong => "function body is too long",
+        error.SourceTooLarge => "source is too large",
+        error.FuelExhausted => "instruction budget exhausted",
+        error.CallDepthExceeded => "call stack is too deep",
+        error.StackOverflow => "value stack overflow",
+        error.NotCallable => "value is not callable",
+        error.OutOfMemory => "out of memory",
+        else => @errorName(e),
+    };
+}
+
+// "WHAT at line L, column C" in the tick arena, for a lex/parse error with a
+// source position; falls back to the bare WHAT if formatting fails (OOM).
+fn positioned_error(
+    arena: std.mem.Allocator,
+    e: RunError,
+    source: []const u8,
+    pos: u32,
+) []const u8 {
+    assert(source.len <= limits.source_bytes_max);
+    const what = error_what(e);
+    const lc = line_col(source, pos);
+    return std.fmt.allocPrint(
+        arena,
+        "{s} at line {d}, column {d}",
+        .{ what, lc.line, lc.col },
+    ) catch what;
+}
+
+// 1-based line and column for a byte offset into source (columns count bytes; the
+// subset is ASCII-dominant, so a byte column reads as a character column).
+fn line_col(source: []const u8, pos: u32) struct { line: u32, col: u32 } {
+    const clamped = @min(pos, source.len);
+    var line: u32 = 1;
+    var col: u32 = 1;
+    for (source[0..clamped]) |c| {
+        if (c == '\n') {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    return .{ .line = line, .col = col };
+}
 
 const json = @import("json.zig");
 
@@ -983,6 +1072,34 @@ test "engine: binary arithmetic, precedence, unary minus, and IEEE edge cases" {
     try std.testing.expectEqualStrings("-Infinity", engine.console.items[0]);
     try engine.run("console.log(0 / 0);");
     try std.testing.expectEqualStrings("NaN", engine.console.items[0]);
+}
+
+test "engine: errors carry a positioned WHAT message, not a bare name" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    const has = struct {
+        fn f(msg: ?[]const u8, needle: []const u8) bool {
+            return msg != null and std.mem.indexOf(u8, msg.?, needle) != null;
+        }
+    }.f;
+    // A parse error: WHAT (unexpected token) + WHERE (the `)` is at column 5).
+    try std.testing.expectError(error.UnexpectedToken, engine.run("1 + )"));
+    try std.testing.expect(has(engine.err_message, "unexpected token"));
+    try std.testing.expect(has(engine.err_message, "line 1, column 5"));
+    // A lexer error: an unexpected byte at its column.
+    try std.testing.expectError(error.UnexpectedChar, engine.run("  @"));
+    try std.testing.expect(has(engine.err_message, "unexpected character"));
+    try std.testing.expect(has(engine.err_message, "line 1, column 3"));
+    // A position on a later line.
+    try std.testing.expectError(error.UnexpectedToken, engine.run("var a = 1;\n)"));
+    try std.testing.expect(has(engine.err_message, "line 2, column 1"));
+    // A runtime error keeps the VM's specific message (it names the variable).
+    try std.testing.expectError(error.ReferenceError, engine.run("missing;"));
+    try std.testing.expect(has(engine.err_message, "missing is not defined"));
+    // A successful run clears the message.
+    try engine.run("1 + 1;");
+    try std.testing.expect(engine.err_message == null);
 }
 
 test "engine: a var inside a function stays a frame local, not a global" {

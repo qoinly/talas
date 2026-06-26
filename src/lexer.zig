@@ -63,7 +63,14 @@ pub const Token = struct {
     kind: TokenKind,
     text: []const u8 = "",
     number: f64 = 0,
+    // Byte offset of the token's start in the original source, for error positions.
+    pos: u32 = 0,
 };
+
+/// Where a tokenize/parse run failed: a byte offset into the original source. The
+/// run path passes one to tokenize_diag/parse_diag so the engine can report WHERE
+/// in its error message; it is left untouched on success.
+pub const Diagnostic = struct { pos: u32 = 0 };
 
 const Lexer = struct {
     source: []const u8,
@@ -84,7 +91,17 @@ const Lexer = struct {
 
     fn next(self: *Lexer) Error!Token {
         self.skip_trivia();
-        if (self.pos >= self.len) return .{ .kind = .eof };
+        const start = self.pos;
+        if (self.pos >= self.len) return .{ .kind = .eof, .pos = start };
+        var tok = try self.scan_token();
+        tok.pos = start;
+        return tok;
+    }
+
+    // Reads the token at the current position (skip_trivia already ran); next()
+    // stamps it with its start offset. On a bad byte the lexer position is left at
+    // the offending char so tokenize_diag can report where the run failed.
+    fn scan_token(self: *Lexer) Error!Token {
         const c = self.source[self.pos];
         switch (c) {
             '+' => return self.punct(.plus),
@@ -289,14 +306,31 @@ const Lexer = struct {
 };
 
 pub fn tokenize(arena: std.mem.Allocator, source: []const u8) Error![]Token {
+    var diag: Diagnostic = .{};
+    return tokenize_diag(arena, source, &diag);
+}
+
+/// As `tokenize`, but records the byte offset of a lexer failure into `diag` so
+/// the caller can report WHERE the run failed; `diag` is untouched on success.
+pub fn tokenize_diag(
+    arena: std.mem.Allocator,
+    source: []const u8,
+    diag: *Diagnostic,
+) Error![]Token {
     assert(source.len <= limits.source_bytes_max);
     var lexer = Lexer{ .source = source, .len = @intCast(source.len), .arena = arena };
     var tokens: std.ArrayList(Token) = .empty;
     // Pre-size once so the bump arena keeps no doubled-then-abandoned buffers.
     try tokens.ensureTotalCapacityPrecise(arena, @min(lexer.len / 2 + 16, limits.token_count_max));
     while (true) {
-        if (tokens.items.len >= limits.token_count_max) return error.TooManyTokens;
-        const token = try lexer.next();
+        if (tokens.items.len >= limits.token_count_max) {
+            diag.pos = lexer.pos;
+            return error.TooManyTokens;
+        }
+        const token = lexer.next() catch |err| {
+            diag.pos = lexer.pos;
+            return err;
+        };
         try tokens.append(arena, token);
         if (token.kind == .eof) break;
     }

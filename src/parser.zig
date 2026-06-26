@@ -52,6 +52,10 @@ const Parser = struct {
     node_count: u32 = 0,
     block_depth: u32 = 0,
     arena: std.mem.Allocator,
+    // Source offset of the offending token, set where the parser has already
+    // advanced past it (parse_primary); other sites leave the cursor on the bad
+    // token, so parse_diag falls back to peek() when this is null.
+    err_pos: ?u32 = null,
 
     fn peek(self: *const Parser) Token {
         assert(self.pos < self.tokens.len);
@@ -383,12 +387,28 @@ const Parser = struct {
                 break :blk inner;
             },
             // EOF where a value was expected is incomplete input, not a bad token.
-            else => if (token.kind == .eof) error.UnexpectedEof else error.UnexpectedToken,
+            // `token` is the offender just read; record its start for WHERE (advance
+            // moves the cursor past it, except on the trailing eof where it stays).
+            else => blk: {
+                self.err_pos = token.pos;
+                break :blk if (token.kind == .eof) error.UnexpectedEof else error.UnexpectedToken;
+            },
         };
     }
 };
 
 pub fn parse(arena: std.mem.Allocator, tokens: []const Token) Error![]ast.Stmt {
+    var diag: lexer.Diagnostic = .{};
+    return parse_diag(arena, tokens, &diag);
+}
+
+/// As `parse`, but records the offending token's source offset into `diag` for a
+/// positioned error message; `diag` is untouched on success.
+pub fn parse_diag(
+    arena: std.mem.Allocator,
+    tokens: []const Token,
+    diag: *lexer.Diagnostic,
+) Error![]ast.Stmt {
     assert(tokens.len > 0);
     assert(tokens[tokens.len - 1].kind == .eof);
     var parser = Parser{ .tokens = tokens, .arena = arena };
@@ -396,7 +416,13 @@ pub fn parse(arena: std.mem.Allocator, tokens: []const Token) Error![]ast.Stmt {
     const stmt_cap = @min(@as(u32, @intCast(tokens.len)) / 4 + 4, limits.ast_node_max);
     try stmts.ensureTotalCapacityPrecise(arena, stmt_cap);
     while (parser.peek().kind != .eof) {
-        try stmts.append(arena, try parser.parse_stmt());
+        const stmt = parser.parse_stmt() catch |err| {
+            // parse_primary records err_pos when it has already advanced past the
+            // bad token; every other site leaves the cursor on it, so peek() is it.
+            diag.pos = parser.err_pos orelse parser.peek().pos;
+            return err;
+        };
+        try stmts.append(arena, stmt);
     }
     return stmts.items;
 }
