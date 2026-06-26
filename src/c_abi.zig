@@ -53,8 +53,13 @@ export fn talas_create() ?*CEngine {
         c_allocator.destroy(ce);
         return null;
     };
-    // Give the hosted script the promise surface so it can build the graphs the
-    // host then drains; without native registration over C this is the default.
+    // The default C embedding gets the std host set (console + Math) plus the promise
+    // surface, so a hosted script has the usual globals out of the box.
+    engine.register_std(&ce.engine) catch {
+        ce.engine.deinit();
+        c_allocator.destroy(ce);
+        return null;
+    };
     engine.register_promise_natives(&ce.engine) catch {
         ce.engine.deinit();
         c_allocator.destroy(ce);

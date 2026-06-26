@@ -69,7 +69,7 @@ pub fn run(init: std.process.Init) u8 {
         return 1;
     };
     defer engine.deinit();
-    talas.register_math(&engine) catch {
+    talas.register_std(&engine) catch {
         write(io, std.Io.File.stderr(), "talas: out of memory\n");
         return 1;
     };

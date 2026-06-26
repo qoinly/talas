@@ -22,7 +22,6 @@ const job = @import("job.zig");
 const limits = @import("limits.zig");
 
 const Value = value.Value;
-const Object = value.Object;
 
 pub const NativeFn = value.NativeFn;
 
@@ -41,10 +40,9 @@ pub const Engine = struct {
     // every microtask drained after it, so the whole tick has one budget.
     tick_fuel: u64 = limits.instruction_budget,
     globals: Globals = .{},
+    // The capture buffer console.log writes to; the console GLOBAL is opt-in (see
+    // register_console), but the buffer lives here so the host can read the output.
     console: std.ArrayList([]const u8) = .empty,
-    // The persistent console object, owned by one engine-held reference. The
-    // globals registry only borrows it for lookup.
-    console_obj: *Object,
     err_message: ?[]const u8 = null,
     // Exact scratch bytes the last run consumed. Free telemetry: the bump arena's
     // end offset is the precise per-run footprint.
@@ -62,21 +60,17 @@ pub const Engine = struct {
         const scratch = try base.alloc(u8, limits.arena_bytes);
         errdefer base.free(scratch);
         assert(scratch.len == limits.arena_bytes);
-        var engine = Engine{
+        const engine = Engine{
             .base = base,
             .scratch = scratch,
             .fba = std.heap.FixedBufferAllocator.init(scratch),
             .heap = gc.Heap.init(base),
-            .console_obj = undefined,
         };
-        errdefer engine.heap.deinit();
-        engine.console_obj = try build_console(&engine.heap);
-        // define_global takes ownership of console_obj and drops it on its own OOM
-        // path (Globals.set), so a separate errdefer drop here would double-free it.
-        errdefer engine.globals.deinit(base, &engine.heap);
-        try engine.define_global("console", Value.ref(engine.console_obj));
-        assert(engine.globals.values.items.len == 1);
-        assert(engine.heap.live_count == 1);
+        // A fresh engine builds NO host globals: every host global (console, Math, ...)
+        // is opt-in via a registrar, so the base GC heap is empty and a sandboxed host
+        // exposes only what it chooses.
+        assert(engine.globals.values.items.len == 0);
+        assert(engine.heap.live_count == 0);
         return engine;
     }
 
@@ -85,10 +79,9 @@ pub const Engine = struct {
         // Drop any undrained jobs (and their promises) before the heap is torn down.
         self.jobs.deinit(self.base, &self.heap);
 
-        // The globals registry owns every global's ref: the console object, and the
-        // GC objects a top-level `var` stores (a no-op drop for the native bindings).
-        // console_obj is reached through this registry, not a separate field ref, so
-        // a user `var console = ...` that overwrote it freed it here already.
+        // The globals registry owns every global's ref: any host objects a registrar
+        // installed (console, Math) and the GC objects a top-level `var` stores (a
+        // no-op drop for the native bindings). All free here.
         self.globals.deinit(self.base, &self.heap);
 
         // The last completion value is a separate engine-held reference (the move
@@ -227,8 +220,9 @@ pub const Engine = struct {
         self.last_completion = vm.completion;
     }
 
-    /// Live GC objects. After a run of an acyclic script it returns to the
-    /// baseline (the built-in console object), the no-leak invariant.
+    /// Live GC objects. After a run of an acyclic script it returns to the baseline -
+    /// whatever host globals a registrar installed, or nothing for a bare engine
+    /// (init builds none) - the no-leak invariant.
     pub fn gc_object_count(self: *const Engine) u32 {
         return self.heap.live_count;
     }
@@ -743,6 +737,7 @@ test "engine runs arithmetic, concat, and || through console" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.run(
         \\var token = "abc";
         \\console.log(token + "_suffix");
@@ -777,6 +772,7 @@ test "engine: array literal, indexing, length, and string length" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.run(
         \\var a = [10, 20, 30];
         \\console.log(a[0]);
@@ -794,6 +790,7 @@ test "engine: arrow IIFE, params, and a closure capturing an outer local" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.run(
         \\console.log((() => 1 + 2)());
         \\var add = (a, b) => a + b;
@@ -810,6 +807,7 @@ test "engine: while, for, if/else, comparison, &&, !" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.run(
         \\var sum = 0;
         \\var i = 0;
@@ -832,6 +830,7 @@ test "engine: a registered native is callable from script" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("sum", &native_sum);
     try engine.run("console.log(sum(2, 3, 4));");
     try std.testing.expectEqualStrings("9", engine.console.items[0]);
@@ -841,6 +840,7 @@ test "engine: a native invokes a script closure via call_value" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("apply", &native_apply);
     try engine.run(
         \\var inc = (x) => x + 1;
@@ -853,6 +853,7 @@ test "engine: a native returns a parsed JSON tree the script walks" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("parseJson", &native_parse_json);
     try engine.run(
         \\var data = parseJson("{\"items\":[{\"id\":1},{\"id\":2}],\"name\":\"alice\"}");
@@ -864,11 +865,11 @@ test "engine: a native returns a parsed JSON tree the script walks" {
     for (want, 0..) |w, i| try std.testing.expectEqualStrings(w, engine.console.items[i]);
 }
 
-test "engine: init cleans up on OOM without a leak or double-free" {
-    // Inject an allocation failure at each step of init (scratch, heap, console,
-    // and the console-global registration). Each failing path must release
-    // console_obj exactly once: a double-free trips a gc ref_count assert, and a
-    // leak trips the heap.deinit live_count assert (or the testing allocator).
+test "engine: init + register_console clean up on OOM without a leak or double-free" {
+    // Inject an allocation failure at each step of init (the scratch buffer) and of
+    // register_console (the console object, its props, the global registration). Each
+    // failing path must release the console object exactly once: a double-free trips a
+    // gc ref_count assert, a leak trips the heap.deinit live_count assert.
     var i: usize = 0;
     while (i < 24) : (i += 1) {
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = i });
@@ -876,8 +877,12 @@ test "engine: init cleans up on OOM without a leak or double-free" {
             try std.testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
-        engine.deinit();
-        break; // the first success means every earlier alloc was covered
+        defer engine.deinit();
+        register_console(&engine) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        break; // init and register both succeeded: every earlier alloc was covered
     }
 }
 
@@ -885,7 +890,8 @@ test "engine: a transient heap value returns to baseline; a top-level var persis
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
-    // Baseline is the one built-in console object.
+    try register_console(&engine);
+    // Baseline is the one registered console object.
     try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
 
     // A transient expression with NO top-level var binding the heap value
@@ -921,6 +927,7 @@ test "engine: a top-level var persists across run() calls in one engine" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    try register_console(&engine);
     // A top-level `var` compiles to store_global, so it lives in the engine's
     // globals map and survives into the next run - the REPL-line semantics.
     try engine.run("var a = 1;");
@@ -960,6 +967,7 @@ test "engine: a heap string in a global or array survives the arena reset" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    try register_console(&engine);
     // A string is a refcounted heap value, so one stored in a global (or inside a
     // persisted array) outlives the per-run scratch arena that produced it. Before
     // strings became GC objects the next run's arena reset dangled the borrowed
@@ -1181,6 +1189,7 @@ test "engine: binary arithmetic, precedence, unary minus, and IEEE edge cases" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    try register_console(&engine);
     const cases = [_]struct { src: []const u8, want: f64 }{
         .{ .src = "7 - 3;", .want = 4 },
         .{ .src = "8 / 2;", .want = 4 },
@@ -1272,6 +1281,7 @@ test "engine: a var inside a function stays a frame local, not a global" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    try register_console(&engine);
     // A `var` (and a param) inside a function is a frame local - it does not
     // leak into the globals map. Here the arrow's body `var` and its param `x`
     // never become globals: referencing them from the top level after the call is
@@ -1293,6 +1303,7 @@ test "engine: a WeakRef is created, dereferenced, and freed via the VM" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("weakRef", &native_weak_ref);
     try engine.define_native("deref", &native_deref);
     try engine.run(
@@ -1310,6 +1321,7 @@ test "engine: the cross-engine compute script yields the expected line" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.run(
         \\var base = 100 + 200 + 300;
         \\var greeting = "user" + "_" + "alice";
@@ -1326,6 +1338,7 @@ test "engine: the cross-engine compute script yields the expected line" {
 test "engine: a Promise reaction runs as a microtask after sync code" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("promiseResolve", &native_promise_resolve);
     try engine.define_native("promiseThen", &native_promise_then);
     try engine.run(
@@ -1346,6 +1359,7 @@ test "engine: a Promise reaction runs as a microtask after sync code" {
 test "engine: microtasks run in FIFO registration order, after sync" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("promiseResolve", &native_promise_resolve);
     try engine.define_native("promiseThen", &native_promise_then);
     try engine.run(
@@ -1364,6 +1378,7 @@ test "engine: microtasks run in FIFO registration order, after sync" {
 test "engine: a then-chain threads the value through each microtask" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("promiseResolve", &native_promise_resolve);
     try engine.define_native("promiseThen", &native_promise_then);
     try engine.run(
@@ -1383,6 +1398,7 @@ test "engine: a then-chain threads the value through each microtask" {
 test "engine: run() with an undrained microtask queue fails fast" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("promiseResolve", &native_promise_resolve);
     try engine.define_native("promiseThen", &native_promise_then);
     try engine.run("promiseThen(promiseResolve(1), (v) => console.log(v));");
@@ -1400,6 +1416,7 @@ test "engine: run() with an undrained microtask queue fails fast" {
 test "engine: a generator yields its values through next()" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("next", &native_next);
     try engine.run(
         \\var g = function*() { yield 1; yield 2; };
@@ -1425,6 +1442,7 @@ test "engine: a generator yields its values through next()" {
 test "engine: a generator threads the sent value through yield" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("next", &native_next);
     try engine.run(
         \\var g = function*(x) { var y = yield x + 1; yield y + 1; };
@@ -1476,6 +1494,7 @@ test "engine: deep expression chains hit the nesting cap, not native recursion" 
 test "engine: async/await resumes after the awaited promise, as a microtask" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("promiseResolve", &native_promise_resolve);
     try engine.run(
         \\var p = promiseResolve(10);
@@ -1496,6 +1515,7 @@ test "engine: async/await resumes after the awaited promise, as a microtask" {
 test "engine: an await chain threads values through microtasks" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("promiseResolve", &native_promise_resolve);
     try engine.run(
         \\var f = async function() {
@@ -1516,6 +1536,7 @@ test "engine: an await chain threads values through microtasks" {
 test "engine: awaiting a non-promise resumes on the next tick" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.run(
         \\var f = async function() { var x = await 7; console.log(x); };
         \\f();
@@ -1533,6 +1554,7 @@ test "engine: awaiting a non-promise resumes on the next tick" {
 test "engine: a rejected await abandons the async body, leak-free" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("promiseReject", &native_promise_reject);
     try engine.run(
         \\var p = promiseReject(0);
@@ -1556,6 +1578,7 @@ test "engine: await outside an async function is a compile error" {
 test "engine: await binds tighter than binary operators" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try engine.define_native("promiseResolve", &native_promise_resolve);
     try engine.run(
         \\var f = async function() { console.log(await promiseResolve(2) + 1); };
@@ -1600,16 +1623,33 @@ pub fn register_promise_natives(engine: *Engine) !void {
 }
 
 /// Registers the `Math` namespace (floor/ceil/round/abs/sqrt/pow/min/max) as a
-/// global - a native namespace object, like console, but opt-in (the host calls it)
-/// so the base engine's GC baseline stays at the console object alone.
+/// global - a native namespace object, like console: opt-in, so a host pays for it
+/// only when it asks (a bare engine builds no globals).
 pub fn register_math(engine: *Engine) !void {
     const math = try build_math(&engine.heap);
     try engine.define_global("Math", Value.ref(math));
 }
 
+/// Registers the `console` global (console.log appends to the engine's capture
+/// buffer). Opt-in, like every host global.
+pub fn register_console(engine: *Engine) !void {
+    const console = try build_console(&engine.heap);
+    try engine.define_global("console", Value.ref(console));
+}
+
+/// The default host bundle (console + Math) for hosts that want the standard set; a
+/// sandboxed host instead calls only the registrars it chooses. A build that calls no
+/// registrar links none of their code (dead-code elimination), so the footprint is
+/// pay-for-what-you-use.
+pub fn register_std(engine: *Engine) !void {
+    try register_console(engine);
+    try register_math(engine);
+}
+
 test "engine: promiseAll resolves with the array of values" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try register_promise_natives(&engine);
     try engine.run(
         \\var r = promiseAll([promiseResolve(1), promiseResolve(2), promiseResolve(3)]);
@@ -1627,6 +1667,7 @@ test "engine: promiseAll resolves with the array of values" {
 test "engine: promiseAll rejects on the first rejection" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try register_promise_natives(&engine);
     try engine.run(
         \\var r = promiseAll([promiseResolve(1), promiseReject("boom"), promiseResolve(3)]);
@@ -1644,6 +1685,7 @@ test "engine: promiseAll rejects on the first rejection" {
 test "engine: promiseRace settles with the first input" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try register_promise_natives(&engine);
     try engine.run(
         \\var r = promiseRace([promiseResolve(10), promiseResolve(20)]);
@@ -1661,6 +1703,7 @@ test "engine: promiseRace settles with the first input" {
 test "engine: promiseAllSettled reports each status" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try register_promise_natives(&engine);
     try engine.run(
         \\var r = promiseAllSettled([promiseResolve(1), promiseReject(2)]);
@@ -1679,6 +1722,7 @@ test "engine: promiseAllSettled reports each status" {
 test "engine: promiseAny fulfills with the first fulfillment" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try register_promise_natives(&engine);
     try engine.run(
         \\var r = promiseAny([promiseReject(1), promiseResolve(2)]);
@@ -1706,6 +1750,7 @@ const UnhandledRecorder = struct {
 test "engine: an unhandled rejection fires the host hook once" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try register_promise_natives(&engine);
     var rec = UnhandledRecorder{};
     engine.set_unhandled_rejection_handler(&UnhandledRecorder.cb, &rec);
@@ -1721,6 +1766,7 @@ test "engine: an unhandled rejection fires the host hook once" {
 test "engine: a caught rejection does not fire the hook" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try register_promise_natives(&engine);
     var rec = UnhandledRecorder{};
     engine.set_unhandled_rejection_handler(&UnhandledRecorder.cb, &rec);
@@ -1739,6 +1785,7 @@ test "engine: a caught rejection does not fire the hook" {
 test "engine: a discarded async rejection is reported" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try register_promise_natives(&engine);
     var rec = UnhandledRecorder{};
     engine.set_unhandled_rejection_handler(&UnhandledRecorder.cb, &rec);
@@ -1760,6 +1807,7 @@ test "engine: a discarded async rejection is reported" {
 test "host loop: the engine queues microtasks but the host drives the drain" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try register_promise_natives(&engine);
     // run() parks the reaction and queues its job, but never runs it: the engine
     // owns the microtask layer, not the outer loop.
@@ -1788,6 +1836,7 @@ fn setup_async_engine(engine: *Engine) !void {
 test "collect frees an unreachable promise-reaction closure cycle" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try setup_async_engine(&engine);
     // p -> reaction -> on_fulfilled closure -> captures p. Pending keeps it parked.
     // A top-level var is a global (reachable, never garbage), so the cycle is
@@ -1809,6 +1858,7 @@ test "collect frees an unreachable promise-reaction closure cycle" {
 test "collect frees an unreachable cycle through a combinator" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try setup_async_engine(&engine);
     // p -> (combinator reaction) -> CombinatorState -> result r -> (then reaction)
     // -> closure -> captures p. The combinator sits inside the cycle.
@@ -1829,6 +1879,7 @@ test "collect frees an unreachable cycle through a combinator" {
 test "collect frees an unreachable async-coroutine cycle through its result" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try setup_async_engine(&engine);
     // An async fn awaits p (a parked await reaction on p holds the coroutine); a
     // then on p captures r (the coroutine's discarded result promise), closing
@@ -1855,6 +1906,7 @@ fn setup_finalization_engine(engine: *Engine) !void {
 test "a collected target fires the finalizer with its held value" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try setup_finalization_engine(&engine);
     // Reassigning t frees its array while reg is still live, so the cell fires;
     // the queued finalizer runs at the drain and calls cleanup(99).
@@ -1876,6 +1928,7 @@ test "a collected target fires the finalizer with its held value" {
 test "a registry with no matching registration does not fire" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try setup_finalization_engine(&engine);
     // x is freed but was never registered, so the registry stays silent.
     try engine.run(
@@ -1894,6 +1947,7 @@ test "a registry with no matching registration does not fire" {
 test "two registered targets each fire their own held value" {
     var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
+    try register_console(&engine);
     try setup_finalization_engine(&engine);
     try engine.run(
         \\var reg = finalizationRegistry((held) => console.log(held));

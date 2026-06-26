@@ -98,7 +98,7 @@ fn open(buf: []u8, len: *usize, v: Value, depth: u32, stack: []Frame, sp: *usize
             stack[sp.*] = .{ .arr = a, .depth = depth };
             sp.* += 1;
         },
-        // The built-in console is an object, and a JSON-parsed object can be a
+        // The console namespace is an object, and a JSON-parsed object can be a
         // completion value too; the other reference kinds (promise/coroutine and
         // the async machinery) are not reachable as one in the current subset. A
         // stable label beats a coercion that would leak engine internals.

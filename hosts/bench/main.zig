@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Engine = @import("talas").Engine;
+const register_console = @import("talas").register_console;
 
 const warmup_iters: u64 = 2_000;
 // Each measured workload runs `trials` times; we report the minimum (the least
@@ -80,6 +81,7 @@ fn bench_hot(
 ) !void {
     var engine = try Engine.init(gpa);
     defer engine.deinit();
+    try register_console(&engine);
     var w: u64 = 0;
     while (w < 3) : (w += 1) try engine.run(source);
     var min_ns: u64 = std.math.maxInt(u64);
@@ -120,6 +122,7 @@ fn bench_one(
 ) !void {
     var engine = try Engine.init(gpa);
     defer engine.deinit();
+    try register_console(&engine);
 
     var w: u64 = 0;
     while (w < warmup_iters) : (w += 1) try engine.run(source);
