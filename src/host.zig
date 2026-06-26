@@ -16,8 +16,92 @@ const Object = value.Object;
 
 pub const NativeFn = value.NativeFn;
 
+/// The persistent global registry. Names resolve to stable integer SLOTS, and the
+/// values live in a flat slot-indexed array. A slot, once assigned, never moves or
+/// is reused (the subset has no `delete`), so the VM caches the resolved slot per
+/// access site (a global inline cache) and skips the name hash on the hot path.
+pub const Globals = struct {
+    slots: std.StringHashMapUnmanaged(u32) = .{},
+    values: std.ArrayListUnmanaged(Value) = .empty,
+
+    /// The value bound to `name`, or null if no global by that name exists.
+    pub fn get(self: *const Globals, name: []const u8) ?Value {
+        assert(name.len > 0);
+        const s = self.slots.get(name) orelse return null;
+        return self.values.items[s];
+    }
+
+    /// The stable slot for `name` (for an inline cache to resolve once), or null.
+    pub fn slot(self: *const Globals, name: []const u8) ?u32 {
+        assert(name.len > 0);
+        return self.slots.get(name);
+    }
+
+    /// The value in slot `s`, the inline-cache fast path.
+    pub fn at(self: *const Globals, s: u32) Value {
+        assert(s < self.values.items.len);
+        return self.values.items[s];
+    }
+
+    /// Resolves `name` to its slot, allocating a new one (value undefined) if it is
+    /// absent; the registry owns a persistent copy of the name. On allocation
+    /// failure the half-built entry is rolled back so the map keeps no borrowed key.
+    pub fn intern(self: *Globals, persist: std.mem.Allocator, name: []const u8) !u32 {
+        assert(name.len > 0);
+        const gop = try self.slots.getOrPut(persist, name);
+        if (gop.found_existing) return gop.value_ptr.*;
+        const owned = persist.dupe(u8, name) catch |err| {
+            _ = self.slots.remove(name);
+            return err;
+        };
+        // The new slot is the current length; keep it below the inline cache's
+        // unresolved sentinel (maxInt(u32)) so a slot never reads as "uncached".
+        assert(self.values.items.len < std.math.maxInt(u32));
+        self.values.append(persist, .undef) catch |err| {
+            _ = self.slots.remove(name);
+            persist.free(owned);
+            return err;
+        };
+        gop.key_ptr.* = owned;
+        gop.value_ptr.* = @intCast(self.values.items.len - 1);
+        return gop.value_ptr.*;
+    }
+
+    /// Writes `v` into slot `s`, dropping the previous occupant (refcount-correct);
+    /// `v`'s ref is transferred in. The inline-cache store fast path.
+    pub fn set_at(self: *Globals, heap: *gc.Heap, s: u32, v: Value) void {
+        assert(s < self.values.items.len);
+        gc.drop(heap, self.values.items[s]);
+        self.values.items[s] = v;
+    }
+
+    /// Resolve-or-create the slot for `name` and store `v` (transferring its ref);
+    /// `v` is dropped on the allocation-failure path so ownership never leaks.
+    pub fn set(
+        self: *Globals,
+        persist: std.mem.Allocator,
+        heap: *gc.Heap,
+        name: []const u8,
+        v: Value,
+    ) !void {
+        const s = self.intern(persist, name) catch |err| {
+            gc.drop(heap, v);
+            return err;
+        };
+        self.set_at(heap, s, v);
+    }
+
+    pub fn deinit(self: *Globals, persist: std.mem.Allocator, heap: *gc.Heap) void {
+        for (self.values.items) |v| gc.drop(heap, v);
+        self.values.deinit(persist);
+        var it = self.slots.iterator();
+        while (it.next()) |entry| persist.free(entry.key_ptr.*);
+        self.slots.deinit(persist);
+    }
+};
+
 pub const Host = struct {
-    globals: *std.StringHashMapUnmanaged(Value),
+    globals: *Globals,
     console: *std.ArrayList([]const u8),
     heap: *gc.Heap,
     jobs: *job.Queue,
@@ -26,32 +110,13 @@ pub const Host = struct {
     vm: *Vm = undefined,
 
     pub fn global(self: *const Host, name: []const u8) ?Value {
-        assert(name.len > 0);
         return self.globals.get(name);
     }
 
-    /// Stores `v` under a global name (a top-level `var` or assignment). The
-    /// engine owns a persistent copy of the name; the value's ref is transferred
-    /// in, the previous value (if any) is dropped, and `v` is dropped on the
-    /// allocation-failure paths so ownership never leaks.
+    /// Stores `v` under a global name (a top-level `var` or assignment, off the
+    /// inline-cache path); see Globals.set for the ownership contract.
     pub fn set_global(self: *Host, name: []const u8, v: Value) !void {
-        assert(name.len > 0);
-        const gop = self.globals.getOrPut(self.persist, name) catch |err| {
-            gc.drop(self.heap, v);
-            return err;
-        };
-        if (gop.found_existing) {
-            gc.drop(self.heap, gop.value_ptr.*);
-            gop.value_ptr.* = v;
-            return;
-        }
-        const owned = self.persist.dupe(u8, name) catch |err| {
-            _ = self.globals.remove(name);
-            gc.drop(self.heap, v);
-            return err;
-        };
-        gop.key_ptr.* = owned;
-        gop.value_ptr.* = v;
+        return self.globals.set(self.persist, self.heap, name, v);
     }
 };
 

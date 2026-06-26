@@ -3,6 +3,7 @@
 //! windowed locals stack, and nested functions compile to FnProtos. Each op's
 //! stack effect is the contract a reader cannot infer from the name alone.
 
+const std = @import("std");
 const value = @import("value.zig");
 
 pub const Op = enum(u8) {
@@ -58,11 +59,20 @@ pub const Constant = union(enum) {
     bytes: []const u8,
 };
 
+/// The global inline cache sentinel: a load_global/store_global slot is unresolved
+/// until its first execution caches the engine slot its name resolves to.
+pub const global_ic_unresolved: u32 = std.math.maxInt(u32);
+
 pub const Chunk = struct {
     code: []const Inst,
     constants: []const Constant,
     protos: []const FnProto,
     local_count: u32,
+    // Per-constant global-slot cache, sized to constants.len: global_ic[operand]
+    // holds the engine slot a load_global/store_global at that name-constant
+    // resolved to (slots are stable, so no invalidation). Mutable despite the
+    // const Chunk - an inline cache that warms during the run.
+    global_ic: []u32,
 };
 
 pub const FnProto = struct {

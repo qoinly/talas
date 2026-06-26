@@ -16,6 +16,7 @@ const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
 const Host = @import("host.zig").Host;
+const Globals = @import("host.zig").Globals;
 const job = @import("job.zig");
 const limits = @import("limits.zig");
 
@@ -29,6 +30,7 @@ pub const empty_chunk = bc.Chunk{
     .constants = &.{},
     .protos = &.{},
     .local_count = 0,
+    .global_ic = &.{},
 };
 
 pub const Error = error{
@@ -417,21 +419,36 @@ pub const Vm = struct {
         return c.bytes;
     }
 
+    // Global access goes through the chunk's per-constant inline cache: the first
+    // execution resolves the name to its stable engine slot and caches it; every
+    // later execution skips the name hash and indexes the slot array directly.
     fn exec_load_global(self: *Vm, chunk: *const bc.Chunk, name_index: u32) Error!void {
-        const name = const_name(chunk, name_index);
-        if (self.host.global(name)) |v| {
-            gc.dup(v);
-            self.push(v);
-            return;
+        var slot = chunk.global_ic[name_index];
+        if (slot == bc.global_ic_unresolved) {
+            const name = const_name(chunk, name_index);
+            slot = self.host.globals.slot(name) orelse {
+                self.err_message =
+                    std.fmt.allocPrint(self.arena, "{s} is not defined", .{name}) catch null;
+                return error.ReferenceError;
+            };
+            chunk.global_ic[name_index] = slot;
         }
-        self.err_message = std.fmt.allocPrint(self.arena, "{s} is not defined", .{name}) catch null;
-        return error.ReferenceError;
+        const v = self.host.globals.at(slot);
+        gc.dup(v);
+        self.push(v);
     }
 
     // The popped value's ref is transferred to the globals map (set_global drops
     // any previous binding); a top-level `var` or assignment lands here.
     fn exec_store_global(self: *Vm, chunk: *const bc.Chunk, name_index: u32) Error!void {
-        try self.host.set_global(const_name(chunk, name_index), self.pop());
+        var slot = chunk.global_ic[name_index];
+        if (slot == bc.global_ic_unresolved) {
+            // intern may fail before the value is popped, so the stack stays intact
+            // for the run's unwind on error - no leaked value.
+            slot = try self.host.globals.intern(self.host.persist, const_name(chunk, name_index));
+            chunk.global_ic[name_index] = slot;
+        }
+        self.host.globals.set_at(self.host.heap, slot, self.pop());
     }
 
     fn exec_get_prop(self: *Vm, chunk: *const bc.Chunk, name_index: u32) Error!void {
@@ -902,7 +919,7 @@ pub const Vm = struct {
 // hand-built generator chunks (generators are not reachable from script).
 const TestVm = struct {
     heap: gc.Heap,
-    globals: std.StringHashMapUnmanaged(Value) = .{},
+    globals: Globals = .{},
     console: std.ArrayList([]const u8) = .empty,
     jobs: job.Queue = .{},
     buf: [16384]u8 = undefined,
@@ -938,7 +955,7 @@ const TestVm = struct {
 
     fn deinit(self: *TestVm, ta: std.mem.Allocator) void {
         self.jobs.deinit(ta, &self.heap);
-        self.globals.deinit(ta);
+        self.globals.deinit(ta, &self.heap);
         for (self.console.items) |line| ta.free(line);
         self.console.deinit(ta);
         self.heap.deinit();
@@ -952,7 +969,13 @@ fn gen_proto(
     param_count: u32,
 ) bc.FnProto {
     return .{
-        .chunk = .{ .code = code, .constants = consts, .protos = &.{}, .local_count = local_count },
+        .chunk = .{
+            .code = code,
+            .constants = consts,
+            .protos = &.{},
+            .local_count = local_count,
+            .global_ic = &.{}, // the hand-built test chunks access no globals
+        },
         .param_count = param_count,
         .capture_count = 0,
         .is_generator = true,

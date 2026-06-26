@@ -126,12 +126,18 @@ const Compiler = struct {
         return index;
     }
 
-    fn finish(self: *const Compiler) bc.Chunk {
+    fn finish(self: *const Compiler) Error!bc.Chunk {
+        // The global inline cache: one slot per constant, all unresolved until the
+        // VM warms them. Sizing to the full pool means a load/store_global operand
+        // (a name-constant index) is always an in-bounds cache index.
+        const global_ic = try self.arena.alloc(u32, self.constants.items.len);
+        @memset(global_ic, bc.global_ic_unresolved);
         return .{
             .code = self.code.items,
             .constants = self.constants.items,
             .protos = self.protos.items,
             .local_count = @intCast(self.locals.items.len),
+            .global_ic = global_ic,
         };
     }
 
@@ -338,7 +344,7 @@ const Compiler = struct {
         try sub.compile_expr(arrow.body, depth + 1);
         try sub.emit(.return_, 0);
         const proto = bc.FnProto{
-            .chunk = sub.finish(),
+            .chunk = try sub.finish(),
             .param_count = @intCast(arrow.params.len),
             .capture_count = @intCast(sub.captures.items.len),
         };
@@ -366,7 +372,7 @@ const Compiler = struct {
         try sub.emit(.push_undef, 0);
         try sub.emit(.return_, 0);
         const proto = bc.FnProto{
-            .chunk = sub.finish(),
+            .chunk = try sub.finish(),
             .param_count = @intCast(gen.params.len),
             .capture_count = @intCast(sub.captures.items.len),
             .is_generator = !gen.is_async,
@@ -399,7 +405,7 @@ pub fn compile(arena: std.mem.Allocator, program: []const ast.Stmt) Error!bc.Chu
     }
     try compiler.emit(.halt, 0);
     assert(compiler.code.items.len > 0);
-    return compiler.finish();
+    return try compiler.finish();
 }
 
 test "compile resolves a top-level var as a global, a function var as a local" {

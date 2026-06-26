@@ -12,6 +12,7 @@ const compiler = @import("compiler.zig");
 const Vm = @import("vm.zig").Vm;
 const empty_chunk = @import("vm.zig").empty_chunk;
 const Host = @import("host.zig").Host;
+const Globals = @import("host.zig").Globals;
 const build_console = @import("host.zig").build_console;
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -37,10 +38,10 @@ pub const Engine = struct {
     // Instruction fuel for the current tick, shared across the top-level run and
     // every microtask drained after it, so the whole tick has one budget.
     tick_fuel: u64 = limits.instruction_budget,
-    globals: std.StringHashMapUnmanaged(Value) = .{},
+    globals: Globals = .{},
     console: std.ArrayList([]const u8) = .empty,
     // The persistent console object, owned by one engine-held reference. The
-    // globals map only borrows it for lookup.
+    // globals registry only borrows it for lookup.
     console_obj: *Object,
     err_message: ?[]const u8 = null,
     // Exact scratch bytes the last run consumed. Free telemetry: the bump arena's
@@ -68,10 +69,11 @@ pub const Engine = struct {
         };
         errdefer engine.heap.deinit();
         engine.console_obj = try build_console(&engine.heap);
-        errdefer gc.drop(&engine.heap, .{ .object = engine.console_obj });
-        errdefer engine.globals.deinit(base);
+        // define_global takes ownership of console_obj and drops it on its own OOM
+        // path (Globals.set), so a separate errdefer drop here would double-free it.
+        errdefer engine.globals.deinit(base, &engine.heap);
         try engine.define_global("console", .{ .object = engine.console_obj });
-        assert(engine.globals.count() == 1);
+        assert(engine.globals.values.items.len == 1);
         assert(engine.heap.live_count == 1);
         return engine;
     }
@@ -81,16 +83,11 @@ pub const Engine = struct {
         // Drop any undrained jobs (and their promises) before the heap is torn down.
         self.jobs.deinit(self.base, &self.heap);
 
-        // The globals map owns every global's ref: the console object, and the GC
-        // objects a top-level `var` stores (a no-op drop for the native bindings).
-        // console_obj is reached through this map, not a separate field ref, so a
-        // user `var console = ...` that overwrote it freed it here already.
-        var it = self.globals.iterator();
-        while (it.next()) |entry| {
-            gc.drop(&self.heap, entry.value_ptr.*);
-            self.base.free(entry.key_ptr.*);
-        }
-        self.globals.deinit(self.base);
+        // The globals registry owns every global's ref: the console object, and the
+        // GC objects a top-level `var` stores (a no-op drop for the native bindings).
+        // console_obj is reached through this registry, not a separate field ref, so
+        // a user `var console = ...` that overwrote it freed it here already.
+        self.globals.deinit(self.base, &self.heap);
 
         // The last completion value is a separate engine-held reference (the move
         // out of the VM held its own refcount), dropped independently of globals.
@@ -108,23 +105,11 @@ pub const Engine = struct {
         self.base.free(self.scratch);
     }
 
-    /// Registers (or overwrites) a global the VM resolves by name. The engine
-    /// owns a copy of the name; the value is stored as given. This is the host's
-    /// native-registration surface.
+    /// Registers (or overwrites) a global the VM resolves by name. The engine owns
+    /// a copy of the name; the value's ref transfers in, and any previous binding
+    /// is dropped. This is the host's native-registration surface.
     pub fn define_global(self: *Engine, name: []const u8, v: Value) !void {
-        assert(name.len > 0);
-        const gop = try self.globals.getOrPut(self.base, name);
-        if (gop.found_existing) {
-            gop.value_ptr.* = v;
-            return;
-        }
-        const owned = self.base.dupe(u8, name) catch |err| {
-            _ = self.globals.remove(name);
-            return err;
-        };
-        gop.key_ptr.* = owned;
-        gop.value_ptr.* = v;
-        assert(self.globals.contains(name));
+        try self.globals.set(self.base, &self.heap, name, v);
     }
 
     pub fn define_native(self: *Engine, name: []const u8, function: NativeFn) !void {
@@ -244,28 +229,11 @@ pub const Engine = struct {
 
     /// Binds the REPL `_` global to the last completion value, skipped when it is
     /// undefined (so `_` keeps its last meaningful value). Refcount-correct: a dup
-    /// is stored and any prior `_` is dropped. Mirrors host.set_global's ownership
-    /// for a binding made between runs, not during one.
+    /// is stored and any prior `_` is dropped (Globals.set's contract).
     pub fn bind_completion(self: *Engine) std.mem.Allocator.Error!void {
         if (self.last_completion == .undef) return;
         gc.dup(self.last_completion);
-        const v = self.last_completion;
-        const gop = self.globals.getOrPut(self.base, "_") catch |err| {
-            gc.drop(&self.heap, v);
-            return err;
-        };
-        if (gop.found_existing) {
-            gc.drop(&self.heap, gop.value_ptr.*);
-            gop.value_ptr.* = v;
-            return;
-        }
-        const owned = self.base.dupe(u8, "_") catch |err| {
-            _ = self.globals.remove("_");
-            gc.drop(&self.heap, v);
-            return err;
-        };
-        gop.key_ptr.* = owned;
-        gop.value_ptr.* = v;
+        try self.globals.set(self.base, &self.heap, "_", self.last_completion);
     }
 
     /// Forces a cycle collection now. Acyclic garbage is already freed by
@@ -862,6 +830,23 @@ test "engine: a native returns a parsed JSON tree the script walks" {
     );
     const want = [_][]const u8{ "2", "1", "alice" };
     for (want, 0..) |w, i| try std.testing.expectEqualStrings(w, engine.console.items[i]);
+}
+
+test "engine: init cleans up on OOM without a leak or double-free" {
+    // Inject an allocation failure at each step of init (scratch, heap, console,
+    // and the console-global registration). Each failing path must release
+    // console_obj exactly once: a double-free trips a gc ref_count assert, and a
+    // leak trips the heap.deinit live_count assert (or the testing allocator).
+    var i: usize = 0;
+    while (i < 24) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = i });
+        var engine = Engine.init(fa.allocator()) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        engine.deinit();
+        break; // the first success means every earlier alloc was covered
+    }
 }
 
 test "engine: a transient heap value returns to baseline; a top-level var persists" {
