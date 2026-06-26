@@ -48,10 +48,10 @@ const Parser = struct {
         return switch (self.peek()) {
             '{' => self.parse_object(depth),
             '[' => self.parse_array(depth),
-            '"' => .{ .string = try value.new_string(self.heap, try self.parse_string()) },
-            't' => self.parse_literal("true", .{ .boolean = true }),
-            'f' => self.parse_literal("false", .{ .boolean = false }),
-            'n' => self.parse_literal("null", .nul),
+            '"' => Value.ref(try value.new_string(self.heap, try self.parse_string())),
+            't' => self.parse_literal("true", Value.from_bool(true)),
+            'f' => self.parse_literal("false", Value.from_bool(false)),
+            'n' => self.parse_literal("null", Value.nul),
             else => self.parse_number(),
         };
     }
@@ -68,11 +68,11 @@ const Parser = struct {
         assert(self.peek() == '{');
         self.pos += 1;
         const obj = try value.new_object(self.heap);
-        errdefer gc.drop(self.heap, .{ .object = obj });
+        errdefer gc.drop(self.heap, Value.ref(obj));
         self.skip_ws();
         if (self.peek() == '}') {
             self.pos += 1;
-            return .{ .object = obj };
+            return Value.ref(obj);
         }
         while (true) {
             self.skip_ws();
@@ -93,7 +93,7 @@ const Parser = struct {
                 ',' => self.pos += 1,
                 '}' => {
                     self.pos += 1;
-                    return .{ .object = obj };
+                    return Value.ref(obj);
                 },
                 else => return error.InvalidJson,
             }
@@ -133,7 +133,7 @@ const Parser = struct {
             self.heap.gpa.free(owned);
         }
         const arr = try value.new_array(self.heap, owned);
-        return .{ .array = arr };
+        return Value.ref(arr);
     }
 
     fn parse_string(self: *Parser) Error![]const u8 {
@@ -199,7 +199,7 @@ const Parser = struct {
         const token = self.src[start..self.pos];
         if (token.len == 0) return error.InvalidJson;
         const n = std.fmt.parseFloat(f64, token) catch return error.InvalidJson;
-        return .{ .number = n };
+        return Value.num(n);
     }
 };
 
@@ -220,14 +220,14 @@ test "json parses a nested object and array" {
     const src = "{\"items\":[{\"id\":1,\"name\":\"alice\"}],\"ok\":true}";
     const v = try parse(&heap, arena.allocator(), src);
     defer gc.drop(&heap, v);
-    try std.testing.expect(v == .object);
-    const items = v.object.get("items");
-    try std.testing.expect(items == .array);
-    try std.testing.expectEqual(@as(usize, 1), items.array.items.len);
-    const first = items.array.items[0];
-    try std.testing.expectEqual(@as(f64, 1), first.object.get("id").number);
-    try std.testing.expectEqualStrings("alice", first.object.get("name").string.bytes);
-    try std.testing.expect(v.object.get("ok").boolean);
+    try std.testing.expect(v.is(.object));
+    const items = v.as(value.Object).get("items");
+    try std.testing.expect(items.is(.array));
+    try std.testing.expectEqual(@as(usize, 1), items.as(value.Array).items.len);
+    const first = items.as(value.Array).items[0].as(value.Object);
+    try std.testing.expectEqual(@as(f64, 1), first.get("id").as_number());
+    try std.testing.expectEqualStrings("alice", first.get("name").as(value.String).bytes);
+    try std.testing.expect(v.as(value.Object).get("ok").as_bool());
 }
 
 test "json rejects malformed input and leaks nothing" {

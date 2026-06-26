@@ -439,7 +439,7 @@ fn echo_completion(io: std.Io, engine: *talas.Engine, nl: []const u8, color: boo
     const v = engine.completion();
     const n = talas.render(&buf, v);
     assert(n <= buf.len);
-    if (color and v == .undef) {
+    if (color and v.is(.undef)) {
         write(io, out, sgr_dim);
         write(io, out, buf[0..n]);
         write(io, out, sgr_reset);

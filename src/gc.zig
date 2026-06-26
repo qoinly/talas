@@ -358,7 +358,7 @@ pub const Heap = struct {
                 // Move held into the queue only if it was taken; on OOM the cell
                 // keeps held (freed when the registry frees), so nothing is freed
                 // mid-walk - a reentrant free here could free this very registry.
-                if (self.queue_finalizer(reg.cleanup, cell.held)) cell.held = .undef;
+                if (self.queue_finalizer(reg.cleanup, cell.held)) cell.held = Value.undef;
                 cell.target = null;
             }
         }
@@ -469,21 +469,21 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
             for (p.reactions.items) |r| {
                 decref_child(heap, r.on_fulfilled, pending);
                 decref_child(heap, r.on_rejected, pending);
-                if (r.result) |rp| decref_child(heap, .{ .promise = rp }, pending);
-                if (r.coro) |c| decref_child(heap, .{ .coroutine = c }, pending);
-                if (r.combinator) |cb| decref_child(heap, .{ .combinator = cb }, pending);
+                if (r.result) |rp| decref_child(heap, Value.ref(rp), pending);
+                if (r.coro) |c| decref_child(heap, Value.ref(c), pending);
+                if (r.combinator) |cb| decref_child(heap, Value.ref(cb), pending);
             }
         },
         .coroutine => {
             const coro: *value.Coroutine = parent_of(value.Coroutine, header);
-            decref_child(heap, .{ .closure = coro.closure }, pending);
+            decref_child(heap, Value.ref(coro.closure), pending);
             for (coro.saved_locals) |child| decref_child(heap, child, pending);
             for (coro.saved_stack) |child| decref_child(heap, child, pending);
-            if (coro.result_promise) |rp| decref_child(heap, .{ .promise = rp }, pending);
+            if (coro.result_promise) |rp| decref_child(heap, Value.ref(rp), pending);
         },
         .combinator => {
             const c: *value.CombinatorState = parent_of(value.CombinatorState, header);
-            decref_child(heap, .{ .promise = c.result }, pending);
+            decref_child(heap, Value.ref(c.result), pending);
             for (c.slots) |child| decref_child(heap, child, pending);
         },
         .finalization_registry => {
@@ -609,21 +609,21 @@ fn decref_internal(header: *GCHeader) void {
             for (p.reactions.items) |r| {
                 decref_one(r.on_fulfilled);
                 decref_one(r.on_rejected);
-                if (r.result) |rp| decref_one(.{ .promise = rp });
-                if (r.coro) |c| decref_one(.{ .coroutine = c });
-                if (r.combinator) |cb| decref_one(.{ .combinator = cb });
+                if (r.result) |rp| decref_one(Value.ref(rp));
+                if (r.coro) |c| decref_one(Value.ref(c));
+                if (r.combinator) |cb| decref_one(Value.ref(cb));
             }
         },
         .coroutine => {
             const coro: *value.Coroutine = parent_of(value.Coroutine, header);
-            decref_one(.{ .closure = coro.closure });
+            decref_one(Value.ref(coro.closure));
             for (coro.saved_locals) |child| decref_one(child);
             for (coro.saved_stack) |child| decref_one(child);
-            if (coro.result_promise) |rp| decref_one(.{ .promise = rp });
+            if (coro.result_promise) |rp| decref_one(Value.ref(rp));
         },
         .combinator => {
             const c: *value.CombinatorState = parent_of(value.CombinatorState, header);
-            decref_one(.{ .promise = c.result });
+            decref_one(Value.ref(c.result));
             for (c.slots) |child| decref_one(child);
         },
         .finalization_registry => {
@@ -666,21 +666,21 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
             for (p.reactions.items) |r| {
                 restore_one(r.on_fulfilled, worklist, top, cap);
                 restore_one(r.on_rejected, worklist, top, cap);
-                if (r.result) |rp| restore_one(.{ .promise = rp }, worklist, top, cap);
-                if (r.coro) |c| restore_one(.{ .coroutine = c }, worklist, top, cap);
-                if (r.combinator) |cb| restore_one(.{ .combinator = cb }, worklist, top, cap);
+                if (r.result) |rp| restore_one(Value.ref(rp), worklist, top, cap);
+                if (r.coro) |c| restore_one(Value.ref(c), worklist, top, cap);
+                if (r.combinator) |cb| restore_one(Value.ref(cb), worklist, top, cap);
             }
         },
         .coroutine => {
             const coro: *value.Coroutine = parent_of(value.Coroutine, header);
-            restore_one(.{ .closure = coro.closure }, worklist, top, cap);
+            restore_one(Value.ref(coro.closure), worklist, top, cap);
             for (coro.saved_locals) |child| restore_one(child, worklist, top, cap);
             for (coro.saved_stack) |child| restore_one(child, worklist, top, cap);
-            if (coro.result_promise) |rp| restore_one(.{ .promise = rp }, worklist, top, cap);
+            if (coro.result_promise) |rp| restore_one(Value.ref(rp), worklist, top, cap);
         },
         .combinator => {
             const c: *value.CombinatorState = parent_of(value.CombinatorState, header);
-            restore_one(.{ .promise = c.result }, worklist, top, cap);
+            restore_one(Value.ref(c.result), worklist, top, cap);
             for (c.slots) |child| restore_one(child, worklist, top, cap);
         },
         .finalization_registry => {
@@ -799,20 +799,20 @@ test "dup and drop balance an object's refcount" {
     defer heap.deinit();
     const obj = try value.new_object(&heap);
     try std.testing.expectEqual(@as(u32, 1), heap.live_count);
-    dup(.{ .object = obj });
+    dup(Value.ref(obj));
     try std.testing.expectEqual(@as(u32, 2), obj.header.ref_count);
-    drop(&heap, .{ .object = obj });
+    drop(&heap, Value.ref(obj));
     try std.testing.expectEqual(@as(u32, 1), heap.live_count);
-    drop(&heap, .{ .object = obj });
+    drop(&heap, Value.ref(obj));
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
 }
 
 test "drop is a no-op for immediates" {
     var heap = Heap.init(std.testing.allocator);
     defer heap.deinit();
-    drop(&heap, .{ .number = 7 });
-    drop(&heap, .undef);
-    dup(.{ .boolean = true });
+    drop(&heap, Value.num(7));
+    drop(&heap, Value.undef);
+    dup(Value.from_bool(true));
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
 }
 
@@ -821,14 +821,14 @@ test "dropping a parent cascades through object and array children" {
     defer heap.deinit();
     const child = try value.new_object(&heap);
     const items = try std.testing.allocator.alloc(Value, 1);
-    items[0] = .{ .object = child };
+    items[0] = Value.ref(child);
     const arr = try value.new_array(&heap, items);
     const parent = try value.new_object(&heap);
-    try parent.set(heap.gpa, "list", .{ .array = arr });
+    try parent.set(heap.gpa, "list", Value.ref(arr));
     try std.testing.expectEqual(@as(u32, 3), heap.live_count);
 
     // parent solely owns arr, arr solely owns child; one drop frees all three.
-    drop(&heap, .{ .object = parent });
+    drop(&heap, Value.ref(parent));
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
     try std.testing.expect(heap.list == null);
     try std.testing.expectEqual(@as(u64, 0), heap.bytes_allocated);
@@ -839,13 +839,13 @@ test "collect_cycles frees an unreachable object cycle" {
     defer heap.deinit();
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, "b", .{ .object = b });
-    dup(.{ .object = b });
-    try b.set(heap.gpa, "a", .{ .object = a });
-    dup(.{ .object = a });
+    try a.set(heap.gpa, "b", Value.ref(b));
+    dup(Value.ref(b));
+    try b.set(heap.gpa, "a", Value.ref(a));
+    dup(Value.ref(a));
     // Drop the local refs; a <-> b is now an unreachable cycle refcount cannot free.
-    drop(&heap, .{ .object = a });
-    drop(&heap, .{ .object = b });
+    drop(&heap, Value.ref(a));
+    drop(&heap, Value.ref(b));
     try std.testing.expectEqual(@as(u32, 2), heap.live_count);
     collect_cycles(&heap);
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
@@ -858,15 +858,15 @@ test "collect_cycles frees a longer unreachable cycle" {
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
     const c = try value.new_object(&heap);
-    try a.set(heap.gpa, "n", .{ .object = b });
-    dup(.{ .object = b });
-    try b.set(heap.gpa, "n", .{ .object = c });
-    dup(.{ .object = c });
-    try c.set(heap.gpa, "n", .{ .object = a });
-    dup(.{ .object = a });
-    drop(&heap, .{ .object = a });
-    drop(&heap, .{ .object = b });
-    drop(&heap, .{ .object = c });
+    try a.set(heap.gpa, "n", Value.ref(b));
+    dup(Value.ref(b));
+    try b.set(heap.gpa, "n", Value.ref(c));
+    dup(Value.ref(c));
+    try c.set(heap.gpa, "n", Value.ref(a));
+    dup(Value.ref(a));
+    drop(&heap, Value.ref(a));
+    drop(&heap, Value.ref(b));
+    drop(&heap, Value.ref(c));
     try std.testing.expectEqual(@as(u32, 3), heap.live_count);
     collect_cycles(&heap);
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
@@ -877,19 +877,19 @@ test "collect_cycles keeps a cycle reachable from an external root" {
     defer heap.deinit();
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, "b", .{ .object = b });
-    dup(.{ .object = b });
-    try b.set(heap.gpa, "a", .{ .object = a });
-    dup(.{ .object = a });
+    try a.set(heap.gpa, "b", Value.ref(b));
+    dup(Value.ref(b));
+    try b.set(heap.gpa, "a", Value.ref(a));
+    dup(Value.ref(a));
     // Drop only b's local ref; `a` stays externally referenced (this test holds it),
     // so the whole cycle is reachable and must survive with refcounts restored.
-    drop(&heap, .{ .object = b });
+    drop(&heap, Value.ref(b));
     collect_cycles(&heap);
     try std.testing.expectEqual(@as(u32, 2), heap.live_count);
     try std.testing.expectEqual(@as(u32, 2), a.header.ref_count);
     try std.testing.expectEqual(@as(u32, 1), b.header.ref_count);
     // Now drop the external ref and collect again: the cycle is unreachable.
-    drop(&heap, .{ .object = a });
+    drop(&heap, Value.ref(a));
     collect_cycles(&heap);
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
 }
@@ -899,12 +899,12 @@ test "collect_cycles reclaims nothing when nothing is cyclic" {
     defer heap.deinit();
     const a = try value.new_object(&heap);
     const items = try heap.gpa.alloc(Value, 1);
-    items[0] = .{ .object = a };
+    items[0] = Value.ref(a);
     const arr = try value.new_array(&heap, items);
     try std.testing.expectEqual(@as(u32, 2), heap.live_count);
     collect_cycles(&heap);
     try std.testing.expectEqual(@as(u32, 2), heap.live_count);
-    drop(&heap, .{ .array = arr });
+    drop(&heap, Value.ref(arr));
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
 }
 
@@ -915,7 +915,7 @@ test "the collection threshold grows when a collection frees little" {
     const before = heap.gc_threshold;
     collect(&heap);
     try std.testing.expect(heap.gc_threshold > before);
-    drop(&heap, .{ .object = keep });
+    drop(&heap, Value.ref(keep));
 }
 
 test "collect_cycles frees a cycle through array items" {
@@ -923,13 +923,13 @@ test "collect_cycles frees a cycle through array items" {
     defer heap.deinit();
     const obj = try value.new_object(&heap);
     const items = try heap.gpa.alloc(Value, 1);
-    items[0] = .{ .object = obj };
+    items[0] = Value.ref(obj);
     const arr = try value.new_array(&heap, items);
-    try obj.set(heap.gpa, "arr", .{ .array = arr });
-    dup(.{ .array = arr });
+    try obj.set(heap.gpa, "arr", Value.ref(arr));
+    dup(Value.ref(arr));
     // arr's item owns obj, obj's prop owns arr; dropping the local ref leaves an
     // unreachable cycle through the array.
-    drop(&heap, .{ .array = arr });
+    drop(&heap, Value.ref(arr));
     try std.testing.expectEqual(@as(u32, 2), heap.live_count);
     collect_cycles(&heap);
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
@@ -941,21 +941,21 @@ test "collect_cycles frees garbage but keeps a node it shares with a root" {
     const shared = try value.new_object(&heap);
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, "b", .{ .object = b });
-    dup(.{ .object = b });
-    try b.set(heap.gpa, "a", .{ .object = a });
-    dup(.{ .object = a });
-    try a.set(heap.gpa, "s", .{ .object = shared });
-    dup(.{ .object = shared });
+    try a.set(heap.gpa, "b", Value.ref(b));
+    dup(Value.ref(b));
+    try b.set(heap.gpa, "a", Value.ref(a));
+    dup(Value.ref(a));
+    try a.set(heap.gpa, "s", Value.ref(shared));
+    dup(Value.ref(shared));
     // a <-> b is an unreachable cycle; `shared` is kept by this test (a root) even
     // though the garbage cycle also references it.
-    drop(&heap, .{ .object = a });
-    drop(&heap, .{ .object = b });
+    drop(&heap, Value.ref(a));
+    drop(&heap, Value.ref(b));
     try std.testing.expectEqual(@as(u32, 3), heap.live_count);
     collect_cycles(&heap);
     try std.testing.expectEqual(@as(u32, 1), heap.live_count);
     try std.testing.expectEqual(@as(u32, 1), shared.header.ref_count);
-    drop(&heap, .{ .object = shared });
+    drop(&heap, Value.ref(shared));
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
 }
 
@@ -964,7 +964,7 @@ test "maybe_collect does not underflow when live bytes drop below the watermark"
     defer heap.deinit();
     const keep = try value.new_object(&heap);
     collect(&heap);
-    drop(&heap, .{ .object = keep });
+    drop(&heap, Value.ref(keep));
     maybe_collect(&heap);
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
 }
@@ -973,15 +973,15 @@ test "weak_ref derefs its target and is nulled when the target is freed" {
     var heap = Heap.init(std.testing.allocator);
     defer heap.deinit();
     const obj = try value.new_object(&heap);
-    const wr = try value.new_weak_ref(&heap, .{ .object = obj });
+    const wr = try value.new_weak_ref(&heap, Value.ref(obj));
     // The weak ref does not bump the target's refcount.
     try std.testing.expectEqual(@as(u32, 1), obj.header.ref_count);
-    try std.testing.expect(wr.deref() == .object);
-    try std.testing.expect(wr.deref().object == obj);
+    try std.testing.expect(wr.deref().is(.object));
+    try std.testing.expect(wr.deref().as(value.Object) == obj);
     // Dropping the only strong ref frees the target, which nulls the weak ref.
-    drop(&heap, .{ .object = obj });
-    try std.testing.expect(wr.deref() == .undef);
-    drop(&heap, .{ .weak_ref = wr });
+    drop(&heap, Value.ref(obj));
+    try std.testing.expect(wr.deref().is(.undef));
+    drop(&heap, Value.ref(wr));
 }
 
 test "the cycle collector nulls a weak_ref into a collected cycle" {
@@ -989,19 +989,19 @@ test "the cycle collector nulls a weak_ref into a collected cycle" {
     defer heap.deinit();
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, "b", .{ .object = b });
-    dup(.{ .object = b });
-    try b.set(heap.gpa, "a", .{ .object = a });
-    dup(.{ .object = a });
+    try a.set(heap.gpa, "b", Value.ref(b));
+    dup(Value.ref(b));
+    try b.set(heap.gpa, "a", Value.ref(a));
+    dup(Value.ref(a));
     // A weak ref to `a` does not keep the cycle alive.
-    const wr = try value.new_weak_ref(&heap, .{ .object = a });
-    drop(&heap, .{ .object = a });
-    drop(&heap, .{ .object = b });
-    try std.testing.expect(wr.deref() == .object);
+    const wr = try value.new_weak_ref(&heap, Value.ref(a));
+    drop(&heap, Value.ref(a));
+    drop(&heap, Value.ref(b));
+    try std.testing.expect(wr.deref().is(.object));
     collect_cycles(&heap);
-    try std.testing.expect(wr.deref() == .undef);
+    try std.testing.expect(wr.deref().is(.undef));
     try std.testing.expectEqual(@as(u32, 1), heap.live_count);
-    drop(&heap, .{ .weak_ref = wr });
+    drop(&heap, Value.ref(wr));
 }
 
 test "the cycle collector nulls a finalization cell into a collected cycle" {
@@ -1009,35 +1009,35 @@ test "the cycle collector nulls a finalization cell into a collected cycle" {
     defer heap.deinit();
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, "b", .{ .object = b });
-    dup(.{ .object = b });
-    try b.set(heap.gpa, "a", .{ .object = a });
-    dup(.{ .object = a });
+    try a.set(heap.gpa, "b", Value.ref(b));
+    dup(Value.ref(b));
+    try b.set(heap.gpa, "a", Value.ref(a));
+    dup(Value.ref(a));
     // A registry weakly watches `a`; the registry survives the collection (we
     // hold the only reference), so its cell must not be left dangling at a's
     // freed address - otherwise a reused address would spuriously match it.
-    const reg = try value.new_finalization_registry(&heap, .undef);
-    try reg.cells.append(heap.gpa, .{ .target = &a.header, .held = .undef });
-    drop(&heap, .{ .object = a });
-    drop(&heap, .{ .object = b });
+    const reg = try value.new_finalization_registry(&heap, Value.undef);
+    try reg.cells.append(heap.gpa, .{ .target = &a.header, .held = Value.undef });
+    drop(&heap, Value.ref(a));
+    drop(&heap, Value.ref(b));
     try std.testing.expect(reg.cells.items[0].target != null);
     collect_cycles(&heap);
     try std.testing.expect(reg.cells.items[0].target == null);
     try std.testing.expectEqual(@as(u32, 1), heap.live_count);
-    drop(&heap, .{ .finalization_registry = reg });
+    drop(&heap, Value.ref(reg));
 }
 
 test "a weak back-edge breaks a would-be cycle so refcount alone frees it" {
     var heap = Heap.init(std.testing.allocator);
     defer heap.deinit();
     const obj = try value.new_object(&heap);
-    const wr = try value.new_weak_ref(&heap, .{ .object = obj });
-    try obj.set(heap.gpa, "wr", .{ .weak_ref = wr });
-    dup(.{ .weak_ref = wr });
+    const wr = try value.new_weak_ref(&heap, Value.ref(obj));
+    try obj.set(heap.gpa, "wr", Value.ref(wr));
+    dup(Value.ref(wr));
     // obj -> wr is strong, wr -> obj is weak, so this is not a refcount cycle.
-    drop(&heap, .{ .object = obj });
+    drop(&heap, Value.ref(obj));
     try std.testing.expectEqual(@as(u32, 1), heap.live_count);
-    drop(&heap, .{ .weak_ref = wr });
+    drop(&heap, Value.ref(wr));
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
 }
 
@@ -1045,15 +1045,15 @@ test "freeing a WeakRef nulls another WeakRef that targets it" {
     var heap = Heap.init(std.testing.allocator);
     defer heap.deinit();
     const obj = try value.new_object(&heap);
-    const inner = try value.new_weak_ref(&heap, .{ .object = obj });
-    const outer = try value.new_weak_ref(&heap, .{ .weak_ref = inner });
-    try std.testing.expect(outer.deref() == .weak_ref);
-    try std.testing.expect(outer.deref().weak_ref == inner);
+    const inner = try value.new_weak_ref(&heap, Value.ref(obj));
+    const outer = try value.new_weak_ref(&heap, Value.ref(inner));
+    try std.testing.expect(outer.deref().is(.weak_ref));
+    try std.testing.expect(outer.deref().as(value.WeakRef) == inner);
     // Freeing the inner weak ref must null the outer one, not leave it dangling.
-    drop(&heap, .{ .weak_ref = inner });
-    try std.testing.expect(outer.deref() == .undef);
-    drop(&heap, .{ .weak_ref = outer });
-    drop(&heap, .{ .object = obj });
+    drop(&heap, Value.ref(inner));
+    try std.testing.expect(outer.deref().is(.undef));
+    drop(&heap, Value.ref(outer));
+    drop(&heap, Value.ref(obj));
 }
 
 test "dropping a promise drops its result" {
@@ -1062,9 +1062,9 @@ test "dropping a promise drops its result" {
     const child = try value.new_object(&heap);
     const p = try value.new_promise(&heap);
     p.state = .fulfilled;
-    p.result = .{ .object = child };
+    p.result = Value.ref(child);
     try std.testing.expectEqual(@as(u32, 2), heap.live_count);
-    drop(&heap, .{ .promise = p });
+    drop(&heap, Value.ref(p));
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);
 }
 
@@ -1074,10 +1074,10 @@ test "collect_cycles frees a promise <-> object cycle" {
     const obj = try value.new_object(&heap);
     const p = try value.new_promise(&heap);
     p.state = .fulfilled;
-    p.result = .{ .object = obj };
-    try obj.set(heap.gpa, "p", .{ .promise = p });
-    dup(.{ .promise = p });
-    drop(&heap, .{ .promise = p });
+    p.result = Value.ref(obj);
+    try obj.set(heap.gpa, "p", Value.ref(p));
+    dup(Value.ref(p));
+    drop(&heap, Value.ref(p));
     try std.testing.expectEqual(@as(u32, 2), heap.live_count);
     collect_cycles(&heap);
     try std.testing.expectEqual(@as(u32, 0), heap.live_count);

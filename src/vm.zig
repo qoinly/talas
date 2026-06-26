@@ -75,7 +75,7 @@ pub const Vm = struct {
     // The top-level completion value, captured by halt (the value of the last
     // direct top-level statement). The engine moves it out after a successful
     // run; on an aborted run halt never runs, so it stays .undef (no cleanup).
-    completion: Value = .undef,
+    completion: Value = Value.undef,
 
     fn push(self: *Vm, v: Value) void {
         assert(self.sp < limits.value_stack_max);
@@ -101,7 +101,7 @@ pub const Vm = struct {
         }
         const base = self.locals_top;
         var i: u32 = 0;
-        while (i < chunk.local_count) : (i += 1) self.locals[base + i] = .undef;
+        while (i < chunk.local_count) : (i += 1) self.locals[base + i] = Value.undef;
         self.locals_top += chunk.local_count;
         self.frames[self.fp] = .{
             .closure = closure,
@@ -121,7 +121,7 @@ pub const Vm = struct {
         const frame = &self.frames[self.fp - 1];
         var i: u32 = frame.locals_base;
         while (i < self.locals_top) : (i += 1) gc.drop(self.heap, self.locals[i]);
-        if (frame.closure) |clo| gc.drop(self.heap, .{ .closure = clo });
+        if (frame.closure) |clo| gc.drop(self.heap, Value.ref(clo));
         self.locals_top = frame.locals_base;
         self.fp -= 1;
     }
@@ -180,19 +180,19 @@ pub const Vm = struct {
             .push_const => {
                 const c = frame.chunk.constants[inst.operand];
                 assert(c == .number);
-                self.push(.{ .number = c.number });
+                self.push(Value.num(c.number));
                 inst = try self.step(frame);
                 continue :dispatch inst.op;
             },
             .make_string => {
                 const c = frame.chunk.constants[inst.operand];
                 assert(c == .bytes);
-                self.push(.{ .string = try value.new_string(self.heap, c.bytes) });
+                self.push(Value.ref(try value.new_string(self.heap, c.bytes)));
                 inst = try self.step(frame);
                 continue :dispatch inst.op;
             },
             .push_undef => {
-                self.push(.undef);
+                self.push(Value.undef);
                 inst = try self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -332,7 +332,7 @@ pub const Vm = struct {
             },
             .not => {
                 const a = self.pop();
-                self.push(.{ .boolean = !a.is_truthy() });
+                self.push(Value.from_bool(!a.is_truthy()));
                 gc.drop(self.heap, a);
                 inst = try self.step(frame);
                 continue :dispatch inst.op;
@@ -455,14 +455,14 @@ pub const Vm = struct {
         const name = const_name(chunk, name_index);
         const obj = self.pop();
         defer gc.drop(self.heap, obj);
-        switch (obj) {
-            .object => |o| {
-                const prop = o.get(name);
+        switch (obj.kind()) {
+            .object => {
+                const prop = obj.as(value.Object).get(name);
                 gc.dup(prop);
                 self.push(prop);
             },
-            .array => |a| self.push(length_or_undef(name, a.items.len)),
-            .string => |s| self.push(length_or_undef(name, s.bytes.len)),
+            .array => self.push(length_or_undef(name, obj.as(value.Array).items.len)),
+            .string => self.push(length_or_undef(name, obj.as(value.String).bytes.len)),
             else => {
                 self.err_message = std.fmt.allocPrint(
                     self.arena,
@@ -475,8 +475,8 @@ pub const Vm = struct {
     }
 
     fn length_or_undef(name: []const u8, len: usize) Value {
-        if (std.mem.eql(u8, name, "length")) return .{ .number = @floatFromInt(len) };
-        return .undef;
+        if (std.mem.eql(u8, name, "length")) return Value.num(@floatFromInt(len));
+        return Value.undef;
     }
 
     fn exec_get_index(self: *Vm) Error!void {
@@ -484,9 +484,9 @@ pub const Vm = struct {
         const obj = self.pop();
         defer gc.drop(self.heap, obj);
         defer gc.drop(self.heap, key);
-        if (obj == .array and key == .number) {
-            const items = obj.array.items;
-            const n = key.number;
+        if (obj.is(.array) and key.is(.number)) {
+            const items = obj.as(value.Array).items;
+            const n = key.as_number();
             if (n >= 0 and @floor(n) == n and n < @as(f64, @floatFromInt(items.len))) {
                 const elem = items[@as(usize, @intFromFloat(n))];
                 gc.dup(elem);
@@ -494,7 +494,7 @@ pub const Vm = struct {
                 return;
             }
         }
-        self.push(.undef);
+        self.push(Value.undef);
     }
 
     fn exec_make_array(self: *Vm, count: u32) Error!void {
@@ -510,7 +510,7 @@ pub const Vm = struct {
             self.heap.gpa.free(items);
             return err;
         };
-        self.push(.{ .array = arr });
+        self.push(Value.ref(arr));
     }
 
     fn exec_make_closure(self: *Vm, chunk: *const bc.Chunk, proto_index: u32) Error!void {
@@ -528,7 +528,7 @@ pub const Vm = struct {
             self.heap.gpa.free(captures);
             return err;
         };
-        self.push(.{ .closure = clo });
+        self.push(Value.ref(clo));
     }
 
     fn exec_call(self: *Vm, argc: u32) Error!void {
@@ -540,8 +540,9 @@ pub const Vm = struct {
             args[i] = self.pop();
         }
         const callee = self.pop();
-        switch (callee) {
-            .native => |fn_ptr| {
+        switch (callee.kind()) {
+            .native => {
+                const fn_ptr = callee.as_native();
                 const ctx: *anyopaque = @ptrCast(self.host);
                 // The native borrows the args; we drop what we lent. It returns a
                 // fresh owned reference, so the result is pushed without a dup.
@@ -550,21 +551,24 @@ pub const Vm = struct {
                 gc.drop(self.heap, callee);
                 self.push(result);
             },
-            .closure => |clo| if (clo.proto.is_async) {
-                // An async call builds the coroutine + result promise; call_async
-                // consumes the callee and args on every path.
-                try self.call_async(clo, args[0..argc]);
-            } else if (clo.proto.is_generator) {
-                // A generator call builds a coroutine that owns the callee ref.
-                const coro = self.create_coroutine(clo, args[0..argc]) catch |err| {
+            .closure => {
+                const clo = callee.as(Closure);
+                if (clo.proto.is_async) {
+                    // An async call builds the coroutine + result promise; call_async
+                    // consumes the callee and args on every path.
+                    try self.call_async(clo, args[0..argc]);
+                } else if (clo.proto.is_generator) {
+                    // A generator call builds a coroutine that owns the callee ref.
+                    const coro = self.create_coroutine(clo, args[0..argc]) catch |err| {
+                        gc.drop(self.heap, callee);
+                        return err;
+                    };
+                    self.push(Value.ref(coro));
+                } else self.enter_closure(callee, args[0..argc]) catch |err| {
+                    self.drop_slice(args[0..argc]);
                     gc.drop(self.heap, callee);
                     return err;
                 };
-                self.push(.{ .coroutine = coro });
-            } else self.enter_closure(callee, args[0..argc]) catch |err| {
-                self.drop_slice(args[0..argc]);
-                gc.drop(self.heap, callee);
-                return err;
             },
             else => {
                 self.drop_slice(args[0..argc]);
@@ -584,8 +588,9 @@ pub const Vm = struct {
         }
         const method = self.pop();
         const receiver = self.pop();
-        switch (method) {
-            .native => |fn_ptr| {
+        switch (method.kind()) {
+            .native => {
+                const fn_ptr = method.as_native();
                 const ctx: *anyopaque = @ptrCast(self.host);
                 const result = fn_ptr(ctx, args[0..argc]);
                 self.drop_slice(args[0..argc]);
@@ -619,15 +624,15 @@ pub const Vm = struct {
     // param slot (extras are dropped). On failure it takes nothing and the caller
     // still owns callee + args.
     fn enter_closure(self: *Vm, callee: Value, args: []const Value) Error!void {
-        assert(callee == .closure);
-        const clo = callee.closure;
+        assert(callee.is(.closure));
+        const clo = callee.as(Closure);
         assert(clo.proto.param_count <= clo.proto.chunk.local_count);
         assert(args.len <= limits.call_args_max);
         try self.push_frame(&clo.proto.chunk, clo.captures, clo);
         const base = self.frames[self.fp - 1].locals_base;
         var i: u32 = 0;
         while (i < clo.proto.param_count) : (i += 1) {
-            self.locals[base + i] = if (i < args.len) args[i] else .undef;
+            self.locals[base + i] = if (i < args.len) args[i] else Value.undef;
         }
         var j: u32 = clo.proto.param_count;
         while (j < args.len) : (j += 1) gc.drop(self.heap, args[j]);
@@ -637,12 +642,13 @@ pub const Vm = struct {
     // takes a script callback). It borrows callee + args, so it dups them for the
     // frame; the returned value is owned by the caller. State unwinds on error.
     pub fn call_value(self: *Vm, callee: Value, args: []const Value) Error!Value {
-        switch (callee) {
-            .native => |fn_ptr| {
+        switch (callee.kind()) {
+            .native => {
                 const ctx: *anyopaque = @ptrCast(self.host);
-                return fn_ptr(ctx, args);
+                return callee.as_native()(ctx, args);
             },
-            .closure => |clo| {
+            .closure => {
+                const clo = callee.as(Closure);
                 assert(args.len <= limits.call_args_max);
                 const base_fp = self.fp;
                 const base_sp = self.sp;
@@ -651,10 +657,10 @@ pub const Vm = struct {
                     gc.dup(a);
                     owned[i] = a;
                 }
-                gc.dup(.{ .closure = clo });
-                self.enter_closure(.{ .closure = clo }, owned[0..args.len]) catch |err| {
+                gc.dup(Value.ref(clo));
+                self.enter_closure(Value.ref(clo), owned[0..args.len]) catch |err| {
                     self.drop_slice(owned[0..args.len]);
-                    gc.drop(self.heap, .{ .closure = clo });
+                    gc.drop(self.heap, Value.ref(clo));
                     return err;
                 };
                 self.run_until(base_fp) catch |err| {
@@ -687,7 +693,7 @@ pub const Vm = struct {
         var i: u32 = 0;
         while (i < local_count) : (i += 1) {
             const is_param = i < clo.proto.param_count and i < args.len;
-            saved_locals[i] = if (is_param) args[i] else .undef;
+            saved_locals[i] = if (is_param) args[i] else Value.undef;
         }
         var j: u32 = clo.proto.param_count;
         while (j < args.len) : (j += 1) gc.drop(self.heap, args[j]);
@@ -717,7 +723,7 @@ pub const Vm = struct {
         if (self.sp + seg_len + send_slot > limits.value_stack_max) return error.StackOverflow;
         const base = self.locals_top;
         @memcpy(self.locals[base..][0..chunk.local_count], coro.saved_locals);
-        @memset(coro.saved_locals, .undef);
+        @memset(coro.saved_locals, Value.undef);
         self.locals_top += chunk.local_count;
         const value_base = self.sp;
         @memcpy(self.stack[self.sp..][0..seg_len], coro.saved_stack);
@@ -743,7 +749,7 @@ pub const Vm = struct {
     pub fn resume_coroutine(self: *Vm, coro: *value.Coroutine, send: Value) Error!ResumeOutcome {
         if (coro.status == .completed) {
             gc.drop(self.heap, send);
-            return .{ .value = .undef, .done = true };
+            return .{ .value = Value.undef, .done = true };
         }
         // A generator that resumes itself (directly or transitively) is a hard
         // error now that scripts can reach .next(), not just a debug assert.
@@ -808,7 +814,7 @@ pub const Vm = struct {
         const awaited = self.pop();
         defer gc.drop(self.heap, awaited);
         try job.await_on(self.heap, self.host.jobs, awaited, coro);
-        self.push(.undef);
+        self.push(Value.undef);
         try self.exec_yield(frame);
     }
 
@@ -818,26 +824,26 @@ pub const Vm = struct {
     fn call_async(self: *Vm, clo: *Closure, args: []const Value) Error!void {
         assert(clo.proto.is_async);
         const coro = self.create_coroutine(clo, args) catch |err| {
-            gc.drop(self.heap, .{ .closure = clo });
+            gc.drop(self.heap, Value.ref(clo));
             return err;
         };
-        errdefer gc.drop(self.heap, .{ .coroutine = coro });
+        errdefer gc.drop(self.heap, Value.ref(coro));
         const promise = try value.new_promise(self.heap);
         coro.result_promise = promise;
-        gc.dup(.{ .promise = promise });
-        errdefer gc.drop(self.heap, .{ .promise = promise });
+        gc.dup(Value.ref(promise));
+        errdefer gc.drop(self.heap, Value.ref(promise));
         try self.drive_async(coro);
-        self.push(.{ .promise = promise });
+        self.push(Value.ref(promise));
         // The coroutine is now owned by its await reaction (if suspended) or has
         // already completed; drop the creation reference.
-        gc.drop(self.heap, .{ .coroutine = coro });
+        gc.drop(self.heap, Value.ref(coro));
     }
 
     // Resumes a freshly-created async coroutine once: it runs to its first await
     // (suspends, an await reaction now holds it) or completes (resolve its result
     // promise). The settled value is consumed.
     fn drive_async(self: *Vm, coro: *value.Coroutine) Error!void {
-        const outcome = try self.resume_coroutine(coro, .undef);
+        const outcome = try self.resume_coroutine(coro, Value.undef);
         defer gc.drop(self.heap, outcome.value);
         if (outcome.done) {
             try job.resolve(self.heap, self.host.jobs, coro.result_promise.?, outcome.value);
@@ -849,8 +855,8 @@ pub const Vm = struct {
         const a = self.pop();
         defer gc.drop(self.heap, a);
         defer gc.drop(self.heap, b);
-        if (a == .number and b == .number) {
-            self.push(.{ .number = a.number + b.number });
+        if (a.is(.number) and b.is(.number)) {
+            self.push(Value.num(a.as_number() + b.as_number()));
             return;
         }
         const as = value.to_string(self.arena, a) catch return error.OutOfMemory;
@@ -859,7 +865,7 @@ pub const Vm = struct {
         // is a refcounted String that outlives the arena (a global/array may keep it).
         const joined = std.mem.concat(self.arena, u8, &.{ as, bs }) catch return error.OutOfMemory;
         const s = value.new_string(self.heap, joined) catch return error.OutOfMemory;
-        self.push(.{ .string = s });
+        self.push(Value.ref(s));
     }
 
     // The numeric binary operators (sub/mul/div/mod). Unlike add they never
@@ -881,20 +887,20 @@ pub const Vm = struct {
             .mod => if (bn == 0) std.math.nan(f64) else @rem(an, bn),
             else => unreachable,
         };
-        self.push(.{ .number = result });
+        self.push(Value.num(result));
     }
 
     fn exec_neg(self: *Vm) void {
         const a = self.pop();
         defer gc.drop(self.heap, a);
-        self.push(.{ .number = -value.to_number(a) });
+        self.push(Value.num(-value.to_number(a)));
     }
 
     fn exec_equal(self: *Vm, negate: bool) void {
         const b = self.pop();
         const a = self.pop();
         const equal = value.strict_equal(a, b);
-        self.push(.{ .boolean = if (negate) !equal else equal });
+        self.push(Value.from_bool(if (negate) !equal else equal));
         gc.drop(self.heap, a);
         gc.drop(self.heap, b);
     }
@@ -911,7 +917,7 @@ pub const Vm = struct {
             .ge => order != .lt,
             else => unreachable,
         } else false;
-        self.push(.{ .boolean = result });
+        self.push(Value.from_bool(result));
     }
 };
 
@@ -1000,16 +1006,16 @@ test "coroutine: a generator yields its values then completes" {
     const clo = try value.new_closure(&h.heap, &proto, captures);
     const coro = try h.vm.create_coroutine(clo, &.{});
 
-    var r = try h.vm.resume_coroutine(coro, .undef);
-    try std.testing.expect(!r.done and r.value.number == 1);
-    r = try h.vm.resume_coroutine(coro, .undef);
-    try std.testing.expect(!r.done and r.value.number == 2);
-    r = try h.vm.resume_coroutine(coro, .undef);
-    try std.testing.expect(r.done and r.value.number == 3);
-    r = try h.vm.resume_coroutine(coro, .undef);
-    try std.testing.expect(r.done and r.value == .undef);
+    var r = try h.vm.resume_coroutine(coro, Value.undef);
+    try std.testing.expect(!r.done and r.value.as_number() == 1);
+    r = try h.vm.resume_coroutine(coro, Value.undef);
+    try std.testing.expect(!r.done and r.value.as_number() == 2);
+    r = try h.vm.resume_coroutine(coro, Value.undef);
+    try std.testing.expect(r.done and r.value.as_number() == 3);
+    r = try h.vm.resume_coroutine(coro, Value.undef);
+    try std.testing.expect(r.done and r.value.is(.undef));
 
-    gc.drop(&h.heap, .{ .coroutine = coro });
+    gc.drop(&h.heap, Value.ref(coro));
     try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
 }
 
@@ -1028,19 +1034,19 @@ test "coroutine: a GC value in a local survives across yields" {
     const proto = gen_proto(&code, &.{}, 1, 1);
     const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
     const arr = try value.new_array(&h.heap, try ta.alloc(Value, 0));
-    var args = [_]Value{.{ .array = arr }};
+    var args = [_]Value{Value.ref(arr)};
     const coro = try h.vm.create_coroutine(clo, &args);
 
-    var r = try h.vm.resume_coroutine(coro, .undef);
-    try std.testing.expect(!r.done and r.value == .array and r.value.array == arr);
+    var r = try h.vm.resume_coroutine(coro, Value.undef);
+    try std.testing.expect(!r.done and r.value.is(.array) and r.value.as(value.Array) == arr);
     gc.drop(&h.heap, r.value);
-    r = try h.vm.resume_coroutine(coro, .undef);
-    try std.testing.expect(!r.done and r.value.array == arr);
+    r = try h.vm.resume_coroutine(coro, Value.undef);
+    try std.testing.expect(!r.done and r.value.as(value.Array) == arr);
     gc.drop(&h.heap, r.value);
-    r = try h.vm.resume_coroutine(coro, .undef);
+    r = try h.vm.resume_coroutine(coro, Value.undef);
     try std.testing.expect(r.done);
 
-    gc.drop(&h.heap, .{ .coroutine = coro });
+    gc.drop(&h.heap, Value.ref(coro));
     try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
 }
 
@@ -1058,15 +1064,15 @@ test "coroutine: dropping a suspended coroutine frees its saved state" {
     const proto = gen_proto(&code, &.{}, 1, 1);
     const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
     const arr = try value.new_array(&h.heap, try ta.alloc(Value, 0));
-    var args = [_]Value{.{ .array = arr }};
+    var args = [_]Value{Value.ref(arr)};
     const coro = try h.vm.create_coroutine(clo, &args);
 
-    const r = try h.vm.resume_coroutine(coro, .undef);
-    try std.testing.expect(!r.done and r.value.array == arr);
+    const r = try h.vm.resume_coroutine(coro, Value.undef);
+    try std.testing.expect(!r.done and r.value.as(value.Array) == arr);
     gc.drop(&h.heap, r.value);
     // The coroutine is suspended, still holding arr in its saved locals; dropping
     // it must free the saved state and the param.
-    gc.drop(&h.heap, .{ .coroutine = coro });
+    gc.drop(&h.heap, Value.ref(coro));
     try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
 }
 
@@ -1084,12 +1090,12 @@ test "coroutine: the cycle collector frees a coroutine <-> object cycle" {
     const proto = gen_proto(&code, &.{}, 1, 1);
     const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
     const obj = try value.new_object(&h.heap);
-    var args = [_]Value{.{ .object = obj }};
+    var args = [_]Value{Value.ref(obj)};
     const coro = try h.vm.create_coroutine(clo, &args);
     // obj <-> coro: the coroutine holds obj in its saved locals; obj points back.
-    try obj.set(h.heap.gpa, "gen", .{ .coroutine = coro });
-    gc.dup(.{ .coroutine = coro });
-    gc.drop(&h.heap, .{ .coroutine = coro });
+    try obj.set(h.heap.gpa, "gen", Value.ref(coro));
+    gc.dup(Value.ref(coro));
+    gc.drop(&h.heap, Value.ref(coro));
     // coro <-> obj is an unreachable cycle; the closure hangs off coro inside it.
     try std.testing.expectEqual(@as(u32, 3), h.heap.live_count);
     gc.collect(&h.heap);
@@ -1112,17 +1118,17 @@ test "coroutine: resume drops the sent value when restore overflows" {
     const proto = gen_proto(&code, &consts, 0, 0);
     const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
     const coro = try h.vm.create_coroutine(clo, &.{});
-    const r = try h.vm.resume_coroutine(coro, .undef);
+    const r = try h.vm.resume_coroutine(coro, Value.undef);
     try std.testing.expect(!r.done);
 
     const send_arr = try value.new_array(&h.heap, try ta.alloc(Value, 0));
     h.vm.fp = limits.call_depth_max; // force CallDepthExceeded on the next restore
-    const send = Value{ .array = send_arr };
+    const send = Value.ref(send_arr);
     try std.testing.expectError(error.CallDepthExceeded, h.vm.resume_coroutine(coro, send));
     h.vm.fp = 0;
     // The sent array must have been dropped, not leaked; only coro + closure remain.
     try std.testing.expectEqual(@as(u32, 2), h.heap.live_count);
-    gc.drop(&h.heap, .{ .coroutine = coro });
+    gc.drop(&h.heap, Value.ref(coro));
     try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
 }
 
@@ -1143,15 +1149,15 @@ test "coroutine: resume reserves the sent-value stack slot" {
     const proto = gen_proto(&code, &consts, 0, 0);
     const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
     const coro = try h.vm.create_coroutine(clo, &.{});
-    const r = try h.vm.resume_coroutine(coro, .undef);
-    try std.testing.expect(!r.done and r.value.number == 2); // saved_stack is now [1]
+    const r = try h.vm.resume_coroutine(coro, Value.undef);
+    try std.testing.expect(!r.done and r.value.as_number() == 2); // saved_stack is now [1]
 
     // seg_len == 1; a resume at this yield also pushes the sent value. With sp one
     // below the cap, seg + send would run off the stack, so it must fail fast.
     h.vm.sp = limits.value_stack_max - 1;
-    try std.testing.expectError(error.StackOverflow, h.vm.resume_coroutine(coro, .undef));
+    try std.testing.expectError(error.StackOverflow, h.vm.resume_coroutine(coro, Value.undef));
     h.vm.sp = 0;
-    gc.drop(&h.heap, .{ .coroutine = coro });
+    gc.drop(&h.heap, Value.ref(coro));
     try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
 }
 
@@ -1172,18 +1178,18 @@ test "coroutine: create_coroutine pads missing params and drops extras" {
     const clo1 = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
     const a0 = try value.new_array(&h.heap, try ta.alloc(Value, 0));
     const a1 = try value.new_array(&h.heap, try ta.alloc(Value, 0));
-    var two = [_]Value{ .{ .array = a0 }, .{ .array = a1 } };
+    var two = [_]Value{ Value.ref(a0), Value.ref(a1) };
     const coro1 = try h.vm.create_coroutine(clo1, &two);
     try std.testing.expectEqual(@as(u32, 3), h.heap.live_count); // clo1 + coro1 + a0 (a1 freed)
-    gc.drop(&h.heap, .{ .coroutine = coro1 });
+    gc.drop(&h.heap, Value.ref(coro1));
     try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
 
     // Missing args (0 < param_count 1): the param slot is padded with undef.
     const clo2 = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
     const coro2 = try h.vm.create_coroutine(clo2, &.{});
-    const r = try h.vm.resume_coroutine(coro2, .undef);
-    try std.testing.expect(!r.done and r.value == .undef);
-    gc.drop(&h.heap, .{ .coroutine = coro2 });
+    const r = try h.vm.resume_coroutine(coro2, Value.undef);
+    try std.testing.expect(!r.done and r.value.is(.undef));
+    gc.drop(&h.heap, Value.ref(coro2));
     try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
 }
 
@@ -1197,7 +1203,7 @@ test "coroutine: resuming a running coroutine is a hard error" {
     const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
     const coro = try h.vm.create_coroutine(clo, &.{});
     coro.status = .running; // the state a generator resuming itself would reach
-    try std.testing.expectError(error.CoroutineRunning, h.vm.resume_coroutine(coro, .undef));
-    gc.drop(&h.heap, .{ .coroutine = coro });
+    try std.testing.expectError(error.CoroutineRunning, h.vm.resume_coroutine(coro, Value.undef));
+    gc.drop(&h.heap, Value.ref(coro));
     try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
 }

@@ -78,14 +78,15 @@ fn put_quoted(buf: []u8, len: *usize, bytes: []const u8) void {
 // open bracket and pushes a frame) or, at the depth cap / on a cycle, writes a
 // placeholder. Mutates len and the stack.
 fn open(buf: []u8, len: *usize, v: Value, depth: u32, stack: []Frame, sp: *usize) void {
-    switch (v) {
+    switch (v.kind()) {
         .undef => put(buf, len, "undefined"),
         .nul => put(buf, len, "null"),
-        .boolean => |b| put(buf, len, if (b) "true" else "false"),
-        .number => |n| put_number(buf, len, n),
-        .string => |s| put_quoted(buf, len, s.bytes),
+        .boolean => put(buf, len, if (v.as_bool()) "true" else "false"),
+        .number => put_number(buf, len, v.as_number()),
+        .string => put_quoted(buf, len, v.as(value.String).bytes),
         .native, .closure => put(buf, len, "[Function]"),
-        .array => |a| {
+        .array => {
+            const a = v.as(value.Array);
             if (a.items.len == 0) return put(buf, len, "[]");
             if (depth >= limits.inspect_depth_max) return put(buf, len, "[Array]");
             var i: usize = 0;
@@ -147,53 +148,53 @@ fn expect_render(expected: []const u8, v: Value) !void {
 }
 
 test "inspect renders scalars distinctly from coercion" {
-    try expect_render("42", .{ .number = 42 });
-    try expect_render("-3.5", .{ .number = -3.5 });
-    try expect_render("true", .{ .boolean = true });
-    try expect_render("false", .{ .boolean = false });
-    try expect_render("null", .nul);
-    try expect_render("undefined", .undef);
-    var s = value.String{ .header = undefined, .bytes = "hi" };
-    try expect_render("'hi'", .{ .string = &s });
+    try expect_render("42", Value.num(42));
+    try expect_render("-3.5", Value.num(-3.5));
+    try expect_render("true", Value.from_bool(true));
+    try expect_render("false", Value.from_bool(false));
+    try expect_render("null", Value.nul);
+    try expect_render("undefined", Value.undef);
+    var s = value.String{ .header = value.test_header(.string), .bytes = "hi" };
+    try expect_render("'hi'", Value.ref(&s));
 }
 
 test "inspect renders a large-magnitude number in full, not blank" {
     // 1e32 exceeds the i64-integral cutoff; its decimal form is ~33 chars, which
     // overran the old fixed scratch buffer and rendered blank. It must render full.
     var buf: [limits.inspect_bytes_max]u8 = undefined;
-    const n = render(&buf, .{ .number = 1e32 });
+    const n = render(&buf, Value.num(1e32));
     try std.testing.expect(n >= 33);
     try std.testing.expectEqual(@as(u8, '1'), buf[0]);
 }
 
 test "inspect quotes and escapes strings for ascii safety" {
-    var s = value.String{ .header = undefined, .bytes = "a'b\\c\n\x01" };
-    try expect_render("'a\\'b\\\\c\\n\\x01'", .{ .string = &s });
+    var s = value.String{ .header = value.test_header(.string), .bytes = "a'b\\c\n\x01" };
+    try expect_render("'a\\'b\\\\c\\n\\x01'", Value.ref(&s));
 }
 
 test "inspect brackets arrays and quotes their string elements" {
-    var s = value.String{ .header = undefined, .bytes = "a" };
-    var items = [_]Value{ .{ .number = 1 }, .{ .string = &s }, .{ .number = 2 } };
-    var arr = value.Array{ .header = undefined, .items = &items };
-    try expect_render("[ 1, 'a', 2 ]", .{ .array = &arr });
-    var empty = value.Array{ .header = undefined, .items = &.{} };
-    try expect_render("[]", .{ .array = &empty });
+    var s = value.String{ .header = value.test_header(.string), .bytes = "a" };
+    var items = [_]Value{ Value.num(1), Value.ref(&s), Value.num(2) };
+    var arr = value.Array{ .header = value.test_header(.array), .items = &items };
+    try expect_render("[ 1, 'a', 2 ]", Value.ref(&arr));
+    var empty = value.Array{ .header = value.test_header(.array), .items = &.{} };
+    try expect_render("[]", Value.ref(&empty));
 }
 
 test "inspect nests arrays through the work stack" {
-    var inner_items = [_]Value{ .{ .number = 1 }, .{ .number = 2 } };
-    var inner = value.Array{ .header = undefined, .items = &inner_items };
-    var outer_items = [_]Value{ .{ .array = &inner }, .{ .boolean = true } };
-    var outer = value.Array{ .header = undefined, .items = &outer_items };
-    try expect_render("[ [ 1, 2 ], true ]", .{ .array = &outer });
+    var inner_items = [_]Value{ Value.num(1), Value.num(2) };
+    var inner = value.Array{ .header = value.test_header(.array), .items = &inner_items };
+    var outer_items = [_]Value{ Value.ref(&inner), Value.from_bool(true) };
+    var outer = value.Array{ .header = value.test_header(.array), .items = &outer_items };
+    try expect_render("[ [ 1, 2 ], true ]", Value.ref(&outer));
 }
 
 test "inspect caps array elements with an ellipsis" {
     var items: [limits.inspect_items_max + 5]Value = undefined;
-    for (&items, 0..) |*it, i| it.* = .{ .number = @floatFromInt(i) };
-    var arr = value.Array{ .header = undefined, .items = &items };
+    for (&items, 0..) |*it, i| it.* = Value.num(@floatFromInt(i));
+    var arr = value.Array{ .header = value.test_header(.array), .items = &items };
     var buf: [limits.inspect_bytes_max]u8 = undefined;
-    const n = render(&buf, .{ .array = &arr });
+    const n = render(&buf, Value.ref(&arr));
     try std.testing.expect(std.mem.endsWith(u8, buf[0..n], ", ... ]"));
 }
 
@@ -203,26 +204,26 @@ test "inspect bounds a shared array DAG instead of expanding it exponentially" {
     // shared DAG, not a cycle. A naive walk would visit w^depth (~1e16) nodes; the
     // render must terminate within the byte cap (the node-cap assert is the backstop
     // that turns any regression into a fast panic, never a hang).
-    var bottom_items = [_]Value{.{ .number = 0 }};
-    var bottom = value.Array{ .header = undefined, .items = &bottom_items };
+    var bottom_items = [_]Value{Value.num(0)};
+    var bottom = value.Array{ .header = value.test_header(.array), .items = &bottom_items };
     var layers: [limits.inspect_depth_max]value.Array = undefined;
     var slots: [limits.inspect_depth_max][w]Value = undefined;
     var below: *value.Array = &bottom;
     for (0..limits.inspect_depth_max) |i| {
-        for (&slots[i]) |*s| s.* = .{ .array = below };
-        layers[i] = .{ .header = undefined, .items = &slots[i] };
+        for (&slots[i]) |*s| s.* = Value.ref(below);
+        layers[i] = .{ .header = value.test_header(.array), .items = &slots[i] };
         below = &layers[i];
     }
     var buf: [limits.inspect_bytes_max]u8 = undefined;
-    const n = render(&buf, .{ .array = below });
+    const n = render(&buf, Value.ref(below));
     try std.testing.expect(n <= buf.len);
 }
 
 test "inspect a function is labelled, not called" {
     const Dummy = struct {
         fn f(_: *anyopaque, _: []const Value) Value {
-            return .undef;
+            return Value.undef;
         }
     };
-    try expect_render("[Function]", .{ .native = &Dummy.f });
+    try expect_render("[Function]", Value.from_native(&Dummy.f));
 }

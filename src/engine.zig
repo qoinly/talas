@@ -50,7 +50,7 @@ pub const Engine = struct {
     // The last successful run's top-level completion value (the REPL echoes it; a
     // heap value here is owned by the engine and survives the arena reset because
     // it lives on the GC heap). Dropped at deinit and replaced each run.
-    last_completion: Value = .undef,
+    last_completion: Value = Value.undef,
     // Optional host callback fired (with its registered context) for every promise
     // that rejected with no handler, at the end of a microtask drain.
     on_unhandled_rejection: ?*const fn (ctx: *anyopaque, reason: Value) void = null,
@@ -72,7 +72,7 @@ pub const Engine = struct {
         // define_global takes ownership of console_obj and drops it on its own OOM
         // path (Globals.set), so a separate errdefer drop here would double-free it.
         errdefer engine.globals.deinit(base, &engine.heap);
-        try engine.define_global("console", .{ .object = engine.console_obj });
+        try engine.define_global("console", Value.ref(engine.console_obj));
         assert(engine.globals.values.items.len == 1);
         assert(engine.heap.live_count == 1);
         return engine;
@@ -113,7 +113,7 @@ pub const Engine = struct {
     }
 
     pub fn define_native(self: *Engine, name: []const u8, function: NativeFn) !void {
-        try self.define_global(name, .{ .native = function });
+        try self.define_global(name, Value.from_native(function));
     }
 
     // The Host wiring shared by a top-level run and every drained microtask: the
@@ -231,7 +231,7 @@ pub const Engine = struct {
     /// undefined (so `_` keeps its last meaningful value). Refcount-correct: a dup
     /// is stored and any prior `_` is dropped (Globals.set's contract).
     pub fn bind_completion(self: *Engine) std.mem.Allocator.Error!void {
-        if (self.last_completion == .undef) return;
+        if (self.last_completion.is(.undef)) return;
         gc.dup(self.last_completion);
         try self.globals.set(self.base, &self.heap, "_", self.last_completion);
     }
@@ -266,7 +266,7 @@ pub const Engine = struct {
                 j.is_rejection,
             );
         }
-        if (j.handler == .undef) {
+        if (j.handler.is(.undef)) {
             const rp = j.result.?;
             if (j.is_rejection)
                 try job.reject(&self.heap, &self.jobs, rp, j.argument)
@@ -402,7 +402,7 @@ pub const Engine = struct {
         while (self.jobs.unhandled.pop()) |p| {
             assert(p.state == .rejected);
             if (self.on_unhandled_rejection) |cb| cb(self.unhandled_ctx, p.result);
-            gc.drop(&self.heap, .{ .promise = p });
+            gc.drop(&self.heap, Value.ref(p));
         }
     }
 
@@ -487,41 +487,41 @@ fn native_sum(ctx: *anyopaque, args: []const Value) Value {
     _ = ctx;
     var total: f64 = 0;
     for (args) |arg| {
-        if (arg == .number) total += arg.number;
+        if (arg.is(.number)) total += arg.as_number();
     }
-    return .{ .number = total };
+    return Value.num(total);
 }
 
 fn native_apply(ctx: *anyopaque, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 2) return .undef;
-    return host.vm.call_value(args[0], args[1..2]) catch .undef;
+    if (args.len < 2) return Value.undef;
+    return host.vm.call_value(args[0], args[1..2]) catch Value.undef;
 }
 
 fn native_parse_json(ctx: *anyopaque, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1 or args[0] != .string) return .undef;
-    return json.parse(host.heap, host.arena, args[0].string.bytes) catch .undef;
+    if (args.len < 1 or !args[0].is(.string)) return Value.undef;
+    return json.parse(host.heap, host.arena, args[0].as(value.String).bytes) catch Value.undef;
 }
 
 fn native_array_len(ctx: *anyopaque, args: []const Value) Value {
     _ = ctx;
-    if (args.len < 1 or args[0] != .array) return .undef;
-    return .{ .number = @floatFromInt(args[0].array.items.len) };
+    if (args.len < 1 or !args[0].is(.array)) return Value.undef;
+    return Value.num(@floatFromInt(args[0].as(value.Array).items.len));
 }
 
 fn native_weak_ref(ctx: *anyopaque, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1 or !args[0].is_gc()) return .undef;
-    const wr = value.new_weak_ref(host.heap, args[0]) catch return .undef;
-    return .{ .weak_ref = wr };
+    if (args.len < 1 or !args[0].is_gc()) return Value.undef;
+    const wr = value.new_weak_ref(host.heap, args[0]) catch return Value.undef;
+    return Value.ref(wr);
 }
 
 fn native_deref(ctx: *anyopaque, args: []const Value) Value {
     _ = ctx;
-    if (args.len < 1 or args[0] != .weak_ref) return .undef;
+    if (args.len < 1 or !args[0].is(.weak_ref)) return Value.undef;
     // deref borrows the target; dup it so the VM owns the returned reference.
-    const target = args[0].weak_ref.deref();
+    const target = args[0].as(value.WeakRef).deref();
     gc.dup(target);
     return target;
 }
@@ -530,92 +530,93 @@ fn native_deref(ctx: *anyopaque, args: []const Value) Value {
 // for testing Promises until a Promise global with methods lands.
 fn native_promise_resolve(ctx: *anyopaque, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const p = value.new_promise(host.heap) catch return .undef;
-    const val: Value = if (args.len > 0) args[0] else .undef;
+    const p = value.new_promise(host.heap) catch return Value.undef;
+    const val: Value = if (args.len > 0) args[0] else Value.undef;
     job.resolve(host.heap, host.jobs, p, val) catch {
-        gc.drop(host.heap, .{ .promise = p });
-        return .undef;
+        gc.drop(host.heap, Value.ref(p));
+        return Value.undef;
     };
-    return .{ .promise = p };
+    return Value.ref(p);
 }
 
 // A fresh promise that never settles - for exercising suspended-forever async.
 fn native_pending(ctx: *anyopaque, args: []const Value) Value {
     _ = args;
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const p = value.new_promise(host.heap) catch return .undef;
-    return .{ .promise = p };
+    const p = value.new_promise(host.heap) catch return Value.undef;
+    return Value.ref(p);
 }
 
 // A fresh promise already rejected with the first argument.
 fn native_promise_reject(ctx: *anyopaque, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const p = value.new_promise(host.heap) catch return .undef;
-    const reason: Value = if (args.len > 0) args[0] else .undef;
+    const p = value.new_promise(host.heap) catch return Value.undef;
+    const reason: Value = if (args.len > 0) args[0] else Value.undef;
     job.reject(host.heap, host.jobs, p, reason) catch {
-        gc.drop(host.heap, .{ .promise = p });
-        return .undef;
+        gc.drop(host.heap, Value.ref(p));
+        return Value.undef;
     };
-    return .{ .promise = p };
+    return Value.ref(p);
 }
 
 // promiseThen(p, onFulfilled): registers the fulfillment handler and returns the
 // chained result promise.
 fn native_promise_then(ctx: *anyopaque, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 2 or args[0] != .promise) return .undef;
-    const result = job.then(host.heap, host.jobs, args[0].promise, args[1], .undef) catch
-        return .undef;
-    return .{ .promise = result };
+    if (args.len < 2 or !args[0].is(.promise)) return Value.undef;
+    const p = args[0].as(value.Promise);
+    const result = job.then(host.heap, host.jobs, p, args[1], Value.undef) catch return Value.undef;
+    return Value.ref(result);
 }
 
 // promiseCatch(p, onRejected): registers a rejection handler, returning the
 // chained result promise.
 fn native_promise_catch(ctx: *anyopaque, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 2 or args[0] != .promise) return .undef;
-    const result = job.then(host.heap, host.jobs, args[0].promise, .undef, args[1]) catch
-        return .undef;
-    return .{ .promise = result };
+    if (args.len < 2 or !args[0].is(.promise)) return Value.undef;
+    const p = args[0].as(value.Promise);
+    const result = job.then(host.heap, host.jobs, p, Value.undef, args[1]) catch return Value.undef;
+    return Value.ref(result);
 }
 
 // Promise.all/race/allSettled/any: take an array of input promises and settle a
 // result promise by their settlement. The script surface for the combinators.
 fn make_combinator(host: *Host, args: []const Value, kind: value.CombinatorKind) Value {
-    if (args.len < 1 or args[0] != .array) return .undef;
-    const inputs = args[0].array.items;
+    if (args.len < 1 or !args[0].is(.array)) return Value.undef;
+    const inputs = args[0].as(value.Array).items;
     for (inputs) |inp| {
-        if (inp != .promise) return .undef; // inputs must be promises in this build
+        if (!inp.is(.promise)) return Value.undef; // inputs must be promises in this build
     }
-    const result = value.new_promise(host.heap) catch return .undef;
+    const result = value.new_promise(host.heap) catch return Value.undef;
     if (inputs.len == 0) {
         settle_empty_combinator(host, result, kind) catch {
-            gc.drop(host.heap, .{ .promise = result });
-            return .undef;
+            gc.drop(host.heap, Value.ref(result));
+            return Value.undef;
         };
-        return .{ .promise = result };
+        return Value.ref(result);
     }
     const slots = host.heap.gpa.alloc(Value, inputs.len) catch {
-        gc.drop(host.heap, .{ .promise = result });
-        return .undef;
+        gc.drop(host.heap, Value.ref(result));
+        return Value.undef;
     };
-    for (slots) |*s| s.* = .undef;
+    for (slots) |*s| s.* = Value.undef;
     // new_combinator takes ownership of result and slots.
     const state = value.new_combinator(host.heap, kind, result, slots) catch {
         host.heap.gpa.free(slots);
-        gc.drop(host.heap, .{ .promise = result });
-        return .undef;
+        gc.drop(host.heap, Value.ref(result));
+        return Value.undef;
     };
-    gc.dup(.{ .promise = result }); // the script's own ref to the result promise
+    gc.dup(Value.ref(result)); // the script's own ref to the result promise
     for (inputs, 0..) |inp, i| {
-        job.register_combinator(host.heap, host.jobs, inp.promise, state, @intCast(i)) catch {
-            gc.drop(host.heap, .{ .promise = result });
-            gc.drop(host.heap, .{ .combinator = state });
-            return .undef;
+        const ip = inp.as(value.Promise);
+        job.register_combinator(host.heap, host.jobs, ip, state, @intCast(i)) catch {
+            gc.drop(host.heap, Value.ref(result));
+            gc.drop(host.heap, Value.ref(state));
+            return Value.undef;
         };
     }
-    gc.drop(host.heap, .{ .combinator = state }); // the input reactions now own the state
-    return .{ .promise = result };
+    gc.drop(host.heap, Value.ref(state)); // the input reactions now own the state
+    return Value.ref(result);
 }
 
 fn settle_empty_combinator(host: *Host, result: *value.Promise, kind: value.CombinatorKind) !void {
@@ -625,7 +626,7 @@ fn settle_empty_combinator(host: *Host, result: *value.Promise, kind: value.Comb
         host.heap.gpa.free(items);
         return err;
     };
-    const r: Value = .{ .array = arr };
+    const r: Value = Value.ref(arr);
     if (kind == .any) {
         job.reject(host.heap, host.jobs, result, r) catch |err| {
             gc.drop(host.heap, r);
@@ -657,13 +658,13 @@ fn native_promise_any(ctx: *anyopaque, args: []const Value) Value {
 // registered held value) once a registered target is collected.
 fn native_finalization_registry(ctx: *anyopaque, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1) return .undef;
+    if (args.len < 1) return Value.undef;
     gc.dup(args[0]); // the registry owns the callback
     const reg = value.new_finalization_registry(host.heap, args[0]) catch {
         gc.drop(host.heap, args[0]);
-        return .undef;
+        return Value.undef;
     };
-    return .{ .finalization_registry = reg };
+    return Value.ref(reg);
 }
 
 // registryRegister(reg, target, held): watch `target` weakly; when it is freed,
@@ -671,40 +672,41 @@ fn native_finalization_registry(ctx: *anyopaque, args: []const Value) Value {
 // never be collected) is rejected.
 fn native_registry_register(ctx: *anyopaque, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 3 or args[0] != .finalization_registry) return .undef;
-    if (!args[1].is_gc()) return .undef;
-    const reg = args[0].finalization_registry;
+    if (args.len < 3 or !args[0].is(.finalization_registry)) return Value.undef;
+    if (!args[1].is_gc()) return Value.undef;
+    const reg = args[0].as(value.FinalizationRegistry);
     gc.dup(args[2]); // the cell owns the held value
     reg.cells.append(host.heap.gpa, .{ .target = args[1].header().?, .held = args[2] }) catch {
         gc.drop(host.heap, args[2]);
-        return .undef;
+        return Value.undef;
     };
-    return .undef;
+    return Value.undef;
 }
 
 // next(gen, sendValue): resumes a generator coroutine and returns a fresh
 // { value, done } object - the script surface for iterating a generator.
 fn native_next(ctx: *anyopaque, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1 or args[0] != .coroutine) return .undef;
-    assert(args[0] == .coroutine);
-    const send: Value = if (args.len > 1) args[1] else .undef;
+    if (args.len < 1 or !args[0].is(.coroutine)) return Value.undef;
+    assert(args[0].is(.coroutine));
+    const coro = args[0].as(value.Coroutine);
+    const send: Value = if (args.len > 1) args[1] else Value.undef;
     gc.dup(send); // resume_coroutine consumes the sent value
-    const outcome = host.vm.resume_coroutine(args[0].coroutine, send) catch return .undef;
+    const outcome = host.vm.resume_coroutine(coro, send) catch return Value.undef;
     defer gc.drop(host.heap, outcome.value);
-    return make_iter_result(host, outcome.value, outcome.done) catch return .undef;
+    return make_iter_result(host, outcome.value, outcome.done) catch return Value.undef;
 }
 
 fn make_iter_result(host: *Host, val: Value, done: bool) gc.Error!Value {
     const obj = try value.new_object(host.heap);
-    errdefer gc.drop(host.heap, .{ .object = obj });
+    errdefer gc.drop(host.heap, Value.ref(obj));
     gc.dup(val); // the result object owns its own copy of the value
     obj.set(host.heap.gpa, "value", val) catch |err| {
         gc.drop(host.heap, val);
         return err;
     };
-    try obj.set(host.heap.gpa, "done", .{ .boolean = done });
-    return .{ .object = obj };
+    try obj.set(host.heap.gpa, "done", Value.from_bool(done));
+    return Value.ref(obj);
 }
 
 test "engine runs arithmetic, concat, and || through console" {
@@ -949,25 +951,25 @@ test "engine: the top-level completion value is the last statement's value" {
     defer engine.deinit();
     // A bare expression's completion is its value.
     try engine.run("1 + 2;");
-    try std.testing.expectEqual(@as(f64, 3), engine.completion().number);
+    try std.testing.expectEqual(@as(f64, 3), engine.completion().as_number());
     // `var x = init` echoes the declared value (Bun-style), not undefined.
     try engine.run("var s = 100;");
-    try std.testing.expectEqual(@as(f64, 100), engine.completion().number);
+    try std.testing.expectEqual(@as(f64, 100), engine.completion().as_number());
     // An assignment expression yields the assigned value.
     try engine.run("s = 7;");
-    try std.testing.expectEqual(@as(f64, 7), engine.completion().number);
+    try std.testing.expectEqual(@as(f64, 7), engine.completion().as_number());
     // A string literal's completion is a heap string that survives the arena reset.
     try engine.run(
         \\"hi";
     );
-    try std.testing.expectEqualStrings("hi", engine.completion().string.bytes);
+    try std.testing.expectEqualStrings("hi", engine.completion().as(value.String).bytes);
     // A declaration without an initializer, a loop, and an empty run -> undefined.
     try engine.run("var u;");
-    try std.testing.expect(engine.completion() == .undef);
+    try std.testing.expect(engine.completion().is(.undef));
     try engine.run("while (0) { s = 1; }");
-    try std.testing.expect(engine.completion() == .undef);
+    try std.testing.expect(engine.completion().is(.undef));
     try engine.run("");
-    try std.testing.expect(engine.completion() == .undef);
+    try std.testing.expect(engine.completion().is(.undef));
 }
 
 test "engine: bind_completion exposes the last value as a global, skipping undefined" {
@@ -981,19 +983,19 @@ test "engine: bind_completion exposes the last value as a global, skipping undef
     try engine.run("_ + 1;");
     try engine.bind_completion();
     try engine.run("_;");
-    try std.testing.expectEqual(@as(f64, 43), engine.completion().number);
+    try std.testing.expectEqual(@as(f64, 43), engine.completion().as_number());
     // A heap value is dup'd into `_` (refcount-correct; both refs free at deinit).
     try engine.run(
         \\"keep";
     );
     try engine.bind_completion();
     try engine.run("_;");
-    try std.testing.expectEqualStrings("keep", engine.completion().string.bytes);
+    try std.testing.expectEqualStrings("keep", engine.completion().as(value.String).bytes);
     // An undefined completion does NOT rebind `_`; it keeps its last value.
     try engine.run("var u;");
     try engine.bind_completion();
     try engine.run("_;");
-    try std.testing.expectEqualStrings("keep", engine.completion().string.bytes);
+    try std.testing.expectEqualStrings("keep", engine.completion().as(value.String).bytes);
 }
 
 test "engine: binary arithmetic, precedence, unary minus, and IEEE edge cases" {
@@ -1012,44 +1014,44 @@ test "engine: binary arithmetic, precedence, unary minus, and IEEE edge cases" {
     };
     for (cases) |c| {
         try engine.run(c.src);
-        try std.testing.expectEqual(c.want, engine.completion().number);
+        try std.testing.expectEqual(c.want, engine.completion().as_number());
     }
     // Unary minus binds tighter than the binary operators: (-x) + 2.
     try engine.run("var x = 5;");
     try engine.run("-x + 2;");
-    try std.testing.expectEqual(@as(f64, -3), engine.completion().number);
+    try std.testing.expectEqual(@as(f64, -3), engine.completion().as_number());
     // A numeric string coerces; a non-numeric one is NaN.
     try engine.run(
         \\"3" * 2;
     );
-    try std.testing.expectEqual(@as(f64, 6), engine.completion().number);
+    try std.testing.expectEqual(@as(f64, 6), engine.completion().as_number());
     // f64 IEEE: x/0 is Infinity, 0/0 and n%0 are NaN.
     try engine.run("10 / 0;");
-    try std.testing.expectEqual(std.math.inf(f64), engine.completion().number);
+    try std.testing.expectEqual(std.math.inf(f64), engine.completion().as_number());
     try engine.run("-10 / 0;");
-    try std.testing.expectEqual(-std.math.inf(f64), engine.completion().number);
+    try std.testing.expectEqual(-std.math.inf(f64), engine.completion().as_number());
     try engine.run("0 / 0;");
-    try std.testing.expect(std.math.isNan(engine.completion().number));
+    try std.testing.expect(std.math.isNan(engine.completion().as_number()));
     try engine.run("5 % 0;");
-    try std.testing.expect(std.math.isNan(engine.completion().number));
+    try std.testing.expect(std.math.isNan(engine.completion().as_number()));
     try engine.run(
         \\"abc" * 2;
     );
-    try std.testing.expect(std.math.isNan(engine.completion().number));
+    try std.testing.expect(std.math.isNan(engine.completion().as_number()));
     // String ToNumber tracks JS where it diverges from Zig's parseFloat: a `_`
     // separator is NaN, the capitalized Infinity word coerces, lowercase is NaN.
     try engine.run(
         \\"1_000" * 1;
     );
-    try std.testing.expect(std.math.isNan(engine.completion().number));
+    try std.testing.expect(std.math.isNan(engine.completion().as_number()));
     try engine.run(
         \\"Infinity" * 1;
     );
-    try std.testing.expectEqual(std.math.inf(f64), engine.completion().number);
+    try std.testing.expectEqual(std.math.inf(f64), engine.completion().as_number());
     try engine.run(
         \\"inf" * 1;
     );
-    try std.testing.expect(std.math.isNan(engine.completion().number));
+    try std.testing.expect(std.math.isNan(engine.completion().as_number()));
     // Non-finite results print the JS spellings, not Zig's inf / nan.
     try engine.run("console.log(1 / 0);");
     try std.testing.expectEqualStrings("Infinity", engine.console.items[0]);
@@ -1510,7 +1512,7 @@ const UnhandledRecorder = struct {
     fn cb(ctx: *anyopaque, reason: Value) void {
         const self: *UnhandledRecorder = @ptrCast(@alignCast(ctx));
         self.count += 1;
-        if (reason == .number) self.last = reason.number;
+        if (reason.is(.number)) self.last = reason.as_number();
     }
 };
 

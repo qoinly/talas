@@ -20,28 +20,212 @@ pub const NativeFn = *const fn (ctx: *anyopaque, args: []const Value) Value;
 /// would otherwise sort after an 8-byte Value field; on 64-bit this is a no-op.
 const header_align = @alignOf(Value);
 
-pub const Value = union(enum) {
+/// The discriminant of a Value. The GC reference kinds are kept last and
+/// contiguous so is_gc() is a range check; their order mirrors gc.ObjKind so a
+/// header's kind maps across by name.
+pub const Kind = enum {
     undef,
     nul,
-    boolean: bool,
-    number: f64,
-    native: NativeFn,
-    // The GC reference kinds are kept last and contiguous so header()/is_gc reduce
-    // to a tag range check; the comptime block below locks that layout. A string is
-    // GC-managed (heap-allocated + refcounted) so one stored in a global or array
-    // survives the per-run scratch-arena reset, freed by refcount.
-    string: *String,
-    array: *Array,
-    object: *Object,
-    closure: *Closure,
-    weak_ref: *WeakRef,
-    promise: *Promise,
-    coroutine: *Coroutine,
-    combinator: *CombinatorState,
-    finalization_registry: *FinalizationRegistry,
+    boolean,
+    number,
+    native,
+    object,
+    array,
+    string,
+    closure,
+    weak_ref,
+    promise,
+    coroutine,
+    combinator,
+    finalization_registry,
+};
+
+comptime {
+    // is_gc()/the gc-pointer range stays a range check while the GC kinds are the
+    // last contiguous tags, and from_obj_kind stays a no-op cast while value.Kind's
+    // GC block matches gc.ObjKind one-for-one (same names, same order).
+    assert(@intFromEnum(Kind.finalization_registry) + 1 == std.meta.fields(Kind).len);
+    for (std.meta.fields(gc.ObjKind)) |f| {
+        assert(@intFromEnum(@field(Kind, f.name)) ==
+            @intFromEnum(@as(gc.ObjKind, @enumFromInt(f.value))) + @intFromEnum(Kind.object));
+    }
+}
+
+/// A NaN-boxed value on 64-bit targets (8 bytes); a tagged two-word value on 32-bit
+/// targets (e.g. wasm32), chosen at comptime by pointer width. The API is uniform -
+/// only the constructors and the raw accessors (kind/is_gc/header/as_*) below branch
+/// on the representation; everything above them is written once.
+///
+/// 64-bit layout: a finite or infinite f64 is its own bits. A non-number sets the
+/// quiet-NaN signature (the exponent all ones plus the top TWO mantissa bits) so it
+/// can never collide with a real double - a NaN result is canonicalized to one
+/// quiet bit, which reads back as a number. A 3-bit tag (the sign bit, then mantissa
+/// bits 49..48) names the immediate/pointer kind; the low 48 bits hold a pointer or
+/// a bool. A GC pointer stores the object address - its header is field 0 - and its
+/// specific Kind comes from that header, so is_gc()/header() stay deref-free.
+pub const Value = struct {
+    bits: Bits,
+
+    const boxed = @sizeOf(usize) >= 8;
+    pub const Bits = if (boxed) u64 else Tagged;
+
+    // The 32-bit fallback: an explicit tag plus a one-word payload (an f64's bits, a
+    // zero-extended pointer, or a bool as 0/1). No bit-stealing - correctness over
+    // size on the non-perf-critical 32-bit targets.
+    const Tagged = struct { tag: Kind, word: u64 = 0 };
+
+    const qnan: u64 = 0x7ffc_0000_0000_0000; // exponent all ones + two quiet bits
+    const canonical_nan: u64 = 0x7ff8_0000_0000_0000; // one quiet bit -> reads as number
+    const payload_mask: u64 = 0x0000_ffff_ffff_ffff; // the low 48 bits
+    // A box tag packs as: bit 2 -> the sign bit (63), bits 1..0 -> mantissa 49..48.
+    const tag_undef: u3 = 0;
+    const tag_nul: u3 = 1;
+    const tag_bool: u3 = 2;
+    const tag_native: u3 = 3;
+    const tag_gc: u3 = 4; // the sign bit distinguishes a pointer from the immediates
+
+    fn box(tag: u3, payload: u64) u64 {
+        assert(payload & ~payload_mask == 0);
+        return qnan | (@as(u64, tag & 0b100) << 61) | (@as(u64, tag & 0b011) << 48) | payload;
+    }
+    fn box_tag(b: u64) u3 {
+        return @intCast(((b >> 61) & 0b100) | ((b >> 48) & 0b011));
+    }
+    fn is_box(b: u64) bool {
+        return b & qnan == qnan;
+    }
+
+    // ---- constructors ----
+
+    pub const undef: Value = if (boxed)
+        .{ .bits = box(tag_undef, 0) }
+    else
+        .{ .bits = .{ .tag = .undef } };
+    pub const nul: Value = if (boxed)
+        .{ .bits = box(tag_nul, 0) }
+    else
+        .{ .bits = .{ .tag = .nul } };
+
+    pub fn num(n: f64) Value {
+        if (boxed) {
+            const b: u64 = if (std.math.isNan(n)) canonical_nan else @bitCast(n);
+            return .{ .bits = b };
+        }
+        return .{ .bits = .{ .tag = .number, .word = @bitCast(n) } };
+    }
+
+    pub fn from_bool(b: bool) Value {
+        if (boxed) return .{ .bits = box(tag_bool, @intFromBool(b)) };
+        return .{ .bits = .{ .tag = .boolean, .word = @intFromBool(b) } };
+    }
+
+    pub fn from_native(f: NativeFn) Value {
+        const addr = @intFromPtr(f);
+        if (boxed) return .{ .bits = box(tag_native, addr) };
+        return .{ .bits = .{ .tag = .native, .word = addr } };
+    }
+
+    /// Wraps a GC reference (any reference kind, whose header is field 0). The
+    /// pointer must fit the 48-bit payload, which every supported target's user
+    /// address space satisfies.
+    pub fn ref(ptr: anytype) Value {
+        const k = comptime ptr_kind(@TypeOf(ptr));
+        const addr = @intFromPtr(ptr);
+        if (boxed) return .{ .bits = box(tag_gc, addr) };
+        return .{ .bits = .{ .tag = k, .word = addr } };
+    }
+
+    fn ptr_kind(comptime P: type) Kind {
+        return switch (P) {
+            *String => .string,
+            *Array => .array,
+            *Object => .object,
+            *Closure => .closure,
+            *WeakRef => .weak_ref,
+            *Promise => .promise,
+            *Coroutine => .coroutine,
+            *CombinatorState => .combinator,
+            *FinalizationRegistry => .finalization_registry,
+            else => @compileError("not a GC reference type: " ++ @typeName(P)),
+        };
+    }
+
+    fn from_obj_kind(ok: gc.ObjKind) Kind {
+        return @enumFromInt(@intFromEnum(ok) + @intFromEnum(Kind.object));
+    }
+
+    // ---- raw accessors ----
+
+    pub fn kind(self: Value) Kind {
+        if (!boxed) return self.bits.tag;
+        const b = self.bits;
+        if (!is_box(b)) return .number;
+        return switch (box_tag(b)) {
+            tag_undef => .undef,
+            tag_nul => .nul,
+            tag_bool => .boolean,
+            tag_native => .native,
+            else => from_obj_kind(self.gc_header().kind()), // tag_gc
+        };
+    }
+
+    pub fn is(self: Value, k: Kind) bool {
+        return self.kind() == k;
+    }
+
+    /// The reference kinds the GC manages (every kind but the four immediates and
+    /// native). A range check on the discriminant.
+    pub fn is_gc(self: Value) bool {
+        if (boxed) return is_box(self.bits) and box_tag(self.bits) == tag_gc;
+        return @intFromEnum(self.bits.tag) >= @intFromEnum(Kind.object);
+    }
+
+    /// The shared header behind a GC value, or null for an immediate/native. The
+    /// header is field 0 of each reference kind, so it aliases the object itself.
+    pub fn header(self: Value) ?*gc.GCHeader {
+        if (!self.is_gc()) return null;
+        return self.gc_header();
+    }
+
+    // The pointer-or-bool payload word, the low 48 bits of a box (or the whole
+    // tagged word). The caller knows from the kind what the bits mean.
+    fn ptr_word(self: Value) usize {
+        if (boxed) return @intCast(self.bits & payload_mask);
+        return @intCast(self.bits.word);
+    }
+
+    // The header of a value already known to be a GC reference.
+    fn gc_header(self: Value) *gc.GCHeader {
+        return @ptrFromInt(self.ptr_word());
+    }
+
+    pub fn as_number(self: Value) f64 {
+        assert(self.is(.number));
+        if (boxed) return @bitCast(self.bits);
+        return @bitCast(self.bits.word);
+    }
+
+    pub fn as_bool(self: Value) bool {
+        assert(self.is(.boolean));
+        if (boxed) return self.bits & payload_mask != 0;
+        return self.bits.word != 0;
+    }
+
+    pub fn as_native(self: Value) NativeFn {
+        assert(self.is(.native));
+        return @ptrFromInt(self.ptr_word());
+    }
+
+    /// The reference as a `*T` (T being its concrete reference struct). The caller
+    /// must know the kind; parent_of recovers the struct from its field-0 header.
+    pub fn as(self: Value, comptime T: type) *T {
+        return gc.parent_of(T, self.gc_header());
+    }
+
+    // ---- value methods (representation-independent) ----
 
     pub fn type_name(self: Value) []const u8 {
-        return switch (self) {
+        return switch (self.kind()) {
             .undef => "undefined",
             .nul => "null",
             .boolean => "boolean",
@@ -54,58 +238,39 @@ pub const Value = union(enum) {
     }
 
     pub fn is_truthy(self: Value) bool {
-        return switch (self) {
+        return switch (self.kind()) {
             .undef, .nul => false,
-            .boolean => |b| b,
-            .number => |n| n != 0 and !std.math.isNan(n),
-            .string => |s| s.bytes.len != 0,
+            .boolean => self.as_bool(),
+            .number => {
+                const n = self.as_number();
+                return n != 0 and !std.math.isNan(n);
+            },
+            .string => self.as(String).bytes.len != 0,
             .array, .object, .native, .closure => true,
             .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
-        };
-    }
-
-    /// The reference kinds the GC manages. A string is now heap-allocated +
-    /// refcounted; only `native` (a bare function pointer) and the scalars are
-    /// immediates here.
-    pub fn is_gc(self: Value) bool {
-        return switch (self) {
-            .string, .object, .array, .closure, .weak_ref, .promise => true,
-            .coroutine, .combinator, .finalization_registry => true,
-            .undef, .nul, .boolean, .number, .native => false,
-        };
-    }
-
-    /// The shared header behind a GC value, or null for an immediate. The header
-    /// is field 0 of each reference kind, so this aliases the object itself.
-    pub fn header(self: Value) ?*gc.GCHeader {
-        return switch (self) {
-            .string => |s| &s.header,
-            .object => |o| &o.header,
-            .array => |a| &a.header,
-            .closure => |c| &c.header,
-            .weak_ref => |w| &w.header,
-            .promise => |p| &p.header,
-            .coroutine => |c| &c.header,
-            .combinator => |c| &c.header,
-            .finalization_registry => |f| &f.header,
-            else => null,
         };
     }
 };
 
 comptime {
-    // header()/is_gc compile to a tag range check only while the GC reference
-    // kinds stay the last contiguous tags of the union.
-    const Tag = std.meta.Tag(Value);
-    assert(@intFromEnum(Tag.string) + 1 == @intFromEnum(Tag.array));
-    assert(@intFromEnum(Tag.array) + 1 == @intFromEnum(Tag.object));
-    assert(@intFromEnum(Tag.object) + 1 == @intFromEnum(Tag.closure));
-    assert(@intFromEnum(Tag.closure) + 1 == @intFromEnum(Tag.weak_ref));
-    assert(@intFromEnum(Tag.weak_ref) + 1 == @intFromEnum(Tag.promise));
-    assert(@intFromEnum(Tag.promise) + 1 == @intFromEnum(Tag.coroutine));
-    assert(@intFromEnum(Tag.coroutine) + 1 == @intFromEnum(Tag.combinator));
-    assert(@intFromEnum(Tag.combinator) + 1 == @intFromEnum(Tag.finalization_registry));
-    assert(@intFromEnum(Tag.finalization_registry) + 1 == std.meta.fields(Value).len);
+    // A NaN box must round-trip every kind; the encoding is the one place a bug is
+    // silent memory corruption, so lock the invariants at compile time.
+    if (Value.boxed) {
+        assert(@sizeOf(Value) == 8);
+        assert(Value.num(0).kind() == .number);
+        assert(Value.num(std.math.inf(f64)).kind() == .number);
+        assert(Value.num(-1.5).as_number() == -1.5);
+        // A NaN number must not be read as a box, and an undef box must not read as
+        // a number (the two-quiet-bit signature separates them).
+        assert(Value.num(std.math.nan(f64)).kind() == .number);
+        assert(Value.undef.kind() == .undef and Value.nul.kind() == .nul);
+        assert(Value.from_bool(true).as_bool() and !Value.from_bool(false).as_bool());
+        assert(!Value.undef.is_gc() and !Value.num(1).is_gc() and !Value.from_bool(true).is_gc());
+        assert(Value.box_tag(Value.box(Value.tag_gc, 0x1234)) == Value.tag_gc);
+        // A full 48-bit pointer payload round-trips intact (no tag bit clobbers it).
+        const full = Value.box(Value.tag_native, Value.payload_mask);
+        assert(full & Value.payload_mask == Value.payload_mask);
+    }
 }
 
 /// A heap-allocated, refcounted string. `bytes` is owned (gpa-allocated) and
@@ -122,7 +287,7 @@ pub const Object = struct {
 
     pub fn get(self: *const Object, name: []const u8) Value {
         assert(name.len > 0);
-        return self.props.get(name) orelse .undef;
+        return self.props.get(name) orelse Value.undef;
     }
 
     pub fn set(self: *Object, gpa: std.mem.Allocator, name: []const u8, v: Value) !void {
@@ -166,7 +331,7 @@ pub const Reaction = struct {
 pub const Promise = struct {
     header: gc.GCHeader align(header_align),
     state: PromiseState = .pending,
-    result: Value = .undef,
+    result: Value = Value.undef,
     reactions: std.ArrayListUnmanaged(Reaction) = .empty,
     // Set once any reaction is registered. A promise that rejects while still
     // unhandled is reported to the host's unhandled-rejection hook.
@@ -242,19 +407,17 @@ pub const WeakRef = struct {
 
     /// The live target, or undefined once it has been collected.
     pub fn deref(self: *const WeakRef) Value {
-        const target = self.target orelse return .undef;
+        const target = self.target orelse return Value.undef;
         return switch (target.kind()) {
-            .string => .{ .string = gc.parent_of(String, target) },
-            .object => .{ .object = gc.parent_of(Object, target) },
-            .array => .{ .array = gc.parent_of(Array, target) },
-            .closure => .{ .closure = gc.parent_of(Closure, target) },
-            .weak_ref => .{ .weak_ref = gc.parent_of(WeakRef, target) },
-            .promise => .{ .promise = gc.parent_of(Promise, target) },
-            .coroutine => .{ .coroutine = gc.parent_of(Coroutine, target) },
-            .combinator => .{ .combinator = gc.parent_of(CombinatorState, target) },
-            .finalization_registry => .{
-                .finalization_registry = gc.parent_of(FinalizationRegistry, target),
-            },
+            .string => Value.ref(gc.parent_of(String, target)),
+            .object => Value.ref(gc.parent_of(Object, target)),
+            .array => Value.ref(gc.parent_of(Array, target)),
+            .closure => Value.ref(gc.parent_of(Closure, target)),
+            .weak_ref => Value.ref(gc.parent_of(WeakRef, target)),
+            .promise => Value.ref(gc.parent_of(Promise, target)),
+            .coroutine => Value.ref(gc.parent_of(Coroutine, target)),
+            .combinator => Value.ref(gc.parent_of(CombinatorState, target)),
+            .finalization_registry => Value.ref(gc.parent_of(FinalizationRegistry, target)),
         };
     }
 };
@@ -310,7 +473,7 @@ pub fn new_weak_ref(heap: *gc.Heap, target: Value) gc.Error!*WeakRef {
 pub fn new_promise(heap: *gc.Heap) gc.Error!*Promise {
     const p = try heap.create(Promise, .promise);
     p.state = .pending;
-    p.result = .undef;
+    p.result = Value.undef;
     p.reactions = .empty;
     p.handled = false;
     assert(p.header.ref_count == 1);
@@ -366,11 +529,11 @@ pub fn new_finalization_registry(heap: *gc.Heap, cleanup: Value) gc.Error!*Final
 /// Coerce to a string with JS-ish rules. Allocates in `arena` only for numbers
 /// and arrays; the other cases return borrowed or static text.
 pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]const u8 {
-    return switch (v) {
-        .string => |s| s.bytes,
-        .array => |a| try array_to_string(arena, a.items),
-        .number => |n| try number_to_string(arena, n),
-        .boolean => |b| if (b) "true" else "false",
+    return switch (v.kind()) {
+        .string => v.as(String).bytes,
+        .array => try array_to_string(arena, v.as(Array).items),
+        .number => try number_to_string(arena, v.as_number()),
+        .boolean => if (v.as_bool()) "true" else "false",
         .nul => "null",
         .undef => "undefined",
         .object, .weak_ref => "[object Object]",
@@ -408,30 +571,26 @@ fn number_to_string(arena: std.mem.Allocator, n: f64) std.mem.Allocator.Error![]
 
 /// JS `===`: same tag, value-equal for primitives, reference-equal for objects.
 pub fn strict_equal(a: Value, b: Value) bool {
-    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
-    assert(std.meta.activeTag(a) == std.meta.activeTag(b));
-    return switch (a) {
+    if (a.kind() != b.kind()) return false;
+    return switch (a.kind()) {
         .undef, .nul => true,
-        .boolean => a.boolean == b.boolean,
-        .number => a.number == b.number,
-        .string => std.mem.eql(u8, a.string.bytes, b.string.bytes),
-        .array => a.array == b.array,
-        .object => a.object == b.object,
-        .native => a.native == b.native,
-        .closure => a.closure == b.closure,
-        .weak_ref => a.weak_ref == b.weak_ref,
-        .promise => a.promise == b.promise,
-        .coroutine => a.coroutine == b.coroutine,
-        .combinator => a.combinator == b.combinator,
-        .finalization_registry => a.finalization_registry == b.finalization_registry,
+        .boolean => a.as_bool() == b.as_bool(),
+        .number => a.as_number() == b.as_number(),
+        .string => std.mem.eql(u8, a.as(String).bytes, b.as(String).bytes),
+        .native => a.as_native() == b.as_native(),
+        // The GC kinds compare by reference identity: the same header pointer.
+        .array, .object, .closure, .weak_ref => a.header() == b.header(),
+        .promise, .coroutine, .combinator, .finalization_registry => a.header() == b.header(),
     };
 }
 
 /// Ordering for `<` `>` `<=` `>=`. Defined only for number/number and
 /// string/string; anything else returns null (callers treat null as false).
 pub fn compare(a: Value, b: Value) ?std.math.Order {
-    if (a == .number and b == .number) return std.math.order(a.number, b.number);
-    if (a == .string and b == .string) return std.mem.order(u8, a.string.bytes, b.string.bytes);
+    if (a.is(.number) and b.is(.number)) return std.math.order(a.as_number(), b.as_number());
+    if (a.is(.string) and b.is(.string)) {
+        return std.mem.order(u8, a.as(String).bytes, b.as(String).bytes);
+    }
     return null;
 }
 
@@ -441,11 +600,11 @@ pub fn compare(a: Value, b: Value) ?std.math.Order {
 /// approximation of the JS grammar, see string_to_number); undefined and every
 /// reference kind are NaN (an array's exotic 0/element coercion is out of subset).
 pub fn to_number(v: Value) f64 {
-    return switch (v) {
-        .number => |n| n,
-        .boolean => |b| if (b) 1 else 0,
+    return switch (v.kind()) {
+        .number => v.as_number(),
+        .boolean => if (v.as_bool()) 1 else 0,
         .nul => 0,
-        .string => |s| string_to_number(s.bytes),
+        .string => string_to_number(v.as(String).bytes),
         .undef, .native, .array, .object, .closure => std.math.nan(f64),
         .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => std.math.nan(f64),
     };
@@ -470,47 +629,51 @@ fn is_infinity_word(s: []const u8) bool {
     return std.mem.eql(u8, body, "Infinity");
 }
 
+/// A valid header for a stack-allocated reference in a test: a NaN-boxed value reads
+/// the header to resolve kind(), so the fixture cannot leave it undefined. Public so
+/// other modules' tests can build reference fixtures without a live heap.
+pub fn test_header(k: gc.ObjKind) gc.GCHeader {
+    return .{ .ref_count = 1, .flags = .{ .color = .white, .kind = k } };
+}
+
 test "to_string formats integral and fractional numbers" {
     const ta = std.testing.allocator;
-    const whole = try to_string(ta, .{ .number = 3 });
+    const whole = try to_string(ta, Value.num(3));
     defer ta.free(whole);
     try std.testing.expectEqualStrings("3", whole);
-    const frac = try to_string(ta, .{ .number = 3.5 });
+    const frac = try to_string(ta, Value.num(3.5));
     defer ta.free(frac);
     try std.testing.expectEqualStrings("3.5", frac);
 }
 
 test "is_truthy follows JS truthiness" {
-    const undef: Value = .undef;
-    const zero: Value = .{ .number = 0 };
-    const one: Value = .{ .number = 1 };
-    var empty_str = String{ .header = undefined, .bytes = "" };
-    var text_str = String{ .header = undefined, .bytes = "x" };
-    const empty: Value = .{ .string = &empty_str };
-    const text: Value = .{ .string = &text_str };
-    try std.testing.expect(!undef.is_truthy());
-    try std.testing.expect(!zero.is_truthy());
-    try std.testing.expect(one.is_truthy());
-    try std.testing.expect(!empty.is_truthy());
-    try std.testing.expect(text.is_truthy());
+    var empty_str = String{ .header = test_header(.string), .bytes = "" };
+    var text_str = String{ .header = test_header(.string), .bytes = "x" };
+    try std.testing.expect(!Value.undef.is_truthy());
+    try std.testing.expect(!Value.num(0).is_truthy());
+    try std.testing.expect(Value.num(1).is_truthy());
+    try std.testing.expect(!Value.ref(&empty_str).is_truthy());
+    try std.testing.expect(Value.ref(&text_str).is_truthy());
 }
 
 test "is_gc separates heap references from immediates" {
-    try std.testing.expect((Value{ .object = undefined }).is_gc());
-    try std.testing.expect((Value{ .array = undefined }).is_gc());
-    try std.testing.expect((Value{ .closure = undefined }).is_gc());
-    try std.testing.expect((Value{ .string = undefined }).is_gc());
-    try std.testing.expect(!(Value{ .number = 1 }).is_gc());
-    try std.testing.expect(!(@as(Value, .undef)).is_gc());
+    var obj = Object{ .header = test_header(.object) };
+    var arr = Array{ .header = test_header(.array) };
+    var str = String{ .header = test_header(.string) };
+    try std.testing.expect(Value.ref(&obj).is_gc());
+    try std.testing.expect(Value.ref(&arr).is_gc());
+    try std.testing.expect(Value.ref(&str).is_gc());
+    try std.testing.expect(!Value.num(1).is_gc());
+    try std.testing.expect(!Value.undef.is_gc());
 }
 
 test "array to_string joins with commas and is truthy" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var a_str = String{ .header = undefined, .bytes = "a" };
-    var items = [_]Value{ .{ .number = 1 }, .{ .string = &a_str }, .{ .number = 2 } };
-    var array = Array{ .header = undefined, .items = &items };
-    const s = try to_string(arena.allocator(), .{ .array = &array });
+    var a_str = String{ .header = test_header(.string), .bytes = "a" };
+    var items = [_]Value{ Value.num(1), Value.ref(&a_str), Value.num(2) };
+    var array = Array{ .header = test_header(.array), .items = &items };
+    const s = try to_string(arena.allocator(), Value.ref(&array));
     try std.testing.expectEqualStrings("1,a,2", s);
-    try std.testing.expect((Value{ .array = &array }).is_truthy());
+    try std.testing.expect(Value.ref(&array).is_truthy());
 }

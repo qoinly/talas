@@ -57,7 +57,7 @@ pub const Globals = struct {
         // The new slot is the current length; keep it below the inline cache's
         // unresolved sentinel (maxInt(u32)) so a slot never reads as "uncached".
         assert(self.values.items.len < std.math.maxInt(u32));
-        self.values.append(persist, .undef) catch |err| {
+        self.values.append(persist, Value.undef) catch |err| {
             _ = self.slots.remove(name);
             persist.free(owned);
             return err;
@@ -128,21 +128,21 @@ pub fn console_log(ctx: *anyopaque, args: []const Value) Value {
     assert(args.len <= limits.call_args_max);
     var line: std.ArrayList(u8) = .empty;
     for (args, 0..) |arg, i| {
-        if (i > 0) line.append(host.arena, ' ') catch return .undef;
-        const text = value.to_string(host.arena, arg) catch return .undef;
-        line.appendSlice(host.arena, text) catch return .undef;
+        if (i > 0) line.append(host.arena, ' ') catch return Value.undef;
+        const text = value.to_string(host.arena, arg) catch return Value.undef;
+        line.appendSlice(host.arena, text) catch return Value.undef;
     }
-    const owned = host.persist.dupe(u8, line.items) catch return .undef;
-    host.console.append(host.persist, owned) catch return .undef;
-    return .undef;
+    const owned = host.persist.dupe(u8, line.items) catch return Value.undef;
+    host.console.append(host.persist, owned) catch return Value.undef;
+    return Value.undef;
 }
 
 /// Builds the persistent console object (`console.log`) on the GC heap. The
 /// engine holds one reference across runs and drops it at teardown.
 pub fn build_console(heap: *gc.Heap) gc.Error!*Object {
     const console_obj = try value.new_object(heap);
-    errdefer gc.drop(heap, .{ .object = console_obj });
-    try console_obj.set(heap.gpa, "log", .{ .native = &console_log });
+    errdefer gc.drop(heap, Value.ref(console_obj));
+    try console_obj.set(heap.gpa, "log", Value.from_native(&console_log));
     assert(console_obj.props.count() == 1);
     return console_obj;
 }
