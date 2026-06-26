@@ -5,6 +5,7 @@ const engine = @import("engine.zig");
 const value = @import("value.zig");
 const limits = @import("limits.zig");
 const lexer = @import("lexer.zig");
+const inspect = @import("inspect.zig");
 
 pub const Engine = engine.Engine;
 pub const RunError = engine.RunError;
@@ -18,6 +19,13 @@ pub const Object = value.Object;
 pub const TokenKind = lexer.TokenKind;
 pub const Span = lexer.Span;
 pub const tokenize_spans = lexer.tokenize_spans;
+
+/// The bounded value inspector a REPL host uses to echo a completion value:
+/// render(buf, value) writes an ASCII rendering into buf (sized to
+/// inspect_bytes_max) and returns its length. Distinct from the coercive
+/// value.to_string - it quotes strings and brackets arrays.
+pub const render = inspect.render;
+pub const inspect_bytes_max: usize = limits.inspect_bytes_max;
 
 /// Read-only build and resource facts for a host banner. A host reads these
 /// through the facade rather than importing limits.zig, keeping the engine/host

@@ -11,6 +11,7 @@ test {
     _ = @import("json.zig");
     _ = @import("compiler.zig");
     _ = @import("vm.zig");
+    _ = @import("inspect.zig");
     _ = @import("host.zig");
     _ = @import("engine.zig");
     _ = @import("root.zig");

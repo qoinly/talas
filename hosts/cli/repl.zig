@@ -104,7 +104,7 @@ fn buffered_repl(init: std.process.Init, engine: *talas.Engine) u8 {
             write(io, out, "\n"); // EOF: a newline after the dangling prompt
             return 0;
         };
-        if (ml.feed(init, engine, line, "\n")) return 0;
+        if (ml.feed(init, engine, line, "\n", false)) return 0; // fallback: no color
     }
 }
 
@@ -181,7 +181,7 @@ fn raw_repl(init: std.process.Init, engine: *talas.Engine) u8 {
         const p = if (ml.active()) continuation_prompt else prompt;
         const line = editor.read_line(p) orelse return 0; // EOF / Ctrl-D
         if (hist_path) |hp| append_history(io, hp, line); // crash-safe: record before eval
-        if (ml.feed(init, engine, line, "\r\n")) return 0;
+        if (ml.feed(init, engine, line, "\r\n", editor.color)) return 0;
     }
 }
 
@@ -260,6 +260,7 @@ const Multiline = struct {
         engine: *talas.Engine,
         line: []const u8,
         nl: []const u8,
+        color: bool,
     ) bool {
         const io = init.io;
         assert(self.len <= repl_multiline_bytes_max); // the buffer never exceeds the cap
@@ -285,6 +286,8 @@ const Multiline = struct {
             return false;
         };
         print_console(io, engine, nl);
+        echo_completion(io, engine, nl, color);
+        engine.bind_completion() catch {}; // best-effort `_`; an OOM just skips it
         self.reset();
         return false;
     }
@@ -402,6 +405,29 @@ fn print_console(io: std.Io, engine: *talas.Engine, nl: []const u8) void {
         write(io, out, item);
         write(io, out, nl);
     }
+}
+
+// SGR for the dimmed `undefined` echo; both are plain bytes, safe on every target.
+const sgr_dim = "\x1b[2m";
+const sgr_reset = "\x1b[0m";
+
+// Echo the run's completion value as the REPL result line, after the console
+// tail. The engine's bounded inspector renders it (quoted strings, bracketed
+// arrays - never a coercion); an undefined result is dimmed when color is on.
+fn echo_completion(io: std.Io, engine: *talas.Engine, nl: []const u8, color: bool) void {
+    const out = std.Io.File.stdout();
+    var buf: [talas.inspect_bytes_max]u8 = undefined;
+    const v = engine.completion();
+    const n = talas.render(&buf, v);
+    assert(n <= buf.len);
+    if (color and v == .undef) {
+        write(io, out, sgr_dim);
+        write(io, out, buf[0..n]);
+        write(io, out, sgr_reset);
+    } else {
+        write(io, out, buf[0..n]);
+    }
+    write(io, out, nl);
 }
 
 fn report(io: std.Io, engine: *talas.Engine, nl: []const u8) void {

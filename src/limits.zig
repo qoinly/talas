@@ -48,6 +48,18 @@ pub const instruction_budget: u64 = 10_000_000;
 /// One fixed scratch arena, sized once at startup and reset between runs.
 pub const arena_bytes: u32 = 4 * 1024 * 1024;
 
+/// The REPL value inspector (the completion echo). Each axis bounds the render so
+/// a deep, wide, or huge value cannot overrun the host's fixed buffer or the work
+/// stack: array nesting shown, elements shown per array, and total output bytes.
+pub const inspect_depth_max: u32 = 8;
+pub const inspect_items_max: u32 = 100;
+pub const inspect_bytes_max: u32 = 2 * 1024;
+/// Hard ceiling on values visited in one render. A shared (non-cyclic) array DAG
+/// can re-reference a sub-array, so depth and item caps bound work only
+/// exponentially; the renderer stops at the output-byte cap, and this is the
+/// asserted backstop for that bound (kept above any byte-bounded walk).
+pub const inspect_nodes_max: u32 = 2 * inspect_bytes_max;
+
 comptime {
     if (value_stack_max < parse_depth_max) @compileError("value_stack_max too small");
     if (locals_total_max < local_slot_max) @compileError("locals_total_max too small");

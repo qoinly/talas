@@ -215,6 +215,32 @@ pub const Engine = struct {
         return self.last_completion;
     }
 
+    /// Binds the REPL `_` global to the last completion value, skipped when it is
+    /// undefined (so `_` keeps its last meaningful value). Refcount-correct: a dup
+    /// is stored and any prior `_` is dropped. Mirrors host.set_global's ownership
+    /// for a binding made between runs, not during one.
+    pub fn bind_completion(self: *Engine) std.mem.Allocator.Error!void {
+        if (self.last_completion == .undef) return;
+        gc.dup(self.last_completion);
+        const v = self.last_completion;
+        const gop = self.globals.getOrPut(self.base, "_") catch |err| {
+            gc.drop(&self.heap, v);
+            return err;
+        };
+        if (gop.found_existing) {
+            gc.drop(&self.heap, gop.value_ptr.*);
+            gop.value_ptr.* = v;
+            return;
+        }
+        const owned = self.base.dupe(u8, "_") catch |err| {
+            _ = self.globals.remove("_");
+            gc.drop(&self.heap, v);
+            return err;
+        };
+        gop.key_ptr.* = owned;
+        gop.value_ptr.* = v;
+    }
+
     /// Forces a cycle collection now. Acyclic garbage is already freed by
     /// refcount; this reclaims unreachable reference cycles.
     pub fn collect(self: *Engine) void {
@@ -860,6 +886,32 @@ test "engine: the top-level completion value is the last statement's value" {
     try std.testing.expect(engine.completion() == .undef);
     try engine.run("");
     try std.testing.expect(engine.completion() == .undef);
+}
+
+test "engine: bind_completion exposes the last value as a global, skipping undefined" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    // After a value-producing run, bind_completion makes the REPL `_` global
+    // reference the value, so the next line can use it.
+    try engine.run("40 + 2;");
+    try engine.bind_completion();
+    try engine.run("_ + 1;");
+    try engine.bind_completion();
+    try engine.run("_;");
+    try std.testing.expectEqual(@as(f64, 43), engine.completion().number);
+    // A heap value is dup'd into `_` (refcount-correct; both refs free at deinit).
+    try engine.run(
+        \\"keep";
+    );
+    try engine.bind_completion();
+    try engine.run("_;");
+    try std.testing.expectEqualStrings("keep", engine.completion().string.bytes);
+    // An undefined completion does NOT rebind `_`; it keeps its last value.
+    try engine.run("var u;");
+    try engine.bind_completion();
+    try engine.run("_;");
+    try std.testing.expectEqualStrings("keep", engine.completion().string.bytes);
 }
 
 test "engine: a var inside a function stays a frame local, not a global" {
