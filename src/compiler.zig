@@ -162,6 +162,27 @@ const Compiler = struct {
         }
     }
 
+    // Compiles the last direct top-level statement so it LEAVES its completion
+    // value on the stack (halt captures it; the REPL echoes it). A bare expression
+    // or assignment yields its value; `var x = init` yields init re-loaded from the
+    // global (Bun-style: echo the declared value); a declaration without init, a
+    // loop, an if, or a block yields undefined.
+    fn emit_completion(self: *Compiler, stmt: ast.Stmt) Error!void {
+        assert(self.enclosing == null);
+        switch (stmt) {
+            .expr => |expr| try self.compile_expr(expr, 0),
+            .var_decl => |decl| {
+                assert(decl.name.len > 0);
+                try self.compile_stmt(stmt, 0);
+                try self.emit(.load_global, try self.add_constant(.{ .bytes = decl.name }));
+            },
+            else => {
+                try self.compile_stmt(stmt, 0);
+                try self.emit(.push_undef, 0);
+            },
+        }
+    }
+
     fn compile_while(self: *Compiler, w: ast.Stmt.While, depth: u32) Error!void {
         const loop_start: u32 = @intCast(self.code.items.len);
         try self.compile_expr(w.cond, 0);
@@ -363,7 +384,14 @@ pub fn compile(arena: std.mem.Allocator, program: []const ast.Stmt) Error!bc.Chu
     try compiler.code.ensureTotalCapacityPrecise(arena, code_cap);
     try compiler.constants.ensureTotalCapacityPrecise(arena, const_cap);
     try compiler.locals.ensureTotalCapacityPrecise(arena, local_cap);
-    for (program) |stmt| try compiler.compile_stmt(stmt, 0);
+    // All but the last statement balance the stack; the last one leaves its
+    // completion value on the stack (an empty program leaves undefined) for halt.
+    if (program.len == 0) {
+        try compiler.emit(.push_undef, 0);
+    } else {
+        for (program[0 .. program.len - 1]) |stmt| try compiler.compile_stmt(stmt, 0);
+        try compiler.emit_completion(program[program.len - 1]);
+    }
     try compiler.emit(.halt, 0);
     assert(compiler.code.items.len > 0);
     return compiler.finish();

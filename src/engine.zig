@@ -46,6 +46,10 @@ pub const Engine = struct {
     // Exact scratch bytes the last run consumed. Free telemetry: the bump arena's
     // end offset is the precise per-run footprint.
     scratch_used: usize = 0,
+    // The last successful run's top-level completion value (the REPL echoes it; a
+    // heap value here is owned by the engine and survives the arena reset because
+    // it lives on the GC heap). Dropped at deinit and replaced each run.
+    last_completion: Value = .undef,
     // Optional host callback fired (with its registered context) for every promise
     // that rejected with no handler, at the end of a microtask drain.
     on_unhandled_rejection: ?*const fn (ctx: *anyopaque, reason: Value) void = null,
@@ -87,6 +91,10 @@ pub const Engine = struct {
             self.base.free(entry.key_ptr.*);
         }
         self.globals.deinit(self.base);
+
+        // The last completion value is a separate engine-held reference (the move
+        // out of the VM held its own refcount), dropped independently of globals.
+        gc.drop(&self.heap, self.last_completion);
 
         // With the engine-held roots gone, a final collection reclaims any
         // unreachable cycle (e.g. an async coroutine suspended on a promise it
@@ -179,6 +187,12 @@ pub const Engine = struct {
             self.err_message = vm.err_message;
             return err;
         };
+        // Take the run's completion value (the REPL echoes it). Replacing the
+        // previous one drops its reference; the value is heap-resident so it
+        // outlives this run's arena. An aborted run never reaches here, leaving
+        // the prior completion intact.
+        gc.drop(&self.heap, self.last_completion);
+        self.last_completion = vm.completion;
     }
 
     /// Live GC objects. After a run of an acyclic script it returns to the
@@ -192,6 +206,13 @@ pub const Engine = struct {
     /// per-run arena onto the GC heap shows here even when arena bytes stay flat.
     pub fn gc_heap_peak(self: *const Engine) u64 {
         return self.heap.bytes_allocated_peak;
+    }
+
+    /// The last successful run's top-level completion value, for a host to render
+    /// (the REPL's echo). Borrowed - the engine owns it; the caller must not drop
+    /// it, and must read it before the next run() replaces it.
+    pub fn completion(self: *const Engine) Value {
+        return self.last_completion;
     }
 
     /// Forces a cycle collection now. Acyclic garbage is already freed by
@@ -814,6 +835,33 @@ test "engine: a heap string in a global or array survives the arena reset" {
     try std.testing.expectEqual(@as(u32, 6), engine.gc_object_count());
 }
 
+test "engine: the top-level completion value is the last statement's value" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    // A bare expression's completion is its value.
+    try engine.run("1 + 2;");
+    try std.testing.expectEqual(@as(f64, 3), engine.completion().number);
+    // `var x = init` echoes the declared value (Bun-style), not undefined.
+    try engine.run("var s = 100;");
+    try std.testing.expectEqual(@as(f64, 100), engine.completion().number);
+    // An assignment expression yields the assigned value.
+    try engine.run("s = 7;");
+    try std.testing.expectEqual(@as(f64, 7), engine.completion().number);
+    // A string literal's completion is a heap string that survives the arena reset.
+    try engine.run(
+        \\"hi";
+    );
+    try std.testing.expectEqualStrings("hi", engine.completion().string.bytes);
+    // A declaration without an initializer, a loop, and an empty run -> undefined.
+    try engine.run("var u;");
+    try std.testing.expect(engine.completion() == .undef);
+    try engine.run("while (0) { s = 1; }");
+    try std.testing.expect(engine.completion() == .undef);
+    try engine.run("");
+    try std.testing.expect(engine.completion() == .undef);
+}
+
 test "engine: a var inside a function stays a frame local, not a global" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
@@ -1055,8 +1103,8 @@ test "engine: an await chain threads values through microtasks" {
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
     try std.testing.expectEqualStrings("11", engine.console.items[0]);
     // The top-level var `f` (the async closure) persists as a global; with
-    // console that is 2. It frees at deinit.
-    try std.testing.expectEqual(@as(u32, 2), engine.gc_object_count());
+    // console and the run's completion value (f()'s returned promise) that is 3.
+    try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
 }
 
 test "engine: awaiting a non-promise resumes on the next tick" {
@@ -1087,9 +1135,10 @@ test "engine: a rejected await abandons the async body, leak-free" {
     );
     try engine.run_pending_jobs();
     try std.testing.expectEqual(@as(usize, 0), engine.console.items.len);
-    // The top-level vars `p` (the rejected promise) and `f` (the async
-    // closure) persist as globals; with console that is 3. They free at deinit.
-    try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
+    // The top-level vars `p` (the rejected promise) and `f` (the async closure)
+    // persist as globals; with console and the run's completion (f()'s returned
+    // promise) that is 4. They free at deinit.
+    try std.testing.expectEqual(@as(u32, 4), engine.gc_object_count());
 }
 
 test "engine: await outside an async function is a compile error" {
@@ -1111,8 +1160,8 @@ test "engine: await binds tighter than binary operators" {
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
     try std.testing.expectEqualStrings("3", engine.console.items[0]);
     // The top-level var `f` (the async closure) persists as a global; with
-    // console that is 2. It frees at deinit.
-    try std.testing.expectEqual(@as(u32, 2), engine.gc_object_count());
+    // console and the run's completion (f()'s returned promise) that is 3.
+    try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
 }
 
 test "engine: a retained never-settling async coroutine frees at teardown" {
@@ -1156,8 +1205,9 @@ test "engine: promiseAll resolves with the array of values" {
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
     try std.testing.expectEqualStrings("6", engine.console.items[0]);
     // The top-level var `r` (the combinator's result promise) persists as a
-    // global, and it keeps its settled result array alive; with console that is 3.
-    try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
+    // global, and it keeps its settled result array alive; with console and the
+    // run's completion (promiseThen's result promise) that is 4.
+    try std.testing.expectEqual(@as(u32, 4), engine.gc_object_count());
 }
 
 test "engine: promiseAll rejects on the first rejection" {
@@ -1172,9 +1222,9 @@ test "engine: promiseAll rejects on the first rejection" {
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
     try std.testing.expectEqualStrings("boom", engine.console.items[0]);
     // The top-level var `r` (the combinator's result promise) persists as a
-    // global; its rejection reason is a heap string, so with console and the
-    // reason that is 3.
-    try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
+    // global; its rejection reason is a heap string, and promiseCatch's result
+    // is the run's completion, so with console, the reason, and it that is 4.
+    try std.testing.expectEqual(@as(u32, 4), engine.gc_object_count());
 }
 
 test "engine: promiseRace settles with the first input" {
@@ -1189,8 +1239,9 @@ test "engine: promiseRace settles with the first input" {
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
     try std.testing.expectEqualStrings("10", engine.console.items[0]);
     // The top-level var `r` (the combinator's result promise) persists as a
-    // global; it settles with a number, so with console that is 2.
-    try std.testing.expectEqual(@as(u32, 2), engine.gc_object_count());
+    // global; it settles with a number, and promiseThen's result is the run's
+    // completion, so with console that is 3.
+    try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
 }
 
 test "engine: promiseAllSettled reports each status" {
@@ -1206,8 +1257,9 @@ test "engine: promiseAllSettled reports each status" {
     try std.testing.expectEqualStrings("fulfilledrejected", engine.console.items[0]);
     // The top-level var `r` (the result promise) persists as a global and keeps
     // its settled value alive: the result array, its two status entry objects,
-    // and the two heap status strings. With console that is 7.
-    try std.testing.expectEqual(@as(u32, 7), engine.gc_object_count());
+    // and the two heap status strings; with console and the run's completion
+    // (promiseThen's result promise) that is 8.
+    try std.testing.expectEqual(@as(u32, 8), engine.gc_object_count());
 }
 
 test "engine: promiseAny fulfills with the first fulfillment" {
@@ -1222,8 +1274,9 @@ test "engine: promiseAny fulfills with the first fulfillment" {
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
     try std.testing.expectEqualStrings("2", engine.console.items[0]);
     // The top-level var `r` (the result promise) persists as a global; it
-    // settles with a number, so with console that is 2.
-    try std.testing.expectEqual(@as(u32, 2), engine.gc_object_count());
+    // settles with a number, and promiseThen's result is the run's completion,
+    // so with console that is 3.
+    try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
 }
 
 const UnhandledRecorder = struct {
@@ -1246,7 +1299,9 @@ test "engine: an unhandled rejection fires the host hook once" {
     try engine.run_pending_jobs();
     try std.testing.expectEqual(@as(u32, 1), rec.count);
     try std.testing.expectEqual(@as(f64, 42), rec.last);
-    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+    // The rejected promise is held by the run's completion value (the last
+    // statement's result), so with console that is 2.
+    try std.testing.expectEqual(@as(u32, 2), engine.gc_object_count());
 }
 
 test "engine: a caught rejection does not fire the hook" {
@@ -1262,8 +1317,9 @@ test "engine: a caught rejection does not fire the hook" {
     try engine.run_pending_jobs();
     try std.testing.expectEqual(@as(u32, 0), rec.count);
     // The top-level var `p` (the rejected, then caught, promise) persists as a
-    // global; with console that is 2. It frees at deinit.
-    try std.testing.expectEqual(@as(u32, 2), engine.gc_object_count());
+    // global; with console and the run's completion (promiseCatch's result) that
+    // is 3. They free at deinit.
+    try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
 }
 
 test "engine: a discarded async rejection is reported" {
@@ -1281,9 +1337,10 @@ test "engine: a discarded async rejection is reported" {
     try engine.run_pending_jobs();
     try std.testing.expectEqual(@as(u32, 1), rec.count);
     try std.testing.expectEqual(@as(f64, 5), rec.last);
-    // The top-level vars `p` (the rejected promise) and `g` (the async
-    // closure) persist as globals; with console that is 3. They free at deinit.
-    try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
+    // The top-level vars `p` (the rejected promise) and `g` (the async closure)
+    // persist as globals; with console and the run's completion (g()'s returned
+    // promise) that is 4. They free at deinit.
+    try std.testing.expectEqual(@as(u32, 4), engine.gc_object_count());
 }
 
 test "host loop: the engine queues microtasks but the host drives the drain" {
@@ -1324,8 +1381,11 @@ test "collect frees an unreachable promise-reaction closure cycle" {
     // OUTER arrow's local - a genuine cross-function capture. Nothing top-level
     // names the promise, so after the IIFE returns the p <-> closure cycle is
     // unreachable, and only the collector can reclaim it.
+    // The trailing `0` is the run's completion value, so the IIFE's result is
+    // dropped (not pinned by the engine) and the whole cycle stays unreachable.
     try engine.run(
         \\((p) => promiseThen(p, (v) => p))(pending());
+        \\0;
     );
     try std.testing.expect(engine.gc_object_count() > 1); // refcount cannot free it
     engine.collect();
@@ -1342,8 +1402,10 @@ test "collect frees an unreachable cycle through a combinator" {
     // captures the outer arrow's local `p` (a cross-function capture). Nothing
     // top-level names p or the combinator result, so the whole cycle is
     // unreachable and only the collector can reclaim it.
+    // The trailing `0` is the completion value so the IIFE's result is not pinned.
     try engine.run(
         \\((p) => promiseThen(promiseAll([p]), (v) => p))(pending());
+        \\0;
     );
     try std.testing.expect(engine.gc_object_count() > 1);
     engine.collect();
@@ -1361,8 +1423,10 @@ test "collect frees an unreachable async-coroutine cycle through its result" {
     // an enclosing arrow's local (the async fn captures `p`, the then closure
     // captures `r`). Nothing top-level names them, so the cycle is unreachable and
     // only the collector can reclaim it.
+    // The trailing `0` is the completion value so the IIFE's result is not pinned.
     try engine.run(
         \\((p) => ((r) => promiseThen(p, (v) => r))((async function() { await p; })()))(pending());
+        \\0;
     );
     try std.testing.expect(engine.gc_object_count() > 1);
     engine.collect();

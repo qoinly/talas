@@ -70,6 +70,10 @@ pub const Vm = struct {
     fp: u32 = 0,
     fuel: u64 = limits.instruction_budget,
     err_message: ?[]const u8 = null,
+    // The top-level completion value, captured by halt (the value of the last
+    // direct top-level statement). The engine moves it out after a successful
+    // run; on an aborted run halt never runs, so it stays .undef (no cleanup).
+    completion: Value = .undef,
 
     fn push(self: *Vm, v: Value) void {
         assert(self.sp < limits.value_stack_max);
@@ -245,7 +249,12 @@ pub const Vm = struct {
                 .yield => try self.exec_yield(frame),
                 .await_ => try self.exec_await(frame),
                 .halt => {
-                    while (self.sp > frame.value_base) gc.drop(self.heap, self.pop());
+                    // The compiler leaves exactly one value before halt: the
+                    // top-level completion (push_undef stands in for a declaration,
+                    // loop, or empty program). Move it into completion.
+                    assert(self.sp == frame.value_base + 1);
+                    self.sp -= 1;
+                    self.completion = self.stack[self.sp];
                     self.pop_frame();
                 },
             }
