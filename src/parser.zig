@@ -106,6 +106,7 @@ const Parser = struct {
         defer self.block_depth -= 1;
         switch (self.peek().kind) {
             .kw_var, .kw_let, .kw_const => return self.parse_var_decl(),
+            .kw_return => return self.parse_return(),
             .kw_while => return self.parse_while(),
             .kw_for => return self.parse_for(),
             .kw_if => return self.parse_if(),
@@ -403,8 +404,24 @@ const Parser = struct {
         self.has_functions = true;
         const params = try self.parse_params();
         _ = try self.expect(.arrow);
-        const body = try self.parse_expr(depth + 1);
-        return self.new_expr(.{ .arrow = .{ .params = params, .body = body } });
+        const arrow = try self.arena.create(ast.Expr.Arrow);
+        if (self.peek().kind == .lbrace) {
+            const blk = try self.parse_block();
+            arrow.* = .{ .params = params, .body = .{ .block = blk.block } };
+        } else {
+            arrow.* = .{ .params = params, .body = .{ .expr = try self.parse_expr(depth + 1) } };
+        }
+        return self.new_expr(.{ .arrow = arrow });
+    }
+
+    fn parse_return(self: *Parser) Error!ast.Stmt {
+        _ = self.advance();
+        // A bare `return`, or one before `}` / `;` / EOF, returns undefined.
+        var value: ?*ast.Expr = null;
+        const k = self.peek().kind;
+        if (k != .semicolon and k != .rbrace and k != .eof) value = try self.parse_expr(0);
+        _ = self.eat_semicolon();
+        return .{ .return_ = value };
     }
 
     // `function* (params) { body }` - a generator; the `*` is required (plain
@@ -440,6 +457,7 @@ const Parser = struct {
             .kw_true => self.new_expr(.{ .boolean = true }),
             .kw_false => self.new_expr(.{ .boolean = false }),
             .kw_null => self.new_expr(.null_),
+            .kw_undefined => self.new_expr(.undefined_),
             .ident => self.new_expr(.{ .ident = token.text }),
             .kw_function => self.parse_gen_fn(),
             .kw_async => self.parse_async_fn(),

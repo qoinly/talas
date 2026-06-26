@@ -34,9 +34,11 @@ pub const TokenKind = enum {
     kw_true,
     kw_false,
     kw_null,
+    kw_undefined,
     kw_const,
     kw_let,
     kw_typeof,
+    kw_return,
     plus,
     minus,
     star,
@@ -297,8 +299,13 @@ const Lexer = struct {
                     .ident,
                 else => .ident,
             },
-            6 => if (eql(u8, text, "typeof")) .kw_typeof else .ident,
+            6 => switch (text[0]) {
+                't' => if (eql(u8, text, "typeof")) .kw_typeof else .ident,
+                'r' => if (eql(u8, text, "return")) .kw_return else .ident,
+                else => .ident,
+            },
             8 => if (eql(u8, text, "function")) .kw_function else .ident,
+            9 => if (eql(u8, text, "undefined")) .kw_undefined else .ident,
             else => .ident,
         };
     }

@@ -16,6 +16,7 @@ pub const Error = error{
     TooManyCaptures,
     AssignToNonLocal,
     AssignToConst,
+    ReturnOutsideFunction,
     YieldOutsideGenerator,
     AwaitOutsideAsync,
     CodeTooLong,
@@ -205,6 +206,13 @@ const Compiler = struct {
             .while_ => |w| try self.compile_while(w, depth),
             .for_ => |f| try self.compile_for(f, depth),
             .if_ => |i| try self.compile_if(i, depth),
+            .return_ => |val| {
+                // `return` is only meaningful inside a function (enclosing != null);
+                // at the top level it is a syntax error.
+                if (self.enclosing == null) return error.ReturnOutsideFunction;
+                if (val) |v| try self.compile_expr(v, depth + 1) else try self.emit(.push_undef, 0);
+                try self.emit(.return_, 0);
+            },
         }
     }
 
@@ -304,6 +312,7 @@ const Compiler = struct {
             .string => |s| try self.emit(.make_string, try self.add_constant(.{ .bytes = s })),
             .boolean => |b| try self.emit(if (b) .push_true else .push_false, 0),
             .null_ => try self.emit(.push_null, 0),
+            .undefined_ => try self.emit(.push_undef, 0),
             .ident => |name| switch (try self.resolve(name)) {
                 .local => |slot| try self.emit(.load_local, slot),
                 .capture => |index| try self.emit(.load_capture, index),
@@ -322,7 +331,7 @@ const Compiler = struct {
                 try self.compile_expr(idx.key, depth + 1);
                 try self.emit(.get_index, 0);
             },
-            .arrow => |arrow| try self.compile_arrow(arrow, depth),
+            .arrow => |arrow| try self.compile_arrow(arrow.*, depth),
             .gen_fn => |gen| try self.compile_gen_fn(gen.*, depth),
             .yield_ => |operand| {
                 if (!self.in_generator) return error.YieldOutsideGenerator;
@@ -427,7 +436,13 @@ const Compiler = struct {
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
         for (arrow.params) |param| _ = try sub.declare_local(param, false);
-        try sub.compile_expr(arrow.body, depth + 1);
+        switch (arrow.body) {
+            .expr => |e| try sub.compile_expr(e, depth + 1),
+            .block => |stmts| {
+                for (stmts) |stmt| try sub.compile_stmt(stmt, depth + 1);
+                try sub.emit(.push_undef, 0); // falling off the end returns undefined
+            },
+        }
         try sub.emit(.return_, 0);
         const proto = bc.FnProto{
             .chunk = try sub.finish(),

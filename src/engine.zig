@@ -461,6 +461,7 @@ fn error_what(e: RunError) []const u8 {
         error.TooManyCaptures => "too many captured variables",
         error.AssignToNonLocal => "cannot assign to a captured variable",
         error.AssignToConst => "assignment to a constant variable",
+        error.ReturnOutsideFunction => "return outside a function",
         error.YieldOutsideGenerator => "yield outside a generator function",
         error.AwaitOutsideAsync => "await outside an async function",
         error.CodeTooLong => "function body is too long",
@@ -1092,6 +1093,35 @@ test "engine: compound assignment and ++/-- update a binding" {
     try engine.run("var sum = 0; for (var n = 0; n < 5; n++) sum += n; sum;");
     try std.testing.expectEqual(@as(f64, 10), engine.completion().as_number());
     try std.testing.expectError(error.AssignToConst, engine.run("const c = 1; c++;"));
+}
+
+test "engine: undefined literal, arrow block bodies, and return" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    // undefined is a literal value, not an identifier.
+    try engine.run("typeof undefined;");
+    try std.testing.expectEqualStrings("undefined", engine.completion().as(value.String).bytes);
+    try engine.run("var u; u === undefined;");
+    try std.testing.expect(engine.completion().as_bool());
+    // Arrow block body with an explicit return.
+    try engine.run("var f = (n) => { var d = n * 2; return d + 1; }; f(10);");
+    try std.testing.expectEqual(@as(f64, 21), engine.completion().as_number());
+    // Early return from inside a loop.
+    const early = "var first = (cap) => { var i = 0;" ++
+        " while (i < 99) { if (i > cap) return i; i = i + 1; } return -1; }; first(5);";
+    try engine.run(early);
+    try std.testing.expectEqual(@as(f64, 6), engine.completion().as_number());
+    // Recursion needs return + block bodies.
+    const fib = "var fib = (n) => { if (n < 2) return n;" ++
+        " return fib(n - 1) + fib(n - 2); }; fib(10);";
+    try engine.run(fib);
+    try std.testing.expectEqual(@as(f64, 55), engine.completion().as_number());
+    // Expression-body arrows still work.
+    try engine.run("var sq = (x) => x * x; sq(6);");
+    try std.testing.expectEqual(@as(f64, 36), engine.completion().as_number());
+    // return at the top level is a syntax error.
+    try std.testing.expectError(error.ReturnOutsideFunction, engine.run("return 5;"));
 }
 
 test "engine: bind_completion exposes the last value as a global, skipping undefined" {

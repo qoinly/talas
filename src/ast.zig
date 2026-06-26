@@ -5,9 +5,12 @@ pub const Expr = union(enum) {
     string: []const u8,
     boolean: bool,
     null_,
+    undefined_,
     ident: []const u8,
     array: []const *Expr,
-    arrow: Arrow,
+    // Boxed (like gen_fn): the Body union is wider than a pointer, so inlining it
+    // would widen every Expr node.
+    arrow: *const Arrow,
     assign: Assign,
     unary: Unary,
     member: Member,
@@ -26,7 +29,10 @@ pub const Expr = union(enum) {
     pub const Call = struct { callee: *Expr, args: []const *Expr };
     pub const Binary = struct { op: BinaryOp, left: *Expr, right: *Expr };
     pub const BinaryOp = enum { add, sub, mul, div, mod, or_, and_, lt, gt, le, ge, eq, ne };
-    pub const Arrow = struct { params: []const []const u8, body: *Expr };
+    // An arrow returns its expression body (`(x) => e`), or - for a block body
+    // (`(x) => { ... }`) - via an explicit `return` or undefined off the end.
+    pub const Arrow = struct { params: []const []const u8, body: Body };
+    pub const Body = union(enum) { expr: *Expr, block: []const Stmt };
     // A generator (is_async false) or async (true) function expression; both are
     // coroutines and fall off the end returning undefined.
     pub const GenFn = struct {
@@ -49,6 +55,8 @@ pub const Stmt = union(enum) {
     while_: While,
     for_: For,
     if_: If,
+    // `return [expr];` - only valid inside a function (the compiler enforces it).
+    return_: ?*Expr,
 
     // var / let / const all declare one binding kind here; only is_const is tracked,
     // to reject reassignment. Block scoping and TDZ are not modeled.
