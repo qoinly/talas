@@ -28,6 +28,7 @@ const help_text =
     "  .clear         clear the screen\r\n" ++
     "  .load <file>   run a file in this session\r\n" ++
     "  .tokens EXPR   show the lexer's tokens for EXPR\r\n" ++
+    "  .cost          toggle the per-line fuel/scratch/gc meter\r\n" ++
     "  .exit          leave the repl (or Ctrl-D)\r\n";
 
 // Tab-completion sets: language keywords + built-in globals, and the dot-commands.
@@ -35,7 +36,8 @@ const keywords = [_][]const u8{
     "var", "function", "async", "await", "yield", "for",       "while",
     "if",  "else",     "true",  "false", "null",  "undefined", "console",
 };
-const dot_command_names = [_][]const u8{ ".help", ".clear", ".exit", ".load", ".tokens" };
+const dot_command_names =
+    [_][]const u8{ ".help", ".clear", ".exit", ".load", ".tokens", ".cost" };
 
 // Multiline continuation: an incomplete line (error.UnexpectedEof) accumulates
 // here until it parses or errors for real. Both caps are asserted at the append
@@ -243,6 +245,9 @@ const Multiline = struct {
     buf: [repl_multiline_bytes_max]u8 = undefined,
     len: usize = 0,
     lines: u32 = 0,
+    // The .cost meter toggle, persisting across lines in one session (default off,
+    // so the common loop adds no measurement work).
+    cost: bool = false,
 
     fn active(self: *const Multiline) bool {
         return self.len > 0;
@@ -267,12 +272,13 @@ const Multiline = struct {
         if (!self.active()) {
             if (line.len == 0) return false; // empty fresh line: nothing to do
             if (line[0] == '.') {
-                // A dot-command that returns a code wants to exit (.exit today).
-                if (handle_dot(init, engine, line, nl)) |_| return true;
+                // A dot-command that returns a code wants to exit (only .exit does).
+                if (handle_dot(init, engine, line, nl, &self.cost)) |_| return true;
                 return false;
             }
         }
         if (!self.append(io, line, nl)) return false; // capped: reported + reset
+        const gc_before = engine.gc_object_count();
         engine.run(self.buf[0..self.len]) catch |err| {
             if (err == error.UnexpectedEof) return false; // incomplete: keep reading
             report(io, engine, nl);
@@ -288,6 +294,7 @@ const Multiline = struct {
         print_console(io, engine, nl);
         echo_completion(io, engine, nl, color);
         engine.bind_completion() catch {}; // best-effort `_`; an OOM just skips it
+        if (self.cost) print_cost(io, engine, gc_before, nl);
         self.reset();
         return false;
     }
@@ -315,13 +322,25 @@ const Multiline = struct {
 
 // A REPL meta-command, dispatched instead of evaluated. Returns an exit code only
 // for .exit; every other command returns null (keep looping).
-fn handle_dot(init: std.process.Init, engine: *talas.Engine, line: []const u8, nl: []const u8) ?u8 {
+fn handle_dot(
+    init: std.process.Init,
+    engine: *talas.Engine,
+    line: []const u8,
+    nl: []const u8,
+    cost: *bool,
+) ?u8 {
     const io = init.io;
     const out = std.Io.File.stdout();
     const sp = std.mem.indexOfScalar(u8, line, ' ');
     const cmd = if (sp) |i| line[0..i] else line;
     const arg = if (sp) |i| std.mem.trim(u8, line[i + 1 ..], " ") else "";
     if (eql(cmd, ".exit")) return 0;
+    if (eql(cmd, ".cost")) {
+        cost.* = !cost.*;
+        write(io, out, if (cost.*) "cost meter on" else "cost meter off");
+        write(io, out, nl);
+        return null;
+    }
     if (eql(cmd, ".help")) {
         write(io, out, help_text);
         return null;
@@ -427,6 +446,20 @@ fn echo_completion(io: std.Io, engine: *talas.Engine, nl: []const u8, color: boo
     } else {
         write(io, out, buf[0..n]);
     }
+    write(io, out, nl);
+}
+
+// The per-line resource meter (the .cost dot-command): deterministic fuel as the
+// headline, the run's scratch bytes, and the net live GC-object delta this line
+// produced. Off by default; a thin formatted print, no allocation.
+fn print_cost(io: std.Io, engine: *talas.Engine, gc_before: u32, nl: []const u8) void {
+    const out = std.Io.File.stdout();
+    const gc_delta = @as(i64, engine.gc_object_count()) - @as(i64, gc_before);
+    var buf: [128]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "cost: fuel={d} scratch={d} B gc={d}", .{
+        engine.fuel_used(), engine.scratch_used, gc_delta,
+    }) catch return;
+    write(io, out, text);
     write(io, out, nl);
 }
 

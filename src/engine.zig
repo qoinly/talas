@@ -208,6 +208,14 @@ pub const Engine = struct {
         return self.heap.bytes_allocated_peak;
     }
 
+    /// Instructions the current tick consumed - the deterministic fuel cost, the
+    /// headline of the REPL `.cost` meter. The budget resets each run and is
+    /// decremented per instruction, so this is the budget minus what remains.
+    pub fn fuel_used(self: *const Engine) u64 {
+        assert(self.tick_fuel <= limits.instruction_budget);
+        return limits.instruction_budget - self.tick_fuel;
+    }
+
     /// The last successful run's top-level completion value, for a host to render
     /// (the REPL's echo). Borrowed - the engine owns it; the caller must not drop
     /// it, and must read it before the next run() replaces it.
