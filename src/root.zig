@@ -9,6 +9,8 @@ const inspect = @import("inspect.zig");
 
 pub const Engine = engine.Engine;
 pub const RunError = engine.RunError;
+/// Registers the optional Math namespace global; a host calls it after Engine.init.
+pub const register_math = engine.register_math;
 pub const NativeFn = value.NativeFn;
 pub const Value = value.Value;
 pub const Object = value.Object;

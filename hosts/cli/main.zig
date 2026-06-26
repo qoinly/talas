@@ -99,6 +99,10 @@ fn run_source(init: std.process.Init, src: []const u8) u8 {
         return 1;
     };
     defer engine.deinit();
+    talas.register_math(&engine) catch {
+        err_line(io, "out of memory");
+        return 1;
+    };
     engine.run(src) catch |e| return report(io, &engine, e);
     engine.run_pending_jobs() catch |e| return report(io, &engine, e);
     print_console(io, &engine);

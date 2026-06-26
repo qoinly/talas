@@ -146,3 +146,71 @@ pub fn build_console(heap: *gc.Heap) gc.Error!*Object {
     assert(console_obj.props.count() == 1);
     return console_obj;
 }
+
+// The argument to a 1-ary Math native, coerced through JS ToNumber; a missing
+// argument is undefined, which ToNumber maps to NaN.
+fn math_arg(args: []const Value, i: usize) f64 {
+    return value.to_number(if (i < args.len) args[i] else Value.undef);
+}
+
+fn math_floor(_: *anyopaque, args: []const Value) Value {
+    return Value.num(@floor(math_arg(args, 0)));
+}
+fn math_ceil(_: *anyopaque, args: []const Value) Value {
+    return Value.num(@ceil(math_arg(args, 0)));
+}
+fn math_round(_: *anyopaque, args: []const Value) Value {
+    // JS rounds a .5 toward +Infinity (floor(x + 0.5)), unlike @round which rounds
+    // half away from zero.
+    return Value.num(@floor(math_arg(args, 0) + 0.5));
+}
+fn math_abs(_: *anyopaque, args: []const Value) Value {
+    return Value.num(@abs(math_arg(args, 0)));
+}
+fn math_sqrt(_: *anyopaque, args: []const Value) Value {
+    return Value.num(@sqrt(math_arg(args, 0)));
+}
+fn math_pow(_: *anyopaque, args: []const Value) Value {
+    return Value.num(std.math.pow(f64, math_arg(args, 0), math_arg(args, 1)));
+}
+
+// Math.min()/max() are variadic; with no argument they are +/-Infinity, and any
+// NaN argument makes the result NaN.
+fn math_min(_: *anyopaque, args: []const Value) Value {
+    assert(args.len <= limits.call_args_max);
+    var m: f64 = std.math.inf(f64);
+    for (args) |a| {
+        const x = value.to_number(a);
+        if (std.math.isNan(x)) return Value.num(std.math.nan(f64));
+        if (x < m) m = x;
+    }
+    return Value.num(m);
+}
+fn math_max(_: *anyopaque, args: []const Value) Value {
+    assert(args.len <= limits.call_args_max);
+    var m: f64 = -std.math.inf(f64);
+    for (args) |a| {
+        const x = value.to_number(a);
+        if (std.math.isNan(x)) return Value.num(std.math.nan(f64));
+        if (x > m) m = x;
+    }
+    return Value.num(m);
+}
+
+/// Builds the `Math` namespace object (floor/ceil/round/abs/sqrt/pow/min/max) on the
+/// GC heap, structurally like the console object: native functions under named
+/// properties, no prototype model.
+pub fn build_math(heap: *gc.Heap) gc.Error!*Object {
+    const math = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(math));
+    try math.set(heap.gpa, "floor", Value.from_native(&math_floor));
+    try math.set(heap.gpa, "ceil", Value.from_native(&math_ceil));
+    try math.set(heap.gpa, "round", Value.from_native(&math_round));
+    try math.set(heap.gpa, "abs", Value.from_native(&math_abs));
+    try math.set(heap.gpa, "sqrt", Value.from_native(&math_sqrt));
+    try math.set(heap.gpa, "pow", Value.from_native(&math_pow));
+    try math.set(heap.gpa, "min", Value.from_native(&math_min));
+    try math.set(heap.gpa, "max", Value.from_native(&math_max));
+    assert(math.props.count() == 8);
+    return math;
+}

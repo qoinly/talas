@@ -14,6 +14,7 @@ const empty_chunk = @import("vm.zig").empty_chunk;
 const Host = @import("host.zig").Host;
 const Globals = @import("host.zig").Globals;
 const build_console = @import("host.zig").build_console;
+const build_math = @import("host.zig").build_math;
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -1124,6 +1125,32 @@ test "engine: undefined literal, arrow block bodies, and return" {
     try std.testing.expectError(error.ReturnOutsideFunction, engine.run("return 5;"));
 }
 
+test "engine: Math namespace functions" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try register_math(&engine);
+    const Case = struct { src: []const u8, want: f64 };
+    const cases = [_]Case{
+        .{ .src = "Math.floor(2.7);", .want = 2 },
+        .{ .src = "Math.ceil(2.1);", .want = 3 },
+        .{ .src = "Math.round(2.5);", .want = 3 }, // half rounds toward +Infinity
+        .{ .src = "Math.round(-2.5);", .want = -2 },
+        .{ .src = "Math.abs(-4);", .want = 4 },
+        .{ .src = "Math.sqrt(9);", .want = 3 },
+        .{ .src = "Math.pow(2, 10);", .want = 1024 },
+        .{ .src = "Math.min(3, 1, 2);", .want = 1 },
+        .{ .src = "Math.max(3, 1, 2);", .want = 3 },
+    };
+    for (cases) |c| {
+        try engine.run(c.src);
+        try std.testing.expectEqual(c.want, engine.completion().as_number());
+    }
+    // A missing argument is undefined -> NaN.
+    try engine.run("Math.floor();");
+    try std.testing.expect(std.math.isNan(engine.completion().as_number()));
+}
+
 test "engine: bind_completion exposes the last value as a global, skipping undefined" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
@@ -1570,6 +1597,14 @@ pub fn register_promise_natives(engine: *Engine) !void {
     try engine.define_native("promiseRace", &native_promise_race);
     try engine.define_native("promiseAllSettled", &native_promise_all_settled);
     try engine.define_native("promiseAny", &native_promise_any);
+}
+
+/// Registers the `Math` namespace (floor/ceil/round/abs/sqrt/pow/min/max) as a
+/// global - a native namespace object, like console, but opt-in (the host calls it)
+/// so the base engine's GC baseline stays at the console object alone.
+pub fn register_math(engine: *Engine) !void {
+    const math = try build_math(&engine.heap);
+    try engine.define_global("Math", Value.ref(math));
 }
 
 test "engine: promiseAll resolves with the array of values" {
