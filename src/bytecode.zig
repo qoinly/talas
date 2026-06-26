@@ -39,6 +39,7 @@ pub const Op = enum(u8) {
     eq, // pop b, pop a, push a === b
     ne, // pop b, pop a, push a !== b
     not, // pop a, push !truthy(a)
+    type_of, // pop a, push the JS typeof string of a
     jump, // operand: target ip -> unconditional jump
     jump_if_false, // operand: target ip -> pop, jump if falsy
     jump_if_false_peek, // operand: target ip -> if top is falsy, jump and leave top

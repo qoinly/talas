@@ -14,6 +14,8 @@ pub const Expr = union(enum) {
     index: Index,
     call: Call,
     binary: Binary,
+    ternary: Ternary,
+    update: Update,
     // Boxed: GenFn is two slices; inlining it would widen every Expr node.
     gen_fn: *const GenFn,
     yield_: *Expr,
@@ -34,7 +36,10 @@ pub const Expr = union(enum) {
     };
     pub const Assign = struct { name: []const u8, value: *Expr };
     pub const Unary = struct { op: UnaryOp, operand: *Expr };
-    pub const UnaryOp = enum { not, neg };
+    pub const UnaryOp = enum { not, neg, typeof_ };
+    pub const Ternary = struct { cond: *Expr, then_: *Expr, else_: *Expr };
+    // `++`/`--` on a named binding. prefix yields the new value, postfix the old.
+    pub const Update = struct { inc: bool, prefix: bool, target: []const u8 };
 };
 
 pub const Stmt = union(enum) {

@@ -237,6 +237,12 @@ pub const Value = struct {
         };
     }
 
+    /// Like type_name, but null reports the historic `typeof null === "object"`.
+    pub fn typeof_name(self: Value) []const u8 {
+        if (self.is(.nul)) return "object";
+        return self.type_name();
+    }
+
     pub fn is_truthy(self: Value) bool {
         return switch (self.kind()) {
             .undef, .nul => false,

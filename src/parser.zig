@@ -46,6 +46,18 @@ fn binop_info(kind: TokenKind) ?BinInfo {
     };
 }
 
+// The binary op a compound-assignment token applies: `x += y` is `x = x + y`.
+fn compound_op(kind: TokenKind) ?ast.Expr.BinaryOp {
+    return switch (kind) {
+        .plus_eq => .add,
+        .minus_eq => .sub,
+        .star_eq => .mul,
+        .slash_eq => .div,
+        .percent_eq => .mod,
+        else => null,
+    };
+}
+
 const Parser = struct {
     tokens: []const Token,
     pos: u32 = 0,
@@ -215,11 +227,30 @@ const Parser = struct {
             return self.new_expr(.{ .yield_ = value });
         }
         const left = try self.parse_binary(depth, 1);
+        // The ternary binds just above assignment: `a ? b : c`, both branches at the
+        // assignment level. It is not a LeftHandSide, so no `=` can follow it.
+        if (self.peek().kind == .question) {
+            _ = self.advance();
+            const then_ = try self.parse_assign(depth + 1);
+            _ = try self.expect(.colon);
+            const else_ = try self.parse_assign(depth + 1);
+            return self.new_expr(.{ .ternary = .{ .cond = left, .then_ = then_, .else_ = else_ } });
+        }
         if (self.peek().kind == .assign) {
             if (left.* != .ident) return error.UnexpectedToken;
             _ = self.advance();
             const value = try self.parse_assign(depth + 1);
             return self.new_expr(.{ .assign = .{ .name = left.ident, .value = value } });
+        }
+        // Compound assignment desugars to `name = name op rhs`, reusing the ident
+        // node `left` as the binary's left operand.
+        if (compound_op(self.peek().kind)) |binop| {
+            if (left.* != .ident) return error.UnexpectedToken;
+            _ = self.advance();
+            const rhs = try self.parse_assign(depth + 1);
+            const combined =
+                try self.new_expr(.{ .binary = .{ .op = binop, .left = left, .right = rhs } });
+            return self.new_expr(.{ .assign = .{ .name = left.ident, .value = combined } });
         }
         return left;
     }
@@ -252,6 +283,11 @@ const Parser = struct {
             const operand = try self.parse_unary(depth + 1);
             return self.new_expr(.{ .unary = .{ .op = .neg, .operand = operand } });
         }
+        if (self.peek().kind == .kw_typeof) {
+            _ = self.advance();
+            const operand = try self.parse_unary(depth + 1);
+            return self.new_expr(.{ .unary = .{ .op = .typeof_, .operand = operand } });
+        }
         // await is a unary operator: it binds tighter than every binary operator,
         // so `await a + b` is `(await a) + b`.
         if (self.peek().kind == .kw_await) {
@@ -259,7 +295,26 @@ const Parser = struct {
             const operand = try self.parse_unary(depth + 1);
             return self.new_expr(.{ .await_ = operand });
         }
-        return self.parse_postfix(depth);
+        // Prefix ++/-- : the operand must be a name.
+        if (self.peek().kind == .plus_plus or self.peek().kind == .minus_minus) {
+            const inc = self.advance().kind == .plus_plus;
+            const operand = try self.parse_unary(depth + 1);
+            if (operand.* != .ident) return error.UnexpectedToken;
+            return self.new_expr(.{
+                .update = .{ .inc = inc, .prefix = true, .target = operand.ident },
+            });
+        }
+        const expr = try self.parse_postfix(depth);
+        // Postfix ++/-- : only on a bare name (the only assignable target here).
+        if (expr.* == .ident and
+            (self.peek().kind == .plus_plus or self.peek().kind == .minus_minus))
+        {
+            const inc = self.advance().kind == .plus_plus;
+            return self.new_expr(.{
+                .update = .{ .inc = inc, .prefix = false, .target = expr.ident },
+            });
+        }
+        return expr;
     }
 
     fn parse_postfix(self: *Parser, depth: u32) Error!*ast.Expr {

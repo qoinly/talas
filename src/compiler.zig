@@ -269,6 +269,34 @@ const Compiler = struct {
         }
     }
 
+    // ++x / x++ / --x / x-- on a named binding. The step is numeric: `x - (-1)` for
+    // ++ and `x - 1` for -- both coerce through ToNumber (unlike `+`, which would
+    // concatenate). prefix leaves the new value on the stack, postfix the old.
+    fn compile_update(self: *Compiler, u: ast.Expr.Update) Error!void {
+        const delta: f64 = if (u.inc) -1 else 1;
+        switch (try self.resolve(u.target)) {
+            .local => |slot| {
+                if (self.local_const.items[slot]) return error.AssignToConst;
+                try self.emit(.load_local, slot);
+                if (!u.prefix) try self.emit(.dup, 0);
+                try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
+                try self.emit(.sub, 0);
+                if (u.prefix) try self.emit(.dup, 0);
+                try self.emit(.store_local, slot);
+            },
+            .global => {
+                if (self.is_const_global(u.target)) return error.AssignToConst;
+                try self.emit(.load_global, try self.add_constant(.{ .bytes = u.target }));
+                if (!u.prefix) try self.emit(.dup, 0);
+                try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
+                try self.emit(.sub, 0);
+                if (u.prefix) try self.emit(.dup, 0);
+                try self.emit(.store_global, try self.add_constant(.{ .bytes = u.target }));
+            },
+            .capture => return error.AssignToNonLocal,
+        }
+    }
+
     fn compile_expr(self: *Compiler, expr: *const ast.Expr, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (expr.*) {
@@ -350,6 +378,7 @@ const Compiler = struct {
                 switch (u.op) {
                     .not => try self.emit(.not, 0),
                     .neg => try self.emit(.neg, 0),
+                    .typeof_ => try self.emit(.type_of, 0),
                 }
             },
             .binary => |b| switch (b.op) {
@@ -374,6 +403,18 @@ const Compiler = struct {
                     try self.emit(binary_op_code(b.op), 0);
                 },
             },
+            .ternary => |t| {
+                // cond ? then : else - jump_if_false pops the condition; exactly one
+                // branch runs and leaves its value, so the stack stays balanced.
+                try self.compile_expr(t.cond, depth + 1);
+                const else_jump = try self.emit_jump(.jump_if_false);
+                try self.compile_expr(t.then_, depth + 1);
+                const end_jump = try self.emit_jump(.jump);
+                self.patch_jump(else_jump);
+                try self.compile_expr(t.else_, depth + 1);
+                self.patch_jump(end_jump);
+            },
+            .update => |u| try self.compile_update(u),
         }
     }
 

@@ -362,6 +362,16 @@ pub const Vm = struct {
                 inst = try self.step(frame);
                 continue :dispatch inst.op;
             },
+            .type_of => {
+                const a = self.pop();
+                defer gc.drop(self.heap, a);
+                // typeof_name is a static string; copy it onto the heap so the result
+                // is a refcounted String like any other (it may be stored).
+                const s = try value.new_string(self.heap, a.typeof_name());
+                self.push(Value.ref(s));
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
             .jump => {
                 assert(inst.operand < frame.chunk.code.len);
                 frame.ip = inst.operand;

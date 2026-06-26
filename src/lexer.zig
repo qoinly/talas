@@ -36,11 +36,19 @@ pub const TokenKind = enum {
     kw_null,
     kw_const,
     kw_let,
+    kw_typeof,
     plus,
     minus,
     star,
     slash,
     percent,
+    plus_eq,
+    minus_eq,
+    star_eq,
+    slash_eq,
+    percent_eq,
+    plus_plus,
+    minus_minus,
     or_or,
     and_and,
     bang,
@@ -61,6 +69,8 @@ pub const TokenKind = enum {
     rbrace,
     comma,
     semicolon,
+    question,
+    colon,
     eof,
 };
 
@@ -113,13 +123,15 @@ const Lexer = struct {
     fn scan_token(self: *Lexer) Error!Token {
         const c = self.source[self.pos];
         switch (c) {
-            '+' => return self.punct(.plus),
-            '-' => return self.punct(.minus),
-            '*' => return self.punct(.star),
+            // `+`/`-` each fan out to three: the operator, its `=` compound form,
+            // and its doubled `++`/`--`. The others only take a trailing `=`.
+            '+' => return self.read_plus_minus('+', .plus, .plus_eq, .plus_plus),
+            '-' => return self.read_plus_minus('-', .minus, .minus_eq, .minus_minus),
+            '*' => return self.read_op_eq(.star, .star_eq),
             // A `//` comment was already consumed by skip_trivia, so a `/` here
-            // is the division operator.
-            '/' => return self.punct(.slash),
-            '%' => return self.punct(.percent),
+            // is the division operator (or `/=`).
+            '/' => return self.read_op_eq(.slash, .slash_eq),
+            '%' => return self.read_op_eq(.percent, .percent_eq),
             '=' => return self.read_eq(),
             '.' => return self.punct(.dot),
             '(' => return self.punct(.lparen),
@@ -130,10 +142,12 @@ const Lexer = struct {
             '}' => return self.punct(.rbrace),
             ',' => return self.punct(.comma),
             ';' => return self.punct(.semicolon),
+            '?' => return self.punct(.question),
+            ':' => return self.punct(.colon),
             '|' => return self.read_or(),
             '&' => return self.read_and(),
-            '<' => return self.read_cmp(.lt, .le),
-            '>' => return self.read_cmp(.gt, .ge),
+            '<' => return self.read_op_eq(.lt, .le),
+            '>' => return self.read_op_eq(.gt, .ge),
             '!' => return self.read_bang(),
             '"', '\'' => return self.read_string(c),
             else => {},
@@ -192,10 +206,31 @@ const Lexer = struct {
         return .{ .kind = .bang };
     }
 
-    fn read_cmp(self: *Lexer, single: TokenKind, with_eq: TokenKind) Token {
+    fn read_op_eq(self: *Lexer, single: TokenKind, with_eq: TokenKind) Token {
         if (self.pos + 1 < self.len and self.source[self.pos + 1] == '=') {
             self.pos += 2;
             return .{ .kind = with_eq };
+        }
+        self.pos += 1;
+        return .{ .kind = single };
+    }
+
+    // `+` / `-`: the bare operator, the `=` compound form, or the doubled `++`/`--`.
+    fn read_plus_minus(
+        self: *Lexer,
+        ch: u8,
+        single: TokenKind,
+        with_eq: TokenKind,
+        doubled: TokenKind,
+    ) Token {
+        const next1 = if (self.pos + 1 < self.len) self.source[self.pos + 1] else 0;
+        if (next1 == '=') {
+            self.pos += 2;
+            return .{ .kind = with_eq };
+        }
+        if (next1 == ch) {
+            self.pos += 2;
+            return .{ .kind = doubled };
         }
         self.pos += 1;
         return .{ .kind = single };
@@ -262,6 +297,7 @@ const Lexer = struct {
                     .ident,
                 else => .ident,
             },
+            6 => if (eql(u8, text, "typeof")) .kw_typeof else .ident,
             8 => if (eql(u8, text, "function")) .kw_function else .ident,
             else => .ident,
         };

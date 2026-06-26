@@ -1056,6 +1056,44 @@ test "engine: const rejects reassignment; let and var allow it" {
     try std.testing.expectError(error.AssignToConst, engine.run(local));
 }
 
+test "engine: ternary selects a branch; typeof names the type" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try engine.run("(1 < 2) ? 10 : 20;");
+    try std.testing.expectEqual(@as(f64, 10), engine.completion().as_number());
+    try engine.run("false ? 1 : 2;");
+    try std.testing.expectEqual(@as(f64, 2), engine.completion().as_number());
+    // typeof yields the JS type string; typeof null is the historic "object".
+    try engine.run("typeof 5;");
+    try std.testing.expectEqualStrings("number", engine.completion().as(value.String).bytes);
+    try engine.run("typeof null;");
+    try std.testing.expectEqualStrings("object", engine.completion().as(value.String).bytes);
+    try engine.run("var f = (x) => x; typeof f;");
+    try std.testing.expectEqualStrings("function", engine.completion().as(value.String).bytes);
+}
+
+test "engine: compound assignment and ++/-- update a binding" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try engine.run("var x = 5; x += 3; x;");
+    try std.testing.expectEqual(@as(f64, 8), engine.completion().as_number());
+    try engine.run("var a = 10; a -= 2; a *= 3; a;");
+    try std.testing.expectEqual(@as(f64, 24), engine.completion().as_number());
+    // += concatenates when an operand is a string (it follows the `+` rule).
+    try engine.run("var s = \"a\"; s += \"b\"; s;");
+    try std.testing.expectEqualStrings("ab", engine.completion().as(value.String).bytes);
+    // Prefix yields the new value, postfix the old.
+    try engine.run("var i = 5; ++i;");
+    try std.testing.expectEqual(@as(f64, 6), engine.completion().as_number());
+    try engine.run("var j = 5; j++;");
+    try std.testing.expectEqual(@as(f64, 5), engine.completion().as_number());
+    try engine.run("var sum = 0; for (var n = 0; n < 5; n++) sum += n; sum;");
+    try std.testing.expectEqual(@as(f64, 10), engine.completion().as_number());
+    try std.testing.expectError(error.AssignToConst, engine.run("const c = 1; c++;"));
+}
+
 test "engine: bind_completion exposes the last value as a global, skipping undefined" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
