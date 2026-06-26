@@ -44,6 +44,10 @@ const Resolution = union(enum) { local: u32, capture: u32, global };
 const Compiler = struct {
     arena: std.mem.Allocator,
     enclosing: ?*Compiler = null,
+    // When true the chunk must own its name bytes (it outlives the source): a
+    // durable Program for a closure-bearing run. The fast scratch path (no
+    // functions, nothing escapes) leaves them borrowed - no copy, no regression.
+    durable_names: bool = false,
     code: std.ArrayList(bc.Inst) = .empty,
     constants: std.ArrayList(bc.Constant) = .empty,
     locals: std.ArrayList([]const u8) = .empty,
@@ -74,7 +78,15 @@ const Compiler = struct {
     fn add_constant(self: *Compiler, c: bc.Constant) Error!u32 {
         if (self.constants.items.len >= limits.const_pool_max) return error.TooManyConstants;
         const index: u32 = @intCast(self.constants.items.len);
-        try self.constants.append(self.arena, c);
+        // A name/string constant borrows the AST (a transient token slice). On the
+        // durable path copy it into the program arena so the chunk owns its bytes and
+        // outlives the source (a persisted closure reads it later); the scratch path
+        // leaves it borrowed (the chunk dies with the run).
+        const owned: bc.Constant = if (self.durable_names) switch (c) {
+            .bytes => |b| .{ .bytes = try self.arena.dupe(u8, b) },
+            .number => c,
+        } else c;
+        try self.constants.append(self.arena, owned);
         return index;
     }
 
@@ -337,7 +349,11 @@ const Compiler = struct {
     }
 
     fn compile_arrow(self: *Compiler, arrow: ast.Expr.Arrow, depth: u32) Error!void {
-        var sub = Compiler{ .arena = self.arena, .enclosing = self };
+        var sub = Compiler{
+            .arena = self.arena,
+            .enclosing = self,
+            .durable_names = self.durable_names,
+        };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
         for (arrow.params) |param| _ = try sub.declare_local(param);
@@ -361,6 +377,7 @@ const Compiler = struct {
         var sub = Compiler{
             .arena = self.arena,
             .enclosing = self,
+            .durable_names = self.durable_names,
             .in_generator = !gen.is_async,
             .in_async = gen.is_async,
         };
@@ -384,8 +401,12 @@ const Compiler = struct {
     }
 };
 
-pub fn compile(arena: std.mem.Allocator, program: []const ast.Stmt) Error!bc.Chunk {
-    var compiler = Compiler{ .arena = arena };
+pub fn compile(
+    arena: std.mem.Allocator,
+    program: []const ast.Stmt,
+    durable_names: bool,
+) Error!bc.Chunk {
+    var compiler = Compiler{ .arena = arena, .durable_names = durable_names };
     // Pre-size the scratch lists from the statement count so the bump arena
     // keeps no doubled-then-abandoned buffers. Estimates clamp to the caps.
     const stmt_count: u32 = @intCast(program.len);
@@ -419,7 +440,7 @@ test "compile resolves a top-level var as a global, a function var as a local" {
     {
         const tokens = try lexer.tokenize(a, "var x = 7; x;");
         const program = try parser.parse(a, tokens);
-        const chunk = try compile(a, program);
+        const chunk = try compile(a, program, false);
         try std.testing.expectEqual(@as(u32, 0), chunk.local_count);
         var saw_store_global = false;
         var saw_load_global = false;
@@ -435,7 +456,7 @@ test "compile resolves a top-level var as a global, a function var as a local" {
     {
         const tokens = try lexer.tokenize(a, "var f = (p) => p;");
         const program = try parser.parse(a, tokens);
-        const chunk = try compile(a, program);
+        const chunk = try compile(a, program, false);
         try std.testing.expectEqual(@as(usize, 1), chunk.protos.len);
         const proto = chunk.protos[0];
         try std.testing.expectEqual(@as(u32, 1), proto.param_count);
@@ -455,7 +476,7 @@ test "compile emits a backpatched peek-jump for ||" {
     const parser = @import("parser.zig");
     const tokens = try lexer.tokenize(a, "var r = 0 || 1;");
     const program = try parser.parse(a, tokens);
-    const chunk = try compile(a, program);
+    const chunk = try compile(a, program, false);
     var jump_index: ?usize = null;
     for (chunk.code, 0..) |inst, i| {
         if (inst.op == .jump_if_true_peek) jump_index = i;
@@ -474,7 +495,7 @@ test "compile array literal and index emit make_array + get_index" {
     const parser = @import("parser.zig");
     const tokens = try lexer.tokenize(a, "var r = [1, 2, 3][1];");
     const program = try parser.parse(a, tokens);
-    const chunk = try compile(a, program);
+    const chunk = try compile(a, program, false);
     var saw_make = false;
     var saw_index = false;
     for (chunk.code) |inst| {
@@ -492,7 +513,7 @@ test "compile arrow emits make_closure and a proto" {
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
     const tokens = try lexer.tokenize(a, "var f = () => 1;");
-    const chunk = try compile(a, try parser.parse(a, tokens));
+    const chunk = try compile(a, try parser.parse(a, tokens), false);
     try std.testing.expectEqual(@as(usize, 1), chunk.protos.len);
     var saw_make_closure = false;
     for (chunk.code) |inst| {
@@ -511,7 +532,7 @@ test "compile arrow capturing an enclosing-function local records one capture" {
     // (those are globals, loaded via load_global, never captured). The inner
     // arrow captures `x`, which is the OUTER arrow's param (an enclosing local).
     const tokens = try lexer.tokenize(a, "var outer = (x) => (() => x);");
-    const chunk = try compile(a, try parser.parse(a, tokens));
+    const chunk = try compile(a, try parser.parse(a, tokens), false);
     // Top chunk: protos[0] is `outer`. The outer arrow takes no captures.
     const outer = chunk.protos[0];
     try std.testing.expectEqual(@as(u32, 0), outer.capture_count);
@@ -527,7 +548,7 @@ test "compile while emits a conditional and a backward jump" {
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
     const tokens = try lexer.tokenize(a, "var i = 0; while (i < 3) i = i + 1;");
-    const chunk = try compile(a, try parser.parse(a, tokens));
+    const chunk = try compile(a, try parser.parse(a, tokens), false);
     var saw_jif = false;
     var saw_jump = false;
     for (chunk.code) |inst| {

@@ -14,6 +14,7 @@ const empty_chunk = @import("vm.zig").empty_chunk;
 const Host = @import("host.zig").Host;
 const Globals = @import("host.zig").Globals;
 const build_console = @import("host.zig").build_console;
+const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
 const job = @import("job.zig");
@@ -164,18 +165,44 @@ pub const Engine = struct {
             self.err_message = positioned_error(arena, err, source, diag.pos);
             return err;
         };
-        // A compile error has no precise source position (the AST carries none);
-        // report WHAT only.
-        const chunk = compiler.compile(arena, program) catch |err| {
-            self.err_message = error_what(err);
-            return err;
+        // A program with NO functions cannot make a closure, so nothing outlives the
+        // run: compile into the fast scratch arena, no Program (the pre-fix fast path,
+        // unchanged - no durable allocation, no name copy). A program WITH a function
+        // may store a closure in a global, so its bytecode must outlive the arena
+        // reset below: compile into a durable, refcounted Program (its own arena), the
+        // closures take refs. The AST stays transient either way. A compile error has
+        // no precise source position (the AST carries none); report WHAT only.
+        var prog: ?*bc.Program = null;
+        // The run's own ref; closures made during the run took theirs. Frees the
+        // program on a compile/run error or when no closure escaped.
+        defer if (prog) |p| p.release();
+        var scratch_chunk: bc.Chunk = undefined;
+        const chunk: *const bc.Chunk = if (diag.has_functions) entry: {
+            const p = self.base.create(bc.Program) catch {
+                self.err_message = error_what(error.OutOfMemory);
+                return error.OutOfMemory;
+            };
+            p.* = .{ .arena = std.heap.ArenaAllocator.init(self.base) };
+            prog = p;
+            p.chunk = compiler.compile(p.arena.allocator(), program, true) catch |err| {
+                self.err_message = error_what(err);
+                return err;
+            };
+            break :entry &p.chunk;
+        } else entry: {
+            scratch_chunk = compiler.compile(arena, program, false) catch |err| {
+                self.err_message = error_what(err);
+                return err;
+            };
+            break :entry &scratch_chunk;
         };
         assert(chunk.code.len > 0);
 
         var host = self.make_host(arena);
 
         var vm: Vm = .{
-            .entry_chunk = &chunk,
+            .entry_chunk = chunk,
+            .program = prog,
             .host = &host,
             .heap = &self.heap,
             .arena = arena,
@@ -903,6 +930,27 @@ test "engine: a top-level var persists across run() calls in one engine" {
     try engine.run("a = a + 41;");
     try engine.run("console.log(a);");
     try std.testing.expectEqualStrings("42", engine.console.items[0]);
+}
+
+test "engine: a closure persists across runs and dispatches valid bytecode" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    // A closure stored as a global outlives the run that compiled it: its proto's
+    // chunk lives in a refcounted Program, not the per-run scratch arena the next run
+    // resets. Before the fix, f's bytecode was clobbered by g's compile and f(g(10))
+    // returned 40 (g(20)) instead of 21 (f(20)). The per-line runs force the reset
+    // between define and call (a single buffered run would not).
+    try engine.run("var f = (x) => x + 1;");
+    try engine.run("var g = (n) => n * 2;");
+    try engine.run("f(g(10));");
+    try std.testing.expectEqual(@as(f64, 21), engine.completion().as_number());
+    // A deeper cross-run chain through several persisted closures.
+    try engine.run("var h = (a) => f(g(a));");
+    try engine.run("h(5);");
+    try std.testing.expectEqual(@as(f64, 11), engine.completion().as_number());
+    // The programs (and their arenas) free at deinit when the global closures drop -
+    // the testing allocator asserts no leak.
 }
 
 test "engine: a heap string in a global or array survives the arena reset" {

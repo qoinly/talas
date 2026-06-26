@@ -234,6 +234,9 @@ pub const Heap = struct {
             .closure => {
                 const clo: *value.Closure = parent_of(value.Closure, header);
                 self.gpa.free(clo.captures);
+                // Drop this closure's ref on the program that owns its bytecode; the
+                // program (and its arena) free once no closure references it.
+                if (clo.program) |p| p.release();
                 assert(self.bytes_allocated >= @sizeOf(value.Closure));
                 self.bytes_allocated -= @sizeOf(value.Closure);
                 self.gpa.destroy(clo);

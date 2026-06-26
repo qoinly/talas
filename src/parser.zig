@@ -52,6 +52,9 @@ const Parser = struct {
     node_count: u32 = 0,
     block_depth: u32 = 0,
     arena: std.mem.Allocator,
+    // Set when any function (arrow / generator / async) is parsed; the engine reads
+    // it (via the Diagnostic) to choose the durable-Program vs fast-scratch path.
+    has_functions: bool = false,
     // Source offset of the offending token, set where the parser has already
     // advanced past it (parse_primary); other sites leave the cursor on the bad
     // token, so parse_diag falls back to peek() when this is null.
@@ -342,6 +345,7 @@ const Parser = struct {
     }
 
     fn parse_arrow(self: *Parser, depth: u32) Error!*ast.Expr {
+        self.has_functions = true;
         const params = try self.parse_params();
         _ = try self.expect(.arrow);
         const body = try self.parse_expr(depth + 1);
@@ -351,6 +355,7 @@ const Parser = struct {
     // `function* (params) { body }` - a generator; the `*` is required (plain
     // non-generator functions use arrows).
     fn parse_gen_fn(self: *Parser) Error!*ast.Expr {
+        self.has_functions = true;
         _ = try self.expect(.star);
         _ = try self.expect(.lparen);
         const params = try self.parse_params();
@@ -362,6 +367,7 @@ const Parser = struct {
 
     // `async function (params) { body }` - an async function (no `*`).
     fn parse_async_fn(self: *Parser) Error!*ast.Expr {
+        self.has_functions = true;
         _ = try self.expect(.kw_function);
         _ = try self.expect(.lparen);
         const params = try self.parse_params();
@@ -424,6 +430,7 @@ pub fn parse_diag(
         };
         try stmts.append(arena, stmt);
     }
+    diag.has_functions = parser.has_functions;
     return stmts.items;
 }
 

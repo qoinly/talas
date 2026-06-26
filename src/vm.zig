@@ -55,12 +55,20 @@ const Frame = struct {
     ip: u32,
     locals_base: u32,
     value_base: u32,
+    // The program owning `chunk`; a closure made in this frame takes a ref on it so
+    // its bytecode outlives the run. Null when the run makes no closure (the fast
+    // scratch path) and for the test/empty frames.
+    program: ?*bc.Program = null,
     // Non-null for a generator frame: yield suspends the frame back into it.
     coro: ?*value.Coroutine = null,
 };
 
 pub const Vm = struct {
     entry_chunk: *const bc.Chunk,
+    // The program owning entry_chunk (the top-level run). Closures the entry frame
+    // makes take a ref on it. Null for a closure-free run (the fast scratch path, no
+    // Program) or a job-drain Vm (it runs no entry chunk).
+    program: ?*bc.Program = null,
     host: *Host,
     heap: *gc.Heap,
     arena: std.mem.Allocator,
@@ -94,6 +102,7 @@ pub const Vm = struct {
         chunk: *const bc.Chunk,
         captures: []const Value,
         closure: ?*Closure,
+        program: ?*bc.Program,
     ) Error!void {
         if (self.fp >= limits.call_depth_max) return error.CallDepthExceeded;
         if (self.locals_top + chunk.local_count > limits.locals_total_max) {
@@ -110,6 +119,7 @@ pub const Vm = struct {
             .ip = 0,
             .locals_base = base,
             .value_base = self.sp,
+            .program = program,
         };
         self.fp += 1;
     }
@@ -128,7 +138,7 @@ pub const Vm = struct {
 
     pub fn run(self: *Vm) Error!void {
         self.host.vm = self;
-        try self.push_frame(self.entry_chunk, &.{}, null);
+        try self.push_frame(self.entry_chunk, &.{}, null, self.program);
         self.run_until(0) catch |err| {
             self.unwind_all();
             return err;
@@ -252,7 +262,7 @@ pub const Vm = struct {
                 continue :dispatch inst.op;
             },
             .make_closure => {
-                try self.exec_make_closure(frame.chunk, inst.operand);
+                try self.exec_make_closure(frame.chunk, inst.operand, frame.program);
                 inst = try self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -513,7 +523,12 @@ pub const Vm = struct {
         self.push(Value.ref(arr));
     }
 
-    fn exec_make_closure(self: *Vm, chunk: *const bc.Chunk, proto_index: u32) Error!void {
+    fn exec_make_closure(
+        self: *Vm,
+        chunk: *const bc.Chunk,
+        proto_index: u32,
+        program: ?*bc.Program,
+    ) Error!void {
         const proto = &chunk.protos[proto_index];
         assert(proto.capture_count <= self.sp);
         const captures = self.heap.gpa.alloc(Value, proto.capture_count) catch
@@ -523,7 +538,7 @@ pub const Vm = struct {
             i -= 1;
             captures[i] = self.pop();
         }
-        const clo = value.new_closure(self.heap, proto, captures) catch |err| {
+        const clo = value.new_closure(self.heap, proto, captures, program) catch |err| {
             for (captures) |v| gc.drop(self.heap, v);
             self.heap.gpa.free(captures);
             return err;
@@ -628,7 +643,7 @@ pub const Vm = struct {
         const clo = callee.as(Closure);
         assert(clo.proto.param_count <= clo.proto.chunk.local_count);
         assert(args.len <= limits.call_args_max);
-        try self.push_frame(&clo.proto.chunk, clo.captures, clo);
+        try self.push_frame(&clo.proto.chunk, clo.captures, clo, clo.program);
         const base = self.frames[self.fp - 1].locals_base;
         var i: u32 = 0;
         while (i < clo.proto.param_count) : (i += 1) {
@@ -737,6 +752,7 @@ pub const Vm = struct {
             .ip = coro.ip,
             .locals_base = base,
             .value_base = value_base,
+            .program = coro.closure.program,
             .coro = coro,
         };
         self.fp += 1;
@@ -1003,7 +1019,7 @@ test "coroutine: a generator yields its values then completes" {
     };
     const proto = gen_proto(&code, &consts, 0, 0);
     const captures = try ta.alloc(Value, 0);
-    const clo = try value.new_closure(&h.heap, &proto, captures);
+    const clo = try value.new_closure(&h.heap, &proto, captures, null);
     const coro = try h.vm.create_coroutine(clo, &.{});
 
     var r = try h.vm.resume_coroutine(coro, Value.undef);
@@ -1032,7 +1048,7 @@ test "coroutine: a GC value in a local survives across yields" {
         .{ .op = .push_undef },               .{ .op = .return_ },
     };
     const proto = gen_proto(&code, &.{}, 1, 1);
-    const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
+    const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0), null);
     const arr = try value.new_array(&h.heap, try ta.alloc(Value, 0));
     var args = [_]Value{Value.ref(arr)};
     const coro = try h.vm.create_coroutine(clo, &args);
@@ -1062,7 +1078,7 @@ test "coroutine: dropping a suspended coroutine frees its saved state" {
         .{ .op = .push_undef },               .{ .op = .return_ },
     };
     const proto = gen_proto(&code, &.{}, 1, 1);
-    const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
+    const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0), null);
     const arr = try value.new_array(&h.heap, try ta.alloc(Value, 0));
     var args = [_]Value{Value.ref(arr)};
     const coro = try h.vm.create_coroutine(clo, &args);
@@ -1088,7 +1104,7 @@ test "coroutine: the cycle collector frees a coroutine <-> object cycle" {
         .{ .op = .push_undef },               .{ .op = .return_ },
     };
     const proto = gen_proto(&code, &.{}, 1, 1);
-    const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
+    const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0), null);
     const obj = try value.new_object(&h.heap);
     var args = [_]Value{Value.ref(obj)};
     const coro = try h.vm.create_coroutine(clo, &args);
@@ -1116,7 +1132,7 @@ test "coroutine: resume drops the sent value when restore overflows" {
         .{ .op = .push_undef },               .{ .op = .return_ },
     };
     const proto = gen_proto(&code, &consts, 0, 0);
-    const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
+    const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0), null);
     const coro = try h.vm.create_coroutine(clo, &.{});
     const r = try h.vm.resume_coroutine(coro, Value.undef);
     try std.testing.expect(!r.done);
@@ -1147,7 +1163,7 @@ test "coroutine: resume reserves the sent-value stack slot" {
         .{ .op = .return_ },
     };
     const proto = gen_proto(&code, &consts, 0, 0);
-    const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
+    const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0), null);
     const coro = try h.vm.create_coroutine(clo, &.{});
     const r = try h.vm.resume_coroutine(coro, Value.undef);
     try std.testing.expect(!r.done and r.value.as_number() == 2); // saved_stack is now [1]
@@ -1175,7 +1191,7 @@ test "coroutine: create_coroutine pads missing params and drops extras" {
     const proto = gen_proto(&code, &.{}, 1, 1);
 
     // Extra args (2 > param_count 1): the second is dropped, not leaked.
-    const clo1 = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
+    const clo1 = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0), null);
     const a0 = try value.new_array(&h.heap, try ta.alloc(Value, 0));
     const a1 = try value.new_array(&h.heap, try ta.alloc(Value, 0));
     var two = [_]Value{ Value.ref(a0), Value.ref(a1) };
@@ -1185,7 +1201,7 @@ test "coroutine: create_coroutine pads missing params and drops extras" {
     try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
 
     // Missing args (0 < param_count 1): the param slot is padded with undef.
-    const clo2 = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
+    const clo2 = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0), null);
     const coro2 = try h.vm.create_coroutine(clo2, &.{});
     const r = try h.vm.resume_coroutine(coro2, Value.undef);
     try std.testing.expect(!r.done and r.value.is(.undef));
@@ -1200,7 +1216,7 @@ test "coroutine: resuming a running coroutine is a hard error" {
     defer h.deinit(ta);
     const code = [_]bc.Inst{ .{ .op = .push_undef }, .{ .op = .return_ } };
     const proto = gen_proto(&code, &.{}, 0, 0);
-    const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0));
+    const clo = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0), null);
     const coro = try h.vm.create_coroutine(clo, &.{});
     coro.status = .running; // the state a generator resuming itself would reach
     try std.testing.expectError(error.CoroutineRunning, h.vm.resume_coroutine(coro, Value.undef));

@@ -70,7 +70,11 @@ pub const Token = struct {
 /// Where a tokenize/parse run failed: a byte offset into the original source. The
 /// run path passes one to tokenize_diag/parse_diag so the engine can report WHERE
 /// in its error message; it is left untouched on success.
-pub const Diagnostic = struct { pos: u32 = 0 };
+/// Front-end output metadata: the offending token's source offset (for a
+/// positioned error), and whether the program defines any function (an arrow or
+/// `function`). The engine uses has_functions to decide whether the run needs a
+/// durable Program (closures escaping the per-run arena) or the fast scratch path.
+pub const Diagnostic = struct { pos: u32 = 0, has_functions: bool = false };
 
 const Lexer = struct {
     source: []const u8,

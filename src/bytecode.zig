@@ -4,6 +4,7 @@
 //! stack effect is the contract a reader cannot infer from the name alone.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const value = @import("value.zig");
 
 pub const Op = enum(u8) {
@@ -85,4 +86,32 @@ pub const FnProto = struct {
     // An async function's call builds a coroutine + a result promise; its frame
     // can await, and falling off resolves the promise.
     is_async: bool = false,
+};
+
+/// A compiled program: the durable home of one run's bytecode. The whole chunk
+/// tree (code, constants and their owned name bytes, nested protos, the inline
+/// caches) lives in `arena`, NOT the per-run scratch arena that engine.run resets.
+/// It is refcounted: the run holds one ref while executing, and every closure made
+/// during the run takes a ref, so a closure stored in a global outlives the run -
+/// the chunk it dispatches stays valid (mirroring how a heap String outlives the
+/// arena). The arena (and the Program cell) free when the last ref drops.
+pub const Program = struct {
+    arena: std.heap.ArenaAllocator,
+    chunk: Chunk = undefined,
+    ref_count: u32 = 1,
+
+    pub fn retain(self: *Program) void {
+        assert(self.ref_count > 0);
+        self.ref_count += 1;
+    }
+
+    pub fn release(self: *Program) void {
+        assert(self.ref_count > 0);
+        self.ref_count -= 1;
+        if (self.ref_count == 0) {
+            const gpa = self.arena.child_allocator;
+            self.arena.deinit();
+            gpa.destroy(self);
+        }
+    }
 };

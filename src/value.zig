@@ -305,6 +305,10 @@ pub const Closure = struct {
     header: gc.GCHeader align(header_align),
     proto: *const bc.FnProto,
     captures: []Value = &.{},
+    // The program owning proto's chunk; the closure holds one ref so the bytecode
+    // outlives the run that compiled it (released when the closure is freed). Null
+    // only for test closures built without a real program.
+    program: ?*bc.Program = null,
 };
 
 pub const PromiseState = enum { pending, fulfilled, rejected };
@@ -453,10 +457,19 @@ pub fn new_string(heap: *gc.Heap, bytes: []const u8) gc.Error!*String {
     return s;
 }
 
-pub fn new_closure(heap: *gc.Heap, proto: *const bc.FnProto, captures: []Value) gc.Error!*Closure {
+/// A fresh closure (refcount 1). It takes a ref on `program` (the durable home of
+/// proto's chunk) so the bytecode survives the run; pass null only in tests.
+pub fn new_closure(
+    heap: *gc.Heap,
+    proto: *const bc.FnProto,
+    captures: []Value,
+    program: ?*bc.Program,
+) gc.Error!*Closure {
     const clo = try heap.create(Closure, .closure);
     clo.proto = proto;
     clo.captures = captures;
+    clo.program = program;
+    if (program) |p| p.retain();
     assert(clo.header.ref_count == 1);
     return clo;
 }
