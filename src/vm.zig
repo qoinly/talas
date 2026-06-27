@@ -108,13 +108,18 @@ pub const Vm = struct {
         captures: []const Value,
         closure: ?*Closure,
         program: ?*bc.Program,
+        prefill: u32,
     ) Error!void {
         if (self.fp >= limits.call_depth_max) return error.CallDepthExceeded;
         if (self.locals_top + chunk.local_count > limits.locals_total_max) {
             return error.LocalsOverflow;
         }
         const base = self.locals_top;
-        var i: u32 = 0;
+        // Zero only the locals the caller will NOT fill: enter_closure writes the param
+        // slots [0..prefill) right after this, so zeroing them here is a wasted
+        // double-write. The caller MUST fill every slot below prefill before any read.
+        assert(prefill <= chunk.local_count);
+        var i: u32 = prefill;
         while (i < chunk.local_count) : (i += 1) self.locals[base + i] = Value.undef;
         self.locals_top += chunk.local_count;
         self.frames[self.fp] = .{
@@ -143,7 +148,7 @@ pub const Vm = struct {
 
     pub fn run(self: *Vm) Error!void {
         self.host.vm = self;
-        try self.push_frame(self.entry_chunk, &.{}, null, self.program);
+        try self.push_frame(self.entry_chunk, &.{}, null, self.program, 0);
         self.run_until(0) catch |err| {
             self.unwind_all();
             return err;
@@ -849,15 +854,18 @@ pub const Vm = struct {
     fn enter_closure(self: *Vm, callee: Value, args: []const Value) Error!void {
         assert(callee.is(.closure));
         const clo = callee.as(Closure);
-        assert(clo.proto.param_count <= clo.proto.chunk.local_count);
+        const param_count = clo.proto.param_count;
+        assert(param_count <= clo.proto.chunk.local_count);
         assert(args.len <= limits.call_args_max);
-        try self.push_frame(&clo.proto.chunk, clo.captures, clo, clo.program);
+        // prefill = param_count: push_frame skips zeroing the param slots, and the loop
+        // below fills every one of [0..param_count) (an arg or undef) before any read.
+        try self.push_frame(&clo.proto.chunk, clo.captures, clo, clo.program, param_count);
         const base = self.frames[self.fp - 1].locals_base;
         var i: u32 = 0;
-        while (i < clo.proto.param_count) : (i += 1) {
+        while (i < param_count) : (i += 1) {
             self.locals[base + i] = if (i < args.len) args[i] else Value.undef;
         }
-        var j: u32 = clo.proto.param_count;
+        var j: u32 = param_count;
         while (j < args.len) : (j += 1) gc.drop(self.heap, args[j]);
     }
 
