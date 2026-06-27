@@ -33,7 +33,7 @@ const reg_code = [_]RInst{
     .{ .op = .r_add, .dst = 2, .a = 7, .b = 1 }, // 9: s = t + b
     .{ .op = .r_add, .dst = 3, .a = 3, .b = 5 }, // 10: i = i + one
     .{ .op = .r_jump, .a = 6 }, // 11: -> loop
-    .{ .op = .r_halt, .dst = 2 }, // 12: result = s
+    .{ .op = .r_halt, .a = 2 }, // 12: result = s (r_halt reads a = the completion register)
 };
 
 // The same loop as source for the stack VM; ends in `s` so the completion value is the sum.

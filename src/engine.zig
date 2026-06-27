@@ -9,6 +9,8 @@ const assert = std.debug.assert;
 const lexer = @import("lexer.zig");
 const parser = @import("parser.zig");
 const compiler = @import("compiler.zig");
+const compiler_reg = @import("compiler_reg.zig");
+const vm_reg = @import("vm_reg.zig");
 const Vm = @import("vm.zig").Vm;
 const empty_chunk = @import("vm.zig").empty_chunk;
 const Host = @import("host.zig").Host;
@@ -30,6 +32,11 @@ pub const NativeFn = value.NativeFn;
 
 pub const RunError = error{ SourceTooLarge, PendingJobs } ||
     lexer.Error || parser.Error || compiler.Error || @import("vm.zig").Error || job.Error;
+
+/// The register backend's run errors. A superset of RunError with Unimplemented, which the
+/// register backend returns for any non-numeric construct (strings, objects, calls,
+/// closures, globals, functions). Covers compiler_reg.Error and vm_reg.Error.
+pub const RegRunError = RunError || error{Unimplemented};
 
 pub const Engine = struct {
     base: std.mem.Allocator,
@@ -247,6 +254,68 @@ pub const Engine = struct {
         // the prior completion intact.
         gc.drop(&self.heap, self.last_completion);
         self.last_completion = vm.completion;
+    }
+
+    /// Run `source` through the REGISTER backend (numeric core). A parallel path to
+    /// run_script for the dual-suite test - it mirrors run_mode's function-free SCRIPT path
+    /// (top-level vars are frame locals) but compiles via compiler_reg and executes on
+    /// VmReg, sharing the same heap, fuel budget, and arena reset. The completion lands in
+    /// self.last_completion, like the stack path. A program with functions or any
+    /// non-numeric construct returns error.Unimplemented. This is a separate entry point;
+    /// run/run_script keep using the stack backend.
+    pub fn run_register(self: *Engine, source: []const u8) RegRunError!void {
+        if (self.jobs.has_pending() or self.jobs.unhandled.items.len > 0) return error.PendingJobs;
+        self.err_message = null;
+        self.reset_console();
+        if (source.len > limits.source_bytes_max) {
+            self.err_message = error_what(error.SourceTooLarge);
+            return error.SourceTooLarge;
+        }
+        assert(source.len <= limits.source_bytes_max);
+
+        self.tick_fuel = limits.instruction_budget;
+        self.fba.reset();
+        const arena = self.fba.allocator();
+        defer self.scratch_used = self.fba.end_index;
+        defer gc.maybe_collect(&self.heap);
+
+        var diag: lexer.Diagnostic = .{};
+        const tokens = lexer.tokenize_diag(arena, source, &diag) catch |err| {
+            self.err_message = positioned_error(arena, err, source, diag.pos);
+            return err;
+        };
+        assert(tokens.len > 0);
+        const program = parser.parse_diag(arena, tokens, &diag) catch |err| {
+            self.err_message = positioned_error(arena, err, source, diag.pos);
+            return err;
+        };
+        // The register backend has no closures, so a function-bearing program is not
+        // handled. A function-free numeric script compiles into the scratch arena exactly
+        // like the stack fast path, with top-level vars as frame locals.
+        if (diag.has_functions) return error.Unimplemented;
+        const chunk = compiler_reg.compile(arena, program, true) catch |err| {
+            self.err_message = error_what_reg(err);
+            return err;
+        };
+        assert(chunk.code.len > 0);
+
+        var vr = vm_reg.VmReg{
+            .heap = &self.heap,
+            .code = chunk.code,
+            .constants = chunk.constants,
+            .reg_count = chunk.reg_count,
+            .fuel = self.tick_fuel,
+        };
+        defer self.tick_fuel = vr.fuel;
+        const result = vr.run() catch |err| {
+            self.err_message = error_what_reg(err);
+            return err;
+        };
+        // Take the run's completion (the register VM moved it out, so this ref is owned),
+        // dropping the prior one. drop_window already released the rest of the window, so
+        // a numeric run returns the heap to its baseline (the leak oracle).
+        gc.drop(&self.heap, self.last_completion);
+        self.last_completion = result;
     }
 
     /// Live user GC objects (excludes internal shape cells). After a run of an acyclic
@@ -498,6 +567,15 @@ fn error_what(e: RunError) []const u8 {
         error.NotCallable => "value is not callable",
         error.OutOfMemory => "out of memory",
         else => @errorName(e),
+    };
+}
+
+// A plain-English WHAT for a register-backend error: the register-only Unimplemented
+// plus everything error_what already covers.
+fn error_what_reg(e: RegRunError) []const u8 {
+    return switch (e) {
+        error.Unimplemented => "construct not supported by the register backend yet",
+        else => |other| error_what(@errorCast(other)),
     };
 }
 
@@ -2230,4 +2308,117 @@ test "two registered targets each fire their own held value" {
     // holds persist as globals (a and b's arrays were freed by a = 0, b = 0).
     // With console that is 3. They free at deinit.
     try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
+}
+
+// Assert two completion values are byte-identical for the numeric+bool subset (the
+// register backend must match the stack oracle exactly). NaN compares equal to NaN here
+// (both backends canonicalize it), which strict_equal would not.
+fn expect_same_completion(oracle: Value, reg: Value) !void {
+    try std.testing.expectEqual(oracle.kind(), reg.kind());
+    switch (oracle.kind()) {
+        .number => {
+            const o = oracle.as_number();
+            const r = reg.as_number();
+            if (std.math.isNan(o)) try std.testing.expect(std.math.isNan(r)) //
+            else try std.testing.expectEqual(o, r);
+        },
+        .boolean => try std.testing.expectEqual(oracle.as_bool(), reg.as_bool()),
+        .undef, .nul => {},
+        else => return error.UnexpectedCompletionKind, // completions here are numeric/bool
+    }
+}
+
+test "register backend: numeric scripts match the stack oracle" {
+    const ta = std.testing.allocator;
+    // A battery of FUNCTION-FREE NUMERIC scripts: arithmetic + precedence, var/assign,
+    // while/for/if, ternary, &&/|| short-circuit, comparisons, ++/--, nested loops, unary
+    // neg/not, IEEE div/mod. Each runs through the stack oracle (run_script) AND the
+    // register backend (run_register); the completions must be byte-identical.
+    const scripts = [_][]const u8{
+        "1 + 2 * 3", // precedence -> 7
+        "(1 + 2) * 3", // -> 9
+        "var x = 10; var y = 20; x + y", // -> 30
+        "var a = 5; var b = 7; var s = 0; for (var i = 0; i < 10; i = i + 1) { s = s + a + b; } s",
+        "var i = 0; while (i < 5) { i = i + 1; } i", // -> 5
+        "var x = 7; if (x > 5) { x = 1; } else { x = 2; } x", // -> 1
+        "(1 < 2) ? 10 : 20", // -> 10
+        "false ? 1 : 2", // -> 2
+        "var a = 0; var b = (a = 5) + 1; b", // assign-as-value -> 6
+        "var x = 0; var y = 0; x = y = 7; x", // chained assign -> 7
+        // Aliasing-guard cases: a borrowed left operand whose slot the right side writes
+        // must be pre-copied (may_write_local inserts an r_mov), so the result reads the
+        // OLD value - exactly as the oracle evaluates left-then-right.
+        "var a = 0; a + (a = 5)", // old a (0) + 5 -> 5
+        "var a = 0; (a = 5) + a", // 5 + updated a (5) -> 10
+        "var a = 2; a + (a = 7)", // old a (2) + 7 -> 9
+        "true && false", // -> false
+        "true || false", // -> true
+        "0 || 9", // short-circuit value -> 9
+        "5 && 3", // -> 3
+        "var a = 0; (a = 5) || (a = 9); a", // || short-circuits after a=5 -> 5
+        "3 < 5", // -> true
+        "5 <= 5", // -> true
+        "5 >= 6", // -> false
+        "2 == 2", // -> true
+        "2 != 3", // -> true
+        "var i = 5; i++; i", // -> 6
+        "var i = 5; var j = i++; j", // postfix yields the old value -> 5
+        "var i = 5; ++i", // prefix yields the new value -> 6
+        "var i = 5; i--; i", // -> 4
+        "-(3 + 4)", // unary neg -> -7
+        "!(0)", // -> true
+        "!5", // -> false
+        "7 / 2", // -> 3.5
+        "7 % 3", // -> 1
+        "1 / 0", // IEEE -> Infinity
+        "var s=0; for(var i=0;i<3;i=i+1){ for(var j=0;j<3;j=j+1){ s=s+1; } } s", // nested -> 9
+        "var u;", // a declaration without init -> undefined
+        "while (0) { }", // a loop completion -> undefined
+        "", // an empty program -> undefined
+    };
+    for (scripts) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try oracle.run_script(src);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try reg.run_register(src);
+        expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+            std.debug.print("register/oracle mismatch on script: {s}\n", .{src});
+            return err;
+        };
+        // Leak oracle: a numeric register run creates no GC object, so the heap is clean.
+        try std.testing.expectEqual(@as(u32, 0), reg.gc_object_count());
+    }
+}
+
+test "register backend: the for-update aliasing case (r_add i,i,1) counts correctly" {
+    const ta = std.testing.allocator;
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    // `i = i + 1` in the for-update compiles to `r_add i, i, <1>` (dst aliases source a).
+    // R3 (read both operands before the dst drop) makes it correct.
+    try reg.run_register("for (var i = 0; i < 5; i = i + 1) { } i");
+    try std.testing.expectEqual(@as(f64, 5), reg.completion().as_number());
+    try std.testing.expectEqual(@as(u32, 0), reg.gc_object_count());
+}
+
+test "register backend: fuel parity bounds an unbounded loop" {
+    const ta = std.testing.allocator;
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    // Determinism: fuel is spent one-per-op and checked at the back-edge, exactly as the
+    // stack VM, so an infinite loop terminates with FuelExhausted rather than hanging.
+    const loop = "var i = 0; while (i < 1) { i = i; }";
+    try std.testing.expectError(error.FuelExhausted, reg.run_register(loop));
+}
+
+test "register backend: a non-numeric construct is Unimplemented (well-formed boundary)" {
+    const ta = std.testing.allocator;
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    // Strings, member access, and functions are not handled; the compiler stops at the
+    // numeric-core boundary with a clear error instead of mis-compiling.
+    try std.testing.expectError(error.Unimplemented, reg.run_register("\"hi\""));
+    try std.testing.expectError(error.Unimplemented, reg.run_register("var f = () => 1; f"));
 }

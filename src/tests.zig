@@ -10,7 +10,9 @@ test {
     _ = @import("bytecode.zig");
     _ = @import("json.zig");
     _ = @import("compiler.zig");
+    _ = @import("compiler_reg.zig");
     _ = @import("vm.zig");
+    _ = @import("vm_reg.zig");
     _ = @import("inspect.zig");
     _ = @import("host.zig");
     _ = @import("engine.zig");
