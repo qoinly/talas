@@ -23,6 +23,9 @@ pub const NativeFn = value.NativeFn;
 pub const Value = value.Value;
 pub const Object = value.Object;
 
+// M3 register-VM spike bench (throwaway; reverted if the gate fails).
+pub const register_spike_compare = @import("regspike.zig").compare;
+
 /// The lexer oracle a REPL host uses for syntax highlighting and `.tokens`: the
 /// token kinds and a best-effort, allocation-free span pass over source bytes.
 /// Exposed here so a host never imports lexer.zig directly.

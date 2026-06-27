@@ -70,6 +70,7 @@ pub fn main(init: std.process.Init) !void {
     // loop_n must match the iteration count baked into each script.
     try bench_hot(io, gpa, "hot-loop (in-fn)", script_loop_local, 500_000);
     try bench_hot(io, gpa, "hot-loop (global)", @embedFile("xbench_loop.js"), 500_000);
+    try @import("talas").register_spike_compare(gpa, io);
 }
 
 fn bench_hot(
