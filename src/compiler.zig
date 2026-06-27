@@ -345,6 +345,21 @@ const Compiler = struct {
                 try self.compile_expr(idx.key, depth + 1);
                 try self.emit(.get_index, 0);
             },
+            .object => |props| {
+                // The empty object is presized to the literal's arity, then each
+                // property's value is compiled and folded in (init_prop leaves the
+                // object on the stack).
+                try self.emit(.make_object, @intCast(props.len));
+                for (props) |p| {
+                    try self.compile_expr(p.value, depth + 1);
+                    try self.emit(.init_prop, try self.intern_atom(p.key));
+                }
+            },
+            .set_prop => |sp| {
+                try self.compile_expr(sp.object, depth + 1);
+                try self.compile_expr(sp.value, depth + 1);
+                try self.emit(.set_prop, try self.intern_atom(sp.name));
+            },
             .arrow => |arrow| try self.compile_arrow(arrow.*, depth),
             .gen_fn => |gen| try self.compile_gen_fn(gen.*, depth),
             .yield_ => |operand| {

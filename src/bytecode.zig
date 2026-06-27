@@ -20,8 +20,11 @@ pub const Op = enum(u8) {
     load_capture, // operand: capture index -> push captures[operand]
     load_global, // operand: constant index of name -> push global(name)
     store_global, // operand: constant index of name -> set global(name) = pop
-    get_prop, // operand: constant index of name -> obj = pop, push obj[name]
+    get_prop, // operand: property atom -> obj = pop, push obj[atom]
     get_index, // pop key, pop obj, push obj[key]
+    make_object, // operand: property count -> push an empty object, slots presized to count
+    init_prop, // operand: atom -> pop value, set top object's [atom] (the object stays)
+    set_prop, // operand: property atom -> pop value, pop obj, obj[atom] = value, push value
     make_array, // operand: count -> pop count values, push them as an array
     make_closure, // operand: proto index -> pop captures, push a closure
     call, // operand: argc -> pop argc args + callee, push result or enter a frame

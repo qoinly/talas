@@ -8,10 +8,13 @@ pub const Expr = union(enum) {
     undefined_,
     ident: []const u8,
     array: []const *Expr,
+    object: []const Property,
     // Boxed (like gen_fn): the Body union is wider than a pointer, so inlining it
     // would widen every Expr node.
     arrow: *const Arrow,
     assign: Assign,
+    // `obj.name = value`. Boxed: three fields are wider than a pointer.
+    set_prop: *const SetProp,
     unary: Unary,
     member: Member,
     index: Index,
@@ -25,6 +28,10 @@ pub const Expr = union(enum) {
     await_: *Expr,
 
     pub const Member = struct { object: *Expr, name: []const u8 };
+    // The key is borrowed source bytes (an identifier or string literal); the
+    // compiler interns it to an atom, so nothing here owns the key.
+    pub const Property = struct { key: []const u8, value: *Expr };
+    pub const SetProp = struct { object: *Expr, name: []const u8, value: *Expr };
     pub const Index = struct { object: *Expr, key: *Expr };
     pub const Call = struct { callee: *Expr, args: []const *Expr };
     pub const Binary = struct { op: BinaryOp, left: *Expr, right: *Expr };

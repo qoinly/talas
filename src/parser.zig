@@ -18,6 +18,7 @@ pub const Error = error{
     UnexpectedEof,
     TooManyArgs,
     TooManyElements,
+    TooManyProperties,
     TooManyNodes,
     NestingTooDeep,
     OutOfMemory,
@@ -238,10 +239,23 @@ const Parser = struct {
             return self.new_expr(.{ .ternary = .{ .cond = left, .then_ = then_, .else_ = else_ } });
         }
         if (self.peek().kind == .assign) {
-            if (left.* != .ident) return error.UnexpectedToken;
+            switch (left.*) {
+                .ident, .member => {},
+                else => return error.UnexpectedToken,
+            }
             _ = self.advance();
             const value = try self.parse_assign(depth + 1);
-            return self.new_expr(.{ .assign = .{ .name = left.ident, .value = value } });
+            switch (left.*) {
+                .ident => |name| {
+                    return self.new_expr(.{ .assign = .{ .name = name, .value = value } });
+                },
+                .member => |m| {
+                    const sp = try self.arena.create(ast.Expr.SetProp);
+                    sp.* = .{ .object = m.object, .name = m.name, .value = value };
+                    return self.new_expr(.{ .set_prop = sp });
+                },
+                else => unreachable,
+            }
         }
         // Compound assignment desugars to `name = name op rhs`, reusing the ident
         // node `left` as the binary's left operand.
@@ -369,6 +383,31 @@ const Parser = struct {
         return self.new_expr(.{ .array = items.items });
     }
 
+    // An object literal `{ key: value, ... }` at expression position (a `{` at
+    // statement position is a block). Keys are identifiers or string literals; a
+    // trailing comma is allowed.
+    fn parse_object(self: *Parser, depth: u32) Error!*ast.Expr {
+        var props: std.ArrayList(ast.Expr.Property) = .empty;
+        if (self.peek().kind != .rbrace) {
+            while (true) {
+                if (props.items.len >= limits.property_count_max) return error.TooManyProperties;
+                const key_tok = self.advance();
+                if (key_tok.kind != .ident and key_tok.kind != .string) {
+                    self.err_pos = key_tok.pos;
+                    return error.UnexpectedToken;
+                }
+                _ = try self.expect(.colon);
+                const value = try self.parse_assign(depth + 1);
+                try props.append(self.arena, .{ .key = key_tok.text, .value = value });
+                if (self.peek().kind != .comma) break;
+                _ = self.advance();
+                if (self.peek().kind == .rbrace) break; // trailing comma
+            }
+        }
+        _ = try self.expect(.rbrace);
+        return self.new_expr(.{ .object = props.items });
+    }
+
     // Decides whether a `(` opens an arrow parameter list or a grouped
     // expression by scanning ahead, without consuming, for `(idents) =>`.
     fn arrow_ahead(self: *const Parser) bool {
@@ -462,6 +501,7 @@ const Parser = struct {
             .kw_function => self.parse_gen_fn(),
             .kw_async => self.parse_async_fn(),
             .lbracket => self.parse_array(depth),
+            .lbrace => self.parse_object(depth),
             .lparen => blk: {
                 if (self.arrow_ahead()) break :blk try self.parse_arrow(depth);
                 const inner = try self.parse_expr(depth + 1);

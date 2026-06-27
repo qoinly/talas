@@ -274,6 +274,21 @@ pub const Vm = struct {
                 inst = try self.step(frame);
                 continue :dispatch inst.op;
             },
+            .make_object => {
+                try self.exec_make_object(inst.operand);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .init_prop => {
+                try self.exec_init_prop(inst.operand);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .set_prop => {
+                try self.exec_set_prop(inst.operand);
+                inst = try self.step(frame);
+                continue :dispatch inst.op;
+            },
             .make_array => {
                 try self.exec_make_array(inst.operand);
                 inst = try self.step(frame);
@@ -524,6 +539,46 @@ pub const Vm = struct {
     fn length_or_undef(name: []const u8, len: usize) Value {
         if (std.mem.eql(u8, name, "length")) return Value.num(@floatFromInt(len));
         return Value.undef;
+    }
+
+    fn exec_make_object(self: *Vm, count: u32) Error!void {
+        const obj = try value.new_object_sized(self.heap, count);
+        self.push(Value.ref(obj));
+    }
+
+    // One property of an object literal: the object being built stays on the stack
+    // (peeked, not popped) and the popped value moves into it.
+    fn exec_init_prop(self: *Vm, key: u32) Error!void {
+        const v = self.pop();
+        assert(self.sp > 0);
+        const obj = self.stack[self.sp - 1];
+        assert(obj.is(.object));
+        obj.as(value.Object).set(self.heap, key, v) catch |e| {
+            gc.drop(self.heap, v); // set did not take the ref; the object stays for unwind to drop
+            return e;
+        };
+    }
+
+    // `obj.name = value`: stores the value and leaves it as the expression's result.
+    fn exec_set_prop(self: *Vm, key: u32) Error!void {
+        const v = self.pop();
+        const obj = self.pop();
+        defer gc.drop(self.heap, obj);
+        if (!obj.is(.object)) {
+            gc.drop(self.heap, v);
+            self.err_message = std.fmt.allocPrint(
+                self.arena,
+                "cannot set '{s}' of {s}",
+                .{ self.heap.atoms.name(key), obj.type_name() },
+            ) catch null;
+            return error.TypeError;
+        }
+        obj.as(value.Object).set(self.heap, key, v) catch |e| {
+            gc.drop(self.heap, v);
+            return e;
+        };
+        gc.dup(v); // the original ref moved into the slot; the result keeps its own
+        self.push(v);
     }
 
     fn exec_get_index(self: *Vm) Error!void {

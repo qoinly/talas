@@ -1173,6 +1173,28 @@ test "engine: Math namespace functions" {
     try std.testing.expect(std.math.isNan(engine.completion().as_number()));
 }
 
+test "engine: object literals, property read, and property write" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try register_console(&engine);
+    // Two transient object literals: read a property from each, then they are
+    // unreachable and freed - the heap returns to the console baseline (shapes excluded).
+    try engine.run("({a: 1, b: 2}).a + ({a: 1, b: 2}).b;");
+    try std.testing.expectEqual(@as(f64, 3), engine.completion().as_number());
+    try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
+    // Property write: a new key, then an overwrite; assignment yields the stored value.
+    try engine.run("var p = {}; p.x = 5; p.x = p.x + 4;");
+    try std.testing.expectEqual(@as(f64, 9), engine.completion().as_number());
+    // Sibling objects share a shape but keep independent slots.
+    try engine.run("var a = {x: 1}; var b = {x: 2}; b.x = 7; a.x + b.x;");
+    try std.testing.expectEqual(@as(f64, 8), engine.completion().as_number());
+    // A missing property reads undefined; setting on a non-object is a TypeError.
+    try engine.run("({a: 1}).z;");
+    try std.testing.expect(engine.completion().is(.undef));
+    try std.testing.expectError(error.TypeError, engine.run("var n = 3; n.x = 1;"));
+}
+
 test "engine: bind_completion exposes the last value as a global, skipping undefined" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);

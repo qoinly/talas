@@ -354,7 +354,10 @@ pub const Object = struct {
     /// slots array. The caller still owns `v` on the error path (only the new-key path
     /// can fail, and it fails before `v` is moved in).
     pub fn set(self: *Object, heap: *gc.Heap, key: u32, v: Value) gc.Error!void {
-        assert(self.slots.len == self.shape.prop_count);
+        // slots.len >= prop_count: an object-literal build presizes the buffer to the
+        // literal's arity (slots.len ahead of prop_count); an incrementally grown object
+        // keeps them equal.
+        assert(self.slots.len >= self.shape.prop_count);
         if (self.shape.find_slot(key)) |slot| {
             assert(slot < self.slots.len);
             const old = self.slots[slot];
@@ -365,16 +368,21 @@ pub const Object = struct {
         const n = self.shape.prop_count;
         if (n >= limits.property_count_max) return error.PropertyCountExceeded;
         const child = try get_or_create_child(heap, self.shape, key, 0);
-        const new_slots = heap.gpa.realloc(self.slots, n + 1) catch |e| {
-            gc.drop(heap, Value.ref(child));
-            return e;
-        };
-        self.slots = new_slots;
-        heap.account_alloc(@sizeOf(Value));
+        // Fill reserved presize capacity in place; otherwise grow by one slot. The
+        // reserved slot holds undef (a no-GC immediate), so it needs no drop.
+        if (self.slots.len <= n) {
+            const new_slots = heap.gpa.realloc(self.slots, n + 1) catch |e| {
+                gc.drop(heap, Value.ref(child));
+                return e;
+            };
+            self.slots = new_slots;
+            heap.account_alloc(@sizeOf(Value));
+        }
+        assert(n < self.slots.len); // grown by one, or reserved presize capacity
         self.slots[n] = v;
         gc.drop(heap, Value.ref(self.shape)); // release the old shape (child holds it as parent)
         self.shape = child;
-        assert(self.slots.len == self.shape.prop_count);
+        assert(self.slots.len >= self.shape.prop_count);
         if (child.prop_count >= limits.shape_hashed_threshold and child.hashed == null) {
             build_hashed(heap.gpa, child); // best-effort: on OOM find_slot still walks
         }
@@ -589,6 +597,20 @@ pub fn new_object(heap: *gc.Heap) gc.Error!*Object {
     gc.dup(Value.ref(root)); // the object owns a ref on its (initially empty) shape
     obj.slots = &.{};
     assert(obj.header.ref_count == 1);
+    return obj;
+}
+
+/// An empty object whose slots are presized to `n` reserved (undef) entries - one
+/// allocation for a whole object literal, so the `n` property adds fill in place
+/// instead of reallocating each time. shape stays the root until keys are added.
+pub fn new_object_sized(heap: *gc.Heap, n: u32) gc.Error!*Object {
+    const obj = try new_object(heap);
+    if (n == 0) return obj;
+    errdefer gc.drop(heap, Value.ref(obj));
+    const slots = try heap.gpa.alloc(Value, n);
+    @memset(slots, Value.undef); // reserved slots are a no-GC immediate until a key fills them
+    heap.account_alloc(@as(u64, n) * @sizeOf(Value));
+    obj.slots = slots;
     return obj;
 }
 
