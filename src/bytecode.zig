@@ -112,6 +112,13 @@ pub const ROp = enum(u8) {
     r_jump, // ip = a
     r_jump_if_false, // ip = (reg[a] falsy)  ? b : ip+1
     r_jump_if_true, // ip = (reg[a] truthy) ? b : ip+1
+    // Coroutines (generators / async). A SPLIT-SAVE suspend: the compiler materializes the
+    // operand into the top temp t with dst == a == t and b == seg_len (the count of live
+    // registers below t), so reg[a] maps to the stack VM's value-stack top and
+    // reg[param_count..][0..seg_len] to its saved value-stack segment. On resume the sent /
+    // settled value lands in reg[dst] (the slot the suspend zeroed).
+    r_yield, // yield reg[a]; suspend the frame into its coroutine; resume sent -> reg[dst]
+    r_await, // await reg[a]; register the resume, suspend; on settle the value -> reg[dst]
     r_halt, // stop; the completion value is reg[a]
 };
 

@@ -1,9 +1,17 @@
 //! The register-VM backend: a 3-address register VM with call frames. One non-recursive
 //! loop drives whichever frame is on top. Every numeric/comparison/logical op, control
 //! flow, string literals and concatenation, object and array literals, property and index
-//! access, host-global access, CALLS, RETURNS, and CLOSURES run here behind a flag,
-//! byte-identical to the STACK VM (src/vm.zig), the always-green ORACLE. Coroutines
-//! (generators/async) are not handled: their call path returns error.Unimplemented.
+//! access, host-global access, CALLS, RETURNS, CLOSURES, and COROUTINES (generators and
+//! async/await) run here behind a flag, byte-identical to the STACK VM (src/vm.zig), the
+//! always-green ORACLE.
+//!
+//! Coroutines use a SPLIT SAVE: a suspended frame's param window [0, param_count) moves into
+//! the coroutine's saved_locals and every other live register [param_count, t) into
+//! saved_stack, so gc.zig's coroutine walk (which already visits both slices as flat lists)
+//! needs no change - the split point is free to choose, and param_count sits at or below
+//! every yield operand. The yielded value rides up via boundary_result. On resume the window
+//! is rebuilt and the sent/settled value lands in the suspend op's dst register - decoded
+//! from the bytecode (reg_code[ip-1].dst) at the resume site, never stored on the coroutine.
 //!
 //! Encoding: an 8-byte RInst with ALIGNED FIELD decode {op, dst, a, b} (in bytecode.zig) -
 //! never the mask/shift + indirect-switch that sinks op-fusion; each op is its own
@@ -39,6 +47,7 @@ const assert = std.debug.assert;
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
+const job = @import("job.zig");
 const limits = @import("limits.zig");
 const Host = @import("host.zig").Host;
 const Globals = @import("host.zig").Globals;
@@ -82,15 +91,26 @@ pub const Error = error{
     ReferenceError,
     TypeError,
     NotCallable,
-    // A path this VM does not handle (a generator/async call). The compiler stops first for
-    // an unsupported construct, so this guards only the coroutine call edges.
+    // A generator that resumes itself (directly or transitively) while already running.
+    CoroutineRunning,
+    // A path this VM does not handle: a generator/async METHOD call, or a generator/async
+    // reached through call_value (a native re-entry). The plain generator/async CALL path is
+    // handled; these residual edges stop here, matching the compiler's open boundary.
     Unimplemented,
     TooManyObjects,
     TooManyAtoms,
     PropertyCountExceeded,
     TooManyShapes,
+    // Raised by the job/promise machinery an async coroutine drives (await registration,
+    // result-promise settlement); kept so vm_reg.Error is a superset of job.Error.
+    TooManyJobs,
+    TooManyReactions,
     OutOfMemory,
 };
+
+// A coroutine resume outcome: the yielded/returned value (owned) and whether the generator
+// has finished. Structurally mirrors the stack VM's ResumeOutcome.
+pub const ResumeOutcome = struct { value: Value, done: bool };
 
 // One active call frame. Mirrors the stack VM's Frame minus value_base (there is no value
 // stack), plus return_reg (the absolute register in the caller's window the result lands
@@ -606,6 +626,34 @@ pub const VmReg = struct {
                 ip = if (self.reg[base + i.a].is_truthy()) i.b else ip + 1;
                 continue :dispatch code[ip].op;
             },
+            // yield/await suspend the frame into its coroutine (fp shrinks); control returns
+            // to whoever drove this run unless a caller frame remains. frame.ip is saved as
+            // (ip + 1) BEFORE the suspend, so coro.ip points just past the suspend op and the
+            // resume site decodes the dst register from reg_code[coro.ip - 1].
+            .r_yield => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                frame.ip = ip + 1;
+                try self.exec_yield_reg(frame, i.a, i.b);
+                if (self.fp <= boundary_fp) return;
+                frame = &self.frames[self.fp - 1];
+                base = frame.reg_base;
+                code = frame.chunk.reg_code;
+                ip = frame.ip;
+                continue :dispatch code[ip].op;
+            },
+            .r_await => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                frame.ip = ip + 1;
+                try self.exec_await_reg(frame, i.a, i.b);
+                if (self.fp <= boundary_fp) return;
+                frame = &self.frames[self.fp - 1];
+                base = frame.reg_base;
+                code = frame.chunk.reg_code;
+                ip = frame.ip;
+                continue :dispatch code[ip].op;
+            },
             .r_halt => {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -635,9 +683,18 @@ pub const VmReg = struct {
             },
             .closure => {
                 const clo = callee.as(Closure);
-                // The error path leaves callee+args in the window for the unwind to drop.
-                if (clo.proto.is_async or clo.proto.is_generator) return error.Unimplemented;
-                try self.enter_closure_reg(win, argc, callee, args, ret_reg);
+                // The error path leaves the callee (and any not-yet-consumed args) in the
+                // window for the unwind to drop.
+                if (clo.proto.is_async) {
+                    try self.call_async_reg(win, argc, clo, ret_reg);
+                } else if (clo.proto.is_generator) {
+                    // A generator call builds a suspendable coroutine that owns the callee
+                    // ref and the param refs; the call window is blanked on every path.
+                    const coro = try self.create_coroutine_reg(win, argc, clo);
+                    self.write(ret_reg, Value.ref(coro));
+                } else {
+                    try self.enter_closure_reg(win, argc, callee, args, ret_reg);
+                }
             },
             // Not callable: the window keeps callee+args, so the run's unwind drops them.
             else => return error.NotCallable,
@@ -745,6 +802,233 @@ pub const VmReg = struct {
             return err;
         };
         self.write(dst, Value.ref(clo));
+    }
+
+    // ---- coroutines (generators / async) ----
+
+    // Builds a suspendable coroutine from a generator/async call window instead of running
+    // the body. reg[win] is the callee, reg[win+1..win+1+argc] the args. The params MOVE into
+    // the saved-locals window (sized to param_count, the coroutine split base; missing params
+    // padded undef, extras dropped); on success the coroutine OWNS the callee ref and the whole
+    // call window is blanked, so the run's unwind double-frees nothing. On failure every
+    // consumed ref is dropped/nulled and the callee is left in reg[win] for the unwind. Mirrors
+    // the stack VM's create_coroutine, register-blind, but saves only the params (the body vars
+    // ride saved_stack at each suspend, so the named-local split point is param_count).
+    fn create_coroutine_reg(
+        self: *VmReg,
+        win: u32,
+        argc: u16,
+        clo: *Closure,
+    ) Error!*value.Coroutine {
+        assert(clo.proto.is_generator or clo.proto.is_async);
+        const pc = clo.proto.param_count;
+        assert(pc <= clo.proto.chunk.reg_count);
+        assert(win + 1 + @as(u32, argc) <= self.locals_top); // the call window stays in-frame
+        const saved_locals = self.heap.gpa.alloc(Value, pc) catch {
+            // Nothing moved yet: drop the callee + args and blank the window.
+            self.reclaim_window(win, 1 + @as(u32, argc));
+            return error.OutOfMemory;
+        };
+        // MOVE each param out of the window (nulling its source, R8); pad missing ones undef.
+        var i: u32 = 0;
+        while (i < pc) : (i += 1) {
+            if (i < argc) {
+                saved_locals[i] = self.reg[win + 1 + i];
+                self.reg[win + 1 + i] = Value.undef;
+            } else {
+                saved_locals[i] = Value.undef;
+            }
+        }
+        // Drop + null the extra args (beyond param_count), so the window owns only the callee.
+        var j: u32 = pc;
+        while (j < argc) : (j += 1) {
+            gc.drop(self.heap, self.reg[win + 1 + j]);
+            self.reg[win + 1 + j] = Value.undef;
+        }
+        const coro = value.new_coroutine(self.heap, clo, saved_locals) catch |err| {
+            for (saved_locals) |v| gc.drop(self.heap, v);
+            self.heap.gpa.free(saved_locals);
+            // The callee stays owned in reg[win]; the unwind drops it once.
+            return err;
+        };
+        self.reg[win] = Value.undef; // the coroutine now owns the callee ref (moved out)
+        return coro;
+    }
+
+    // Restores a suspended coroutine's frame onto the shared register file: its saved-locals
+    // window and saved temp segment MOVE back, the buffers empty, the rest of the window
+    // (including the resume slot) zeroes to undef (R7), and a frame is pushed at the saved ip.
+    // The frame borrows the closure (the coroutine owns it), so suspend/return must not drop
+    // it. Mirrors the stack VM's restore_frame; the resume slot needs no extra reservation
+    // (it is part of the reg_count window).
+    fn restore_frame_reg(self: *VmReg, coro: *value.Coroutine) Error!void {
+        assert(coro.status == .suspended or coro.status == .suspended_start);
+        const chunk = &coro.closure.proto.chunk;
+        const pc = coro.closure.proto.param_count; // the split base: saved_locals holds [0, pc)
+        const reg_count = chunk.reg_count;
+        assert(coro.saved_locals.len == pc);
+        assert(reg_count <= reg_window_max);
+        if (self.fp >= limits.call_depth_max) return error.CallDepthExceeded;
+        if (self.locals_top + reg_count > limits.locals_total_max) return error.LocalsOverflow;
+        const seg: u32 = @intCast(coro.saved_stack.len);
+        assert(pc + seg <= reg_count); // saved params + segment + resume slot fit the window
+        const base = self.locals_top;
+        @memcpy(self.reg[base..][0..pc], coro.saved_locals);
+        @memset(coro.saved_locals, Value.undef);
+        @memcpy(self.reg[base + pc ..][0..seg], coro.saved_stack);
+        self.heap.gpa.free(coro.saved_stack);
+        coro.saved_stack = &.{};
+        // R7: zero the rest of the window (the temps above the segment, incl. the resume slot)
+        // - these are un-owned, so this is the only legal in-frame memset besides push_frame.
+        var i: u32 = base + pc + seg;
+        while (i < base + reg_count) : (i += 1) self.reg[i] = Value.undef;
+        self.locals_top += reg_count;
+        assert(self.locals_top <= limits.locals_total_max);
+        self.frames[self.fp] = .{
+            .closure = null,
+            .chunk = chunk,
+            .captures = coro.closure.captures,
+            .ip = coro.ip,
+            .reg_base = base,
+            .return_reg = sentinel_return,
+            .program = coro.closure.program,
+            .coro = coro,
+        };
+        self.fp += 1;
+    }
+
+    // Resumes a coroutine until it suspends (yield/await) or completes. `send` becomes the
+    // value of the suspend expression that parked it - decoded from the suspend op just before
+    // coro.ip (reg_code[coro.ip-1].dst), the slot restore_frame_reg zeroed; dropped on the
+    // first resume (suspended_start, which has no such expression). Returns the
+    // yielded/returned value (owned) and whether the generator is done.
+    pub fn resume_coroutine(self: *VmReg, coro: *value.Coroutine, send: Value) Error!ResumeOutcome {
+        if (coro.status == .completed) {
+            gc.drop(self.heap, send);
+            return .{ .value = Value.undef, .done = true };
+        }
+        // A generator that resumes itself (directly or transitively) is a hard error now that
+        // scripts reach .next(), not a debug assert.
+        if (coro.status == .running) {
+            gc.drop(self.heap, send);
+            return error.CoroutineRunning;
+        }
+        assert(coro.status == .suspended or coro.status == .suspended_start);
+        const at_yield = coro.status == .suspended;
+        const base_fp = self.fp;
+        const base_top = self.locals_top;
+        self.restore_frame_reg(coro) catch |err| {
+            gc.drop(self.heap, send);
+            return err;
+        };
+        coro.status = .running;
+        const base = self.frames[self.fp - 1].reg_base;
+        if (at_yield) {
+            // Decode the resume register from the suspend op the saved ip points just past.
+            const chunk = &coro.closure.proto.chunk;
+            assert(coro.ip > 0 and coro.ip <= chunk.reg_code.len);
+            const suspend_op = chunk.reg_code[coro.ip - 1];
+            assert(suspend_op.op == .r_yield or suspend_op.op == .r_await);
+            assert(suspend_op.dst < chunk.reg_count);
+            // The slot was zeroed in restore, so write's drop-old is a no-op on a fresh undef.
+            self.write(base + suspend_op.dst, send);
+        } else {
+            gc.drop(self.heap, send); // suspended_start: no suspend expression to receive it
+        }
+        self.run_until(base_fp) catch |err| {
+            while (self.fp > base_fp) self.pop_frame();
+            self.locals_top = base_top;
+            coro.status = .completed;
+            return err;
+        };
+        assert(self.fp == base_fp);
+        assert(self.locals_top == base_top);
+        // exec_yield_reg set .suspended; a return left it .running (now complete).
+        const done = coro.status != .suspended;
+        if (done) coro.status = .completed;
+        const result = self.boundary_result;
+        self.boundary_result = Value.undef;
+        return .{ .value = result, .done = done };
+    }
+
+    // Suspends a generator frame back into its coroutine: the yielded value (reg[base+a], the
+    // top temp) rides UP via boundary_result, while the saved-locals window and the live temp
+    // segment MOVE into the coroutine (no dup/drop, so refcounts survive suspension). The
+    // window is abandoned WITHOUT pop_frame - its refs were moved out, not dropped.
+    fn exec_yield_reg(self: *VmReg, frame: *RegFrame, a: u16, seg_len: u16) Error!void {
+        const coro = frame.coro.?;
+        assert(coro.status == .running);
+        const base = frame.reg_base;
+        const pc = coro.closure.proto.param_count; // the split base
+        assert(coro.saved_locals.len == pc);
+        assert(a >= pc); // the yielded reg is above the saved params (never a param slot)
+        assert(a == pc + seg_len); // the operand temp sits exactly above the saved segment
+        assert(@as(u32, a) < frame.chunk.reg_count);
+        const yielded = self.reg[base + a]; // handed up (== the stack VM's sp-1), not saved
+        // Allocate first: on OOM nothing has moved, so the frame unwinds cleanly.
+        const saved = self.heap.gpa.alloc(Value, seg_len) catch return error.OutOfMemory;
+        @memcpy(saved, self.reg[base + pc ..][0..seg_len]);
+        coro.saved_stack = saved;
+        @memcpy(coro.saved_locals, self.reg[base..][0..pc]); // MOVE the params out
+        coro.ip = frame.ip;
+        coro.status = .suspended;
+        self.reg[base + a] = Value.undef; // R8: yielded handed up; the abandoned window skips it
+        // Drop the dead temps ABOVE the operand: a sub-expression of the operand (e.g.
+        // `yield f() + g()`) borrows its own operand temps and leaves them lazily freed above
+        // the result. They are neither saved ([0, a)) nor yielded (a), and the resume rebuilds
+        // the window fresh, so they must be dropped here or they leak across the suspension.
+        const top = base + frame.chunk.reg_count;
+        var dead: u32 = base + a + 1;
+        while (dead < top) : (dead += 1) gc.drop(self.heap, self.reg[dead]);
+        self.locals_top = base; // abandon the window WITHOUT pop_frame (refs moved, not dropped)
+        self.fp -= 1;
+        self.boundary_result = yielded;
+    }
+
+    // await: register a resume of this async frame for when the awaited value settles, then
+    // suspend (reusing the yield machinery) with an undef placeholder in the operand slot that
+    // the resume overwrites with the settled value. await_on borrows the awaited value; on its
+    // success the register's owned ref is dropped, on its failure the window unwind drops it.
+    fn exec_await_reg(self: *VmReg, frame: *RegFrame, a: u16, seg_len: u16) Error!void {
+        const coro = frame.coro.?;
+        assert(coro.result_promise != null); // await only runs in an async frame
+        assert(a >= coro.closure.proto.param_count); // the awaited reg is a temp above the params
+        const base = frame.reg_base;
+        const awaited = self.reg[base + a];
+        try job.await_on(self.heap, self.host.jobs, awaited, coro);
+        gc.drop(self.heap, awaited);
+        self.reg[base + a] = Value.undef; // the placeholder the resume replaces
+        try self.exec_yield_reg(frame, a, seg_len);
+    }
+
+    // An async call builds a coroutine owning a fresh result promise, drives it to the first
+    // await (or completion - then the promise resolves), and delivers the promise to the
+    // caller's result register. create_coroutine_reg consumes the call window like a generator
+    // call. Mirrors the stack VM's call_async.
+    fn call_async_reg(self: *VmReg, win: u32, argc: u16, clo: *Closure, ret_reg: u32) Error!void {
+        assert(clo.proto.is_async);
+        const coro = try self.create_coroutine_reg(win, argc, clo);
+        errdefer gc.drop(self.heap, Value.ref(coro));
+        const promise = try value.new_promise(self.heap);
+        coro.result_promise = promise;
+        gc.dup(Value.ref(promise));
+        errdefer gc.drop(self.heap, Value.ref(promise));
+        try self.drive_async_reg(coro);
+        self.write(ret_reg, Value.ref(promise));
+        // The coroutine is now owned by its await reaction (if suspended) or has already
+        // completed; drop the creation reference.
+        gc.drop(self.heap, Value.ref(coro));
+    }
+
+    // Resumes a freshly-created async coroutine once: it runs to its first await (suspends, an
+    // await reaction now holds it) or completes (resolve its result promise). The
+    // settled/returned value is consumed. Mirrors the stack VM's drive_async.
+    fn drive_async_reg(self: *VmReg, coro: *value.Coroutine) Error!void {
+        const outcome = try self.resume_coroutine(coro, Value.undef);
+        defer gc.drop(self.heap, outcome.value);
+        if (outcome.done) {
+            try job.resolve(self.heap, self.host.jobs, coro.result_promise.?, outcome.value);
+        }
     }
 
     // Invokes a callable synchronously from inside a native (e.g. a native that takes a
@@ -1216,6 +1500,207 @@ test "vm_reg: make_closure + call + return delivers the result through the windo
     try testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
+// ---- coroutine tests ----
+
+// A generator proto over a hand-built RInst body: the register split save/restore is keyed
+// on param_count (the saved-locals window) and reg_count (the full window), so a coroutine
+// test sets both explicitly. param_count names how many saved_locals slots the call fills.
+fn gen_reg_proto(
+    consts: []const bc.Constant,
+    code: []const RInst,
+    local_count: u32,
+    reg_count: u32,
+    param_count: u32,
+) bc.FnProto {
+    return .{
+        .chunk = .{
+            .code = &.{},
+            .constants = consts,
+            .protos = &.{},
+            .local_count = local_count,
+            .global_ic = &.{},
+            .prop_ic = &.{},
+            .string_ic = &.{},
+            .reg_code = code,
+            .reg_count = reg_count,
+        },
+        .param_count = param_count,
+        .capture_count = 0,
+        .is_generator = true,
+    };
+}
+
+// A resume-only VmReg: resume_coroutine rebuilds the window from the coroutine's saved state
+// and never reads entry_chunk, so a one-op dummy satisfies the field.
+fn resume_only_vm(heap: *gc.Heap, dummy: *const bc.Chunk) VmReg {
+    return VmReg{ .heap = heap, .entry_chunk = dummy };
+}
+
+test "vm_reg: a generator yields a sequence then completes" {
+    var heap = gc.Heap.init(testing.allocator);
+    defer heap.deinit();
+    // function*() { yield 1; yield 2; return 3; } - reg0 is the lone temp (local_count 0).
+    const consts = [_]bc.Constant{ .{ .number = 1 }, .{ .number = 2 }, .{ .number = 3 } };
+    const code = [_]RInst{
+        .{ .op = .r_const, .dst = 0, .a = 0 }, .{ .op = .r_yield, .dst = 0, .a = 0, .b = 0 },
+        .{ .op = .r_const, .dst = 0, .a = 1 }, .{ .op = .r_yield, .dst = 0, .a = 0, .b = 0 },
+        .{ .op = .r_const, .dst = 0, .a = 2 }, .{ .op = .r_return, .a = 0 },
+    };
+    const proto = gen_reg_proto(&consts, &code, 0, 1, 0);
+    const clo = try value.new_closure(&heap, &proto, try heap.gpa.alloc(Value, 0), null);
+    const saved_locals = try heap.gpa.alloc(Value, 0);
+    const coro = try value.new_coroutine(&heap, clo, saved_locals);
+    const halt = [_]RInst{.{ .op = .r_halt, .a = 0 }};
+    var dummy = reg_chunk(&halt, &.{}, 1);
+    var vr = resume_only_vm(&heap, &dummy);
+
+    var r = try vr.resume_coroutine(coro, Value.undef);
+    try testing.expect(!r.done and r.value.as_number() == 1);
+    r = try vr.resume_coroutine(coro, Value.undef);
+    try testing.expect(!r.done and r.value.as_number() == 2);
+    r = try vr.resume_coroutine(coro, Value.undef);
+    try testing.expect(r.done and r.value.as_number() == 3);
+    r = try vr.resume_coroutine(coro, Value.undef);
+    try testing.expect(r.done and r.value.is(.undef));
+
+    gc.drop(&heap, Value.ref(coro));
+    try testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "vm_reg: a GC value survives in the saved temp segment across two yields" {
+    var heap = gc.Heap.init(testing.allocator);
+    defer heap.deinit();
+    // reg0 holds a fresh empty array (a TEMP, so it rides saved_stack); reg1 is the yielded
+    // number temp. seg_len = 1 at each of the first two yields, so the array is saved and
+    // restored across both suspensions, then yielded itself - proving saved_stack keeps a
+    // live GC value (a save/restore double-drop trips ReleaseSafe; a leak trips the oracle).
+    const consts = [_]bc.Constant{ .{ .number = 1 }, .{ .number = 2 } };
+    const code = [_]RInst{
+        .{ .op = .r_make_array, .dst = 0, .a = 0, .b = 0 }, // reg0 = []
+        .{ .op = .r_const, .dst = 1, .a = 0 },
+        .{ .op = .r_yield, .dst = 1, .a = 1, .b = 1 },
+        .{ .op = .r_const, .dst = 1, .a = 1 },
+        .{ .op = .r_yield, .dst = 1, .a = 1, .b = 1 },
+        .{ .op = .r_yield, .dst = 0, .a = 0, .b = 0 }, // yield the array itself
+        .{ .op = .r_undef, .dst = 0 },
+        .{ .op = .r_return, .a = 0 },
+    };
+    const proto = gen_reg_proto(&consts, &code, 0, 2, 0);
+    const clo = try value.new_closure(&heap, &proto, try heap.gpa.alloc(Value, 0), null);
+    const coro = try value.new_coroutine(&heap, clo, try heap.gpa.alloc(Value, 0));
+    const halt = [_]RInst{.{ .op = .r_halt, .a = 0 }};
+    var dummy = reg_chunk(&halt, &.{}, 1);
+    var vr = resume_only_vm(&heap, &dummy);
+
+    var r = try vr.resume_coroutine(coro, Value.undef);
+    try testing.expect(!r.done and r.value.as_number() == 1);
+    r = try vr.resume_coroutine(coro, Value.undef);
+    try testing.expect(!r.done and r.value.as_number() == 2);
+    // The array created before the first yield survived both suspensions in saved_stack.
+    r = try vr.resume_coroutine(coro, Value.undef);
+    try testing.expect(!r.done and r.value.is(.array) and r.value.as(value.Array).items.len == 0);
+    gc.drop(&heap, r.value); // the test owns the yielded array; drop it
+    r = try vr.resume_coroutine(coro, Value.undef);
+    try testing.expect(r.done);
+
+    gc.drop(&heap, Value.ref(coro));
+    try testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "vm_reg: dropping a suspended coroutine frees both saved_locals and saved_stack" {
+    var heap = gc.Heap.init(testing.allocator);
+    defer heap.deinit();
+    // function*(p) { var made = []; yield 1; ... } - reg0 is the param p (a GC array, in
+    // saved_locals), reg1 a fresh array temp (in saved_stack), reg2 the yielded number. After
+    // the yield the coroutine holds a GC value in EACH saved slice; dropping it suspended must
+    // free both (gc.zig walks saved_locals + saved_stack), so the leak oracle returns 0.
+    const consts = [_]bc.Constant{.{ .number = 1 }};
+    const code = [_]RInst{
+        .{ .op = .r_make_array, .dst = 1, .a = 1, .b = 0 }, // reg1 = [] (a temp)
+        .{ .op = .r_const, .dst = 2, .a = 0 }, // reg2 = 1
+        .{ .op = .r_yield, .dst = 2, .a = 2, .b = 1 }, // yield 1; seg_len 1 (reg1 below reg2)
+        .{ .op = .r_undef, .dst = 2 },
+        .{ .op = .r_return, .a = 2 },
+    };
+    const proto = gen_reg_proto(&consts, &code, 1, 3, 1);
+    const clo = try value.new_closure(&heap, &proto, try heap.gpa.alloc(Value, 0), null);
+    const p = try value.new_array(&heap, try heap.gpa.alloc(Value, 0));
+    const saved_locals = try heap.gpa.alloc(Value, 1);
+    saved_locals[0] = Value.ref(p); // the param window owns p
+    const coro = try value.new_coroutine(&heap, clo, saved_locals);
+    const halt = [_]RInst{.{ .op = .r_halt, .a = 0 }};
+    var dummy = reg_chunk(&halt, &.{}, 1);
+    var vr = resume_only_vm(&heap, &dummy);
+
+    const r = try vr.resume_coroutine(coro, Value.undef);
+    try testing.expect(!r.done and r.value.as_number() == 1);
+    // Now suspended with p in saved_locals and the made array in saved_stack. Drop it without
+    // finishing: free_cell frees both slices and the buffers.
+    gc.drop(&heap, Value.ref(coro));
+    try testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "vm_reg: the cycle collector frees a coroutine <-> object cycle" {
+    var heap = gc.Heap.init(testing.allocator);
+    defer heap.deinit();
+    // The coroutine holds an object in saved_locals; the object points back at the coroutine.
+    // refcounting alone cannot free the cycle (the closure hangs off the coroutine inside it);
+    // the collector walks saved_locals and reclaims all three cells.
+    const code = [_]RInst{
+        .{ .op = .r_mov, .dst = 1, .a = 0 }, .{ .op = .r_yield, .dst = 1, .a = 1, .b = 0 },
+        .{ .op = .r_undef, .dst = 1 },       .{ .op = .r_return, .a = 1 },
+    };
+    const proto = gen_reg_proto(&.{}, &code, 1, 2, 1);
+    const clo = try value.new_closure(&heap, &proto, try heap.gpa.alloc(Value, 0), null);
+    const obj = try value.new_object(&heap);
+    const saved_locals = try heap.gpa.alloc(Value, 1);
+    saved_locals[0] = Value.ref(obj); // the coroutine's saved-locals window owns obj
+    const coro = try value.new_coroutine(&heap, clo, saved_locals);
+    try obj.set(&heap, 0, Value.ref(coro)); // obj -> coro: the test's coro ref transfers in
+    // coro <-> obj is now an unreachable cycle; the closure is owned by coro inside it.
+    try testing.expectEqual(@as(u32, 3), heap.user_live_count());
+    gc.collect(&heap);
+    try testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "vm_reg: a generator delivers sent values into the yield expression" {
+    var heap = gc.Heap.init(testing.allocator);
+    defer heap.deinit();
+    // function*(x) { var y = yield x + 1; yield y + 1; } - reg0 = x (the param, saved_locals),
+    // reg1 = y (a body var, saved_stack), reg2 the operand/result temp. The resume writes the
+    // sent value into reg2 (decoded from the yield op's dst), then r_mov copies it to y.
+    const consts = [_]bc.Constant{.{ .number = 1 }};
+    const code = [_]RInst{
+        .{ .op = .r_const, .dst = 2, .a = 0 }, // reg2 = 1
+        .{ .op = .r_add, .dst = 2, .a = 0, .b = 2 }, // reg2 = x + 1
+        .{ .op = .r_yield, .dst = 2, .a = 2, .b = 1 }, // yield x+1; sent -> reg2; saved_stack=[y]
+        .{ .op = .r_mov, .dst = 1, .a = 2 }, // y = sent
+        .{ .op = .r_const, .dst = 2, .a = 0 }, // reg2 = 1
+        .{ .op = .r_add, .dst = 2, .a = 1, .b = 2 }, // reg2 = y + 1
+        .{ .op = .r_yield, .dst = 2, .a = 2, .b = 1 }, // yield y+1
+        .{ .op = .r_undef, .dst = 2 },
+        .{ .op = .r_return, .a = 2 },
+    };
+    const proto = gen_reg_proto(&consts, &code, 2, 3, 1);
+    const clo = try value.new_closure(&heap, &proto, try heap.gpa.alloc(Value, 0), null);
+    const saved_locals = try heap.gpa.alloc(Value, 1); // sized to param_count (just x)
+    saved_locals[0] = Value.num(10); // x = 10
+    const coro = try value.new_coroutine(&heap, clo, saved_locals);
+    const halt = [_]RInst{.{ .op = .r_halt, .a = 0 }};
+    var dummy = reg_chunk(&halt, &.{}, 1);
+    var vr = resume_only_vm(&heap, &dummy);
+
+    var r = try vr.resume_coroutine(coro, Value.undef);
+    try testing.expect(!r.done and r.value.as_number() == 11); // x + 1
+    r = try vr.resume_coroutine(coro, Value.num(100)); // send 100 as the value of `yield x+1`
+    try testing.expect(!r.done and r.value.as_number() == 101); // y(=100) + 1
+    r = try vr.resume_coroutine(coro, Value.undef);
+    try testing.expect(r.done);
+
+    gc.drop(&heap, Value.ref(coro));
+    try testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
 test "vm_reg: call_value re-enters a script closure and returns its result" {
     var heap = gc.Heap.init(testing.allocator);
     defer heap.deinit();
@@ -1234,5 +1719,41 @@ test "vm_reg: call_value re-enters a script closure and returns its result" {
     const r = try vr.call_value(Value.ref(clo), &.{Value.num(41)});
     try testing.expectEqual(@as(f64, 42), r.as_number());
     gc.drop(&heap, Value.ref(clo)); // drop the test's own closure ref
+    try testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "vm_reg: a yield drops the dead operand sub-temps above it (no leak)" {
+    var heap = gc.Heap.init(testing.allocator);
+    defer heap.deinit();
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    // function*() { yield (obj + obj); } - the concat operands are two objects in temps reg1
+    // and reg2 ABOVE the operand/result temp reg0 (the compiler reserves the operand temp
+    // first, then evaluates its sub-expression into higher temps). r_add borrows them, so they
+    // linger lazily freed above reg0. They are neither saved ([0, 0)) nor yielded (reg0), so
+    // the yield must drop them or they leak across the suspension.
+    const code = [_]RInst{
+        .{ .op = .r_make_object, .dst = 1, .a = 0 }, // reg1 = obj1 (a dead temp above reg0)
+        .{ .op = .r_make_object, .dst = 2, .a = 0 }, // reg2 = obj2 (a dead temp above reg0)
+        .{ .op = .r_add, .dst = 0, .a = 1, .b = 2 }, // reg0 = obj1 + obj2 (a fresh string)
+        .{ .op = .r_yield, .dst = 0, .a = 0, .b = 0 }, // yield the string; reg1/reg2 are dead
+        .{ .op = .r_undef, .dst = 0 },
+        .{ .op = .r_return, .a = 0 },
+    };
+    const proto = gen_reg_proto(&.{}, &code, 0, 3, 0);
+    const clo = try value.new_closure(&heap, &proto, try heap.gpa.alloc(Value, 0), null);
+    const coro = try value.new_coroutine(&heap, clo, try heap.gpa.alloc(Value, 0));
+    const halt = [_]RInst{.{ .op = .r_halt, .a = 0 }};
+    var dummy = reg_chunk(&halt, &.{}, 1);
+    var vr = VmReg{ .heap = &heap, .arena = fba.allocator(), .entry_chunk = &dummy };
+
+    var r = try vr.resume_coroutine(coro, Value.undef);
+    try testing.expect(!r.done and r.value.is(.string)); // the concat result
+    gc.drop(&heap, r.value); // the test owns the yielded string
+    r = try vr.resume_coroutine(coro, Value.undef);
+    try testing.expect(r.done);
+
+    gc.drop(&heap, Value.ref(coro));
+    // The two operand objects were dropped at the yield, not leaked across the suspension.
     try testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }

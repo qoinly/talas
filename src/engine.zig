@@ -349,6 +349,8 @@ pub const Engine = struct {
             .program = prog,
             .fuel = self.tick_fuel,
         };
+        // A re-entrant native (next(), apply()) routes through this handle to the register VM.
+        host.vm_reg = &vr;
         defer self.tick_fuel = vr.fuel;
         const result = vr.run() catch |err| {
             self.err_message = vr.err_message orelse error_what_reg(err);
@@ -479,6 +481,38 @@ pub const Engine = struct {
         }
         const arena = self.fba.allocator();
         var host = self.make_host(arena);
+        // A register coroutine (its proto chunk carries reg_code) resumes on the register VM,
+        // a stack coroutine on the stack VM. The promise/job machinery driving the resume is
+        // backend-agnostic; only the frame save/restore differs.
+        if (coro.closure.proto.chunk.reg_code.len > 0) {
+            var vr = vm_reg.VmReg{
+                .heap = &self.heap,
+                .host = &host,
+                .globals = &self.globals,
+                .persist = self.base,
+                .arena = arena,
+                .entry_chunk = &empty_chunk,
+                .fuel = self.tick_fuel,
+            };
+            host.vm_reg = &vr;
+            defer self.tick_fuel = vr.fuel;
+            gc.dup(arg); // resume_coroutine consumes the sent value
+            const outcome = vr.resume_coroutine(coro, arg) catch |err| {
+                self.err_message = vr.err_message orelse error_what_reg(err);
+                // A register resume can only reach the Unimplemented edge through an
+                // out-of-subset coroutine method/call_value; surface it as not-callable so
+                // the shared RunError-typed drain stays total.
+                if (err == error.Unimplemented) return error.NotCallable;
+                return @errorCast(err);
+            };
+            defer gc.drop(&self.heap, outcome.value);
+            if (outcome.done) {
+                if (coro.result_promise) |rp| {
+                    try job.resolve(&self.heap, &self.jobs, rp, outcome.value);
+                }
+            }
+            return;
+        }
         var vm: Vm = .{
             .entry_chunk = &empty_chunk,
             .host = &host,
@@ -671,6 +705,9 @@ fn native_sum(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn native_apply(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 2) return Value.undef;
+    // Route to whichever VM is driving this host: the register VM if a register run set it,
+    // else the stack VM (the stack path leaves vm_reg null).
+    if (host.vm_reg) |vr| return vr.call_value(args[0], args[1..2]) catch Value.undef;
     return host.vm.call_value(args[0], args[1..2]) catch Value.undef;
 }
 
@@ -868,6 +905,13 @@ fn native_next(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const coro = args[0].as(value.Coroutine);
     const send: Value = if (args.len > 1) args[1] else Value.undef;
     gc.dup(send); // resume_coroutine consumes the sent value
+    // Route to whichever VM is driving this host (the outcome structs are distinct types, so
+    // each backend builds its result object on its own branch).
+    if (host.vm_reg) |vr| {
+        const outcome = vr.resume_coroutine(coro, send) catch return Value.undef;
+        defer gc.drop(host.heap, outcome.value);
+        return make_iter_result(host, outcome.value, outcome.done) catch return Value.undef;
+    }
     const outcome = host.vm.resume_coroutine(coro, send) catch return Value.undef;
     defer gc.drop(host.heap, outcome.value);
     return make_iter_result(host, outcome.value, outcome.done) catch return Value.undef;
@@ -2461,23 +2505,118 @@ test "register backend: fuel parity bounds an unbounded loop" {
     try std.testing.expectError(error.FuelExhausted, reg.run_register(loop));
 }
 
-test "register backend: a coroutine call is Unimplemented (calls and closures work)" {
-    const ta = std.testing.allocator;
-    // Calls and closures ARE handled now; the still-open boundary is coroutines. Calling a
-    // generator closure builds the closure VALUE but stops cleanly at the call.
+fn reg_gen_setup(engine: *Engine) anyerror!void {
+    try register_console(engine);
+    try engine.define_native("next", &native_next);
+}
+
+fn reg_async_setup(engine: *Engine) anyerror!void {
+    try register_console(engine);
+    try engine.define_native("promiseResolve", &native_promise_resolve);
+    try engine.define_native("promiseReject", &native_promise_reject);
+}
+
+// Run `src` through the stack oracle (run_script) and the register backend, draining the
+// microtask queue on each, then assert the captured console output is line-for-line
+// identical. Each engine's deinit asserts the heap emptied (the leak / no-double-free gate),
+// so a coroutine save/restore that leaked the saved window or double-freed a ref trips it.
+fn expect_register_drain_matches(
+    ta: std.mem.Allocator,
+    setup: *const fn (*Engine) anyerror!void,
+    src: []const u8,
+) !void {
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try setup(&oracle);
+    try oracle.run_script(src);
+    try oracle.run_pending_jobs();
     var reg = try Engine.init(ta);
     defer reg.deinit();
-    try std.testing.expectError(
-        error.Unimplemented,
-        reg.run_register("var g = function* () { return 1; }; g()"),
-    );
-    // A generator body that yields is itself not compiled yet (the coroutine backend).
-    var reg2 = try Engine.init(ta);
-    defer reg2.deinit();
-    try std.testing.expectError(
-        error.Unimplemented,
-        reg2.run_register("var g = function* () { yield 1; }; g"),
-    );
+    try setup(&reg);
+    try reg.run_register(src);
+    try reg.run_pending_jobs();
+    std.testing.expectEqual(oracle.console.items.len, reg.console.items.len) catch |err| {
+        std.debug.print("register/oracle console length mismatch on: {s}\n", .{src});
+        return err;
+    };
+    for (oracle.console.items, reg.console.items) |o, r| {
+        std.testing.expectEqualStrings(o, r) catch |err| {
+            std.debug.print("register/oracle console mismatch on: {s}\n", .{src});
+            return err;
+        };
+    }
+}
+
+test "register backend: generators (sequence, state, sent values) match the oracle" {
+    const ta = std.testing.allocator;
+    // A generator CALL builds a coroutine; next() resumes it (the register split save/restore
+    // rebuilds the window each resume). Each script logs the iteration the same on both
+    // backends; the deinit leak assert proves the saved window frees with no double-drop.
+    const scripts = [_][]const u8{
+        // a yielded sequence consumed via iteration -> 1, false, 2, true
+        \\var g = function*() { yield 1; yield 2; };
+        \\var it = g();
+        \\var a = next(it); var b = next(it); var c = next(it);
+        \\console.log(a.value); console.log(a.done); console.log(b.value); console.log(c.done);
+        ,
+        // state carried across yields in a named local (saved_locals) -> 1, 2, 3
+        \\var g = function*() { var n = 0; while (n < 3) { n = n + 1; yield n; } };
+        \\var it = g();
+        \\console.log(next(it).value); console.log(next(it).value); console.log(next(it).value);
+        ,
+        // an iterative fibonacci counter across yields -> 0, 1, 1, 2, 3
+        \\var g = function*() { var a = 0; var b = 1; var i = 0;
+        \\  while (i < 5) { yield a; var t = a + b; a = b; b = t; i = i + 1; } };
+        \\var it = g();
+        \\console.log(next(it).value); console.log(next(it).value); console.log(next(it).value);
+        \\console.log(next(it).value); console.log(next(it).value);
+        ,
+        // sent values delivered into the yield expression -> 11, 101
+        \\var g = function*(x) { var y = yield x + 1; yield y + 1; };
+        \\var it = g(10);
+        \\var a = next(it); var b = next(it, 100);
+        \\console.log(a.value); console.log(b.value);
+        ,
+    };
+    for (scripts) |src| try expect_register_drain_matches(ta, &reg_gen_setup, src);
+}
+
+test "register backend: async/await resumes through the microtask drain match the oracle" {
+    const ta = std.testing.allocator;
+    // An async CALL builds a coroutine + a result promise and drives it to the first await;
+    // an await reaction resumes it through the job queue when the awaited promise settles.
+    // run_pending_jobs drains both backends; the console must match line-for-line.
+    const scripts = [_][]const u8{
+        // await a resolved value, after the synchronous tail -> sync, 10, done
+        \\var p = promiseResolve(10);
+        \\var f = async function() { var x = await p; console.log(x); console.log("done"); };
+        \\f();
+        \\console.log("sync");
+        ,
+        // a chain of awaits threads values through microtasks -> 11
+        \\var f = async function() {
+        \\  var a = await promiseResolve(1);
+        \\  var b = await promiseResolve(a + 10);
+        \\  console.log(b);
+        \\};
+        \\f();
+        ,
+        // await binds tighter than a binary operator -> 3
+        \\var f = async function() { console.log(await promiseResolve(2) + 1); };
+        \\f();
+        ,
+        // awaiting a non-promise resumes on the next tick -> sync, 7
+        \\var f = async function() { var x = await 7; console.log(x); };
+        \\f();
+        \\console.log("sync");
+        ,
+        // a rejected await abandons the body (no log), leak-free
+        \\var p = promiseReject(0);
+        \\var f = async function() { await p; console.log("unreached"); };
+        \\f();
+        ,
+    };
+    for (scripts) |src| try expect_register_drain_matches(ta, &reg_async_setup, src);
 }
 
 // Run `src` through the stack oracle (run_script) and the register backend, assert the

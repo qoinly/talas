@@ -7,10 +7,11 @@
 //! Handled: every value expression (literals, idents, the binary/unary/ternary ops,
 //! `&&`/`||` short-circuit, assign, update, strings, objects, arrays, property and index
 //! access, globals), calls (plain and method), arrow and generator/async closures with
-//! captures, and the statements (var, expr, block, while, for, if, return). A var resolves
-//! to a frame local, a host global, or a captured enclosing-function local. The open
-//! boundary is the coroutine backend: a generator/async body that yields/awaits compiles to
-//! error.Unimplemented (the closure VALUE is still built; only the yielding body is not).
+//! captures, yield/await (the split-save coroutine suspend), and the statements (var, expr,
+//! block, while, for, if, return). A var resolves to a frame local, a host global, or a
+//! captured enclosing-function local. A yield/await materializes its operand into the top
+//! temp t and emits r_yield/r_await with dst == a == t and b == seg_len (the live registers
+//! below t), the layout the register VM's split save keys on.
 //!
 //! The watermark allocator: free_reg is a high-water cursor - [0, local_count) are pinned
 //! named locals, [local_count, free_reg) are live temps, [free_reg, max) free. reg_count
@@ -43,9 +44,6 @@ pub const Error = error{
     AwaitOutsideAsync,
     CodeTooLong,
     NestingTooDeep,
-    // A node/path this compiler does not handle (a yield/await body). The VM never sees
-    // these - the compiler stops first.
-    Unimplemented,
     OutOfMemory,
 };
 
@@ -93,13 +91,15 @@ fn a_is_reg(op: ROp) bool {
     };
 }
 // b carries a property-IC site (r_get_prop/r_init_prop/r_set_prop), an element count
-// (r_make_array), an argument count (r_call/r_call_method), or a code target (the
-// conditional jumps); otherwise it is a register (e.g. r_make_closure's capture base).
+// (r_make_array), an argument count (r_call/r_call_method), a code target (the conditional
+// jumps), or a saved-segment length (r_yield/r_await); otherwise it is a register (e.g.
+// r_make_closure's capture base).
 fn b_is_reg(op: ROp) bool {
     return switch (op) {
         .r_get_prop, .r_init_prop, .r_set_prop, .r_make_array => false,
         .r_call, .r_call_method => false,
         .r_jump_if_false, .r_jump_if_true => false,
+        .r_yield, .r_await => false,
         else => true,
     };
 }
@@ -139,9 +139,14 @@ const RegCompiler = struct {
     // The enclosing-function local slots this function captures; r_make_closure gathers them.
     captures: std.ArrayList(u32) = .empty,
     // Only a generator body may yield, only an async body may await; the compiler rejects
-    // each elsewhere (and a yield/await body is itself not handled yet).
+    // each elsewhere.
     in_generator: bool = false,
     in_async: bool = false,
+    // The function's parameter count: the register index where non-param registers begin
+    // (params are pinned to reg [0, param_count)). The coroutine split save keys on it - the
+    // params ride saved_locals, every other live register (body vars and temps) saved_stack -
+    // so a yield/await emits b = (free_reg - param_count). Set when params are declared.
+    param_count: u32 = 0,
 
     // The watermark allocator state.
     free_reg: u32 = 0, // high-water cursor; a freed temp is reclaimed lazily, not dropped
@@ -446,16 +451,42 @@ const RegCompiler = struct {
             .call => |c| try self.compile_call_to(c, dst, depth),
             .arrow => |arrow| try self.compile_arrow(arrow.*, dst, depth),
             .gen_fn => |gen| try self.compile_gen_fn(gen.*, dst, depth),
-            // yield/await need the coroutine backend: a generator/async body is not handled.
-            .yield_ => {
+            .yield_ => |operand| {
                 if (!self.in_generator) return error.YieldOutsideGenerator;
-                return error.Unimplemented;
+                try self.compile_suspend(.r_yield, operand, dst, depth);
             },
-            .await_ => {
+            .await_ => |operand| {
                 if (!self.in_async) return error.AwaitOutsideAsync;
-                return error.Unimplemented;
+                try self.compile_suspend(.r_await, operand, dst, depth);
             },
         }
+    }
+
+    // Compile a yield/await: materialize the operand into a fresh TOP temp t - the suspend
+    // op's dst == a (the resume slot the VM zeroes and the resumed value lands in), with
+    // b == seg_len, the count of live registers strictly below t. The split-save invariant the
+    // VM asserts is t == param_count + seg_len, which holds because t is reserved at the
+    // watermark (free_reg) and seg_len is the watermark minus the params. The suspend's
+    // result (the sent/settled value) returns to reg[t]; deliver it to dst (a no-op when dst
+    // is itself that temp, e.g. `var y = yield e`).
+    fn compile_suspend(
+        self: *RegCompiler,
+        op: ROp,
+        operand: *const ast.Expr,
+        dst: u32,
+        depth: u32,
+    ) Error!void {
+        assert(op == .r_yield or op == .r_await);
+        assert(self.free_reg >= self.param_count); // temps live at or above the param region
+        const save = self.free_reg;
+        // The split base is param_count: every live register below the operand temp t (the
+        // body vars and sibling temps) rides saved_stack, so seg_len counts from param_count.
+        const seg_len = self.free_reg - self.param_count;
+        const t = try self.reserve_reg();
+        try self.compile_expr_to(operand, t, depth + 1);
+        try self.emit(op, t, t, seg_len);
+        if (dst != t) try self.emit(.r_mov, dst, t, 0);
+        self.free_to(save);
     }
 
     fn compile_binary_to(
@@ -708,8 +739,7 @@ const RegCompiler = struct {
     }
 
     // Generators and async functions are both coroutines; is_async picks which. The closure
-    // VALUE is built here (make_closure works); its CALL path is the coroutine backend's. A
-    // body that yields/awaits is itself not handled yet (the body compile stops first).
+    // VALUE is built here (make_closure works); its CALL path is the coroutine backend's.
     fn compile_gen_fn(self: *RegCompiler, gen: ast.Expr.GenFn, dst: u32, depth: u32) Error!void {
         assert(gen.params.len <= limits.call_args_max);
         var sub = RegCompiler{
@@ -720,6 +750,9 @@ const RegCompiler = struct {
             .durable_names = self.durable_names,
             .in_generator = !gen.is_async,
             .in_async = gen.is_async,
+            // The coroutine split base: params occupy reg [0, param_count), the saved_locals
+            // window; every other live register rides saved_stack.
+            .param_count = @intCast(gen.params.len),
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);

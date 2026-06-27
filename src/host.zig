@@ -10,6 +10,7 @@ const gc = @import("gc.zig");
 const job = @import("job.zig");
 const limits = @import("limits.zig");
 const Vm = @import("vm.zig").Vm;
+const VmReg = @import("vm_reg.zig").VmReg;
 
 const Value = value.Value;
 const Object = value.Object;
@@ -107,7 +108,13 @@ pub const Host = struct {
     jobs: *job.Queue,
     persist: std.mem.Allocator,
     arena: std.mem.Allocator,
+    // The active stack VM, set when a stack-backend run drives this host; a native that
+    // re-enters the VM (call_value / resume_coroutine) uses it.
     vm: *Vm = undefined,
+    // The active register VM, set ONLY by a register-backend run (run_register and the
+    // register coroutine job-drain), else null. A re-entrant native checks this first to
+    // route to the register VM; the stack path leaves it null and uses `vm`.
+    vm_reg: ?*VmReg = null,
 
     pub fn global(self: *const Host, name: []const u8) ?Value {
         return self.globals.get(name);
