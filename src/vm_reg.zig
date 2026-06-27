@@ -719,6 +719,10 @@ pub const VmReg = struct {
             },
             .closure => {
                 const clo = method.as(Closure);
+                // A generator or async closure reached as a method would have to return an
+                // iterator or promise; this path enters the callee body directly, so it cannot
+                // build one and rejects with a clean error instead of running a suspendable body
+                // with no coroutine. (A plain-call generator IS handled - it builds a coroutine.)
                 if (clo.proto.is_async or clo.proto.is_generator) return error.Unimplemented;
                 // No `this` binding: drop the receiver, then enter with the method as callee.
                 // Its source slot is nulled so the unwind cannot double-drop a dropped recv.
@@ -1043,6 +1047,9 @@ pub const VmReg = struct {
             },
             .closure => {
                 const clo = callee.as(Closure);
+                // A native re-entering a generator or async closure would have to return an
+                // iterator or promise; this scratch-window re-entry runs the body to a boundary,
+                // so it rejects such a callee with a clean error.
                 if (clo.proto.is_async or clo.proto.is_generator) return error.Unimplemented;
                 assert(args.len <= limits.call_args_max);
                 const boundary = self.fp;

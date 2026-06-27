@@ -3011,6 +3011,25 @@ test "register backend: set_prop evaluates the object before the value (eval ord
     try expect_same_completion(oracle.completion(), reg.completion());
 }
 
+test "register backend: a generator method is rejected cleanly; a plain generator call works" {
+    const ta = std.testing.allocator;
+    // A generator/async closure reached as a method (o.gen()) is not built into an iterator by
+    // this backend; it is rejected with a clean NotCallable, never entering a suspendable body
+    // without a coroutine. A plain-call generator IS supported - it builds a coroutine object.
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    // run_register surfaces the raw Unimplemented; the comptime-flag run path maps it to the
+    // RunError-typed NotCallable (where the shared job drain cannot carry Unimplemented).
+    try std.testing.expectError(
+        error.Unimplemented,
+        reg.run_register("var o = {gen: function*(){ yield 1; }}; o.gen();"),
+    );
+    var ok = try Engine.init(ta);
+    defer ok.deinit();
+    try ok.run_register("var g = function*(){ yield 1; }; typeof g();");
+    try std.testing.expectEqualStrings("object", ok.completion().as(value.String).bytes);
+}
+
 test "register backend: GC-value aliasing, property shuffles, and the set_prop case" {
     const ta = std.testing.allocator;
     // The aliasing hazards with HEAP values flowing through registers. Each runs on both
