@@ -1,0 +1,13 @@
+# Property-model head-to-head scripts (Talas vs quickjs-ng)
+
+Identical scripts run on both engines for the Tier 1b M6 moment-of-truth (see
+.context/BENCHMARKS.md "M6 - MOMENT OF TRUTH"). Each has a hot loop sized to fit
+Talas's per-run instruction budget. Run e.g.:
+
+    zig build -Doptimize=ReleaseFast
+    hyperfine -N --runs 60 "./zig-out/bin/talas testdata/bench/vs_quickjs/prop_heavy.js" \
+                           "qjs-ng testdata/bench/vs_quickjs/prop_heavy.js"
+
+- prop_heavy   : object create + own property read/write (monomorphic shapes + IC).
+- poly_shape   : one get_prop site over three shapes (monomorphic IC thrash).
+- proto_method : a prototype method called in a loop (proto IC + this-binding + native).
