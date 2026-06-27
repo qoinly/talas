@@ -2534,6 +2534,80 @@ test "register backend: numeric scripts match the stack oracle" {
     }
 }
 
+test "register backend: use-before-declaration errors identically (no var hoisting)" {
+    const ta = std.testing.allocator;
+    // The subset declares a var at its point in the source - it does NOT hoist. A use BEFORE
+    // the declaration resolves PAST the local (it is not yet in scope) to a global, which is
+    // not defined: a ReferenceError on BOTH backends. The register backend pre-reserves the
+    // var's frame slot at scope entry (the perf fix that keeps a loop's cond/update temps off a
+    // body var), but keeps that slot INVISIBLE to name resolution until the declaration, so the
+    // forward reference still misses it - identical to the stack oracle.
+    const forward = [_][]const u8{
+        "typeof x; var x = 5;", // typeof a not-yet-declared var: x is not defined
+        "y; var y = 1;", // a bare forward reference
+        "var a = b; var b = 2;", // an initializer forward-references a later var
+        "if (1) { c; } var c = 3;", // a forward reference from inside a block
+        "for (var i = 0; i < 1; i = i + 1) { d; var d = 4; }", // a loop body, before its var
+    };
+    for (forward) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try std.testing.expectError(error.ReferenceError, oracle.run_script(src));
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try std.testing.expectError(error.ReferenceError, reg.run_register(src));
+    }
+}
+
+test "register backend: var x = x resolves x to the outer/global (declare-after-compile)" {
+    const ta = std.testing.allocator;
+    // `var x = x` compiles the initializer while the new x is still INVISIBLE, so the RHS x
+    // resolves to an outer/global x - the oracle's declare-after-compile order, NOT a self-read
+    // of the binding being declared. With a global x set first, both backends read it.
+    {
+        const src = "x = 9; var x = x; x";
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try oracle.run_script(src);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try reg.run_register(src);
+        try std.testing.expectEqual(@as(f64, 9), reg.completion().as_number());
+        try expect_same_completion(oracle.completion(), reg.completion());
+    }
+    // With NO outer x, the RHS forward reference is unresolved: a ReferenceError on both.
+    {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try std.testing.expectError(error.ReferenceError, oracle.run_script("var z = z; z"));
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try std.testing.expectError(error.ReferenceError, reg.run_register("var z = z; z"));
+    }
+}
+
+test "register backend: an object built in a loop body keeps its shape (no cache thrash)" {
+    const ta = std.testing.allocator;
+    // The create-in-a-loop shape: a `var o = {a, b}` rebuilt each iteration, with the loop
+    // cond and update around it. The register backend pre-reserves o's slot ABOVE the temp
+    // floor, so the cond's compare temp and the update's scratch never land on o and drop its
+    // live object before the body rebuilds it (the shape-transition-cache thrash the perf fix
+    // removes). Output and heap cleanliness must still match the oracle. Covers nested loops, a
+    // var declared in an if, and a var declared inside the loop body.
+    const scripts = [_][]const u8{
+        "var s = 0; for (var i = 0; i < 50; i = i + 1)" ++
+            " { var o = {a: i, b: i + 1}; s = s + o.b; } s",
+        "var t = 0; for (var i = 0; i < 30; i = i + 1) {" ++
+            " var o = {a: i, b: i + 1}; o.a = o.a + 1; t = t + o.a + o.b; } t",
+        "var s = 0; for (var i = 0; i < 5; i = i + 1) {" ++
+            " for (var j = 0; j < 5; j = j + 1) { var o = {a: i, b: j}; s = s + o.a + o.b; } } s",
+        "var s = 0; for (var i = 0; i < 10; i = i + 1) {" ++
+            " if (i > 4) { var o = {a: i}; s = s + o.a; } } s", // a var declared in an if-in-loop
+        "var o; for (var i = 0; i < 3; i = i + 1) { o = {a: i}; } o.a", // a var declared outside
+    };
+    for (scripts) |src| try expect_register_matches(ta, src);
+}
+
 test "register backend: the for-update aliasing case (r_add i,i,1) counts correctly" {
     const ta = std.testing.allocator;
     var reg = try Engine.init(ta);

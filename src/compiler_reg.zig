@@ -131,6 +131,14 @@ const RegCompiler = struct {
     prop_ic: std.ArrayList(bc.PropCache) = .empty,
     locals: std.ArrayList([]const u8) = .empty,
     local_const: std.ArrayList(bool) = .empty,
+    // Parallel to `locals`: whether each slot is VISIBLE to name resolution. Params start
+    // visible; a var slot the entry pre-scan reserves starts invisible and is flipped visible
+    // at its own declaration, so a use BEFORE the declaration resolves past it to a global -
+    // the subset's no-hoist rule. The pre-scan reserves every var up front so the temp
+    // watermark sits above every var slot (a loop's cond/update temps then cannot land on a
+    // body-declared var and drop its live object mid-loop), but resolution stays declare-at-
+    // point, matching the stack oracle.
+    local_visible: std.ArrayList(bool) = .empty,
     // Top-level `const` names (a global has no slot); a later store to one is rejected. Held
     // on the root compiler; a nested scope reaches it through root().
     const_globals: std.ArrayList([]const u8) = .empty,
@@ -266,6 +274,7 @@ const RegCompiler = struct {
 
     fn local_count(self: *const RegCompiler) u32 {
         assert(self.local_const.items.len == self.locals.items.len);
+        assert(self.local_visible.items.len == self.locals.items.len);
         return @intCast(self.locals.items.len);
     }
 
@@ -305,13 +314,20 @@ const RegCompiler = struct {
         self.free_reg = self.local_count();
     }
 
-    fn declare_local(self: *RegCompiler, name: []const u8, is_const: bool) Error!u32 {
+    fn declare_local(
+        self: *RegCompiler,
+        name: []const u8,
+        is_const: bool,
+        visible: bool,
+    ) Error!u32 {
         assert(name.len > 0);
         if (self.locals.items.len >= limits.local_slot_max) return error.TooManyLocals;
         const slot: u32 = @intCast(self.locals.items.len);
         try self.locals.append(self.arena, name);
         try self.local_const.append(self.arena, is_const);
+        try self.local_visible.append(self.arena, visible);
         assert(self.local_const.items.len == self.locals.items.len);
+        assert(self.local_visible.items.len == self.locals.items.len);
         return slot;
     }
 
@@ -320,9 +336,66 @@ const RegCompiler = struct {
         var i: u32 = @intCast(self.locals.items.len);
         while (i > 0) {
             i -= 1;
+            // Skip a pre-reserved-but-not-yet-declared var (invisible): a use BEFORE its own
+            // declaration resolves past it to a global, the subset's no-hoist rule.
+            if (!self.local_visible.items[i]) continue;
             if (std.mem.eql(u8, self.locals.items[i], name)) return i;
         }
         return null;
+    }
+
+    // Find a slot for `name` IGNORING the visible flag - the pre-scan/declaration lookup. A
+    // pre-reserved var sits in `locals` (invisible) before its declaration is reached, so
+    // resolve_local would skip it; this sees it, to dedup a reservation and to locate the slot
+    // compile_var_decl writes and flips visible.
+    fn find_local_any(self: *const RegCompiler, name: []const u8) ?u32 {
+        assert(name.len > 0);
+        var i: u32 = @intCast(self.locals.items.len);
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.locals.items[i], name)) return i;
+        }
+        return null;
+    }
+
+    // Pre-reserve a fixed frame slot for every `var` this scope declares, walking the body in
+    // declaration order and recursing into block / for-init+body / while / if bodies but NOT
+    // into a nested arrow/generator body (a separate scope with its own pre-scan). Each slot
+    // starts INVISIBLE; compile_var_decl flips it visible at the declaration point. A duplicate
+    // name (or a param name) reuses the existing slot. Reserving every var up front fixes the
+    // locals region, so the temp watermark always sits above every var slot.
+    fn prescan_vars(self: *RegCompiler, stmts: []const ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |stmt| try self.prescan_stmt(stmt, depth);
+    }
+
+    fn prescan_stmt(self: *RegCompiler, stmt: ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (stmt) {
+            .var_decl => |decl| try self.prereserve_var(decl.name),
+            .block => |stmts| try self.prescan_vars(stmts, depth + 1),
+            .while_ => |w| try self.prescan_stmt(w.body.*, depth + 1),
+            .for_ => |f| {
+                if (f.init) |init_stmt| try self.prescan_stmt(init_stmt.*, depth + 1);
+                try self.prescan_stmt(f.body.*, depth + 1);
+            },
+            .if_ => |i| {
+                try self.prescan_stmt(i.then.*, depth + 1);
+                if (i.else_) |else_stmt| try self.prescan_stmt(else_stmt.*, depth + 1);
+            },
+            // An expression statement (including a nested arrow/generator body, its own scope)
+            // and a return declare no var in THIS scope.
+            .expr, .return_ => {},
+        }
+    }
+
+    fn prereserve_var(self: *RegCompiler, name: []const u8) Error!void {
+        assert(name.len > 0);
+        // Dedup: a name already reserved (an earlier var, or a param) keeps its one slot.
+        if (self.find_local_any(name) != null) return;
+        const slot = try self.declare_local(name, false, false); // reserved INVISIBLE
+        const r = try self.reserve_reg();
+        assert(r == slot); // a pinned local's declare index IS its register
     }
 
     // Resolves to a frame local (its slot == its register), a capture of an enclosing-
@@ -547,38 +620,53 @@ const RegCompiler = struct {
         depth: u32,
     ) Error!void {
         const save = self.free_reg;
-        // If dst sits at the watermark, claim it so the per-property temps land STRICTLY
-        // above it and cannot clobber the object being built in reg[dst].
+        // Build the literal into a fresh temp, then move it to dst. This keeps dst's prior
+        // value - and its shape - alive THROUGH the build, so a reused-local loop reuses the
+        // shape transition each iteration instead of freeing it (the drop-old on dst) before the
+        // new object exists and then recreating it (a shape-transition-cache thrash). Claim dst
+        // first when it is at the watermark so the build temp lands strictly above it.
         if (dst == self.free_reg) _ = try self.reserve_reg();
-        try self.emit(.r_make_object, dst, @intCast(props.len), 0);
+        const obj = try self.reserve_reg();
+        assert(obj != dst); // a distinct build register, so the closing r_mov to dst is sound
+        try self.emit(.r_make_object, obj, @intCast(props.len), 0);
         for (props) |p| {
             const vsave = self.free_reg;
             const v = try self.reserve_reg();
             try self.compile_expr_to(p.value, v, depth + 1);
             // r_init_prop DUPs reg[v] into the object, so the value survives in reg[v] and
             // is lazily released when the slot is reused or the window unwinds.
-            try self.emit(.r_init_prop, dst, v, try self.add_prop_site(p.key));
+            try self.emit(.r_init_prop, obj, v, try self.add_prop_site(p.key));
             self.free_to(vsave);
         }
+        try self.emit(.r_mov, dst, obj, 0); // drop-old(dst) happens AFTER the build, not before
         self.free_to(save);
     }
 
-    // An array literal: compile each element into a consecutive temp, then r_make_array
-    // MOVEs reg[base..base+count] into the array and nulls the sources. dst may == base (a
-    // `var a = [...]` builds the elements starting at the slot the array will occupy).
+    // An array literal: compile each element into a consecutive temp, build the array into a
+    // temp ABOVE the elements, then move it to dst. r_make_array MOVEs reg[base..base+count]
+    // into the array and nulls the sources. Building into a temp and r_mov'ing keeps dst's
+    // prior value alive THROUGH the build (drop-old happens at the r_mov, after the build) -
+    // the same discipline as compile_object_to, so a reused-local loop never drops dst before
+    // the new array exists. Claim dst first when it is at the watermark so the element block
+    // lands strictly above it.
     fn compile_array_to(
         self: *RegCompiler,
         elems: []const *ast.Expr,
         dst: u32,
         depth: u32,
     ) Error!void {
+        const save = self.free_reg;
+        if (dst == self.free_reg) _ = try self.reserve_reg();
         const base = self.free_reg;
         for (elems) |elem| {
             const r = try self.reserve_reg();
             try self.compile_expr_to(elem, r, depth + 1);
         }
-        try self.emit(.r_make_array, dst, base, @intCast(elems.len));
-        self.free_to(base);
+        const arr = try self.reserve_reg();
+        assert(arr != dst); // a distinct build register, so the closing r_mov to dst is sound
+        try self.emit(.r_make_array, arr, base, @intCast(elems.len));
+        try self.emit(.r_mov, dst, arr, 0); // drop-old(dst) happens AFTER the build, not before
+        self.free_to(save);
     }
 
     // `obj.name = value`: OBJECT is evaluated BEFORE value - the oracle's order (compiler.zig
@@ -731,18 +819,20 @@ const RegCompiler = struct {
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
-        // Params are pinned low registers; free_reg == reg_count == param_count now.
+        // Params are pinned low VISIBLE registers; free_reg == reg_count == param_count now.
         for (arrow.params) |param| {
-            _ = try sub.declare_local(param, false);
+            _ = try sub.declare_local(param, false, true);
             _ = try sub.reserve_reg();
         }
         switch (arrow.body) {
             .expr => |e| {
+                // An expression body declares no var, so there is nothing to pre-reserve.
                 const t = try sub.reserve_reg();
                 try sub.compile_expr_to(e, t, depth + 1);
                 try sub.emit(.r_return, 0, t, 0);
             },
             .block => |stmts| {
+                try sub.prescan_vars(stmts, depth + 1); // pin every body var above the temps
                 for (stmts) |stmt| try sub.compile_stmt(stmt, depth + 1);
                 // Falling off the end returns undefined.
                 sub.stmt_reset();
@@ -773,9 +863,10 @@ const RegCompiler = struct {
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
         for (gen.params) |param| {
-            _ = try sub.declare_local(param, false);
+            _ = try sub.declare_local(param, false, true);
             _ = try sub.reserve_reg();
         }
+        try sub.prescan_vars(gen.body, depth + 1); // pin every body var above the temps
         for (gen.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
         // Falling off the end returns undefined.
         sub.stmt_reset();
@@ -858,19 +949,24 @@ const RegCompiler = struct {
             self.shrink_after(t);
             return;
         }
-        const slot = self.local_count(); // the slot declare_local WILL assign
-        assert(self.free_reg == slot); // stmt_reset put the watermark exactly here
+        // The slot was PRE-RESERVED at scope entry (so the temp watermark sits above every var
+        // and a loop's cond/update temps cannot land on it). Locate it (visibility-blind: the
+        // var is in scope here even while still invisible), compile the initializer while the
+        // name is still INVISIBLE so `var x = x` resolves x to an outer/global (the oracle's
+        // declare-after-compile order), then flip it visible. A duplicate declaration reuses the
+        // one slot, and the latest declaration's const-ness wins (matching the oracle's
+        // latest-shadows resolution).
+        const slot = self.find_local_any(decl.name).?;
+        assert(slot < self.local_count());
+        assert(self.free_reg >= self.local_count()); // stmt_reset put the watermark above the vars
         if (decl.value) |expr| {
-            // Compile the initializer BEFORE declaring, so `var x = x` resolves to an
-            // outer/global x (matching the oracle's declare-after-compile order).
             try self.compile_expr_to(expr, slot, depth + 1);
         } else {
             // Clear a stale lazy-freed temp that may occupy this slot mid-run.
             try self.emit(.r_undef, slot, 0, 0);
         }
-        _ = try self.declare_local(decl.name, decl.is_const);
-        const r = try self.reserve_reg();
-        assert(r == slot); // a named local's declare index IS its register
+        self.local_const.items[slot] = decl.is_const;
+        self.local_visible.items[slot] = true;
     }
 
     // An expression whose value is discarded (a statement or a for-update). An assignment
@@ -1040,6 +1136,11 @@ pub fn compile(
         try compiler.emit(.r_undef, t, 0, 0);
         try compiler.emit(.r_halt, 0, t, 0);
     } else {
+        // Script mode pins top-level vars as frame locals: pre-reserve them ALL (the whole
+        // program, including the completion statement) so the temp watermark sits above every
+        // var. A function-bearing run (top_level_locals false) keeps top-level vars as globals -
+        // no slot, no pre-scan.
+        if (top_level_locals) try compiler.prescan_vars(program, 0);
         for (program[0 .. program.len - 1]) |stmt| try compiler.compile_stmt(stmt, 0);
         const completion = try compiler.emit_completion(program[program.len - 1]);
         try compiler.emit(.r_halt, 0, completion, 0);
