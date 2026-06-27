@@ -71,6 +71,19 @@ pub const Constant = union(enum) {
 /// until its first execution caches the engine slot its name resolves to.
 pub const global_ic_unresolved: u32 = std.math.maxInt(u32);
 
+/// A monomorphic property inline cache: one per get_prop/set_prop SITE. `atom` is the
+/// compile-time property key (the slow-path lookup uses it); `shape_id`/`slot` are
+/// warmed at runtime to the last object shape seen. shape_id starts at the unresolved
+/// sentinel so the first access misses. A cached id is a STABLE never-reused shape id,
+/// not a pointer or a reusable table index, so a freed shape's retired id can only MISS
+/// and re-resolve - the refcount GC needs no IC-invalidation hook.
+pub const PropCache = struct {
+    atom: u32,
+    shape_id: u64 = prop_ic_unresolved,
+    slot: u32 = 0,
+};
+pub const prop_ic_unresolved: u64 = std.math.maxInt(u64);
+
 pub const Chunk = struct {
     code: []const Inst,
     constants: []const Constant,
@@ -81,6 +94,9 @@ pub const Chunk = struct {
     // resolved to (slots are stable, so no invalidation). Mutable despite the
     // const Chunk - an inline cache that warms during the run.
     global_ic: []u32,
+    // Per-site property inline cache: a get_prop/set_prop's operand indexes this.
+    // Mutable elements despite the const Chunk - the cache warms during the run.
+    prop_ic: []PropCache,
 };
 
 pub const FnProto = struct {

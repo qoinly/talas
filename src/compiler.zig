@@ -59,6 +59,8 @@ const Compiler = struct {
     durable_names: bool = false,
     code: std.ArrayList(bc.Inst) = .empty,
     constants: std.ArrayList(bc.Constant) = .empty,
+    // One property-IC entry per get_prop/set_prop site; the op's operand indexes it.
+    prop_ic: std.ArrayList(bc.PropCache) = .empty,
     locals: std.ArrayList([]const u8) = .empty,
     // Parallel to `locals`: whether each slot was declared `const` (rejects a later
     // store_local to it). Top-level `const` names live in const_globals on the root
@@ -94,6 +96,16 @@ const Compiler = struct {
     // and for a persisted closure's bytecode.
     fn intern_atom(self: *Compiler, name: []const u8) Error!u32 {
         return self.atoms.intern(self.persist, name);
+    }
+
+    // Reserves a property-IC site for a get_prop/set_prop on `name`, returning its
+    // index (the op operand). The cache holds the interned atom for the slow path and
+    // an unresolved shape id that the first execution warms.
+    fn add_prop_site(self: *Compiler, name: []const u8) Error!u32 {
+        if (self.prop_ic.items.len >= limits.ic_site_max) return error.CodeTooLong;
+        const index: u32 = @intCast(self.prop_ic.items.len);
+        try self.prop_ic.append(self.arena, .{ .atom = try self.intern_atom(name) });
+        return index;
     }
 
     fn add_constant(self: *Compiler, c: bc.Constant) Error!u32 {
@@ -188,6 +200,7 @@ const Compiler = struct {
             .protos = self.protos.items,
             .local_count = @intCast(self.locals.items.len),
             .global_ic = global_ic,
+            .prop_ic = self.prop_ic.items, // already unresolved-initialized per site
         };
     }
 
@@ -338,7 +351,7 @@ const Compiler = struct {
             },
             .member => |m| {
                 try self.compile_expr(m.object, depth + 1);
-                try self.emit(.get_prop, try self.intern_atom(m.name));
+                try self.emit(.get_prop, try self.add_prop_site(m.name));
             },
             .index => |idx| {
                 try self.compile_expr(idx.object, depth + 1);
@@ -358,7 +371,7 @@ const Compiler = struct {
             .set_prop => |sp| {
                 try self.compile_expr(sp.object, depth + 1);
                 try self.compile_expr(sp.value, depth + 1);
-                try self.emit(.set_prop, try self.intern_atom(sp.name));
+                try self.emit(.set_prop, try self.add_prop_site(sp.name));
             },
             .arrow => |arrow| try self.compile_arrow(arrow.*, depth),
             .gen_fn => |gen| try self.compile_gen_fn(gen.*, depth),
@@ -384,7 +397,7 @@ const Compiler = struct {
                     const m = c.callee.member;
                     try self.compile_expr(m.object, depth + 1);
                     try self.emit(.dup, 0);
-                    try self.emit(.get_prop, try self.intern_atom(m.name));
+                    try self.emit(.get_prop, try self.add_prop_site(m.name));
                     for (c.args) |arg| try self.compile_expr(arg, depth + 1);
                     try self.emit(.call_method, @intCast(c.args.len));
                 } else {

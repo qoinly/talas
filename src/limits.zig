@@ -30,6 +30,10 @@ pub const shape_count_max: u32 = 1 << 16;
 /// A shape past this many properties builds a lazy atom->slot table so lookup stays
 /// O(1) instead of walking the parent chain.
 pub const shape_hashed_threshold: u32 = 8;
+/// Fail-fast ceiling on property inline-cache sites in one chunk (one per
+/// get_prop/set_prop). Sites scale with code length, so this stays below the practical
+/// code_len_max site count and a pathological chunk hits it instead of growing the IC.
+pub const ic_site_max: u32 = code_len_max;
 pub const capture_max: u32 = 64;
 pub const local_slot_max: u32 = 256;
 pub const code_len_max: u32 = 64 * 1024;

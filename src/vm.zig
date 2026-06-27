@@ -31,6 +31,7 @@ pub const empty_chunk = bc.Chunk{
     .protos = &.{},
     .local_count = 0,
     .global_ic = &.{},
+    .prop_ic = &.{},
 };
 
 pub const Error = error{
@@ -265,7 +266,7 @@ pub const Vm = struct {
                 continue :dispatch inst.op;
             },
             .get_prop => {
-                try self.exec_get_prop(inst.operand);
+                try self.exec_get_prop(frame.chunk, inst.operand);
                 inst = try self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -285,7 +286,7 @@ pub const Vm = struct {
                 continue :dispatch inst.op;
             },
             .set_prop => {
-                try self.exec_set_prop(inst.operand);
+                try self.exec_set_prop(frame.chunk, inst.operand);
                 inst = try self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -504,14 +505,26 @@ pub const Vm = struct {
         self.host.globals.set_at(self.host.heap, slot, self.pop());
     }
 
-    fn exec_get_prop(self: *Vm, key_atom: u32) Error!void {
+    fn exec_get_prop(self: *Vm, chunk: *const bc.Chunk, site: u32) Error!void {
+        assert(site < chunk.prop_ic.len);
+        const ic = &chunk.prop_ic[site];
         const obj = self.pop();
         defer gc.drop(self.heap, obj);
         switch (obj.kind()) {
             .object => {
-                // The operand is the pre-interned property atom, so no name hash on
-                // the hot path - a u32-keyed lookup.
-                const prop = obj.as(value.Object).get(key_atom);
+                const o = obj.as(value.Object);
+                // IC hot path: one id compare + an indexed load. A cached id is a
+                // stable never-reused shape id, so a stale entry only ever misses.
+                const prop = if (o.shape.id == ic.shape_id) blk: {
+                    assert(ic.slot < o.slots.len);
+                    break :blk o.slots[ic.slot];
+                } else blk: {
+                    // Miss: resolve through the shape, then warm the cache to it.
+                    const slot = o.shape.find_slot(ic.atom) orelse break :blk Value.undef;
+                    ic.shape_id = o.shape.id;
+                    ic.slot = slot;
+                    break :blk o.slots[slot];
+                };
                 gc.dup(prop);
                 self.push(prop);
             },
@@ -519,17 +532,17 @@ pub const Vm = struct {
             // resolve the atom to its name to compare (off the object hot path).
             .array => {
                 const len = obj.as(value.Array).items.len;
-                self.push(length_or_undef(self.heap.atoms.name(key_atom), len));
+                self.push(length_or_undef(self.heap.atoms.name(ic.atom), len));
             },
             .string => {
                 const len = obj.as(value.String).bytes.len;
-                self.push(length_or_undef(self.heap.atoms.name(key_atom), len));
+                self.push(length_or_undef(self.heap.atoms.name(ic.atom), len));
             },
             else => {
                 self.err_message = std.fmt.allocPrint(
                     self.arena,
                     "cannot read '{s}' of {s}",
-                    .{ self.heap.atoms.name(key_atom), obj.type_name() },
+                    .{ self.heap.atoms.name(ic.atom), obj.type_name() },
                 ) catch null;
                 return error.TypeError;
             },
@@ -560,7 +573,9 @@ pub const Vm = struct {
     }
 
     // `obj.name = value`: stores the value and leaves it as the expression's result.
-    fn exec_set_prop(self: *Vm, key: u32) Error!void {
+    fn exec_set_prop(self: *Vm, chunk: *const bc.Chunk, site: u32) Error!void {
+        assert(site < chunk.prop_ic.len);
+        const ic = &chunk.prop_ic[site];
         const v = self.pop();
         const obj = self.pop();
         defer gc.drop(self.heap, obj);
@@ -569,14 +584,29 @@ pub const Vm = struct {
             self.err_message = std.fmt.allocPrint(
                 self.arena,
                 "cannot set '{s}' of {s}",
-                .{ self.heap.atoms.name(key), obj.type_name() },
+                .{ self.heap.atoms.name(ic.atom), obj.type_name() },
             ) catch null;
             return error.TypeError;
         }
-        obj.as(value.Object).set(self.heap, key, v) catch |e| {
-            gc.drop(self.heap, v);
-            return e;
-        };
+        const o = obj.as(value.Object);
+        if (o.shape.id == ic.shape_id) {
+            // IC hit: the property exists at the cached slot in this shape; overwrite.
+            assert(ic.slot < o.slots.len);
+            const old = o.slots[ic.slot];
+            o.slots[ic.slot] = v;
+            gc.drop(self.heap, old);
+        } else {
+            // Miss: a new key transitions the shape, an existing key overwrites; then
+            // warm the cache to the resulting layout for the next write here.
+            o.set(self.heap, ic.atom, v) catch |e| {
+                gc.drop(self.heap, v);
+                return e;
+            };
+            if (o.shape.find_slot(ic.atom)) |slot| {
+                ic.shape_id = o.shape.id;
+                ic.slot = slot;
+            }
+        }
         gc.dup(v); // the original ref moved into the slot; the result keeps its own
         self.push(v);
     }
@@ -1089,6 +1119,7 @@ fn gen_proto(
             .protos = &.{},
             .local_count = local_count,
             .global_ic = &.{}, // the hand-built test chunks access no globals
+            .prop_ic = &.{}, // and no properties
         },
         .param_count = param_count,
         .capture_count = 0,

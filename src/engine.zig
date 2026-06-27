@@ -1195,6 +1195,23 @@ test "engine: object literals, property read, and property write" {
     try std.testing.expectError(error.TypeError, engine.run("var n = 3; n.x = 1;"));
 }
 
+test "engine: the property inline cache warms, hits, and re-resolves across shapes" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try register_console(&engine);
+    // A monomorphic read site in a loop: warms once, then hits.
+    try engine.run("var o = {a: 5}; var s = 0; for (var i = 0; i < 4; i = i + 1) s = s + o.a; s;");
+    try std.testing.expectEqual(@as(f64, 20), engine.completion().as_number());
+    // One get_prop site seeing TWO layouts must re-resolve, never false-hit: in {v} the
+    // key v is slot 0, in {w, v} it is slot 1. A stale slot would return w's value.
+    try engine.run("var f = (x) => x.v; var a = {v: 1}; var b = {w: 0, v: 2}; f(a) + f(b) + f(a);");
+    try std.testing.expectEqual(@as(f64, 4), engine.completion().as_number());
+    // A monomorphic write site in a loop: warms once, then overwrites in place.
+    try engine.run("var p = {n: 0}; for (var i = 0; i < 3; i = i + 1) p.n = p.n + 2; p.n;");
+    try std.testing.expectEqual(@as(f64, 6), engine.completion().as_number());
+}
+
 test "engine: bind_completion exposes the last value as a global, skipping undefined" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
