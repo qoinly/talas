@@ -530,7 +530,11 @@ pub const Heap = struct {
 };
 
 /// Increment a GC value's refcount; a no-op for an immediate.
-pub fn dup(v: Value) void {
+// dup/drop run on EVERY value the VM moves, so the common case - a non-GC immediate -
+// must stay a branch-and-return with no call. drop's free-at-zero tail lives out-of-line
+// in drop_ref so drop itself inlines; inlining that free path instead kept drop
+// out-of-line and a per-op call dominated the hot loop.
+pub inline fn dup(v: Value) void {
     if (v.header()) |header| {
         assert(header.ref_count < std.math.maxInt(u32));
         header.ref_count += 1;
@@ -539,8 +543,14 @@ pub fn dup(v: Value) void {
 
 /// Decrement a GC value's refcount; at zero, free it and the subgraph it solely
 /// owns. A no-op for an immediate.
-pub fn drop(heap: *Heap, v: Value) void {
-    const header = v.header() orelse return;
+pub inline fn drop(heap: *Heap, v: Value) void {
+    if (v.header()) |header| drop_ref(heap, header);
+}
+
+// The out-of-line tail of drop: decrement the ref and, at zero, free the subgraph. Kept
+// separate so drop's fast path (a non-GC immediate) inlines without dragging the big
+// free_subgraph into every call site.
+fn drop_ref(heap: *Heap, header: *GCHeader) void {
     assert(header.ref_count > 0);
     header.ref_count -= 1;
     if (header.ref_count == 0) free_subgraph(heap, header);
