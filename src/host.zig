@@ -143,7 +143,7 @@ pub fn build_console(heap: *gc.Heap) gc.Error!*Object {
     const console_obj = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(console_obj));
     try console_obj.set_named(heap, "log", Value.from_native(&console_log));
-    assert(console_obj.props.count() == 1);
+    assert(console_obj.shape.prop_count == 1);
     return console_obj;
 }
 
@@ -211,6 +211,6 @@ pub fn build_math(heap: *gc.Heap) gc.Error!*Object {
     try math.set_named(heap, "pow", Value.from_native(&math_pow));
     try math.set_named(heap, "min", Value.from_native(&math_min));
     try math.set_named(heap, "max", Value.from_native(&math_max));
-    assert(math.props.count() == 8);
+    assert(math.shape.prop_count == 8);
     return math;
 }

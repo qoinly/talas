@@ -25,6 +25,8 @@ pub const Error = error{
     TooManyReactions,
     TooManyObjects,
     TooManyAtoms,
+    PropertyCountExceeded,
+    TooManyShapes,
     OutOfMemory,
 };
 
@@ -437,7 +439,7 @@ fn make_settled_entry(heap: *gc.Heap, val: Value, is_rejection: bool) Error!Valu
         gc.drop(heap, val);
         return error_from(err);
     };
-    assert(obj.props.count() == 2); // status + value/reason
+    assert(obj.shape.prop_count == 2); // status + value/reason
     return Value.ref(obj);
 }
 
@@ -449,10 +451,13 @@ fn drop_reaction(heap: *gc.Heap, reaction: Reaction) void {
     if (reaction.combinator) |cb| gc.drop(heap, Value.ref(cb));
 }
 
-fn error_from(err: error{ OutOfMemory, TooManyAtoms }) Error {
+fn error_from(err: gc.Error) Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooManyAtoms => error.TooManyAtoms,
+        error.TooManyObjects => error.TooManyObjects,
+        error.PropertyCountExceeded => error.PropertyCountExceeded,
+        error.TooManyShapes => error.TooManyShapes,
     };
 }
 

@@ -16,11 +16,13 @@ pub const Error = error{
     NestingTooDeep,
     TooManyObjects,
     TooManyAtoms,
+    PropertyCountExceeded,
+    TooManyShapes,
     OutOfMemory,
 };
 
 // Objects and arrays are built on the GC heap (so a script can hold them); their
-// payloads (props, items) use heap.gpa so the collector frees them. A string value
+// payloads (slots, items) use heap.gpa so the collector frees them. A string value
 // is a refcounted heap String (it may be stored and outlive the arena); object keys
 // are interned to engine-durable atoms (set_named), so the parsed object owns no
 // borrowed key once the arena resets. A parse failure drops whatever subtree was built.
@@ -247,7 +249,7 @@ test "json rejects malformed input and leaks nothing" {
     // dropped exactly once (by the object), never twice.
     try std.testing.expectError(error.InvalidJson, parse(&heap, a, "{\"a\":{} 2}"));
     try std.testing.expectError(error.InvalidJson, parse(&heap, a, "{\"a\":[1] 3}"));
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
 test "json enforces a depth cap and leaks nothing" {
@@ -264,7 +266,7 @@ test "json enforces a depth cap and leaks nothing" {
     i = 0;
     while (i < depth) : (i += 1) try src.append(a, ']');
     try std.testing.expectError(error.NestingTooDeep, parse(&heap, a, src.items));
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
 test "json frees a partial tree when a heap allocation fails mid-build" {
@@ -284,7 +286,7 @@ test "json frees a partial tree when a heap allocation fails mid-build" {
         } else |err| {
             try std.testing.expect(err == error.OutOfMemory);
         }
-        try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+        try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
         heap.deinit();
     }
 }

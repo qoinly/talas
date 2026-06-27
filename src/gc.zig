@@ -26,6 +26,9 @@ pub const ObjKind = enum(u6) {
     coroutine,
     combinator,
     finalization_registry,
+    // Last: keeps the one-for-one cast to value.Kind (shape is also last there). A
+    // Shape is GC-managed/refcounted but never wrapped in a user-facing Value.
+    shape,
 };
 
 pub const Flags = packed struct(u8) {
@@ -73,6 +76,10 @@ pub const Error = error{
     // The atom table (hung off the heap) hit atom_count_max while interning a
     // property key; a heap-level resource ceiling alongside TooManyObjects.
     TooManyAtoms,
+    // Object-model ceilings: one object exceeded property_count_max own properties,
+    // or the engine exceeded shape_count_max distinct live shapes.
+    PropertyCountExceeded,
+    TooManyShapes,
     OutOfMemory,
 };
 
@@ -98,6 +105,15 @@ pub const Heap = struct {
     // heap because the heap is already threaded to every object-creating site; freed
     // wholesale at deinit, after the leak asserts (its bytes are not GC-charged).
     atoms: atom.AtomTable = .{},
+    // Object-model state (hung off the heap for the same reason as atoms). The
+    // shape_hash is a NON-OWNING transition index (parent_id,key_atom,flags)->child,
+    // pruned in free_cell's .shape arm; next_shape_id is monotonic and never reused
+    // (the IC identity); root_shape is the engine-rooted empty-object shape (lazy);
+    // shape_count bounds live shape cells.
+    shape_hash: std.AutoHashMapUnmanaged(value.PropKey, *value.Shape) = .{},
+    next_shape_id: u64 = 0,
+    root_shape: ?*value.Shape = null,
+    shape_count: u32 = 0,
     list: ?*GCHeader = null,
     weak_list: ?*value.WeakRef = null,
     // Every FinalizationRegistry, threaded so a freed object can find the cells
@@ -120,6 +136,15 @@ pub const Heap = struct {
 
     pub fn init(gpa: std.mem.Allocator) Heap {
         return .{ .gpa = gpa };
+    }
+
+    /// Live USER cells: the total minus internal shape cells (the root shape + the
+    /// shared hidden classes). Shapes are an implementation detail of the layout, so
+    /// the no-leak invariant the tests assert is about user objects; a leaked SHAPE is
+    /// caught separately by the shape_count == 0 assert at deinit.
+    pub fn user_live_count(self: *const Heap) u32 {
+        assert(self.live_count >= self.shape_count);
+        return self.live_count - self.shape_count;
     }
 
     /// Charge `extra` newly-allocated bytes against the GC-heap total and advance
@@ -145,14 +170,45 @@ pub const Heap = struct {
             drop(self, pf.held);
         }
         self.pending_finalizers.deinit(self.gpa);
+        // The engine-rooted empty shape is the heap's own cell: by here all user
+        // objects (and thus their child shapes) are freed, so root is a leaf whose
+        // drop reclaims exactly one cell. Drop it before the leak asserts.
+        if (self.root_shape) |r| {
+            self.root_shape = null;
+            drop(self, Value.ref(r));
+        }
+        assert(self.shape_hash.count() == 0); // every child shape pruned itself at free
+        assert(self.shape_count == 0);
         assert(self.list == null);
         assert(self.weak_list == null);
         assert(self.fin_list == null);
         assert(self.live_count == 0);
         assert(self.bytes_allocated == 0);
-        // The atom table is engine-durable and off the GC list, so it is freed after
-        // the leak asserts (its bytes were never charged to bytes_allocated).
+        // The atom table + shape-hash are engine-durable and off the GC list, so they
+        // are freed after the leak asserts (their bytes were never GC-charged).
+        self.shape_hash.deinit(self.gpa);
         self.atoms.deinit(self.gpa);
+    }
+
+    /// The engine-rooted empty-object shape (no properties, no proto), created lazily
+    /// so Heap.init stays infallible. The heap holds one rooting ref, dropped at
+    /// deinit; every fresh object starts here and transitions away as keys are added.
+    pub fn root_shape_of(self: *Heap) Error!*value.Shape {
+        if (self.root_shape) |r| return r;
+        const r = try self.create(value.Shape, .shape);
+        self.shape_count += 1;
+        r.id = self.next_shape_id;
+        r.parent = null;
+        r.parent_id = 0;
+        r.key_atom = 0;
+        r.key_flags = 0;
+        r.proto = null;
+        r.slot_index = 0;
+        r.prop_count = 0;
+        r.hashed = null;
+        self.next_shape_id += 1;
+        self.root_shape = r;
+        return r;
     }
 
     /// A new object enters at ref_count 1 (the creating reference) and at the
@@ -230,9 +286,13 @@ pub const Heap = struct {
         switch (header.kind()) {
             .object => {
                 const obj: *value.Object = parent_of(value.Object, header);
-                obj.props.deinit(self.gpa);
-                assert(self.bytes_allocated >= @sizeOf(value.Object));
-                self.bytes_allocated -= @sizeOf(value.Object);
+                // Deref-free: bill slots.len, NOT obj.shape.prop_count - the shape ref
+                // was already decremented (drop_children / the collector) and may be
+                // freed by the time this cell is reclaimed.
+                const slots_bytes = obj.slots.len * @sizeOf(value.Value);
+                self.gpa.free(obj.slots);
+                assert(self.bytes_allocated >= @sizeOf(value.Object) + slots_bytes);
+                self.bytes_allocated -= @sizeOf(value.Object) + slots_bytes;
                 self.gpa.destroy(obj);
             },
             .array => {
@@ -299,6 +359,24 @@ pub const Heap = struct {
                 assert(self.bytes_allocated >= @sizeOf(value.String) + payload);
                 self.bytes_allocated -= @sizeOf(value.String) + payload;
                 self.gpa.destroy(s);
+            },
+            .shape => {
+                const shp: *value.Shape = parent_of(value.Shape, header);
+                // Prune the NON-OWNING shape_hash entry DEREF-FREE via the denormalized
+                // parent_id: the parent may already be freed, so we must not read
+                // shp.parent. ids are never reused, so the key cannot false-collide.
+                // The root (parent == null) was never inserted.
+                if (shp.parent != null) _ = self.shape_hash.remove(.{
+                    .parent_id = shp.parent_id,
+                    .key_atom = shp.key_atom,
+                    .flags = shp.key_flags,
+                });
+                if (shp.hashed) |*h| h.deinit(self.gpa);
+                assert(self.shape_count > 0);
+                self.shape_count -= 1;
+                assert(self.bytes_allocated >= @sizeOf(value.Shape));
+                self.bytes_allocated -= @sizeOf(value.Shape);
+                self.gpa.destroy(shp);
             },
         }
         self.live_count -= 1;
@@ -464,8 +542,8 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
     switch (header.kind()) {
         .object => {
             const obj: *value.Object = parent_of(value.Object, header);
-            var it = obj.props.valueIterator();
-            while (it.next()) |child| decref_child(heap, child.*, pending);
+            for (obj.slots[0..obj.shape.prop_count]) |child| decref_child(heap, child, pending);
+            decref_child(heap, Value.ref(obj.shape), pending); // the owning shape edge
         },
         .array => {
             const arr: *value.Array = parent_of(value.Array, header);
@@ -506,6 +584,11 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
             for (reg.cells.items) |cell| decref_child(heap, cell.held, pending);
         },
         .string => {}, // a string is a leaf: no owned GC children to walk
+        .shape => {
+            const shp: *value.Shape = parent_of(value.Shape, header);
+            if (shp.parent) |p| decref_child(heap, Value.ref(p), pending);
+            if (shp.proto) |pr| decref_child(heap, Value.ref(pr), pending);
+        },
     }
 }
 
@@ -604,8 +687,8 @@ fn decref_internal(header: *GCHeader) void {
     switch (header.kind()) {
         .object => {
             const obj: *value.Object = parent_of(value.Object, header);
-            var it = obj.props.valueIterator();
-            while (it.next()) |child| decref_one(child.*);
+            for (obj.slots[0..obj.shape.prop_count]) |child| decref_one(child);
+            decref_one(Value.ref(obj.shape)); // the owning shape edge
         },
         .array => {
             const arr: *value.Array = parent_of(value.Array, header);
@@ -646,6 +729,11 @@ fn decref_internal(header: *GCHeader) void {
             for (reg.cells.items) |cell| decref_one(cell.held);
         },
         .string => {}, // a string is a leaf: no owned GC children to walk
+        .shape => {
+            const shp: *value.Shape = parent_of(value.Shape, header);
+            if (shp.parent) |p| decref_one(Value.ref(p));
+            if (shp.proto) |pr| decref_one(Value.ref(pr));
+        },
     }
 }
 
@@ -662,8 +750,8 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
     switch (header.kind()) {
         .object => {
             const obj: *value.Object = parent_of(value.Object, header);
-            var it = obj.props.valueIterator();
-            while (it.next()) |child| restore_one(child.*, worklist, top, cap);
+            for (obj.slots[0..obj.shape.prop_count]) |child| restore_one(child, worklist, top, cap);
+            restore_one(Value.ref(obj.shape), worklist, top, cap); // the owning shape edge
         },
         .array => {
             const arr: *value.Array = parent_of(value.Array, header);
@@ -703,6 +791,11 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
             for (reg.cells.items) |cell| restore_one(cell.held, worklist, top, cap);
         },
         .string => {}, // a string is a leaf: no owned GC children to walk
+        .shape => {
+            const shp: *value.Shape = parent_of(value.Shape, header);
+            if (shp.parent) |p| restore_one(Value.ref(p), worklist, top, cap);
+            if (shp.proto) |pr| restore_one(Value.ref(pr), worklist, top, cap);
+        },
     }
 }
 
@@ -757,7 +850,7 @@ test "create threads objects onto the list and tracks counters" {
     const a = try heap.create(TestObj, .object);
     const b = try heap.create(TestObj, .array);
     const c = try heap.create(TestObj, .string);
-    try std.testing.expectEqual(@as(u32, 3), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 3), heap.user_live_count());
     try std.testing.expectEqual(@as(u64, 3 * @sizeOf(TestObj)), heap.bytes_allocated);
     try std.testing.expectEqual(@as(u32, 3), list_len(&heap));
     // create pushes to the front, so the newest is the head.
@@ -779,13 +872,13 @@ test "destroy unlinks the middle node and keeps the list intact" {
     const b = try heap.create(TestObj, .object);
     const c = try heap.create(TestObj, .object);
     heap.destroy(TestObj, b);
-    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 2), heap.user_live_count());
     try std.testing.expectEqual(@as(u32, 2), list_len(&heap));
 
     heap.destroy(TestObj, c);
     heap.destroy(TestObj, a);
     try std.testing.expect(heap.list == null);
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
     try std.testing.expectEqual(@as(u64, 0), heap.bytes_allocated);
 }
 
@@ -812,13 +905,13 @@ test "dup and drop balance an object's refcount" {
     var heap = Heap.init(std.testing.allocator);
     defer heap.deinit();
     const obj = try value.new_object(&heap);
-    try std.testing.expectEqual(@as(u32, 1), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 1), heap.user_live_count());
     dup(Value.ref(obj));
     try std.testing.expectEqual(@as(u32, 2), obj.header.ref_count);
     drop(&heap, Value.ref(obj));
-    try std.testing.expectEqual(@as(u32, 1), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 1), heap.user_live_count());
     drop(&heap, Value.ref(obj));
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
 test "drop is a no-op for immediates" {
@@ -827,7 +920,7 @@ test "drop is a no-op for immediates" {
     drop(&heap, Value.num(7));
     drop(&heap, Value.undef);
     dup(Value.from_bool(true));
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
 test "dropping a parent cascades through object and array children" {
@@ -838,14 +931,15 @@ test "dropping a parent cascades through object and array children" {
     items[0] = Value.ref(child);
     const arr = try value.new_array(&heap, items);
     const parent = try value.new_object(&heap);
-    try parent.set(heap.gpa, 0, Value.ref(arr));
-    try std.testing.expectEqual(@as(u32, 3), heap.live_count);
+    try parent.set(&heap, 0, Value.ref(arr));
+    try std.testing.expectEqual(@as(u32, 3), heap.user_live_count());
 
     // parent solely owns arr, arr solely owns child; one drop frees all three.
     drop(&heap, Value.ref(parent));
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
-    try std.testing.expect(heap.list == null);
-    try std.testing.expectEqual(@as(u64, 0), heap.bytes_allocated);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+    // Every user cell and parent's child shape are freed; only the rooted empty shape
+    // remains (deinit reclaims it).
+    try std.testing.expectEqual(@as(u32, 1), heap.live_count);
 }
 
 test "collect_cycles frees an unreachable object cycle" {
@@ -853,17 +947,17 @@ test "collect_cycles frees an unreachable object cycle" {
     defer heap.deinit();
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, 0, Value.ref(b));
+    try a.set(&heap, 0, Value.ref(b));
     dup(Value.ref(b));
-    try b.set(heap.gpa, 0, Value.ref(a));
+    try b.set(&heap, 0, Value.ref(a));
     dup(Value.ref(a));
     // Drop the local refs; a <-> b is now an unreachable cycle refcount cannot free.
     drop(&heap, Value.ref(a));
     drop(&heap, Value.ref(b));
-    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 2), heap.user_live_count());
     collect_cycles(&heap);
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
-    try std.testing.expect(heap.list == null);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+    try std.testing.expectEqual(@as(u32, 1), heap.live_count); // only the rooted shape remains
 }
 
 test "collect_cycles frees a longer unreachable cycle" {
@@ -872,18 +966,18 @@ test "collect_cycles frees a longer unreachable cycle" {
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
     const c = try value.new_object(&heap);
-    try a.set(heap.gpa, 0, Value.ref(b));
+    try a.set(&heap, 0, Value.ref(b));
     dup(Value.ref(b));
-    try b.set(heap.gpa, 0, Value.ref(c));
+    try b.set(&heap, 0, Value.ref(c));
     dup(Value.ref(c));
-    try c.set(heap.gpa, 0, Value.ref(a));
+    try c.set(&heap, 0, Value.ref(a));
     dup(Value.ref(a));
     drop(&heap, Value.ref(a));
     drop(&heap, Value.ref(b));
     drop(&heap, Value.ref(c));
-    try std.testing.expectEqual(@as(u32, 3), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 3), heap.user_live_count());
     collect_cycles(&heap);
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
 test "collect_cycles keeps a cycle reachable from an external root" {
@@ -891,21 +985,101 @@ test "collect_cycles keeps a cycle reachable from an external root" {
     defer heap.deinit();
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, 0, Value.ref(b));
+    try a.set(&heap, 0, Value.ref(b));
     dup(Value.ref(b));
-    try b.set(heap.gpa, 0, Value.ref(a));
+    try b.set(&heap, 0, Value.ref(a));
     dup(Value.ref(a));
     // Drop only b's local ref; `a` stays externally referenced (this test holds it),
     // so the whole cycle is reachable and must survive with refcounts restored.
     drop(&heap, Value.ref(b));
     collect_cycles(&heap);
-    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 2), heap.user_live_count());
     try std.testing.expectEqual(@as(u32, 2), a.header.ref_count);
     try std.testing.expectEqual(@as(u32, 1), b.header.ref_count);
     // Now drop the external ref and collect again: the cycle is unreachable.
     drop(&heap, Value.ref(a));
     collect_cycles(&heap);
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "collect_cycles frees a shape-proto cycle and returns to the rooted baseline" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const kx = try heap.atoms.intern(heap.gpa, "x");
+    const ky = try heap.atoms.intern(heap.gpa, "y");
+    const a = try value.new_object(&heap);
+    const b = try value.new_object(&heap);
+    try a.set(&heap, kx, Value.undef); // a.shape becomes SA, a distinct child of root
+    try b.set(&heap, ky, Value.undef); // b.shape becomes SB, a distinct child of root
+    // scripts cannot set a prototype in this subset, so wire the shape cycle by hand:
+    // SA.proto = b, SB.proto = a (owning edges, so dup). The cycle runs through shapes:
+    // a -> SA(.proto) -> b -> SB(.proto) -> a, which refcounting alone cannot free.
+    a.shape.proto = b;
+    dup(Value.ref(b));
+    b.shape.proto = a;
+    dup(Value.ref(a));
+    drop(&heap, Value.ref(a));
+    drop(&heap, Value.ref(b));
+    try std.testing.expectEqual(@as(u32, 2), heap.user_live_count()); // a, b held only by the cycle
+    collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+    try std.testing.expectEqual(@as(u32, 1), heap.live_count); // only the rooted shape remains
+}
+
+test "objects adding the same key share one shape; a second key forks" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const k = try heap.atoms.intern(heap.gpa, "k");
+    const k2 = try heap.atoms.intern(heap.gpa, "k2");
+    const a = try value.new_object(&heap);
+    const b = try value.new_object(&heap);
+    try a.set(&heap, k, Value.num(1));
+    try b.set(&heap, k, Value.num(2));
+    try std.testing.expect(a.shape == b.shape); // same transition from root -> shared child
+    try std.testing.expectEqual(@as(u32, 1), a.shape.prop_count);
+    try std.testing.expectEqual(@as(f64, 1), a.get(k).as_number());
+    try std.testing.expectEqual(@as(f64, 2), b.get(k).as_number());
+    try a.set(&heap, k2, Value.num(3)); // a forks to a grandchild; b keeps the shared shape
+    try std.testing.expect(a.shape != b.shape);
+    try std.testing.expectEqual(@as(u32, 2), a.shape.prop_count);
+    try std.testing.expectEqual(@as(f64, 3), a.get(k2).as_number());
+    // the first key survives the fork
+    try std.testing.expectEqual(@as(f64, 1), a.get(k).as_number());
+    drop(&heap, Value.ref(a));
+    drop(&heap, Value.ref(b));
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "set fails fast at the shape-count ceiling, leaving the object unchanged" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const k = try heap.atoms.intern(heap.gpa, "k");
+    const a = try value.new_object(&heap);
+    defer drop(&heap, Value.ref(a));
+    const saved = heap.shape_count;
+    heap.shape_count = limits.shape_count_max;
+    try std.testing.expectError(error.TooManyShapes, a.set(&heap, k, Value.num(1)));
+    try std.testing.expectEqual(@as(u32, 0), a.shape.prop_count); // still the root shape
+    heap.shape_count = saved; // the failed transition minted nothing, so the count is unchanged
+}
+
+test "an object holds property_count_max keys then fails fast on one more" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const o = try value.new_object(&heap);
+    defer drop(&heap, Value.ref(o));
+    var i: u32 = 0;
+    while (i < limits.property_count_max) : (i += 1) {
+        var buf: [16]u8 = undefined;
+        const name = std.fmt.bufPrint(&buf, "p{d}", .{i}) catch unreachable;
+        const key = try heap.atoms.intern(heap.gpa, name);
+        try o.set(&heap, key, Value.num(@floatFromInt(i)));
+    }
+    // Well past shape_hashed_threshold, so this read goes through the lazy hashed table.
+    const mid = heap.atoms.lookup("p500").?;
+    try std.testing.expectEqual(@as(f64, 500), o.get(mid).as_number());
+    const overflow = try heap.atoms.intern(heap.gpa, "overflow");
+    try std.testing.expectError(error.PropertyCountExceeded, o.set(&heap, overflow, Value.num(0)));
 }
 
 test "collect_cycles reclaims nothing when nothing is cyclic" {
@@ -915,11 +1089,11 @@ test "collect_cycles reclaims nothing when nothing is cyclic" {
     const items = try heap.gpa.alloc(Value, 1);
     items[0] = Value.ref(a);
     const arr = try value.new_array(&heap, items);
-    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 2), heap.user_live_count());
     collect_cycles(&heap);
-    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 2), heap.user_live_count());
     drop(&heap, Value.ref(arr));
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
 test "the collection threshold grows when a collection frees little" {
@@ -939,14 +1113,14 @@ test "collect_cycles frees a cycle through array items" {
     const items = try heap.gpa.alloc(Value, 1);
     items[0] = Value.ref(obj);
     const arr = try value.new_array(&heap, items);
-    try obj.set(heap.gpa, 0, Value.ref(arr));
+    try obj.set(&heap, 0, Value.ref(arr));
     dup(Value.ref(arr));
     // arr's item owns obj, obj's prop owns arr; dropping the local ref leaves an
     // unreachable cycle through the array.
     drop(&heap, Value.ref(arr));
-    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 2), heap.user_live_count());
     collect_cycles(&heap);
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
 test "collect_cycles frees garbage but keeps a node it shares with a root" {
@@ -955,22 +1129,22 @@ test "collect_cycles frees garbage but keeps a node it shares with a root" {
     const shared = try value.new_object(&heap);
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, 0, Value.ref(b));
+    try a.set(&heap, 0, Value.ref(b));
     dup(Value.ref(b));
-    try b.set(heap.gpa, 0, Value.ref(a));
+    try b.set(&heap, 0, Value.ref(a));
     dup(Value.ref(a));
-    try a.set(heap.gpa, 1, Value.ref(shared));
+    try a.set(&heap, 1, Value.ref(shared));
     dup(Value.ref(shared));
     // a <-> b is an unreachable cycle; `shared` is kept by this test (a root) even
     // though the garbage cycle also references it.
     drop(&heap, Value.ref(a));
     drop(&heap, Value.ref(b));
-    try std.testing.expectEqual(@as(u32, 3), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 3), heap.user_live_count());
     collect_cycles(&heap);
-    try std.testing.expectEqual(@as(u32, 1), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 1), heap.user_live_count());
     try std.testing.expectEqual(@as(u32, 1), shared.header.ref_count);
     drop(&heap, Value.ref(shared));
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
 test "maybe_collect does not underflow when live bytes drop below the watermark" {
@@ -980,7 +1154,7 @@ test "maybe_collect does not underflow when live bytes drop below the watermark"
     collect(&heap);
     drop(&heap, Value.ref(keep));
     maybe_collect(&heap);
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
 test "weak_ref derefs its target and is nulled when the target is freed" {
@@ -1003,9 +1177,9 @@ test "the cycle collector nulls a weak_ref into a collected cycle" {
     defer heap.deinit();
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, 0, Value.ref(b));
+    try a.set(&heap, 0, Value.ref(b));
     dup(Value.ref(b));
-    try b.set(heap.gpa, 0, Value.ref(a));
+    try b.set(&heap, 0, Value.ref(a));
     dup(Value.ref(a));
     // A weak ref to `a` does not keep the cycle alive.
     const wr = try value.new_weak_ref(&heap, Value.ref(a));
@@ -1014,7 +1188,7 @@ test "the cycle collector nulls a weak_ref into a collected cycle" {
     try std.testing.expect(wr.deref().is(.object));
     collect_cycles(&heap);
     try std.testing.expect(wr.deref().is(.undef));
-    try std.testing.expectEqual(@as(u32, 1), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 1), heap.user_live_count());
     drop(&heap, Value.ref(wr));
 }
 
@@ -1023,9 +1197,9 @@ test "the cycle collector nulls a finalization cell into a collected cycle" {
     defer heap.deinit();
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, 0, Value.ref(b));
+    try a.set(&heap, 0, Value.ref(b));
     dup(Value.ref(b));
-    try b.set(heap.gpa, 0, Value.ref(a));
+    try b.set(&heap, 0, Value.ref(a));
     dup(Value.ref(a));
     // A registry weakly watches `a`; the registry survives the collection (we
     // hold the only reference), so its cell must not be left dangling at a's
@@ -1037,7 +1211,7 @@ test "the cycle collector nulls a finalization cell into a collected cycle" {
     try std.testing.expect(reg.cells.items[0].target != null);
     collect_cycles(&heap);
     try std.testing.expect(reg.cells.items[0].target == null);
-    try std.testing.expectEqual(@as(u32, 1), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 1), heap.user_live_count());
     drop(&heap, Value.ref(reg));
 }
 
@@ -1046,13 +1220,13 @@ test "a weak back-edge breaks a would-be cycle so refcount alone frees it" {
     defer heap.deinit();
     const obj = try value.new_object(&heap);
     const wr = try value.new_weak_ref(&heap, Value.ref(obj));
-    try obj.set(heap.gpa, 0, Value.ref(wr));
+    try obj.set(&heap, 0, Value.ref(wr));
     dup(Value.ref(wr));
     // obj -> wr is strong, wr -> obj is weak, so this is not a refcount cycle.
     drop(&heap, Value.ref(obj));
-    try std.testing.expectEqual(@as(u32, 1), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 1), heap.user_live_count());
     drop(&heap, Value.ref(wr));
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
 test "freeing a WeakRef nulls another WeakRef that targets it" {
@@ -1077,9 +1251,9 @@ test "dropping a promise drops its result" {
     const p = try value.new_promise(&heap);
     p.state = .fulfilled;
     p.result = Value.ref(child);
-    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 2), heap.user_live_count());
     drop(&heap, Value.ref(p));
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
 test "collect_cycles frees a promise <-> object cycle" {
@@ -1089,10 +1263,10 @@ test "collect_cycles frees a promise <-> object cycle" {
     const p = try value.new_promise(&heap);
     p.state = .fulfilled;
     p.result = Value.ref(obj);
-    try obj.set(heap.gpa, 0, Value.ref(p));
+    try obj.set(&heap, 0, Value.ref(p));
     dup(Value.ref(p));
     drop(&heap, Value.ref(p));
-    try std.testing.expectEqual(@as(u32, 2), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 2), heap.user_live_count());
     collect_cycles(&heap);
-    try std.testing.expectEqual(@as(u32, 0), heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }

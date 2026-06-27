@@ -18,6 +18,18 @@ pub const proto_max: u32 = 256;
 /// a flood of distinct keys (e.g. adversarial JSON) hits this instead of growing the
 /// atom table without bound.
 pub const atom_count_max: u32 = 1 << 16;
+
+/// Object model (hidden classes). property_count_max bounds own properties on one
+/// object; in the add-only subset that equals the shape-chain depth, so shape_depth_max
+/// (the parent-walk assert backstop) is kept >= it and never fires as an error here.
+/// shape_count_max bounds total LIVE shape cells; shapes are deduplicated by transition,
+/// so distinct layouts hit this instead of growing without bound.
+pub const property_count_max: u32 = 1024;
+pub const shape_depth_max: u32 = 1024;
+pub const shape_count_max: u32 = 1 << 16;
+/// A shape past this many properties builds a lazy atom->slot table so lookup stays
+/// O(1) instead of walking the parent chain.
+pub const shape_hashed_threshold: u32 = 8;
 pub const capture_max: u32 = 64;
 pub const local_slot_max: u32 = 256;
 pub const code_len_max: u32 = 64 * 1024;

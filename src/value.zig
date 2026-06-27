@@ -9,6 +9,7 @@ const assert = std.debug.assert;
 const bc = @import("bytecode.zig");
 const gc = @import("gc.zig");
 const atom = @import("atom.zig");
+const limits = @import("limits.zig");
 
 /// A host function callable from script. `ctx` is an opaque pointer the VM
 /// passes through (the host casts it back to its own type), so this file stays
@@ -39,13 +40,16 @@ pub const Kind = enum {
     coroutine,
     combinator,
     finalization_registry,
+    // A Shape is GC-managed but never escapes into a user-facing Value; it is wrapped
+    // in a Value only for the GC's own decref/restore walk. Last, matching gc.ObjKind.
+    shape,
 };
 
 comptime {
     // is_gc()/the gc-pointer range stays a range check while the GC kinds are the
     // last contiguous tags, and from_obj_kind stays a no-op cast while value.Kind's
     // GC block matches gc.ObjKind one-for-one (same names, same order).
-    assert(@intFromEnum(Kind.finalization_registry) + 1 == std.meta.fields(Kind).len);
+    assert(@intFromEnum(Kind.shape) + 1 == std.meta.fields(Kind).len);
     for (std.meta.fields(gc.ObjKind)) |f| {
         assert(@intFromEnum(@field(Kind, f.name)) ==
             @intFromEnum(@as(gc.ObjKind, @enumFromInt(f.value))) + @intFromEnum(Kind.object));
@@ -147,6 +151,9 @@ pub const Value = struct {
             *Coroutine => .coroutine,
             *CombinatorState => .combinator,
             *FinalizationRegistry => .finalization_registry,
+            // Wrapped only for the GC's internal decref/restore walk; never escapes
+            // into user value code (those Kind switches treat .shape as unreachable).
+            *Shape => .shape,
             else => @compileError("not a GC reference type: " ++ @typeName(P)),
         };
     }
@@ -235,6 +242,7 @@ pub const Value = struct {
             .array, .object, .weak_ref, .promise => "object",
             .coroutine, .combinator, .finalization_registry => "object",
             .native, .closure => "function",
+            .shape => unreachable, // a shape is never a user-facing Value
         };
     }
 
@@ -255,6 +263,7 @@ pub const Value = struct {
             .string => self.as(String).bytes.len != 0,
             .array, .object, .native, .closure => true,
             .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
+            .shape => unreachable, // a shape is never a user-facing Value
         };
     }
 };
@@ -288,26 +297,95 @@ pub const String = struct {
     bytes: []const u8 = &.{},
 };
 
+/// The transition-table key: the parent shape's stable id, the atom of the property
+/// being added, and its flags (always 0 in this subset). All integers, so AutoHashMap hashes the
+/// fields directly. parent_id (not a *Shape) keeps the key computable at free time
+/// with no pointer deref.
+pub const PropKey = struct { parent_id: u64, key_atom: u32, flags: u8 };
+
+/// A hidden class: the shared layout of every object that reached it by adding the same
+/// keys in the same order. Slots are out-of-line on the object; the shape only maps a
+/// key atom to a slot index, plus the prototype. Owns its parent (the acyclic
+/// transition tree) and its proto; the engine shape-hash indexes it non-owningly.
+pub const Shape = struct {
+    header: gc.GCHeader align(header_align),
+    id: u64, // monotonic, never reused: the IC identity (NOT the lifetime - refcount governs that)
+    parent: ?*Shape = null, // OWNING; null only for the root empty shape
+    parent_id: u64 = 0, // denormalized parent.id, so free_cell prunes the hash deref-free
+    key_atom: u32 = 0, // the property this shape adds vs its parent (unused on the root)
+    key_flags: u8 = 0, // property attributes; always 0 in this subset
+    proto: ?*Object = null, // OWNING; null while the subset has no prototypes
+    slot_index: u32 = 0, // the slot this shape's key occupies
+    prop_count: u32 = 0, // own-property count (== parent-chain depth in the add-only subset)
+    hashed: ?std.AutoHashMapUnmanaged(u32, u32) = null, // lazy atom->slot, built past a threshold
+
+    /// The slot for `key`, or null if absent. Consults the lazy table if built, else
+    /// walks the parent chain. Pure + allocator-free, so Object.get stays const.
+    pub fn find_slot(self: *const Shape, key: u32) ?u32 {
+        if (self.hashed) |*h| return h.get(key);
+        var cur: *const Shape = self;
+        var depth: u32 = 0;
+        while (cur.parent) |p| {
+            assert(depth < limits.shape_depth_max);
+            depth += 1;
+            if (cur.key_atom == key) return cur.slot_index;
+            cur = p;
+        }
+        return null;
+    }
+};
+
 pub const Object = struct {
     header: gc.GCHeader align(header_align),
-    // Property keys are interned u32 atoms (atom.zig), not borrowed name slices, so a
-    // key needs no owned home here and the lookup is an integer compare.
-    props: std.AutoHashMapUnmanaged(u32, Value) = .{},
+    // The hidden class (owned) maps each property atom to a slot; the slots array
+    // (out-of-line, gpa-owned, one Value per property) holds the values. Two objects
+    // with the same keys in the same order share one shape - the per-object hashmap is
+    // gone.
+    shape: *Shape,
+    slots: []Value = &.{},
 
     pub fn get(self: *const Object, key: u32) Value {
-        return self.props.get(key) orelse Value.undef;
+        const slot = self.shape.find_slot(key) orelse return Value.undef;
+        return self.slots[slot];
     }
 
-    pub fn set(self: *Object, gpa: std.mem.Allocator, key: u32, v: Value) !void {
-        try self.props.put(gpa, key, v);
+    /// Stores `v` under `key` (transferring its ref). An existing key overwrites in
+    /// place (dropping the old value); a new key transitions the shape and grows the
+    /// slots array. The caller still owns `v` on the error path (only the new-key path
+    /// can fail, and it fails before `v` is moved in).
+    pub fn set(self: *Object, heap: *gc.Heap, key: u32, v: Value) gc.Error!void {
+        assert(self.slots.len == self.shape.prop_count);
+        if (self.shape.find_slot(key)) |slot| {
+            assert(slot < self.slots.len);
+            const old = self.slots[slot];
+            self.slots[slot] = v;
+            gc.drop(heap, old);
+            return;
+        }
+        const n = self.shape.prop_count;
+        if (n >= limits.property_count_max) return error.PropertyCountExceeded;
+        const child = try get_or_create_child(heap, self.shape, key, 0);
+        const new_slots = heap.gpa.realloc(self.slots, n + 1) catch |e| {
+            gc.drop(heap, Value.ref(child));
+            return e;
+        };
+        self.slots = new_slots;
+        heap.account_alloc(@sizeOf(Value));
+        self.slots[n] = v;
+        gc.drop(heap, Value.ref(self.shape)); // release the old shape (child holds it as parent)
+        self.shape = child;
+        assert(self.slots.len == self.shape.prop_count);
+        if (child.prop_count >= limits.shape_hashed_threshold and child.hashed == null) {
+            build_hashed(heap.gpa, child); // best-effort: on OOM find_slot still walks
+        }
     }
 
-    /// Set by NAME: intern the name to an atom (owning the key) then store. The
-    /// caller still owns `v` on the error path (intern or the put may fail), exactly
-    /// as for set. For native-object builders and runtime keys (JSON, generators).
-    pub fn set_named(self: *Object, heap: *gc.Heap, name: []const u8, v: Value) !void {
+    /// Set by NAME: intern the name to an atom (owning the key) then store. The caller
+    /// still owns `v` on the error path. For native-object builders and runtime keys
+    /// (JSON, generators).
+    pub fn set_named(self: *Object, heap: *gc.Heap, name: []const u8, v: Value) gc.Error!void {
         const key = try heap.atoms.intern(heap.gpa, name);
-        try self.set(heap.gpa, key, v);
+        try self.set(heap, key, v);
     }
 
     /// Look up by NAME without minting an atom: a never-interned name is a property of
@@ -318,6 +396,57 @@ pub const Object = struct {
         return self.get(key);
     }
 };
+
+/// Resolves the shape reached by adding `key` to `parent`, sharing an existing child
+/// via the engine shape-hash or minting a new one. The returned shape carries one ref
+/// for the caller (a found child is dup'd; a new child enters at ref_count 1). A new
+/// child OWNS its parent and inherited proto; the shape-hash entry is non-owning.
+fn get_or_create_child(heap: *gc.Heap, parent: *Shape, key: u32, flags: u8) gc.Error!*Shape {
+    const pk = PropKey{ .parent_id = parent.id, .key_atom = key, .flags = flags };
+    if (heap.shape_hash.get(pk)) |existing| {
+        gc.dup(Value.ref(existing));
+        return existing;
+    }
+    if (heap.shape_count >= limits.shape_count_max) return error.TooManyShapes;
+    const child = try heap.create(Shape, .shape);
+    heap.shape_count += 1;
+    child.id = heap.next_shape_id;
+    child.parent = parent;
+    child.parent_id = parent.id;
+    child.key_atom = key;
+    child.key_flags = flags;
+    child.proto = parent.proto;
+    child.slot_index = parent.prop_count;
+    child.prop_count = parent.prop_count + 1;
+    child.hashed = null;
+    heap.next_shape_id += 1;
+    gc.dup(Value.ref(parent)); // the child owns its parent (acyclic tree edge)
+    if (parent.proto) |pr| gc.dup(Value.ref(pr)); // and the inherited proto edge
+    heap.shape_hash.put(heap.gpa, pk, child) catch |e| {
+        gc.drop(heap, Value.ref(child)); // unwinds the parent/proto dups + frees the cell
+        return e;
+    };
+    return child;
+}
+
+/// Builds the lazy atom->slot table by walking the chain once. Best-effort: on OOM the
+/// partial map is freed and the shape keeps a null table (find_slot falls back to the
+/// linear walk), so this never propagates an error.
+fn build_hashed(gpa: std.mem.Allocator, shape: *Shape) void {
+    var map: std.AutoHashMapUnmanaged(u32, u32) = .{};
+    var cur: ?*Shape = shape;
+    var depth: u32 = 0;
+    while (cur) |s| : (cur = s.parent) {
+        if (s.parent == null) break; // the root carries no key
+        assert(depth < limits.shape_depth_max);
+        depth += 1;
+        map.put(gpa, s.key_atom, s.slot_index) catch {
+            map.deinit(gpa);
+            return;
+        };
+    }
+    shape.hashed = map;
+}
 
 pub const Array = struct {
     header: gc.GCHeader align(header_align),
@@ -445,6 +574,7 @@ pub const WeakRef = struct {
             .coroutine => Value.ref(gc.parent_of(Coroutine, target)),
             .combinator => Value.ref(gc.parent_of(CombinatorState, target)),
             .finalization_registry => Value.ref(gc.parent_of(FinalizationRegistry, target)),
+            .shape => unreachable, // a shape is never a weak-reference target
         };
     }
 };
@@ -453,8 +583,11 @@ pub const WeakRef = struct {
 // A fresh object enters at ref_count 1, owned by the caller.
 
 pub fn new_object(heap: *gc.Heap) gc.Error!*Object {
+    const root = try heap.root_shape_of();
     const obj = try heap.create(Object, .object);
-    obj.props = .{};
+    obj.shape = root;
+    gc.dup(Value.ref(root)); // the object owns a ref on its (initially empty) shape
+    obj.slots = &.{};
     assert(obj.header.ref_count == 1);
     return obj;
 }
@@ -578,6 +711,7 @@ pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]c
         .combinator => "[object Object]",
         .finalization_registry => "[object FinalizationRegistry]",
         .native, .closure => "function",
+        .shape => unreachable, // a shape is never a user-facing Value
     };
 }
 
@@ -617,6 +751,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
         // The GC kinds compare by reference identity: the same header pointer.
         .array, .object, .closure, .weak_ref => a.header() == b.header(),
         .promise, .coroutine, .combinator, .finalization_registry => a.header() == b.header(),
+        .shape => unreachable, // a shape is never a user-facing Value
     };
 }
 
@@ -643,6 +778,7 @@ pub fn to_number(v: Value) f64 {
         .string => string_to_number(v.as(String).bytes),
         .undef, .native, .array, .object, .closure => std.math.nan(f64),
         .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => std.math.nan(f64),
+        .shape => unreachable, // a shape is never a user-facing Value
     };
 }
 
@@ -693,7 +829,8 @@ test "is_truthy follows JS truthiness" {
 }
 
 test "is_gc separates heap references from immediates" {
-    var obj = Object{ .header = test_header(.object) };
+    // shape is undefined: is_gc reads only field 0 (the header), never the shape.
+    var obj = Object{ .header = test_header(.object), .shape = undefined };
     var arr = Array{ .header = test_header(.array) };
     var str = String{ .header = test_header(.string) };
     try std.testing.expect(Value.ref(&obj).is_gc());

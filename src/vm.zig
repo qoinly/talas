@@ -44,6 +44,8 @@ pub const Error = error{
     CoroutineRunning,
     TooManyObjects,
     TooManyAtoms,
+    PropertyCountExceeded,
+    TooManyShapes,
     TooManyJobs,
     TooManyReactions,
     OutOfMemory,
@@ -1067,7 +1069,7 @@ test "coroutine: a generator yields its values then completes" {
     try std.testing.expect(r.done and r.value.is(.undef));
 
     gc.drop(&h.heap, Value.ref(coro));
-    try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), h.heap.user_live_count());
 }
 
 test "coroutine: a GC value in a local survives across yields" {
@@ -1098,7 +1100,7 @@ test "coroutine: a GC value in a local survives across yields" {
     try std.testing.expect(r.done);
 
     gc.drop(&h.heap, Value.ref(coro));
-    try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), h.heap.user_live_count());
 }
 
 test "coroutine: dropping a suspended coroutine frees its saved state" {
@@ -1124,7 +1126,7 @@ test "coroutine: dropping a suspended coroutine frees its saved state" {
     // The coroutine is suspended, still holding arr in its saved locals; dropping
     // it must free the saved state and the param.
     gc.drop(&h.heap, Value.ref(coro));
-    try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), h.heap.user_live_count());
 }
 
 test "coroutine: the cycle collector frees a coroutine <-> object cycle" {
@@ -1144,13 +1146,13 @@ test "coroutine: the cycle collector frees a coroutine <-> object cycle" {
     var args = [_]Value{Value.ref(obj)};
     const coro = try h.vm.create_coroutine(clo, &args);
     // obj <-> coro: the coroutine holds obj in its saved locals; obj points back.
-    try obj.set(h.heap.gpa, 0, Value.ref(coro));
+    try obj.set(&h.heap, 0, Value.ref(coro));
     gc.dup(Value.ref(coro));
     gc.drop(&h.heap, Value.ref(coro));
     // coro <-> obj is an unreachable cycle; the closure hangs off coro inside it.
-    try std.testing.expectEqual(@as(u32, 3), h.heap.live_count);
+    try std.testing.expectEqual(@as(u32, 3), h.heap.user_live_count());
     gc.collect(&h.heap);
-    try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), h.heap.user_live_count());
 }
 
 test "coroutine: resume drops the sent value when restore overflows" {
@@ -1178,9 +1180,9 @@ test "coroutine: resume drops the sent value when restore overflows" {
     try std.testing.expectError(error.CallDepthExceeded, h.vm.resume_coroutine(coro, send));
     h.vm.fp = 0;
     // The sent array must have been dropped, not leaked; only coro + closure remain.
-    try std.testing.expectEqual(@as(u32, 2), h.heap.live_count);
+    try std.testing.expectEqual(@as(u32, 2), h.heap.user_live_count());
     gc.drop(&h.heap, Value.ref(coro));
-    try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), h.heap.user_live_count());
 }
 
 test "coroutine: resume reserves the sent-value stack slot" {
@@ -1209,7 +1211,7 @@ test "coroutine: resume reserves the sent-value stack slot" {
     try std.testing.expectError(error.StackOverflow, h.vm.resume_coroutine(coro, Value.undef));
     h.vm.sp = 0;
     gc.drop(&h.heap, Value.ref(coro));
-    try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), h.heap.user_live_count());
 }
 
 test "coroutine: create_coroutine pads missing params and drops extras" {
@@ -1231,9 +1233,10 @@ test "coroutine: create_coroutine pads missing params and drops extras" {
     const a1 = try value.new_array(&h.heap, try ta.alloc(Value, 0));
     var two = [_]Value{ Value.ref(a0), Value.ref(a1) };
     const coro1 = try h.vm.create_coroutine(clo1, &two);
-    try std.testing.expectEqual(@as(u32, 3), h.heap.live_count); // clo1 + coro1 + a0 (a1 freed)
+    // clo1 + coro1 + a0 (a1 freed)
+    try std.testing.expectEqual(@as(u32, 3), h.heap.user_live_count());
     gc.drop(&h.heap, Value.ref(coro1));
-    try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), h.heap.user_live_count());
 
     // Missing args (0 < param_count 1): the param slot is padded with undef.
     const clo2 = try value.new_closure(&h.heap, &proto, try ta.alloc(Value, 0), null);
@@ -1241,7 +1244,7 @@ test "coroutine: create_coroutine pads missing params and drops extras" {
     const r = try h.vm.resume_coroutine(coro2, Value.undef);
     try std.testing.expect(!r.done and r.value.is(.undef));
     gc.drop(&h.heap, Value.ref(coro2));
-    try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), h.heap.user_live_count());
 }
 
 test "coroutine: resuming a running coroutine is a hard error" {
@@ -1256,5 +1259,5 @@ test "coroutine: resuming a running coroutine is a hard error" {
     coro.status = .running; // the state a generator resuming itself would reach
     try std.testing.expectError(error.CoroutineRunning, h.vm.resume_coroutine(coro, Value.undef));
     gc.drop(&h.heap, Value.ref(coro));
-    try std.testing.expectEqual(@as(u32, 0), h.heap.live_count);
+    try std.testing.expectEqual(@as(u32, 0), h.heap.user_live_count());
 }

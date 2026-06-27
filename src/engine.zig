@@ -232,11 +232,12 @@ pub const Engine = struct {
         self.last_completion = vm.completion;
     }
 
-    /// Live GC objects. After a run of an acyclic script it returns to the baseline -
-    /// whatever host globals a registrar installed, or nothing for a bare engine
-    /// (init builds none) - the no-leak invariant.
+    /// Live user GC objects (excludes internal shape cells). After a run of an acyclic
+    /// script it returns to the baseline - whatever host globals a registrar installed,
+    /// or nothing for a bare engine (init builds none) - the no-leak invariant. Leaked
+    /// shapes are caught separately by the heap's shape_count assert at deinit.
     pub fn gc_object_count(self: *const Engine) u32 {
-        return self.heap.live_count;
+        return self.heap.user_live_count();
     }
 
     /// The GC-heap high-water mark in bytes (cells plus owned string payloads).
@@ -880,8 +881,8 @@ test "engine: a native returns a parsed JSON tree the script walks" {
 
 test "engine: init + register_console clean up on OOM without a leak or double-free" {
     // Inject an allocation failure at each step of init (the scratch buffer) and of
-    // register_console (the console object, its props, the global registration). Each
-    // failing path must release the console object exactly once: a double-free trips a
+    // register_console (the console object, its shape/slots, the global registration).
+    // Each failing path must release the console object exactly once: a double-free trips a
     // gc ref_count assert, a leak trips the heap.deinit live_count assert.
     var i: usize = 0;
     while (i < 24) : (i += 1) {
