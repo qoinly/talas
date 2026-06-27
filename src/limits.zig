@@ -39,6 +39,12 @@ pub const shape_hashed_threshold: u32 = 8;
 /// get_prop/set_prop). Sites scale with code length, so this stays below the practical
 /// code_len_max site count and a pathological chunk hits it instead of growing the IC.
 pub const ic_site_max: u32 = code_len_max;
+/// N-way width of the own-property inline cache (get AND set). 4 covers the common 2-4
+/// distinct shapes at a polymorphic site (poly_shape rotates 3, one way to spare); the
+/// (N+1)th distinct shape stops warming but the warmed ways stay hot - only the extra
+/// shape falls back to the bounded shape find_slot. Comptime-unrolled in the hot path, so
+/// it is kept small. Holds only ids+slots: cross-compile-trivial, ref-free.
+pub const ic_poly_ways: u32 = 4;
 /// Bounds the prototype-chain walk in get_prop. Intrinsic prototypes have a null proto
 /// (depth 1) in this subset, so this is an asserted backstop like shape_depth_max.
 pub const proto_chain_max: u32 = 64;
@@ -93,4 +99,6 @@ pub const inspect_nodes_max: u32 = 2 * inspect_bytes_max;
 comptime {
     if (value_stack_max < parse_depth_max) @compileError("value_stack_max too small");
     if (locals_total_max < local_slot_max) @compileError("locals_total_max too small");
+    if (ic_poly_ways < 2) @compileError("ic_poly_ways must be polymorphic (>= 2)");
+    if (ic_poly_ways > 8) @compileError("ic_poly_ways too wide for an unrolled hit scan");
 }

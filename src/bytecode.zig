@@ -6,6 +6,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("value.zig");
+const limits = @import("limits.zig");
 
 pub const Op = enum(u8) {
     push_const, // operand: constant index -> push the number constants[operand]
@@ -71,23 +72,44 @@ pub const Constant = union(enum) {
 /// until its first execution caches the engine slot its name resolves to.
 pub const global_ic_unresolved: u32 = std.math.maxInt(u32);
 
-/// A monomorphic property inline cache: one per get_prop/set_prop SITE. `atom` is the
-/// compile-time property key (the slow-path lookup uses it); `shape_id`/`slot` are
-/// warmed at runtime to the last object shape seen. shape_id starts at the unresolved
-/// sentinel so the first access misses. A cached id is a STABLE never-reused shape id,
-/// not a pointer or a reusable table index, so a freed shape's retired id can only MISS
-/// and re-resolve - the refcount GC needs no IC-invalidation hook.
+/// An N-way polymorphic property inline cache: one per get_prop/set_prop SITE. `atom` is
+/// the compile-time property key (the slow-path lookup uses it). A cached id is a STABLE
+/// never-reused shape id, not a pointer or a reusable table index, so a freed shape's
+/// retired id can only MISS and re-resolve - the refcount GC needs no IC-invalidation hook.
 pub const PropCache = struct {
     atom: u32,
-    // Own-property cache: the receiver shape whose own slot holds the property.
-    shape_id: u64 = prop_ic_unresolved,
-    slot: u32 = 0,
+    // N-way OWN cache (get AND set). own_shape[w] is a stable receiver shape id; own_slot[w]
+    // its own slot. Ways fill left-to-right over [0..own_fill); an empty way holds the
+    // sentinel, which no live id can equal, so it can only MISS. own_fill == ic_poly_ways
+    // IS the megamorphic state: warming stops, but the warmed ways keep hitting (the hit
+    // loop always runs) - only an (N+1)th distinct shape pays the bounded find_slot. Holds
+    // ids+slots only: never a *Shape, never a Value, so it adds/drops no refs.
+    own_shape: [limits.ic_poly_ways]u64 = @splat(prop_ic_unresolved),
+    own_slot: [limits.ic_poly_ways]u32 = @splat(0),
+    own_fill: u32 = 0,
     // Depth-1 prototype cache: when the property is INHERITED, proto_shape_id guards
     // the receiver shape and holder_id guards the (frozen) prototype's shape; the
     // holder itself is re-derived live (never a cached pointer), so it cannot dangle.
     proto_shape_id: u64 = prop_ic_unresolved,
     holder_id: u64 = prop_ic_unresolved,
     holder_slot: u32 = 0,
+
+    // Warm a resolved (shape_id -> slot), or no-op once the N ways are full. Idempotent:
+    // a set miss can re-derive a shape already cached (two objects transitioning into the
+    // same layout), so dedup against the filled prefix before claiming a way. Reached only
+    // on a MISS (the cold path), so the dedup scan never touches the steady state.
+    pub fn warm_own(self: *PropCache, shape_id: u64, slot: u32) void {
+        assert(shape_id != prop_ic_unresolved); // a real id, never the empty sentinel
+        assert(self.own_fill <= limits.ic_poly_ways); // monotone, never past the cap
+        var w: u32 = 0;
+        while (w < self.own_fill) : (w += 1) {
+            if (self.own_shape[w] == shape_id) return; // already cached: do not duplicate
+        }
+        if (self.own_fill == limits.ic_poly_ways) return; // megamorphic: stop warming
+        self.own_shape[self.own_fill] = shape_id;
+        self.own_slot[self.own_fill] = slot;
+        self.own_fill += 1;
+    }
 };
 pub const prop_ic_unresolved: u64 = std.math.maxInt(u64);
 

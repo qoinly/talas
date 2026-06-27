@@ -1227,6 +1227,57 @@ test "engine: the property inline cache warms, hits, and re-resolves across shap
     try std.testing.expectEqual(@as(f64, 6), engine.completion().as_number());
 }
 
+test "engine: polymorphic get_prop over three shapes warms three ways" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try register_console(&engine);
+    // a{v}, b{w,v}, c{x,y,v} rotate one get site -> ways 0,1,2 fill, never megamorphic;
+    // from iteration 2 every o.v hits in the unrolled scan. 10 * (1+2+3) = 60.
+    try engine.run(
+        \\var f = (o) => o.v;
+        \\var a = {v: 1}; var b = {w: 0, v: 2}; var c = {x: 0, y: 0, v: 3};
+        \\var s = 0;
+        \\for (var i = 0; i < 10; i = i + 1) { s = s + f(a) + f(b) + f(c); }
+        \\console.log(s);
+    );
+    try std.testing.expectEqualStrings("60", engine.console.items[0]);
+}
+
+test "engine: megamorphic get_prop past the way cap stays correct" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try register_console(&engine);
+    // 5 distinct shapes rotate one site (> ic_poly_ways=4): ways fill to 4, the 5th pays
+    // find_slot each access, the 4 warmed shapes keep hitting. 3 * (1+2+3+4+5) = 45.
+    try engine.run(
+        \\var g = (o) => o.v;
+        \\var o1 = {v: 1}; var o2 = {a: 0, v: 2}; var o3 = {a: 0, b: 0, v: 3};
+        \\var o4 = {a: 0, b: 0, c: 0, v: 4}; var o5 = {a: 0, b: 0, c: 0, d: 0, v: 5};
+        \\var s = 0;
+        \\for (var i = 0; i < 3; i = i + 1) { s = s + g(o1) + g(o2) + g(o3) + g(o4) + g(o5); }
+        \\console.log(s);
+    );
+    try std.testing.expectEqualStrings("45", engine.console.items[0]);
+}
+
+test "engine: polymorphic set_prop over three shapes shares the ways" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try register_console(&engine);
+    // One set site sees p{v}, q{w,v}, r{x,y,v}: each is an own overwrite (no transition),
+    // exercising the N-way set hit + warm. Read-back proves correctness + no leak.
+    try engine.run(
+        \\var set9 = (o) => { o.v = 9; };
+        \\var p = {v: 1}; var q = {w: 0, v: 2}; var r = {x: 0, y: 0, v: 3};
+        \\for (var i = 0; i < 5; i = i + 1) { set9(p); set9(q); set9(r); }
+        \\console.log(p.v + q.v + r.v);
+    );
+    try std.testing.expectEqualStrings("27", engine.console.items[0]);
+}
+
 test "engine: intrinsic prototype methods on objects, strings, and arrays" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);

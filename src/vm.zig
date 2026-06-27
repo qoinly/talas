@@ -533,10 +533,10 @@ pub const Vm = struct {
         self.host.globals.set_at(self.host.heap, slot, self.pop());
     }
 
-    // OrdinaryGet: own property (via the IC), else the prototype chain. The two
-    // IC slots cover a monomorphic own hit (shape_id) and a monomorphic depth-1 proto
-    // hit (proto_shape_id guards the receiver, holder_id the frozen prototype shape;
-    // the holder is re-derived live, never cached as a pointer).
+    // OrdinaryGet: own property (via the IC), else the prototype chain. The IC covers an
+    // N-way own hit (over own_shape[]/own_slot[]) and a monomorphic depth-1 proto hit
+    // (proto_shape_id guards the receiver, holder_id the frozen prototype shape; the
+    // holder is re-derived live, never cached as a pointer).
     fn exec_get_prop(self: *Vm, chunk: *const bc.Chunk, site: u32) Error!void {
         assert(site < chunk.prop_ic.len);
         const ic = &chunk.prop_ic[site];
@@ -545,11 +545,16 @@ pub const Vm = struct {
         switch (obj.kind()) {
             .object => {
                 const o = obj.as(value.Object);
-                if (o.shape.id == ic.shape_id) { // own-property IC hit
-                    assert(ic.slot < o.slots.len);
-                    return self.push_dup(o.slots[ic.slot]);
+                const sid = o.shape.id;
+                // N-way own hit: comptime-unrolled, early-out, ALWAYS runs so the warmed
+                // ways stay hot past saturation. Empty ways hold the sentinel != any sid.
+                inline for (0..limits.ic_poly_ways) |w| {
+                    if (sid == ic.own_shape[w]) {
+                        assert(ic.own_slot[w] < o.slots.len);
+                        return self.push_dup(o.slots[ic.own_slot[w]]);
+                    }
                 }
-                if (o.shape.id == ic.proto_shape_id) { // depth-1 proto IC hit
+                if (sid == ic.proto_shape_id) { // depth-1 proto IC hit
                     if (self.kind_proto(.object)) |h| {
                         if (h.shape.id == ic.holder_id) {
                             assert(ic.holder_slot < h.slots.len);
@@ -557,9 +562,10 @@ pub const Vm = struct {
                         }
                     }
                 }
-                if (o.shape.find_slot(ic.atom)) |slot| { // own miss -> resolve + warm
-                    ic.shape_id = o.shape.id;
-                    ic.slot = slot;
+                // Own miss -> resolve via the shape (the megamorphic tier IS this bounded
+                // find_slot), then warm a free way (warm_own no-ops once the N ways fill).
+                if (o.shape.find_slot(ic.atom)) |slot| {
+                    ic.warm_own(sid, slot);
                     return self.push_dup(o.slots[slot]);
                 }
                 if (self.proto_lookup(.object, ic.atom)) |hit| { // proto walk + warm
@@ -664,25 +670,27 @@ pub const Vm = struct {
             return error.TypeError;
         }
         const o = obj.as(value.Object);
-        if (o.shape.id == ic.shape_id) {
-            // IC hit: the property exists at the cached slot in this shape; overwrite.
-            assert(ic.slot < o.slots.len);
-            const old = o.slots[ic.slot];
-            o.slots[ic.slot] = v;
-            gc.drop(self.heap, old);
-        } else {
-            // Miss: a new key transitions the shape, an existing key overwrites; then
-            // warm the cache to the resulting layout for the next write here.
-            o.set(self.heap, ic.atom, v) catch |e| {
-                gc.drop(self.heap, v);
-                return e;
-            };
-            if (o.shape.find_slot(ic.atom)) |slot| {
-                ic.shape_id = o.shape.id;
-                ic.slot = slot;
+        const sid = o.shape.id;
+        // N-way own-write hit: a way is warmed only after find_slot succeeded, so a hit
+        // proves this exact layout HAS the key at own_slot[w] - overwrite in place.
+        inline for (0..limits.ic_poly_ways) |w| {
+            if (sid == ic.own_shape[w]) {
+                assert(ic.own_slot[w] < o.slots.len);
+                const old = o.slots[ic.own_slot[w]];
+                o.slots[ic.own_slot[w]] = v;
+                gc.drop(self.heap, old);
+                gc.dup(v); // the original ref moved into the slot; the result keeps its own
+                return self.push(v);
             }
         }
-        gc.dup(v); // the original ref moved into the slot; the result keeps its own
+        // Miss: a new key transitions the shape, an existing key overwrites (o.set fails
+        // before moving v, so v is still owned on the error path); then warm the result.
+        o.set(self.heap, ic.atom, v) catch |e| {
+            gc.drop(self.heap, v);
+            return e;
+        };
+        if (o.shape.find_slot(ic.atom)) |slot| ic.warm_own(o.shape.id, slot);
+        gc.dup(v);
         self.push(v);
     }
 
