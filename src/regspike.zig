@@ -13,7 +13,7 @@ const limits = @import("limits.zig");
 const Engine = @import("engine.zig").Engine;
 const register_console = @import("engine.zig").register_console;
 
-const RInst = vm_reg.RInst;
+const RInst = bc.RInst;
 
 // arith_only hand-lowered: r0=a r1=b r2=s r3=i r4=N r5=one r6=cond r7=t. Loop body
 // (ip 6..11) is lt, jump_if_false, add, add, add, jump = 6 ops/iter vs the stack VM's ~15.
@@ -36,6 +36,20 @@ const reg_code = [_]RInst{
     .{ .op = .r_halt, .a = 2 }, // 12: result = s (r_halt reads a = the completion register)
 };
 
+// The register entry chunk: the stack `code` stays empty, the program rides `reg_code`, and
+// the window is 8 (r0..r7). No globals/properties/strings, so the IC arrays are empty.
+const reg_chunk = bc.Chunk{
+    .code = &.{},
+    .constants = &reg_const,
+    .protos = &.{},
+    .local_count = 8,
+    .global_ic = &.{},
+    .prop_ic = &.{},
+    .string_ic = &.{},
+    .reg_code = &reg_code,
+    .reg_count = 8,
+};
+
 // The same loop as source for the stack VM; ends in `s` so the completion value is the sum.
 const stack_src = "var a=5; var b=7; var s=0; for(var i=0;i<400000;i=i+1){s=s+a+b;} s";
 
@@ -52,12 +66,12 @@ pub fn compare(gpa: std.mem.Allocator, io: std.Io) !void {
     {
         var w: u32 = 0;
         while (w < 3) : (w += 1) {
-            var vr = vm_reg.VmReg{ .heap = &heap, .code = &reg_code, .constants = &reg_const };
+            var vr = vm_reg.VmReg{ .heap = &heap, .entry_chunk = &reg_chunk };
             _ = try vr.run();
         }
         var t: u32 = 0;
         while (t < reps) : (t += 1) {
-            var vr = vm_reg.VmReg{ .heap = &heap, .code = &reg_code, .constants = &reg_const };
+            var vr = vm_reg.VmReg{ .heap = &heap, .entry_chunk = &reg_chunk };
             const start = std.Io.Clock.now(.awake, io);
             const r = try vr.run();
             reg_min = @min(reg_min, @as(u64, @intCast(start.untilNow(io, .awake).nanoseconds)));

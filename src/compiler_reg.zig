@@ -4,12 +4,13 @@
 //! compiler (compiler.zig) is the always-green ORACLE and is never touched; this file is
 //! selected only by engine.run_register.
 //!
-//! Handled: number/boolean/null/undefined literals, local idents, the numeric and
-//! comparison binary ops, `&&`/`||` short-circuit, unary neg/not, ternary, assign, update
-//! (++/--), var (as a pinned local), expr/block/while/for/if. Strings, objects, arrays,
-//! property access, calls, closures, generators, captures, and GLOBALS compile to
-//! error.Unimplemented. The run path uses top_level_locals = true, so every top-level var
-//! is a frame local (the global/capture paths stay Unimplemented).
+//! Handled: every value expression (literals, idents, the binary/unary/ternary ops,
+//! `&&`/`||` short-circuit, assign, update, strings, objects, arrays, property and index
+//! access, globals), calls (plain and method), arrow and generator/async closures with
+//! captures, and the statements (var, expr, block, while, for, if, return). A var resolves
+//! to a frame local, a host global, or a captured enclosing-function local. The open
+//! boundary is the coroutine backend: a generator/async body that yields/awaits compiles to
+//! error.Unimplemented (the closure VALUE is still built; only the yielding body is not).
 //!
 //! The watermark allocator: free_reg is a high-water cursor - [0, local_count) are pinned
 //! named locals, [local_count, free_reg) are live temps, [free_reg, max) free. reg_count
@@ -26,28 +27,31 @@ const limits = @import("limits.zig");
 const atom = @import("atom.zig");
 const vm_reg = @import("vm_reg.zig");
 
-const RInst = vm_reg.RInst;
-const ROp = vm_reg.ROp;
-const RegChunk = vm_reg.RegChunk;
+const RInst = bc.RInst;
+const ROp = bc.ROp;
 
 pub const Error = error{
     TooManyConstants,
     TooManyLocals,
+    TooManyProtos,
+    TooManyCaptures,
     TooManyAtoms,
     AssignToConst,
+    AssignToNonLocal,
     ReturnOutsideFunction,
+    YieldOutsideGenerator,
+    AwaitOutsideAsync,
     CodeTooLong,
     NestingTooDeep,
-    // A node/path this compiler does not handle (calls, closures, captures, generators).
-    // The VM never sees these - the compiler stops first.
+    // A node/path this compiler does not handle (a yield/await body). The VM never sees
+    // these - the compiler stops first.
     Unimplemented,
     OutOfMemory,
 };
 
-// There are no sub-compilers (closures are Unimplemented), so a name is either a declared
-// local or a global (the latter Unimplemented). Mirrors compiler.zig's Resolution minus the
-// capture arm, which cannot arise without an enclosing compiler.
-const Resolution = union(enum) { local: u32, global };
+// A name resolves to a frame local, a capture of an enclosing-function local (one level
+// out), or a global. Mirrors compiler.zig's Resolution.
+const Resolution = union(enum) { local: u32, capture: u32, global };
 
 // The numeric/comparison op map. Short-circuit `&&`/`||` are folded into jumps, so they are
 // unreachable here, exactly as the stack compiler's binary_op_code.
@@ -74,23 +78,27 @@ fn rop_of(op: ast.Expr.BinaryOp) ROp {
 // control-flow ops.
 fn dst_is_reg(op: ROp) bool {
     return switch (op) {
-        .r_store_global, .r_jump, .r_jump_if_false, .r_jump_if_true, .r_halt => false,
+        .r_store_global, .r_jump, .r_jump_if_false, .r_jump_if_true, .r_halt, .r_return => false,
         else => true,
     };
 }
 // a carries a constant index (r_const/r_make_string/r_load_global), a presize count
-// (r_make_object), or a code target (r_jump); otherwise it is a register.
+// (r_make_object), a code target (r_jump), a proto index (r_make_closure), or a capture
+// index (r_load_capture); otherwise it is a register.
 fn a_is_reg(op: ROp) bool {
     return switch (op) {
         .r_const, .r_make_string, .r_load_global, .r_make_object, .r_jump => false,
+        .r_make_closure, .r_load_capture => false,
         else => true,
     };
 }
 // b carries a property-IC site (r_get_prop/r_init_prop/r_set_prop), an element count
-// (r_make_array), or a code target (the conditional jumps); otherwise it is a register.
+// (r_make_array), an argument count (r_call/r_call_method), or a code target (the
+// conditional jumps); otherwise it is a register (e.g. r_make_closure's capture base).
 fn b_is_reg(op: ROp) bool {
     return switch (op) {
         .r_get_prop, .r_init_prop, .r_set_prop, .r_make_array => false,
+        .r_call, .r_call_method => false,
         .r_jump_if_false, .r_jump_if_true => false,
         else => true,
     };
@@ -103,22 +111,37 @@ const RegCompiler = struct {
     // string/name constant lives engine-durable through `persist`.
     atoms: *atom.AtomTable,
     persist: std.mem.Allocator,
-    // There is no enclosing scope (no functions), but the field mirrors compiler.zig and
-    // keeps resolve()/var_decl's `enclosing == null` checks structurally identical.
+    // The enclosing function compiler (null at the top level). A nested function resolves a
+    // name not found locally against the enclosing scope, recording a capture.
     enclosing: ?*RegCompiler = null,
-    // When true a top-level `var` is a frame LOCAL (the script-mode fast path) rather than
-    // a host global. run_register always sets this, so a top-level var is a local; only an
-    // undeclared name (a host global like Math) routes through the global path.
+    // When true the chunk must own its name bytes (it outlives the source): a durable
+    // Program for a closure-bearing run. The function-free scratch path leaves them borrowed.
+    durable_names: bool = false,
+    // When true a top-level `var` is a frame LOCAL (the script-mode fast path) rather than a
+    // host global. The function-free run sets this; a function-bearing run keeps top-level
+    // globals (a closure may capture one through the global path).
     top_level_locals: bool = false,
     code: std.ArrayList(RInst) = .empty,
     // A constant is a number literal, or the bytes of a string literal / a global name,
-    // indexed by an op operand. The bytes are borrowed from the AST (valid for the run).
+    // indexed by an op operand. The bytes are borrowed from the AST (the scratch path) or
+    // owned (the durable path).
     constants: std.ArrayList(bc.Constant) = .empty,
     // One property-IC entry per r_get_prop / r_init_prop / r_set_prop site; the op's `b`
     // indexes it. Holds the interned atom (and the warmed shape ways the VM fills).
     prop_ic: std.ArrayList(bc.PropCache) = .empty,
     locals: std.ArrayList([]const u8) = .empty,
     local_const: std.ArrayList(bool) = .empty,
+    // Top-level `const` names (a global has no slot); a later store to one is rejected. Held
+    // on the root compiler; a nested scope reaches it through root().
+    const_globals: std.ArrayList([]const u8) = .empty,
+    // Nested function prototypes; r_make_closure's `a` indexes this.
+    protos: std.ArrayList(bc.FnProto) = .empty,
+    // The enclosing-function local slots this function captures; r_make_closure gathers them.
+    captures: std.ArrayList(u32) = .empty,
+    // Only a generator body may yield, only an async body may await; the compiler rejects
+    // each elsewhere (and a yield/await body is itself not handled yet).
+    in_generator: bool = false,
+    in_async: bool = false,
 
     // The watermark allocator state.
     free_reg: u32 = 0, // high-water cursor; a freed temp is reclaimed lazily, not dropped
@@ -176,10 +199,47 @@ const RegCompiler = struct {
         if (self.constants.items.len >= limits.const_pool_max) return error.TooManyConstants;
         const index: u32 = @intCast(self.constants.items.len);
         assert(index < limits.const_pool_max); // the guard above keeps the index in range
-        // The bytes of a string/name constant are borrowed from the AST, which outlives this
-        // single run (no closure escapes, so no durable Program is built).
-        try self.constants.append(self.arena, c);
+        // A name/string constant borrows the AST (a transient token slice). On the durable
+        // path copy it into the program arena so the chunk owns its bytes and outlives the
+        // source (a persisted closure reads it later); the scratch path leaves it borrowed.
+        const owned: bc.Constant = if (self.durable_names) switch (c) {
+            .bytes => |b| .{ .bytes = try self.arena.dupe(u8, b) },
+            .number => c,
+        } else c;
+        try self.constants.append(self.arena, owned);
         assert(self.constants.items.len == index + 1); // exactly one constant was appended
+        return index;
+    }
+
+    // The outermost compiler (the top-level program), which owns const_globals; a nested
+    // function reaches it through the enclosing chain.
+    fn root(self: *RegCompiler) *RegCompiler {
+        var c: *RegCompiler = self;
+        while (c.enclosing) |e| c = e;
+        return c;
+    }
+
+    fn is_const_global(self: *RegCompiler, name: []const u8) bool {
+        for (self.root().const_globals.items) |n| {
+            if (std.mem.eql(u8, n, name)) return true;
+        }
+        return false;
+    }
+
+    fn add_capture(self: *RegCompiler, enclosing_slot: u32) Error!u32 {
+        for (self.captures.items, 0..) |slot, i| {
+            if (slot == enclosing_slot) return @intCast(i);
+        }
+        if (self.captures.items.len >= limits.capture_max) return error.TooManyCaptures;
+        const index: u32 = @intCast(self.captures.items.len);
+        try self.captures.append(self.arena, enclosing_slot);
+        return index;
+    }
+
+    fn add_proto(self: *RegCompiler, proto: bc.FnProto) Error!u32 {
+        if (self.protos.items.len >= limits.proto_max) return error.TooManyProtos;
+        const index: u32 = @intCast(self.protos.items.len);
+        try self.protos.append(self.arena, proto);
         return index;
     }
 
@@ -260,10 +320,16 @@ const RegCompiler = struct {
         return null;
     }
 
-    // A declared local resolves to its slot (== its register); anything else is a global
-    // (Unimplemented). No capture arm: there is no enclosing scope.
-    fn resolve(self: *const RegCompiler, name: []const u8) Resolution {
+    // Resolves to a frame local (its slot == its register), a capture of an enclosing-
+    // function local (one level out, recording the enclosing slot so the outer function dups
+    // its value at closure creation), or a global. Mirrors compiler.zig's resolve.
+    fn resolve(self: *RegCompiler, name: []const u8) Error!Resolution {
         if (self.resolve_local(name)) |slot| return .{ .local = slot };
+        if (self.enclosing) |enc| {
+            if (enc.resolve_local(name)) |enc_slot| {
+                return .{ .capture = try self.add_capture(enc_slot) };
+            }
+        }
         return .global;
     }
 
@@ -337,9 +403,10 @@ const RegCompiler = struct {
             .boolean => |b| try self.emit(if (b) .r_true else .r_false, dst, 0, 0),
             .null_ => try self.emit(.r_null, dst, 0, 0),
             .undefined_ => try self.emit(.r_undef, dst, 0, 0),
-            .ident => |name| switch (self.resolve(name)) {
+            .ident => |name| switch (try self.resolve(name)) {
                 // A self-mov (dst == slot) is a no-op DUP, so it is skipped.
                 .local => |slot| if (slot != dst) try self.emit(.r_mov, dst, slot, 0),
+                .capture => |idx| try self.emit(.r_load_capture, dst, idx, 0),
                 .global => {
                     const c = try self.add_constant(.{ .bytes = name });
                     try self.emit(.r_load_global, dst, c, 0);
@@ -376,8 +443,18 @@ const RegCompiler = struct {
             .ternary => |t| try self.compile_ternary_to(t, dst, depth),
             .assign => |a| try self.compile_assign(a, dst, depth),
             .update => |u| try self.compile_update(u, dst, depth),
-            // The remaining nodes need calls/closures/coroutines: not handled here.
-            .arrow, .gen_fn, .yield_, .await_, .call => return error.Unimplemented,
+            .call => |c| try self.compile_call_to(c, dst, depth),
+            .arrow => |arrow| try self.compile_arrow(arrow.*, dst, depth),
+            .gen_fn => |gen| try self.compile_gen_fn(gen.*, dst, depth),
+            // yield/await need the coroutine backend: a generator/async body is not handled.
+            .yield_ => {
+                if (!self.in_generator) return error.YieldOutsideGenerator;
+                return error.Unimplemented;
+            },
+            .await_ => {
+                if (!self.in_async) return error.AwaitOutsideAsync;
+                return error.Unimplemented;
+            },
         }
     }
 
@@ -494,13 +571,14 @@ const RegCompiler = struct {
     // value form is at most one extra dup.
     fn compile_assign(self: *RegCompiler, a: ast.Expr.Assign, dst: ?u32, depth: u32) Error!void {
         assert(a.name.len > 0);
-        switch (self.resolve(a.name)) {
+        switch (try self.resolve(a.name)) {
             .local => |slot| {
                 if (self.local_const.items[slot]) return error.AssignToConst;
                 try self.compile_expr_to(a.value, slot, depth + 1);
                 if (dst) |dd| if (dd != slot) try self.emit(.r_mov, dd, slot, 0);
             },
             .global => {
+                if (self.is_const_global(a.name)) return error.AssignToConst;
                 // An undeclared name is an implicit / host global. The value is compiled
                 // into the result register and r_store_global DUPs it into the registry,
                 // leaving the register holding the value as the expression's result.
@@ -509,6 +587,7 @@ const RegCompiler = struct {
                 try self.emit(.r_store_global, try self.add_constant(.{ .bytes = a.name }), t, 0);
                 if (dst == null) self.shrink_after(t);
             },
+            .capture => return error.AssignToNonLocal,
         }
     }
 
@@ -516,14 +595,14 @@ const RegCompiler = struct {
     // for --, matching the stack compiler). prefix yields the new value, postfix the old.
     fn compile_update(self: *RegCompiler, u: ast.Expr.Update, dst: ?u32, depth: u32) Error!void {
         _ = depth;
-        switch (self.resolve(u.target)) {
+        const delta: f64 = if (u.inc) -1 else 1; // x = x - delta (ToNumber-coercing, like `-`)
+        switch (try self.resolve(u.target)) {
             .local => |slot| {
                 if (self.local_const.items[slot]) return error.AssignToConst;
-                const delta: f64 = if (u.inc) -1 else 1;
                 const save = self.free_reg;
-                // If dst sits at the watermark (an unreserved result slot), claim it first
-                // so the delta scratch lands STRICTLY above it - otherwise the scratch
-                // would alias dst and clobber the captured old/new value.
+                // If dst sits at the watermark (an unreserved result slot), claim it first so
+                // the delta scratch lands STRICTLY above it - otherwise the scratch would
+                // alias dst and clobber the captured old/new value.
                 if (dst) |dd| {
                     if (dd == self.free_reg) _ = try self.reserve_reg();
                 }
@@ -538,8 +617,154 @@ const RegCompiler = struct {
                 }
                 self.free_to(save);
             },
-            .global => return error.Unimplemented, // a global update is not handled
+            .global => {
+                if (self.is_const_global(u.target)) return error.AssignToConst;
+                const save = self.free_reg;
+                if (dst) |dd| {
+                    if (dd == self.free_reg) _ = try self.reserve_reg();
+                }
+                // Load the current value, compute new = cur - delta, store it back; the old
+                // or new value is mov'd to dst per postfix/prefix.
+                const name_c = try self.add_constant(.{ .bytes = u.target });
+                const cur = try self.reserve_reg();
+                try self.emit(.r_load_global, cur, name_c, 0);
+                const k = try self.reserve_reg();
+                try self.emit(.r_const, k, try self.add_constant(.{ .number = delta }), 0);
+                if (dst) |dd| if (!u.prefix) try self.emit(.r_mov, dd, cur, 0); // OLD value
+                try self.emit(.r_sub, cur, cur, k);
+                if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // NEW value
+                try self.emit(.r_store_global, name_c, cur, 0);
+                self.free_to(save);
+            },
+            .capture => return error.AssignToNonLocal,
         }
+    }
+
+    // A call lays the callee (plain) or receiver+method (method) and the args into a
+    // contiguous window at the watermark, then emits r_call/r_call_method whose result lands
+    // in reg[dst] after the callee unwinds. dst is kept STRICTLY below the window (claimed if
+    // it sits at the watermark), so the result register survives the call window's reuse.
+    fn compile_call_to(self: *RegCompiler, c: ast.Expr.Call, dst: u32, depth: u32) Error!void {
+        assert(c.args.len <= limits.call_args_max);
+        const save = self.free_reg;
+        if (dst == self.free_reg) _ = try self.reserve_reg(); // claim dst below the window
+        const base = self.free_reg;
+        if (c.callee.* == .member) {
+            // Method: reg[base] = receiver (this), reg[base+1] = the looked-up method.
+            const m = c.callee.member;
+            const recv = try self.reserve_reg();
+            try self.compile_expr_to(m.object, recv, depth + 1);
+            const meth = try self.reserve_reg();
+            try self.emit(.r_get_prop, meth, recv, try self.add_prop_site(m.name));
+            for (c.args) |arg| {
+                const r = try self.reserve_reg();
+                try self.compile_expr_to(arg, r, depth + 1);
+            }
+            try self.emit(.r_call_method, dst, base, @intCast(c.args.len));
+        } else {
+            // Plain: reg[base] = callee.
+            const callee = try self.reserve_reg();
+            try self.compile_expr_to(c.callee, callee, depth + 1);
+            for (c.args) |arg| {
+                const r = try self.reserve_reg();
+                try self.compile_expr_to(arg, r, depth + 1);
+            }
+            try self.emit(.r_call, dst, base, @intCast(c.args.len));
+        }
+        self.free_to(save); // the window is consumed by the frame; the result is already in dst
+    }
+
+    fn compile_arrow(self: *RegCompiler, arrow: ast.Expr.Arrow, dst: u32, depth: u32) Error!void {
+        var sub = RegCompiler{
+            .arena = self.arena,
+            .atoms = self.atoms,
+            .persist = self.persist,
+            .enclosing = self,
+            .durable_names = self.durable_names,
+        };
+        try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
+        try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
+        // Params are pinned low registers; free_reg == reg_count == param_count now.
+        for (arrow.params) |param| {
+            _ = try sub.declare_local(param, false);
+            _ = try sub.reserve_reg();
+        }
+        switch (arrow.body) {
+            .expr => |e| {
+                const t = try sub.reserve_reg();
+                try sub.compile_expr_to(e, t, depth + 1);
+                try sub.emit(.r_return, 0, t, 0);
+            },
+            .block => |stmts| {
+                for (stmts) |stmt| try sub.compile_stmt(stmt, depth + 1);
+                // Falling off the end returns undefined.
+                sub.stmt_reset();
+                const t = try sub.reserve_reg();
+                try sub.emit(.r_undef, t, 0, 0);
+                try sub.emit(.r_return, 0, t, 0);
+            },
+        }
+        try self.make_closure_for(&sub, @intCast(arrow.params.len), false, false, dst);
+    }
+
+    // Generators and async functions are both coroutines; is_async picks which. The closure
+    // VALUE is built here (make_closure works); its CALL path is the coroutine backend's. A
+    // body that yields/awaits is itself not handled yet (the body compile stops first).
+    fn compile_gen_fn(self: *RegCompiler, gen: ast.Expr.GenFn, dst: u32, depth: u32) Error!void {
+        assert(gen.params.len <= limits.call_args_max);
+        var sub = RegCompiler{
+            .arena = self.arena,
+            .atoms = self.atoms,
+            .persist = self.persist,
+            .enclosing = self,
+            .durable_names = self.durable_names,
+            .in_generator = !gen.is_async,
+            .in_async = gen.is_async,
+        };
+        try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
+        try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
+        for (gen.params) |param| {
+            _ = try sub.declare_local(param, false);
+            _ = try sub.reserve_reg();
+        }
+        for (gen.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
+        // Falling off the end returns undefined.
+        sub.stmt_reset();
+        const t = try sub.reserve_reg();
+        try sub.emit(.r_undef, t, 0, 0);
+        try sub.emit(.r_return, 0, t, 0);
+        try self.make_closure_for(&sub, @intCast(gen.params.len), !gen.is_async, gen.is_async, dst);
+    }
+
+    // Finalizes a sub-compiler into a proto, then emits the capture gather (one r_mov per
+    // capture, DUP'ing the enclosing local into a contiguous block) and r_make_closure, which
+    // MOVEs the block into the new closure's captures and nulls the sources. dst (kept below
+    // the gather block) holds the new closure.
+    fn make_closure_for(
+        self: *RegCompiler,
+        sub: *RegCompiler,
+        param_count: u32,
+        is_generator: bool,
+        is_async: bool,
+        dst: u32,
+    ) Error!void {
+        const proto = bc.FnProto{
+            .chunk = try sub.finish(),
+            .param_count = param_count,
+            .capture_count = @intCast(sub.captures.items.len),
+            .is_generator = is_generator,
+            .is_async = is_async,
+        };
+        const proto_index = try self.add_proto(proto);
+        const save = self.free_reg;
+        if (dst == self.free_reg) _ = try self.reserve_reg(); // claim dst below the gather block
+        const cap_base = self.free_reg;
+        for (sub.captures.items) |enclosing_slot| {
+            const r = try self.reserve_reg();
+            try self.emit(.r_mov, r, enclosing_slot, 0); // DUP the enclosing local
+        }
+        try self.emit(.r_make_closure, dst, proto_index, cap_base);
+        self.free_to(save);
     }
 
     fn compile_stmt(self: *RegCompiler, stmt: ast.Stmt, depth: u32) Error!void {
@@ -552,20 +777,38 @@ const RegCompiler = struct {
             .while_ => |w| try self.compile_while(w, depth),
             .for_ => |f| try self.compile_for(f, depth),
             .if_ => |i| try self.compile_if(i, depth),
-            .return_ => {
+            .return_ => |val| {
                 // `return` is only meaningful inside a function; at the top level it is a
-                // syntax error (the oracle's ReturnOutsideFunction). There are no functions,
-                // so enclosing is always null and this is the only reachable arm.
+                // syntax error (the oracle's ReturnOutsideFunction).
                 if (self.enclosing == null) return error.ReturnOutsideFunction;
-                return error.Unimplemented; // a function-body return is not handled
+                const t = try self.reserve_reg(); // stmt_reset pinned free_reg to local_count
+                if (val) |v| {
+                    try self.compile_expr_to(v, t, depth + 1);
+                } else {
+                    try self.emit(.r_undef, t, 0, 0);
+                }
+                try self.emit(.r_return, 0, t, 0);
             },
         }
     }
 
     fn compile_var_decl(self: *RegCompiler, decl: ast.Stmt.VarDecl, depth: u32) Error!void {
-        // A top-level var as a host global (REPL mode) is not handled; run_register uses
-        // top_level_locals = true, so every var is a pinned frame local here.
-        if (self.enclosing == null and !self.top_level_locals) return error.Unimplemented;
+        // A top-level `var` is a GLOBAL when the run keeps top-level globals (a closure-
+        // bearing run); a script run with no functions makes it a pinned frame LOCAL. Inside
+        // a function it is always a frame local.
+        if (self.enclosing == null and !self.top_level_locals) {
+            if (decl.is_const) try self.const_globals.append(self.arena, decl.name);
+            const t = try self.reserve_reg();
+            if (decl.value) |expr| {
+                try self.compile_expr_to(expr, t, depth + 1);
+            } else {
+                try self.emit(.r_undef, t, 0, 0);
+            }
+            // r_store_global DUPs the value into the registry; the temp is left for reuse.
+            try self.emit(.r_store_global, try self.add_constant(.{ .bytes = decl.name }), t, 0);
+            self.shrink_after(t);
+            return;
+        }
         const slot = self.local_count(); // the slot declare_local WILL assign
         assert(self.free_reg == slot); // stmt_reset put the watermark exactly here
         if (decl.value) |expr| {
@@ -662,11 +905,16 @@ const RegCompiler = struct {
             },
             .var_decl => |decl| {
                 assert(decl.name.len > 0);
-                try self.compile_stmt(stmt, 0); // declares + pins the local (top_level_locals)
-                // Re-load the just-declared binding the SAME way it was stored: a local.
-                const slot = self.resolve_local(decl.name).?;
+                try self.compile_stmt(stmt, 0); // declares + stores the binding
+                // Re-load the just-declared binding the SAME way compile_stmt stored it: a
+                // script-mode top-level local, else the global.
                 const t = try self.reserve_reg();
-                try self.emit(.r_mov, t, slot, 0);
+                if (self.top_level_locals) {
+                    try self.emit(.r_mov, t, self.resolve_local(decl.name).?, 0);
+                } else {
+                    const c = try self.add_constant(.{ .bytes = decl.name });
+                    try self.emit(.r_load_global, t, c, 0);
+                }
                 return t;
             },
             else => {
@@ -679,7 +927,7 @@ const RegCompiler = struct {
         }
     }
 
-    fn finish(self: *const RegCompiler) Error!RegChunk {
+    fn finish(self: *const RegCompiler) Error!bc.Chunk {
         assert(self.code.items.len > 0);
         assert(self.reg_count <= vm_reg.reg_window_max);
         // The global inline cache: one slot per constant, all unresolved until the VM warms
@@ -691,32 +939,42 @@ const RegCompiler = struct {
         // warms them; sized to the full pool so a string operand is always in bounds.
         const string_ic = try self.arena.alloc(?*value.String, self.constants.items.len);
         @memset(string_ic, null);
+        // A register chunk leaves the stack `code` empty and carries its program in
+        // `reg_code`; local_count records the named-local count (the register VM sizes its
+        // window from reg_count and never reads local_count).
         return .{
-            .code = self.code.items,
+            .code = &.{},
             .constants = self.constants.items,
-            .reg_count = self.reg_count,
+            .protos = self.protos.items,
+            .local_count = self.local_count(),
             .global_ic = global_ic,
             .prop_ic = self.prop_ic.items, // already unresolved-initialized per site
             .string_ic = string_ic,
+            .reg_code = self.code.items,
+            .reg_count = self.reg_count,
         };
     }
 };
 
-// Compile a function-free program into a register chunk. top_level_locals mirrors
-// compiler.compile's flag (run_register always passes true). The code/constants/IC arrays
-// live in `arena` (the per-run scratch), like the stack backend's no-functions fast path;
-// property-key atoms are interned engine-durably through `atoms`/`persist`.
+// Compile a program into a register chunk (the main chunk + nested protos). durable_names
+// and top_level_locals mirror compiler.compile's flags: the function-free scratch path passes
+// (false, true) - borrowed names, top-level vars as frame locals; the closure-bearing durable
+// path passes (true, false) - owned names, top-level vars as globals. The code/constants/IC
+// arrays live in `arena`; property-key atoms are interned engine-durably through
+// `atoms`/`persist`.
 pub fn compile(
     arena: std.mem.Allocator,
     program: []const ast.Stmt,
+    durable_names: bool,
     top_level_locals: bool,
     atoms: *atom.AtomTable,
     persist: std.mem.Allocator,
-) Error!RegChunk {
+) Error!bc.Chunk {
     var compiler = RegCompiler{
         .arena = arena,
         .atoms = atoms,
         .persist = persist,
+        .durable_names = durable_names,
         .top_level_locals = top_level_locals,
     };
     const stmt_count: u32 = @intCast(program.len);
@@ -750,14 +1008,14 @@ test "compiler_reg: a top-level var pins a local register and r_halt reads the c
     var atoms: atom.AtomTable = .{}; // arena-backed: freed with the arena
     const tokens = try lexer.tokenize(a, "var x = 5; var y = x + 1; y");
     const program = try parser.parse(a, tokens);
-    const chunk = try compile(a, program, true, &atoms, a);
+    const chunk = try compile(a, program, false, true, &atoms, a);
     // x -> reg 0, y -> reg 1; the completion is a temp mov'd from y. reg_count covers them.
     try std.testing.expect(chunk.reg_count >= 2);
-    try std.testing.expectEqual(ROp.r_halt, chunk.code[chunk.code.len - 1].op);
+    try std.testing.expectEqual(ROp.r_halt, chunk.reg_code[chunk.reg_code.len - 1].op);
     // Every emitted op addresses registers < reg_count (the window invariant). Check dst,
     // a, AND b: a/b carry registers for the numeric ops; the exceptions are r_const's a (a
     // constant index), r_jump's a (a code target), and the conditional jumps' b (a target).
-    for (chunk.code) |inst| {
+    for (chunk.reg_code) |inst| {
         switch (inst.op) {
             .r_jump => {}, // a is a code target, not a register
             .r_jump_if_false, .r_jump_if_true => {
@@ -773,16 +1031,25 @@ test "compiler_reg: a top-level var pins a local register and r_halt reads the c
     }
 }
 
-test "compiler_reg: a top-level global reference is Unimplemented" {
+test "compiler_reg: a top-level var as a global emits r_store_global; an arrow makes a proto" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
     var atoms: atom.AtomTable = .{}; // arena-backed: freed with the arena
-    // top_level_locals = false routes a top-level var DECLARATION to the global path, which
-    // this compiler does not handle (only an undeclared-name read/write reaches a global).
-    const tokens = try lexer.tokenize(a, "var x = 5;");
+    // top_level_locals = false routes a top-level var DECLARATION to the global path
+    // (r_store_global), and an arrow records a proto plus an r_make_closure.
+    const tokens = try lexer.tokenize(a, "var f = (x) => x + 1;");
     const program = try parser.parse(a, tokens);
-    try std.testing.expectError(error.Unimplemented, compile(a, program, false, &atoms, a));
+    const chunk = try compile(a, program, true, false, &atoms, a);
+    try std.testing.expectEqual(@as(usize, 1), chunk.protos.len);
+    try std.testing.expectEqual(@as(u32, 1), chunk.protos[0].param_count);
+    var saw_store_global = false;
+    var saw_make_closure = false;
+    for (chunk.reg_code) |inst| {
+        if (inst.op == .r_store_global) saw_store_global = true;
+        if (inst.op == .r_make_closure) saw_make_closure = true;
+    }
+    try std.testing.expect(saw_store_global and saw_make_closure);
 }

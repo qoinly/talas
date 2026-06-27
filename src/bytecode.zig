@@ -60,6 +60,73 @@ pub const Inst = struct {
     operand: u32 = 0,
 };
 
+// The register-backend op set: a 3-address VM whose registers form a windowed frame
+// (named locals low, temporaries above), so an op reads borrowed registers and writes
+// one - no push/pop. Field-decoded (op u8 + three u16) into an 8-byte RInst. A register
+// field (dst/a/b) is FRAME-RELATIVE (the VM adds the frame base); a non-register field is a
+// constant index, a property-IC site, a code target, a count, a proto index, or a capture
+// index.
+pub const ROp = enum(u8) {
+    // Immediates / constants.
+    r_const, // reg[dst] = constants[a].number   (a number immediate)
+    r_make_string, // reg[dst] = pooled/new String of constants[a].bytes (string_ic[a])
+    r_undef, // reg[dst] = undefined
+    r_true, // reg[dst] = true
+    r_false, // reg[dst] = false
+    r_null, // reg[dst] = null
+    // Data movement.
+    r_mov, // reg[dst] = dup(reg[a])          (dups a live source: R4)
+    r_load_capture, // reg[dst] = dup(captures[a])     (dups a live capture: R4)
+    // Globals (via the chunk's global_ic, keyed on the name-constant index).
+    r_load_global, // reg[dst] = dup(global via global_ic[a])           (R4)
+    r_store_global, // global(constants[dst].bytes) = dup(reg[a])   (register keeps its ref)
+    // Property and index access (via the chunk's prop_ic, keyed on the site in b).
+    r_get_prop, // reg[dst] = dup(reg[a].prop) via prop_ic[b]            (R4)
+    r_get_index, // reg[dst] = dup(reg[a][reg[b]])                       (R4)
+    r_make_object, // reg[dst] = new object, slots presized to a
+    r_init_prop, // reg[dst][prop_ic[b].atom] = dup(reg[a])             (the value stays in reg[a])
+    r_set_prop, // reg[dst][prop_ic[b].atom] = dup(reg[a])    (reg[a] is the result)
+    r_make_array, // reg[dst] = array MOVE'd from reg[a..a+b]; sources nulled (R8); dst may == a
+    // Calls, returns, closures (the register-window calling convention).
+    r_call, // callee=reg[a], args=reg[a+1..a+1+b]; result -> reg[dst] after the callee unwinds
+    r_call_method, // recv=reg[a]=this, method=reg[a+1], args=reg[a+2..a+2+b]; result -> reg[dst]
+    r_return, // MOVE reg[a] out, pop the frame, deliver it to the caller's result register
+    r_make_closure, // reg[dst] = closure(protos[a]); MOVE reg[b..] into the captures (R8)
+    // Arithmetic (numeric coercion via ToNumber, except r_add).
+    r_add, // reg[dst] = reg[a] + reg[b]       (number add, else string concat)
+    r_sub, // reg[dst] = ToNumber(a) - ToNumber(b)
+    r_mul, // reg[dst] = ToNumber(a) * ToNumber(b)
+    r_div, // reg[dst] = ToNumber(a) / ToNumber(b)   (IEEE: x/0 -> +/-Infinity)
+    r_mod, // reg[dst] = ToNumber(a) % ToNumber(b)   (truncated remainder; %0 -> NaN)
+    r_neg, // reg[dst] = -ToNumber(reg[a])
+    // Comparison / equality / logical-not / typeof.
+    r_lt, // reg[dst] = reg[a] <  reg[b]
+    r_gt, // reg[dst] = reg[a] >  reg[b]
+    r_le, // reg[dst] = reg[a] <= reg[b]
+    r_ge, // reg[dst] = reg[a] >= reg[b]
+    r_eq, // reg[dst] = reg[a] === reg[b]
+    r_ne, // reg[dst] = reg[a] !== reg[b]
+    r_not, // reg[dst] = !truthy(reg[a])
+    r_type_of, // reg[dst] = new String of reg[a]'s typeof name
+    // Control flow (fuel-checked at the back-edge, exactly as the stack VM).
+    r_jump, // ip = a
+    r_jump_if_false, // ip = (reg[a] falsy)  ? b : ip+1
+    r_jump_if_true, // ip = (reg[a] truthy) ? b : ip+1
+    r_halt, // stop; the completion value is reg[a]
+};
+
+// 8 bytes, field-decoded (op u8 + three u16). No bit-packing, no shifts on the hot path.
+pub const RInst = struct {
+    op: ROp,
+    dst: u16 = 0,
+    a: u16 = 0,
+    b: u16 = 0,
+};
+
+comptime {
+    assert(@sizeOf(RInst) <= 8);
+}
+
 // A compile-time constant: a number literal, or the bytes of a string literal /
 // a name (load_global/store_global/get_prop). Strings are no longer Values at
 // compile time (a heap String needs the runtime heap); make_string builds one.
@@ -118,6 +185,14 @@ pub const Chunk = struct {
     constants: []const Constant,
     protos: []const FnProto,
     local_count: u32,
+    // The register backend's parallel code stream and frame-window size. The stack
+    // backend leaves these at their defaults (it reads `code`/`local_count` and never
+    // touches `reg_code`); a register chunk leaves `code` empty and carries its program
+    // in `reg_code`, the watermark-allocated window sized to `reg_count` (the Lua
+    // maxstacksize). Additive defaults so every existing stack-chunk initializer is
+    // unchanged.
+    reg_code: []const RInst = &.{},
+    reg_count: u32 = 0,
     // Per-constant global-slot cache, sized to constants.len: global_ic[operand]
     // holds the engine slot a load_global/store_global at that name-constant
     // resolved to (slots are stable, so no invalidation). Mutable despite the

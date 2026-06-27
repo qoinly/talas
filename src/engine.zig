@@ -289,36 +289,64 @@ pub const Engine = struct {
             self.err_message = positioned_error(arena, err, source, diag.pos);
             return err;
         };
-        // The register backend has no closures, so a function-bearing program is not
-        // handled. A function-free script compiles into the scratch arena exactly like the
-        // stack fast path, with top-level vars as frame locals. Property-key atoms are
-        // interned engine-durably (heap.atoms / base), like the stack compiler.
-        if (diag.has_functions) return error.Unimplemented;
-        const chunk = compiler_reg.compile(
-            arena,
-            program,
-            true,
-            &self.heap.atoms,
-            self.base,
-        ) catch |err| {
-            self.err_message = error_what_reg(err);
-            return err;
+        // Mirror run_mode's function-free SCRIPT path exactly. A program with NO functions
+        // makes no closure, so nothing outlives the run: compile into the scratch arena (no
+        // Program, names borrowed), top-level vars as frame locals. A program WITH a function
+        // may store a closure in a global, so its bytecode must outlive the arena reset:
+        // compile into a durable, refcounted Program (its own arena, owned names), top-level
+        // vars as globals; the closures take refs. Property-key atoms are interned
+        // engine-durably (heap.atoms / base) either way.
+        var prog: ?*bc.Program = null;
+        // The run's own ref; closures made during the run took theirs. Frees the program on a
+        // compile/run error or when no closure escaped.
+        defer if (prog) |p| p.release();
+        var scratch_chunk: bc.Chunk = undefined;
+        const chunk: *const bc.Chunk = if (diag.has_functions) entry: {
+            const p = self.base.create(bc.Program) catch {
+                self.err_message = error_what(error.OutOfMemory);
+                return error.OutOfMemory;
+            };
+            p.* = .{ .arena = std.heap.ArenaAllocator.init(self.base) };
+            prog = p;
+            p.chunk = compiler_reg.compile(
+                p.arena.allocator(),
+                program,
+                true, // durable names: a closure may outlive the source
+                false, // top-level vars stay globals (a closure may capture one)
+                &self.heap.atoms,
+                self.base,
+            ) catch |err| {
+                self.err_message = error_what_reg(err);
+                return err;
+            };
+            break :entry &p.chunk;
+        } else entry: {
+            scratch_chunk = compiler_reg.compile(
+                arena,
+                program,
+                false,
+                true, // no functions -> top-level vars become frame locals (script mode)
+                &self.heap.atoms,
+                self.base,
+            ) catch |err| {
+                self.err_message = error_what_reg(err);
+                return err;
+            };
+            break :entry &scratch_chunk;
         };
-        assert(chunk.code.len > 0);
+        assert(chunk.reg_code.len > 0);
 
+        var host = self.make_host(arena);
         var vr = vm_reg.VmReg{
             .heap = &self.heap,
+            .host = &host,
             // Share the engine's registered host globals, so load_global resolves
             // Math/console/etc. exactly as the stack run_script path does.
             .globals = &self.globals,
             .persist = self.base,
             .arena = arena,
-            .code = chunk.code,
-            .constants = chunk.constants,
-            .global_ic = chunk.global_ic,
-            .prop_ic = chunk.prop_ic,
-            .string_ic = chunk.string_ic,
-            .reg_count = chunk.reg_count,
+            .entry_chunk = chunk,
+            .program = prog,
             .fuel = self.tick_fuel,
         };
         defer self.tick_fuel = vr.fuel;
@@ -2433,14 +2461,23 @@ test "register backend: fuel parity bounds an unbounded loop" {
     try std.testing.expectError(error.FuelExhausted, reg.run_register(loop));
 }
 
-test "register backend: an unsupported construct is Unimplemented (well-formed boundary)" {
+test "register backend: a coroutine call is Unimplemented (calls and closures work)" {
     const ta = std.testing.allocator;
+    // Calls and closures ARE handled now; the still-open boundary is coroutines. Calling a
+    // generator closure builds the closure VALUE but stops cleanly at the call.
     var reg = try Engine.init(ta);
     defer reg.deinit();
-    // Calls, methods, and functions are not handled; the compiler stops at the backend
-    // boundary with a clear error instead of mis-compiling.
-    try std.testing.expectError(error.Unimplemented, reg.run_register("var a = [1]; a.push(2)"));
-    try std.testing.expectError(error.Unimplemented, reg.run_register("var f = () => 1; f"));
+    try std.testing.expectError(
+        error.Unimplemented,
+        reg.run_register("var g = function* () { return 1; }; g()"),
+    );
+    // A generator body that yields is itself not compiled yet (the coroutine backend).
+    var reg2 = try Engine.init(ta);
+    defer reg2.deinit();
+    try std.testing.expectError(
+        error.Unimplemented,
+        reg2.run_register("var g = function* () { yield 1; }; g"),
+    );
 }
 
 // Run `src` through the stack oracle (run_script) and the register backend, assert the
@@ -2576,5 +2613,105 @@ test "register backend: an object self-cycle is reclaimed by the collector" {
     try reg.run_register("var o = {}; o.self = o; 0");
     try std.testing.expect(reg.gc_object_count() > 0); // refcount cannot free the cycle
     reg.collect(); // the run-boundary collector reclaims it
+    try std.testing.expectEqual(@as(u32, 0), reg.gc_object_count());
+}
+
+// Run `src` through the stack oracle (run_script) and the register backend, asserting the
+// completions are byte-identical. A function-bearing script stores closures in globals (they
+// persist across runs), so the no-leak guarantee is the deinit assert (it drops the globals,
+// releases their programs, and collects any leftover cycle) rather than a mid-engine count.
+fn expect_register_fn(ta: std.mem.Allocator, src: []const u8) !void {
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try oracle.run_script(src);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try reg.run_register(src);
+    expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+        std.debug.print("register/oracle mismatch on script: {s}\n", .{src});
+        return err;
+    };
+}
+
+test "register backend: calls, recursion, and closures match the oracle" {
+    const ta = std.testing.allocator;
+    // FUNCTION-BEARING scripts: a plain call, multi-arg, nested, recursion (factorial +
+    // fibonacci), a capture read, a returned-and-later-called closure, a higher-order call, a
+    // closure method (this dropped), and the arg-count edges (undefined fill / extras dropped,
+    // the extras here are GC arrays so the deinit leak assert covers their drop). Each runs on
+    // BOTH backends; the completions must be byte-identical and the deinit must find no leak.
+    const scripts = [_][]const u8{
+        "var f = (x) => x + 1; f(41)", // plain call -> 42
+        "var add = (a, b) => a + b; add(2, 3)", // multi-arg -> 5
+        "var sq = (x) => x * x; var g = (x) => sq(x) + 1; g(4)", // nested -> 17
+        "var fact = (n) => n <= 1 ? 1 : n * fact(n - 1); fact(5)", // recursion -> 120
+        "var fib = (n) => n < 2 ? n : fib(n - 1) + fib(n - 2); fib(10)", // fibonacci -> 55
+        "var make = (x) => () => x + 1; var g = make(10); g()", // capture read -> 11
+        "var make = (x) => (y) => x + y; var addx = make(3); addx(4)", // capture + param -> 7
+        "var apply = (f, x) => f(x); var inc = (x) => x + 1; apply(inc, 41)", // higher-order -> 42
+        "var obj = { f: (x) => x + 1 }; obj.f(10)", // closure method (this dropped) -> 11
+        "var f = (a, b) => b; f(5)", // too-few args: b is undefined
+        "var f = (a) => a; f(7, 8, 9)", // too-many args: extras dropped -> 7
+        "var f = (a) => 0; f([1], [2], [3])", // GC-array extras dropped (no leak) -> 0
+        // A counter via a captured object box: assigning the captured BINDING is forbidden, so
+        // the closure mutates a property of the captured object instead.
+        "var counter = () => { var box = {n: 0};" ++
+            " return () => { box.n = box.n + 1; return box.n; }; };" ++
+            " var c = counter(); c(); c()", // -> 2
+    };
+    for (scripts) |src| try expect_register_fn(ta, src);
+}
+
+test "register backend: a method call passes the receiver as this (native)" {
+    const ta = std.testing.allocator;
+    // a.push(3) is a native method whose `this` is the array; the result is the new length.
+    // No functions, so `a` is a frame local freed at unwind and the completion is a number -
+    // the run-boundary leak oracle returns to the registered-prototype baseline.
+    const src = "var a = [1, 2]; a.push(3); a.length"; // -> 3
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try register_prototypes(&oracle);
+    try oracle.run_script(src);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_prototypes(&reg);
+    const baseline = reg.gc_object_count(); // the registered prototype objects
+    try reg.run_register(src);
+    try std.testing.expectEqual(@as(f64, 3), reg.completion().as_number());
+    try expect_same_completion(oracle.completion(), reg.completion());
+    try reg.run_register("0"); // drop the completion
+    try std.testing.expectEqual(baseline, reg.gc_object_count());
+}
+
+test "register backend: deep recursion errors cleanly without a leak (per-backend limit)" {
+    const ta = std.testing.allocator;
+    // Unbounded recursion: the stack oracle hits CallDepthExceeded at its frame cap. The
+    // register frame is wider (reg_count >= local_count), so it may instead hit LocalsOverflow
+    // if the window stack fills first; this tiny window keeps it CallDepthExceeded. Either
+    // way both backends ERROR cleanly, and the deinit asserts the unwind left no leak.
+    const src = "var rec = (n) => rec(n + 1); rec(0)";
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.CallDepthExceeded, oracle.run_script(src));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    if (reg.run_register(src)) |_| {
+        return error.ExpectedRecursionLimit; // a non-terminating recursion must error
+    } else |err| {
+        try std.testing.expect(err == error.CallDepthExceeded or err == error.LocalsOverflow);
+    }
+}
+
+test "register backend: a closure-capture cycle is reclaimed by the collector" {
+    const ta = std.testing.allocator;
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    // The IIFE builds o and an inner closure f that captures o, with o.f = f - a refcount
+    // cycle (f's capture owns o, o.f owns f). It returns 0, so neither escapes; the IIFE
+    // closure itself is a temp dropped at run end. refcount alone cannot free the o<->f cycle;
+    // the run-boundary collector does.
+    try reg.run_register("(() => { var o = {}; var f = () => o; o.f = f; return 0; })()");
+    try std.testing.expect(reg.gc_object_count() > 0); // the cycle survives refcounting
+    reg.collect();
     try std.testing.expectEqual(@as(u32, 0), reg.gc_object_count());
 }
