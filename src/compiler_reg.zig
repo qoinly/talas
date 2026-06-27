@@ -20,11 +20,12 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
+const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const limits = @import("limits.zig");
+const atom = @import("atom.zig");
 const vm_reg = @import("vm_reg.zig");
 
-const Value = value.Value;
 const RInst = vm_reg.RInst;
 const ROp = vm_reg.ROp;
 const RegChunk = vm_reg.RegChunk;
@@ -32,12 +33,13 @@ const RegChunk = vm_reg.RegChunk;
 pub const Error = error{
     TooManyConstants,
     TooManyLocals,
+    TooManyAtoms,
     AssignToConst,
     ReturnOutsideFunction,
     CodeTooLong,
     NestingTooDeep,
-    // A node/path this compiler does not handle (strings, objects, calls, closures,
-    // globals, captures, generators). The VM never sees these - the compiler stops first.
+    // A node/path this compiler does not handle (calls, closures, captures, generators).
+    // The VM never sees these - the compiler stops first.
     Unimplemented,
     OutOfMemory,
 };
@@ -66,17 +68,55 @@ fn rop_of(op: ast.Expr.BinaryOp) ROp {
     };
 }
 
+// Which RInst field carries a register vs an index/target/count, so emit can assert the
+// register fields against the window bound and leave the rest to the u16 intCast guard.
+// dst is a register except for r_store_global (a name-constant index) and the dst-less
+// control-flow ops.
+fn dst_is_reg(op: ROp) bool {
+    return switch (op) {
+        .r_store_global, .r_jump, .r_jump_if_false, .r_jump_if_true, .r_halt => false,
+        else => true,
+    };
+}
+// a carries a constant index (r_const/r_make_string/r_load_global), a presize count
+// (r_make_object), or a code target (r_jump); otherwise it is a register.
+fn a_is_reg(op: ROp) bool {
+    return switch (op) {
+        .r_const, .r_make_string, .r_load_global, .r_make_object, .r_jump => false,
+        else => true,
+    };
+}
+// b carries a property-IC site (r_get_prop/r_init_prop/r_set_prop), an element count
+// (r_make_array), or a code target (the conditional jumps); otherwise it is a register.
+fn b_is_reg(op: ROp) bool {
+    return switch (op) {
+        .r_get_prop, .r_init_prop, .r_set_prop, .r_make_array => false,
+        .r_jump_if_false, .r_jump_if_true => false,
+        else => true,
+    };
+}
+
 const RegCompiler = struct {
     arena: std.mem.Allocator,
+    // The engine's atom table and durable allocator: a property-name key is pre-interned to
+    // a stable u32 atom at compile time (the get_prop hot path carries the atom), and a
+    // string/name constant lives engine-durable through `persist`.
+    atoms: *atom.AtomTable,
+    persist: std.mem.Allocator,
     // There is no enclosing scope (no functions), but the field mirrors compiler.zig and
     // keeps resolve()/var_decl's `enclosing == null` checks structurally identical.
     enclosing: ?*RegCompiler = null,
     // When true a top-level `var` is a frame LOCAL (the script-mode fast path) rather than
-    // a host global. run_register always sets this, so the global path stays Unimplemented.
+    // a host global. run_register always sets this, so a top-level var is a local; only an
+    // undeclared name (a host global like Math) routes through the global path.
     top_level_locals: bool = false,
     code: std.ArrayList(RInst) = .empty,
-    // Number-only: a constant is a Value.num, indexed by r_const's `a`.
-    constants: std.ArrayList(Value) = .empty,
+    // A constant is a number literal, or the bytes of a string literal / a global name,
+    // indexed by an op operand. The bytes are borrowed from the AST (valid for the run).
+    constants: std.ArrayList(bc.Constant) = .empty,
+    // One property-IC entry per r_get_prop / r_init_prop / r_set_prop site; the op's `b`
+    // indexes it. Holds the interned atom (and the warmed shape ways the VM fills).
+    prop_ic: std.ArrayList(bc.PropCache) = .empty,
     locals: std.ArrayList([]const u8) = .empty,
     local_const: std.ArrayList(bool) = .empty,
 
@@ -86,13 +126,14 @@ const RegCompiler = struct {
 
     fn emit(self: *RegCompiler, op: ROp, dst: u32, a: u32, b: u32) Error!void {
         if (self.code.items.len >= limits.code_len_max) return error.CodeTooLong;
-        // dst is always a register; `a` is a register except for r_const (a constant index)
-        // and r_jump (a code target); `b` is a register except for the conditional jumps,
-        // whose `b` is a code target patched in later.
-        assert(dst < vm_reg.reg_window_max);
-        assert(a < vm_reg.reg_window_max or op == .r_const or op == .r_jump or
-            op == .r_jump_if_false or op == .r_jump_if_true);
-        assert(b < vm_reg.reg_window_max or op == .r_jump_if_false or op == .r_jump_if_true);
+        // Every field stores as a u16. A non-register field is a constant index
+        // (< const_pool_max), a property-IC site (< ic_site_max), a code target
+        // (< code_len_max), or a presize/element count - all below 1 << 16, the intCast the
+        // hard guard. A register-bearing field must point inside the frame window.
+        assert(dst < 1 << 16 and a < 1 << 16 and b < 1 << 16);
+        if (dst_is_reg(op)) assert(dst < vm_reg.reg_window_max);
+        if (a_is_reg(op)) assert(a < vm_reg.reg_window_max);
+        if (b_is_reg(op)) assert(b < vm_reg.reg_window_max);
         try self.code.append(self.arena, .{
             .op = op,
             .dst = @intCast(dst),
@@ -131,12 +172,30 @@ const RegCompiler = struct {
         self.code.items[index].a = @intCast(self.code.items.len);
     }
 
-    fn add_constant(self: *RegCompiler, n: f64) Error!u32 {
+    fn add_constant(self: *RegCompiler, c: bc.Constant) Error!u32 {
         if (self.constants.items.len >= limits.const_pool_max) return error.TooManyConstants;
         const index: u32 = @intCast(self.constants.items.len);
         assert(index < limits.const_pool_max); // the guard above keeps the index in range
-        try self.constants.append(self.arena, Value.num(n));
+        // The bytes of a string/name constant are borrowed from the AST, which outlives this
+        // single run (no closure escapes, so no durable Program is built).
+        try self.constants.append(self.arena, c);
         assert(self.constants.items.len == index + 1); // exactly one constant was appended
+        return index;
+    }
+
+    // Intern a compile-time property-name key to its stable atom (the cache's slow-path
+    // key). The atom is engine-durable, so it stays valid for every subsequent run.
+    fn intern_atom(self: *RegCompiler, name: []const u8) Error!u32 {
+        return self.atoms.intern(self.persist, name);
+    }
+
+    // Reserve a property-IC site for a property get/set/init on `name`, returning its index
+    // (an op's `b`). The cache holds the interned atom for the slow path and unresolved
+    // shape ways the first execution warms.
+    fn add_prop_site(self: *RegCompiler, name: []const u8) Error!u32 {
+        if (self.prop_ic.items.len >= limits.ic_site_max) return error.CodeTooLong;
+        const index: u32 = @intCast(self.prop_ic.items.len);
+        try self.prop_ic.append(self.arena, .{ .atom = try self.intern_atom(name) });
         return index;
     }
 
@@ -270,27 +329,54 @@ const RegCompiler = struct {
     fn compile_expr_to(self: *RegCompiler, e: *const ast.Expr, dst: u32, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (e.*) {
-            .number => |n| try self.emit(.r_const, dst, try self.add_constant(n), 0),
+            .number => |n| try self.emit(.r_const, dst, try self.add_constant(.{ .number = n }), 0),
+            .string => |s| {
+                const c = try self.add_constant(.{ .bytes = s });
+                try self.emit(.r_make_string, dst, c, 0);
+            },
             .boolean => |b| try self.emit(if (b) .r_true else .r_false, dst, 0, 0),
             .null_ => try self.emit(.r_null, dst, 0, 0),
             .undefined_ => try self.emit(.r_undef, dst, 0, 0),
             .ident => |name| switch (self.resolve(name)) {
                 // A self-mov (dst == slot) is a no-op DUP, so it is skipped.
                 .local => |slot| if (slot != dst) try self.emit(.r_mov, dst, slot, 0),
-                .global => return error.Unimplemented, // a global load is not handled
+                .global => {
+                    const c = try self.add_constant(.{ .bytes = name });
+                    try self.emit(.r_load_global, dst, c, 0);
+                },
             },
             .binary => |b| try self.compile_binary_to(b, dst, depth),
             .unary => |u| {
-                if (u.op == .typeof_) return error.Unimplemented; // typeof yields a String
                 const a = try self.operand_reg(u.operand, null, depth + 1);
-                try self.emit(if (u.op == .neg) .r_neg else .r_not, dst, a, 0);
+                const op: ROp = switch (u.op) {
+                    .not => .r_not,
+                    .neg => .r_neg,
+                    .typeof_ => .r_type_of, // typeof yields a fresh String of the type name
+                };
+                try self.emit(op, dst, a, 0);
                 self.shrink_after(a);
             },
+            .member => |m| {
+                const o = try self.operand_reg(m.object, null, depth + 1);
+                try self.emit(.r_get_prop, dst, o, try self.add_prop_site(m.name));
+                self.shrink_after(o);
+            },
+            .index => |x| {
+                const save = self.free_reg;
+                // Protect the object register from a key-side store, then read both before
+                // r_get_index writes dst (so dst may alias the object).
+                const o = try self.operand_reg(x.object, x.key, depth + 1);
+                const k = try self.operand_reg(x.key, null, depth + 1);
+                try self.emit(.r_get_index, dst, o, k);
+                self.free_to(save);
+            },
+            .object => |props| try self.compile_object_to(props, dst, depth),
+            .array => |elems| try self.compile_array_to(elems, dst, depth),
+            .set_prop => |sp| try self.compile_set_prop_to(sp.*, dst, depth),
             .ternary => |t| try self.compile_ternary_to(t, dst, depth),
             .assign => |a| try self.compile_assign(a, dst, depth),
             .update => |u| try self.compile_update(u, dst, depth),
-            // The remaining nodes need strings/objects/calls/closures: not handled here.
-            .string, .array, .object, .member, .index, .set_prop => return error.Unimplemented,
+            // The remaining nodes need calls/closures/coroutines: not handled here.
             .arrow, .gen_fn, .yield_, .await_, .call => return error.Unimplemented,
         }
     }
@@ -342,6 +428,67 @@ const RegCompiler = struct {
         self.patch_jump_uncond(end_jump);
     }
 
+    // An object literal: build the empty object (presized to the property count) in reg[dst],
+    // then compile each property value into a temp and fold it in. Each literal key rides a
+    // property-IC site (r_init_prop reads prop_ic[b].atom), since an atom id is too wide for
+    // the raw RInst.b operand.
+    fn compile_object_to(
+        self: *RegCompiler,
+        props: []const ast.Expr.Property,
+        dst: u32,
+        depth: u32,
+    ) Error!void {
+        const save = self.free_reg;
+        // If dst sits at the watermark, claim it so the per-property temps land STRICTLY
+        // above it and cannot clobber the object being built in reg[dst].
+        if (dst == self.free_reg) _ = try self.reserve_reg();
+        try self.emit(.r_make_object, dst, @intCast(props.len), 0);
+        for (props) |p| {
+            const vsave = self.free_reg;
+            const v = try self.reserve_reg();
+            try self.compile_expr_to(p.value, v, depth + 1);
+            // r_init_prop DUPs reg[v] into the object, so the value survives in reg[v] and
+            // is lazily released when the slot is reused or the window unwinds.
+            try self.emit(.r_init_prop, dst, v, try self.add_prop_site(p.key));
+            self.free_to(vsave);
+        }
+        self.free_to(save);
+    }
+
+    // An array literal: compile each element into a consecutive temp, then r_make_array
+    // MOVEs reg[base..base+count] into the array and nulls the sources. dst may == base (a
+    // `var a = [...]` builds the elements starting at the slot the array will occupy).
+    fn compile_array_to(
+        self: *RegCompiler,
+        elems: []const *ast.Expr,
+        dst: u32,
+        depth: u32,
+    ) Error!void {
+        const base = self.free_reg;
+        for (elems) |elem| {
+            const r = try self.reserve_reg();
+            try self.compile_expr_to(elem, r, depth + 1);
+        }
+        try self.emit(.r_make_array, dst, base, @intCast(elems.len));
+        self.free_to(base);
+    }
+
+    // `obj.name = value`: the result is the value, so it is compiled into reg[dst]; r_set_prop
+    // then DUPs reg[dst] into the object (whose register is the op's dst field), leaving the
+    // value in reg[dst] as the expression's result.
+    fn compile_set_prop_to(
+        self: *RegCompiler,
+        sp: ast.Expr.SetProp,
+        dst: u32,
+        depth: u32,
+    ) Error!void {
+        try self.compile_expr_to(sp.value, dst, depth + 1);
+        const save = self.free_reg;
+        const o = try self.operand_reg(sp.object, null, depth + 1);
+        try self.emit(.r_set_prop, o, dst, try self.add_prop_site(sp.name));
+        self.free_to(save);
+    }
+
     // Assignment is an expression: it stores into the target AND (when dst != null) yields
     // the value. compile_expr_to lands the value DIRECTLY in the target's register, so the
     // value form is at most one extra dup.
@@ -353,7 +500,15 @@ const RegCompiler = struct {
                 try self.compile_expr_to(a.value, slot, depth + 1);
                 if (dst) |dd| if (dd != slot) try self.emit(.r_mov, dd, slot, 0);
             },
-            .global => return error.Unimplemented, // a global store is not handled
+            .global => {
+                // An undeclared name is an implicit / host global. The value is compiled
+                // into the result register and r_store_global DUPs it into the registry,
+                // leaving the register holding the value as the expression's result.
+                const t = dst orelse try self.reserve_reg();
+                try self.compile_expr_to(a.value, t, depth + 1);
+                try self.emit(.r_store_global, try self.add_constant(.{ .bytes = a.name }), t, 0);
+                if (dst == null) self.shrink_after(t);
+            },
         }
     }
 
@@ -373,7 +528,7 @@ const RegCompiler = struct {
                     if (dd == self.free_reg) _ = try self.reserve_reg();
                 }
                 const k = try self.reserve_reg();
-                try self.emit(.r_const, k, try self.add_constant(delta), 0);
+                try self.emit(.r_const, k, try self.add_constant(.{ .number = delta }), 0);
                 if (dst) |dd| {
                     if (!u.prefix) try self.emit(.r_mov, dd, slot, 0); // postfix: the OLD value
                     try self.emit(.r_sub, slot, slot, k); // slot = slot - delta
@@ -524,26 +679,46 @@ const RegCompiler = struct {
         }
     }
 
-    fn finish(self: *const RegCompiler) RegChunk {
+    fn finish(self: *const RegCompiler) Error!RegChunk {
         assert(self.code.items.len > 0);
         assert(self.reg_count <= vm_reg.reg_window_max);
+        // The global inline cache: one slot per constant, all unresolved until the VM warms
+        // them. Sizing to the full pool means a load/store_global operand (a name-constant
+        // index) is always an in-bounds cache index.
+        const global_ic = try self.arena.alloc(u32, self.constants.items.len);
+        @memset(global_ic, bc.global_ic_unresolved);
+        // The interned-string cache: one slot per constant, all null until r_make_string
+        // warms them; sized to the full pool so a string operand is always in bounds.
+        const string_ic = try self.arena.alloc(?*value.String, self.constants.items.len);
+        @memset(string_ic, null);
         return .{
             .code = self.code.items,
             .constants = self.constants.items,
             .reg_count = self.reg_count,
+            .global_ic = global_ic,
+            .prop_ic = self.prop_ic.items, // already unresolved-initialized per site
+            .string_ic = string_ic,
         };
     }
 };
 
-// Compile a function-free numeric program into a register chunk. top_level_locals mirrors
-// compiler.compile's flag (run_register always passes true). The result's code/constants
-// live in `arena` (the per-run scratch), like the stack backend's no-functions fast path.
+// Compile a function-free program into a register chunk. top_level_locals mirrors
+// compiler.compile's flag (run_register always passes true). The code/constants/IC arrays
+// live in `arena` (the per-run scratch), like the stack backend's no-functions fast path;
+// property-key atoms are interned engine-durably through `atoms`/`persist`.
 pub fn compile(
     arena: std.mem.Allocator,
     program: []const ast.Stmt,
     top_level_locals: bool,
+    atoms: *atom.AtomTable,
+    persist: std.mem.Allocator,
 ) Error!RegChunk {
-    var compiler = RegCompiler{ .arena = arena, .top_level_locals = top_level_locals };
+    var compiler = RegCompiler{
+        .arena = arena,
+        .atoms = atoms,
+        .persist = persist,
+        .top_level_locals = top_level_locals,
+    };
     const stmt_count: u32 = @intCast(program.len);
     const code_cap = @min(stmt_count * 8 + 8, limits.code_len_max);
     const const_cap = @min(stmt_count * 4 + 4, limits.const_pool_max);
@@ -563,7 +738,7 @@ pub fn compile(
         try compiler.emit(.r_halt, 0, completion, 0);
     }
     assert(compiler.code.items.len > 0);
-    return compiler.finish();
+    return try compiler.finish();
 }
 
 test "compiler_reg: a top-level var pins a local register and r_halt reads the completion" {
@@ -572,9 +747,10 @@ test "compiler_reg: a top-level var pins a local register and r_halt reads the c
     const a = arena.allocator();
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
+    var atoms: atom.AtomTable = .{}; // arena-backed: freed with the arena
     const tokens = try lexer.tokenize(a, "var x = 5; var y = x + 1; y");
     const program = try parser.parse(a, tokens);
-    const chunk = try compile(a, program, true);
+    const chunk = try compile(a, program, true, &atoms, a);
     // x -> reg 0, y -> reg 1; the completion is a temp mov'd from y. reg_count covers them.
     try std.testing.expect(chunk.reg_count >= 2);
     try std.testing.expectEqual(ROp.r_halt, chunk.code[chunk.code.len - 1].op);
@@ -603,8 +779,10 @@ test "compiler_reg: a top-level global reference is Unimplemented" {
     const a = arena.allocator();
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
-    // top_level_locals = false routes a top-level var to the global path.
+    var atoms: atom.AtomTable = .{}; // arena-backed: freed with the arena
+    // top_level_locals = false routes a top-level var DECLARATION to the global path, which
+    // this compiler does not handle (only an undeclared-name read/write reaches a global).
     const tokens = try lexer.tokenize(a, "var x = 5;");
     const program = try parser.parse(a, tokens);
-    try std.testing.expectError(error.Unimplemented, compile(a, program, false));
+    try std.testing.expectError(error.Unimplemented, compile(a, program, false, &atoms, a));
 }

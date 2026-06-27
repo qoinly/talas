@@ -5,6 +5,7 @@
 //! win wall-clock; a miss is a NEGATIVE result (revert), the op-fusion discipline.
 
 const std = @import("std");
+const bc = @import("bytecode.zig");
 const vm_reg = @import("vm_reg.zig");
 const gc = @import("gc.zig");
 const value = @import("value.zig");
@@ -12,13 +13,12 @@ const limits = @import("limits.zig");
 const Engine = @import("engine.zig").Engine;
 const register_console = @import("engine.zig").register_console;
 
-const Value = value.Value;
 const RInst = vm_reg.RInst;
 
 // arith_only hand-lowered: r0=a r1=b r2=s r3=i r4=N r5=one r6=cond r7=t. Loop body
 // (ip 6..11) is lt, jump_if_false, add, add, add, jump = 6 ops/iter vs the stack VM's ~15.
-const reg_const = [_]Value{
-    Value.num(5), Value.num(7), Value.num(0), Value.num(400_000), Value.num(1),
+const reg_const = [_]bc.Constant{
+    .{ .number = 5 }, .{ .number = 7 }, .{ .number = 0 }, .{ .number = 400_000 }, .{ .number = 1 },
 };
 const reg_code = [_]RInst{
     .{ .op = .r_const, .dst = 0, .a = 0 }, // a = 5

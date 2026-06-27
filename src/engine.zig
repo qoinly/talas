@@ -256,13 +256,13 @@ pub const Engine = struct {
         self.last_completion = vm.completion;
     }
 
-    /// Run `source` through the REGISTER backend (numeric core). A parallel path to
-    /// run_script for the dual-suite test - it mirrors run_mode's function-free SCRIPT path
-    /// (top-level vars are frame locals) but compiles via compiler_reg and executes on
-    /// VmReg, sharing the same heap, fuel budget, and arena reset. The completion lands in
-    /// self.last_completion, like the stack path. A program with functions or any
-    /// non-numeric construct returns error.Unimplemented. This is a separate entry point;
-    /// run/run_script keep using the stack backend.
+    /// Run `source` through the REGISTER backend. A parallel path to run_script for the
+    /// dual-suite test - it mirrors run_mode's function-free SCRIPT path (top-level vars are
+    /// frame locals) but compiles via compiler_reg and executes on VmReg, sharing the same
+    /// heap, host globals, fuel budget, and arena reset. The completion lands in
+    /// self.last_completion, like the stack path. A program with functions or any construct
+    /// the backend does not handle (calls, closures, coroutines) returns error.Unimplemented.
+    /// This is a separate entry point; run/run_script keep the stack backend.
     pub fn run_register(self: *Engine, source: []const u8) RegRunError!void {
         if (self.jobs.has_pending() or self.jobs.unhandled.items.len > 0) return error.PendingJobs;
         self.err_message = null;
@@ -290,10 +290,17 @@ pub const Engine = struct {
             return err;
         };
         // The register backend has no closures, so a function-bearing program is not
-        // handled. A function-free numeric script compiles into the scratch arena exactly
-        // like the stack fast path, with top-level vars as frame locals.
+        // handled. A function-free script compiles into the scratch arena exactly like the
+        // stack fast path, with top-level vars as frame locals. Property-key atoms are
+        // interned engine-durably (heap.atoms / base), like the stack compiler.
         if (diag.has_functions) return error.Unimplemented;
-        const chunk = compiler_reg.compile(arena, program, true) catch |err| {
+        const chunk = compiler_reg.compile(
+            arena,
+            program,
+            true,
+            &self.heap.atoms,
+            self.base,
+        ) catch |err| {
             self.err_message = error_what_reg(err);
             return err;
         };
@@ -301,14 +308,22 @@ pub const Engine = struct {
 
         var vr = vm_reg.VmReg{
             .heap = &self.heap,
+            // Share the engine's registered host globals, so load_global resolves
+            // Math/console/etc. exactly as the stack run_script path does.
+            .globals = &self.globals,
+            .persist = self.base,
+            .arena = arena,
             .code = chunk.code,
             .constants = chunk.constants,
+            .global_ic = chunk.global_ic,
+            .prop_ic = chunk.prop_ic,
+            .string_ic = chunk.string_ic,
             .reg_count = chunk.reg_count,
             .fuel = self.tick_fuel,
         };
         defer self.tick_fuel = vr.fuel;
         const result = vr.run() catch |err| {
-            self.err_message = error_what_reg(err);
+            self.err_message = vr.err_message orelse error_what_reg(err);
             return err;
         };
         // Take the run's completion (the register VM moved it out, so this ref is owned),
@@ -2310,9 +2325,10 @@ test "two registered targets each fire their own held value" {
     try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
 }
 
-// Assert two completion values are byte-identical for the numeric+bool subset (the
+// Assert two completion values are byte-identical for the supported completion kinds (the
 // register backend must match the stack oracle exactly). NaN compares equal to NaN here
-// (both backends canonicalize it), which strict_equal would not.
+// (both backends canonicalize it), which strict_equal would not. A string compares by
+// bytes (the two backends build independent heap Strings with the same content).
 fn expect_same_completion(oracle: Value, reg: Value) !void {
     try std.testing.expectEqual(oracle.kind(), reg.kind());
     switch (oracle.kind()) {
@@ -2323,8 +2339,12 @@ fn expect_same_completion(oracle: Value, reg: Value) !void {
             else try std.testing.expectEqual(o, r);
         },
         .boolean => try std.testing.expectEqual(oracle.as_bool(), reg.as_bool()),
+        .string => try std.testing.expectEqualStrings(
+            oracle.as(value.String).bytes,
+            reg.as(value.String).bytes,
+        ),
         .undef, .nul => {},
-        else => return error.UnexpectedCompletionKind, // completions here are numeric/bool
+        else => return error.UnexpectedCompletionKind,
     }
 }
 
@@ -2413,12 +2433,148 @@ test "register backend: fuel parity bounds an unbounded loop" {
     try std.testing.expectError(error.FuelExhausted, reg.run_register(loop));
 }
 
-test "register backend: a non-numeric construct is Unimplemented (well-formed boundary)" {
+test "register backend: an unsupported construct is Unimplemented (well-formed boundary)" {
     const ta = std.testing.allocator;
     var reg = try Engine.init(ta);
     defer reg.deinit();
-    // Strings, member access, and functions are not handled; the compiler stops at the
-    // numeric-core boundary with a clear error instead of mis-compiling.
-    try std.testing.expectError(error.Unimplemented, reg.run_register("\"hi\""));
+    // Calls, methods, and functions are not handled; the compiler stops at the backend
+    // boundary with a clear error instead of mis-compiling.
+    try std.testing.expectError(error.Unimplemented, reg.run_register("var a = [1]; a.push(2)"));
     try std.testing.expectError(error.Unimplemented, reg.run_register("var f = () => 1; f"));
+}
+
+// Run `src` through the stack oracle (run_script) and the register backend, assert the
+// completions are byte-identical, then verify the register run leaks nothing: a top-level
+// var is a frame local (freed at unwind), so the only heap value still live is the
+// completion. Replacing it with a number (a second run) drops it, and with no host global
+// registered the heap must return to 0 - the leak / no-double-free gate.
+fn expect_register_matches(ta: std.mem.Allocator, src: []const u8) !void {
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try oracle.run_script(src);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try reg.run_register(src);
+    expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+        std.debug.print("register/oracle mismatch on script: {s}\n", .{src});
+        return err;
+    };
+    try reg.run_register("0"); // drop a heap completion's hold
+    try std.testing.expectEqual(@as(u32, 0), reg.gc_object_count());
+}
+
+test "register backend: strings, objects, arrays, and property access match the oracle" {
+    const ta = std.testing.allocator;
+    // FUNCTION-FREE scripts exercising strings, objects, arrays, and property access, each
+    // ending in a number / bool / undefined completion. Every one runs on both backends and
+    // ends with the heap clean.
+    const scripts = [_][]const u8{
+        "var s = \"hello\"; s.length", // string .length -> 5
+        "\"ab\" + \"cd\" == \"abcd\"", // concat + strict-equal -> true
+        "var o = {a: 1, b: 2}; o.a + o.b", // object literal + property reads -> 3
+        "var o = {}; o.x = 5; o.x = o.x + 4; o.x", // property new key, then overwrite -> 9
+        "var a = {x: 1}; var b = {x: 2}; b.x = 7; a.x + b.x", // sibling shapes -> 8
+        "var o = {a: 1}; o.z", // a missing property reads undefined
+        "var o = {p: {q: 5}}; o.p.q", // nested object literal + chain -> 5
+        "var x = {a: {b: {c: 7}}}; x.a.b.c", // a property chain a.b.c -> 7
+        "var a = [10, 20, 30]; a[0] + a[1] + a[2]", // array literal + indexing -> 60
+        "var a = [10, 20, 30]; a.length", // array .length -> 3
+        "var a = [10, 20, 30]; a[9]", // out-of-range index -> undefined
+        "var a = [{v: 1}, {v: 2}, {v: 3}]; a[0].v + a[1].v + a[2].v", // array of objects -> 6
+        "var o = {a: 5}; var s = 0; for (var i = 0; i < 4; i = i + 1) s = s + o.a; s", // IC -> 20
+    };
+    for (scripts) |src| try expect_register_matches(ta, src);
+}
+
+test "register backend: string concat including the dst == a aliasing case" {
+    const ta = std.testing.allocator;
+    // The completions are heap Strings, compared by bytes; the helper also proves no leak and
+    // (under ReleaseSafe) no double-free. The third script is the aliasing case: `s = s + s
+    // + s` lands the result in the same register holding an operand, so the result String
+    // must be fully materialized before the write drops the old `s`.
+    const scripts = [_][]const u8{
+        "\"hello\"", // a bare string literal -> "hello"
+        "\"ab\" + \"cd\"", // concatenation -> "abcd"
+        "var s = \"x\"; s = s + s + s; s", // dst == a aliasing -> "xxx"
+        "var s = \"x\"; s += \"y\"; s", // compound concat-assign -> "xy"
+        "typeof 5", // typeof yields a pooled type name -> "number"
+        "var o = {}; typeof o", // -> "object"
+        "typeof undefined", // -> "undefined"
+    };
+    for (scripts) |src| try expect_register_matches(ta, src);
+}
+
+test "register backend: a host global read resolves through load_global" {
+    const ta = std.testing.allocator;
+    // typeof Math reads the shared host global (load_global); typeof Math.floor reads a
+    // property off it (get_prop) - both without a call (calls are not handled). Math is
+    // registered on BOTH engines, so load_global resolves the same slot.
+    const cases = [_]struct { src: []const u8, want: []const u8 }{
+        .{ .src = "typeof Math", .want = "object" },
+        .{ .src = "typeof Math.floor", .want = "function" },
+    };
+    for (cases) |c| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try register_math(&oracle);
+        try oracle.run_script(c.src);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try register_math(&reg);
+        try reg.run_register(c.src);
+        try std.testing.expectEqualStrings(c.want, oracle.completion().as(value.String).bytes);
+        try expect_same_completion(oracle.completion(), reg.completion());
+        // Drop the completion String; only the registered Math object remains (baseline 1).
+        try reg.run_register("0");
+        try std.testing.expectEqual(@as(u32, 1), reg.gc_object_count());
+    }
+}
+
+test "register backend: an implicit global store and read round-trip" {
+    const ta = std.testing.allocator;
+    // x is undeclared, so `x = 5` is an implicit global store (r_store_global DUPs the value
+    // in, the register keeps owning it) and `x` is a global read - matching the stack oracle.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try oracle.run_script("x = 5; x");
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try reg.run_register("x = 5; x");
+    try std.testing.expectEqual(@as(f64, 5), reg.completion().as_number());
+    try expect_same_completion(oracle.completion(), reg.completion());
+    // The global x holds a number (no GC object), so the heap is at baseline 0.
+    try std.testing.expectEqual(@as(u32, 0), reg.gc_object_count());
+}
+
+test "register backend: an inherited prototype method reads through the proto chain" {
+    const ta = std.testing.allocator;
+    // toString is inherited from Object.prototype, so reading it exercises proto_lookup and
+    // the depth-1 proto IC (a read, not a call).
+    const src = "var o = {}; typeof o.toString";
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try register_prototypes(&oracle);
+    try oracle.run_script(src);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_prototypes(&reg);
+    const baseline = reg.gc_object_count(); // the registered prototype objects
+    try reg.run_register(src);
+    try std.testing.expectEqualStrings("function", reg.completion().as(value.String).bytes);
+    try expect_same_completion(oracle.completion(), reg.completion());
+    try reg.run_register("0"); // drop the completion String; the transient object is freed
+    try std.testing.expectEqual(baseline, reg.gc_object_count());
+}
+
+test "register backend: an object self-cycle is reclaimed by the collector" {
+    const ta = std.testing.allocator;
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    // var o = {}; o.self = o builds a refcount cycle: o.self owns o, and o is a frame local.
+    // The local frees at the run unwind, leaving o held only by its own slot - an
+    // unreachable cycle refcount alone cannot free. The completion is 0, so nothing pins it.
+    try reg.run_register("var o = {}; o.self = o; 0");
+    try std.testing.expect(reg.gc_object_count() > 0); // refcount cannot free the cycle
+    reg.collect(); // the run-boundary collector reclaims it
+    try std.testing.expectEqual(@as(u32, 0), reg.gc_object_count());
 }
