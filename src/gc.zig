@@ -105,6 +105,11 @@ pub const Heap = struct {
     // heap because the heap is already threaded to every object-creating site; freed
     // wholesale at deinit, after the leak asserts (its bytes are not GC-charged).
     atoms: atom.AtomTable = .{},
+    // The engine-durable string-literal pool: bytes -> the one interned heap String for
+    // that literal (the pool owns one ref each). A repeated literal reuses it instead of
+    // rebuilding a String per execution. Keyed by the String's own bytes; freed at
+    // deinit. Like shapes, these are internal/durable, so user_live_count excludes them.
+    string_pool: std.StringHashMapUnmanaged(*value.String) = .{},
     // Object-model state (hung off the heap for the same reason as atoms). The
     // shape_hash is a NON-OWNING transition index (parent_id,key_atom,flags)->child,
     // pruned in free_cell's .shape arm; next_shape_id is monotonic and never reused
@@ -145,13 +150,15 @@ pub const Heap = struct {
         return .{ .gpa = gpa };
     }
 
-    /// Live USER cells: the total minus internal shape cells (the root shape + the
-    /// shared hidden classes). Shapes are an implementation detail of the layout, so
-    /// the no-leak invariant the tests assert is about user objects; a leaked SHAPE is
-    /// caught separately by the shape_count == 0 assert at deinit.
+    /// Live USER cells: the total minus internal cells - the shape cells (root + shared
+    /// hidden classes) and the interned string-literal pool. Both are durable
+    /// implementation detail, so the no-leak invariant the tests assert is about user
+    /// objects; a leaked internal cell is caught instead by the live_count == 0 assert
+    /// at deinit.
     pub fn user_live_count(self: *const Heap) u32 {
-        assert(self.live_count >= self.shape_count);
-        return self.live_count - self.shape_count;
+        const internal = self.shape_count + self.string_pool.count();
+        assert(self.live_count >= internal);
+        return self.live_count - internal;
     }
 
     /// Charge `extra` newly-allocated bytes against the GC-heap total and advance
@@ -184,6 +191,10 @@ pub const Heap = struct {
             slot.* = null;
             drop(self, Value.ref(p));
         };
+        // Drop the pool's ref on each interned literal (a leaf String); any still
+        // referenced by a global was already dropped at engine.deinit, so these reach 0.
+        var sit = self.string_pool.valueIterator();
+        while (sit.next()) |s| drop(self, Value.ref(s.*));
         // The engine-rooted empty shape is the heap's own cell: by here all user
         // objects (and thus their child shapes) are freed, so root is a leaf whose
         // drop reclaims exactly one cell. Drop it before the leak asserts.
@@ -198,9 +209,11 @@ pub const Heap = struct {
         assert(self.fin_list == null);
         assert(self.live_count == 0);
         assert(self.bytes_allocated == 0);
-        // The atom table + shape-hash are engine-durable and off the GC list, so they
-        // are freed after the leak asserts (their bytes were never GC-charged).
+        // The atom table, shape-hash, and string pool are engine-durable side tables;
+        // their structures free after the leak asserts (the pool's String VALUES were
+        // dropped above, and its keys alias those freed Strings' bytes - not freed here).
         self.shape_hash.deinit(self.gpa);
+        self.string_pool.deinit(self.gpa);
         self.atoms.deinit(self.gpa);
     }
 

@@ -1015,10 +1015,12 @@ test "engine: a heap string in a global or array survives the arena reset" {
     try std.testing.expectEqualStrings("hello_world", engine.console.items[0]);
     try std.testing.expectEqualStrings("keepme", engine.console.items[1]);
     try std.testing.expectEqualStrings("abcdkeepme", engine.console.items[2]);
-    // Live globals: console, s, the array a plus its element string, c, junk = 6.
-    // They all free at engine.deinit() (the defer's live_count == 0 assert is the
-    // un-gameable no-leak guard for the new refcounted strings).
-    try std.testing.expectEqual(@as(u32, 6), engine.gc_object_count());
+    // Live user objects: console, the array a, c, junk = 4. The string LITERALS s and
+    // a[0] ("hello_world", "keepme") are interned in the engine-durable pool, so they
+    // are excluded from the user count (like shapes); c and junk are concatenation
+    // results (fresh, not literals), so they count. Everything frees at engine.deinit()
+    // (the defer's live_count == 0 assert is the un-gameable no-leak guard).
+    try std.testing.expectEqual(@as(u32, 4), engine.gc_object_count());
 }
 
 test "engine: the top-level completion value is the last statement's value" {
@@ -1810,10 +1812,11 @@ test "engine: promiseAll rejects on the first rejection" {
     try engine.run_pending_jobs();
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
     try std.testing.expectEqualStrings("boom", engine.console.items[0]);
-    // The top-level var `r` (the combinator's result promise) persists as a
-    // global; its rejection reason is a heap string, and promiseCatch's result
-    // is the run's completion, so with console, the reason, and it that is 4.
-    try std.testing.expectEqual(@as(u32, 4), engine.gc_object_count());
+    // The top-level var `r` (the combinator's result promise) persists as a global, and
+    // promiseCatch's result is the run's completion: with console that is 3. The
+    // rejection reason "boom" is a string LITERAL, interned in the durable pool, so it is
+    // excluded from the user count (it still frees at deinit).
+    try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
 }
 
 test "engine: promiseRace settles with the first input" {

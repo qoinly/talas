@@ -188,9 +188,10 @@ pub const Vm = struct {
         var frame = &self.frames[self.fp - 1];
         var inst = try self.step(frame);
         dispatch: switch (inst.op) {
-            // A push_const constant is always a number literal; make_string builds a
-            // fresh heap String the stack owns (refcount 1), so a string stored in a
-            // global or array survives the arena reset.
+            // A push_const constant is always a number literal; make_string pushes the
+            // interned heap String for the literal (the stack slot owns one ref, the
+            // string pool keeps its own), so a string stored in a global or array
+            // survives the arena reset.
             .push_const => {
                 const c = frame.chunk.constants[inst.operand];
                 assert(c == .number);
@@ -201,7 +202,7 @@ pub const Vm = struct {
             .make_string => {
                 const c = frame.chunk.constants[inst.operand];
                 assert(c == .bytes);
-                self.push(Value.ref(try value.new_string(self.heap, c.bytes)));
+                self.push(Value.ref(try value.intern_string(self.heap, c.bytes)));
                 inst = try self.step(frame);
                 continue :dispatch inst.op;
             },

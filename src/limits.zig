@@ -19,6 +19,11 @@ pub const proto_max: u32 = 256;
 /// atom table without bound.
 pub const atom_count_max: u32 = 1 << 16;
 
+/// Ceiling on the engine-durable string-literal pool. A string literal is interned so a
+/// repeated literal reuses one heap String; past this many distinct literals a fresh
+/// uncached String is built (graceful - no error, just no dedup).
+pub const string_pool_max: u32 = 1 << 14;
+
 /// Object model (hidden classes). property_count_max bounds own properties on one
 /// object; in the add-only subset that equals the shape-chain depth, so shape_depth_max
 /// (the parent-walk assert backstop) is kept >= it and never fires as an error here.
