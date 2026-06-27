@@ -4,12 +4,27 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // The backend selector: false routes the engine through the stack VM (the always-green
+    // oracle), true through the register VM. The engine reads it via the `build_options`
+    // import and picks the compiler+VM with a COMPTIME branch, so the unused backend is
+    // dead-stripped (the register VM only links into a -Dregister_vm=true build).
+    const register_vm = b.option(
+        bool,
+        "register_vm",
+        "Route the engine through the register VM backend instead of the stack VM",
+    ) orelse false;
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "register_vm", register_vm);
+    const build_options_mod = build_options.createModule();
+
     // The engine library: hosts import this `talas` module, never a core file by
     // relative path (the engine/host wall is structural).
     const mod = b.addModule("talas", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
     });
+    // engine.zig (inside this module) imports `build_options` for the backend branch.
+    mod.addImport("build_options", build_options_mod);
 
     // The CLI host.
     const exe = b.addExecutable(.{
@@ -29,14 +44,15 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the demo harness");
     run_step.dependOn(&run_cmd.step);
 
-    // The engine-core test aggregator.
-    const tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/tests.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
+    // The engine-core test aggregator. It compiles engine.zig directly (not through the
+    // `talas` module), so it needs its own `build_options` import for the backend branch.
+    const tests_mod = b.createModule(.{
+        .root_source_file = b.path("src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
     });
+    tests_mod.addImport("build_options", build_options_mod);
+    const tests = b.addTest(.{ .root_module = tests_mod });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(&run_tests.step);

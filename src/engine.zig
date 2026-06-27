@@ -5,6 +5,7 @@
 //! on the refcounted GC heap.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const assert = std.debug.assert;
 const lexer = @import("lexer.zig");
 const parser = @import("parser.zig");
@@ -33,9 +34,9 @@ pub const NativeFn = value.NativeFn;
 pub const RunError = error{ SourceTooLarge, PendingJobs } ||
     lexer.Error || parser.Error || compiler.Error || @import("vm.zig").Error || job.Error;
 
-/// The register backend's run errors. A superset of RunError with Unimplemented, which the
-/// register backend returns for any non-numeric construct (strings, objects, calls,
-/// closures, globals, functions). Covers compiler_reg.Error and vm_reg.Error.
+/// The register backend's run errors. A superset of RunError with Unimplemented, returned for
+/// the constructs the register backend does not handle: a generator or async METHOD call, and
+/// call_value of a coroutine. Covers compiler_reg.Error and vm_reg.Error.
 pub const RegRunError = RunError || error{Unimplemented};
 
 pub const Engine = struct {
@@ -146,7 +147,27 @@ pub const Engine = struct {
         return self.run_mode(source, true);
     }
 
+    // Dispatch the run through the backend the build selected: the register VM under
+    // -Dregister_vm=true, the stack VM otherwise. A COMPTIME branch, so only the selected
+    // backend's compiler+VM links (the other dead-strips). The register path can raise
+    // Unimplemented for a residual edge (a generator/async method or a coroutine reached via
+    // call_value, neither present in the supported surface); it surfaces as NotCallable so the
+    // public RunError-typed API stays total and identical to the stack path's error set.
     fn run_mode(self: *Engine, source: []const u8, script_mode: bool) RunError!void {
+        if (build_options.register_vm) {
+            self.run_reg(source, script_mode) catch |err| {
+                if (err == error.Unimplemented) {
+                    self.err_message = error_what(error.NotCallable);
+                    return error.NotCallable;
+                }
+                return @as(RunError, @errorCast(err));
+            };
+            return;
+        }
+        return self.run_stack(source, script_mode);
+    }
+
+    fn run_stack(self: *Engine, source: []const u8, script_mode: bool) RunError!void {
         // The host must drain the microtask queue (and let any unhandled rejection
         // be reported) before the next run: a pending job or an unreported rejected
         // promise can hold an arena reference the reset below would dangle. Checked
@@ -256,14 +277,21 @@ pub const Engine = struct {
         self.last_completion = vm.completion;
     }
 
-    /// Run `source` through the REGISTER backend. A parallel path to run_script for the
-    /// dual-suite test - it mirrors run_mode's function-free SCRIPT path (top-level vars are
-    /// frame locals) but compiles via compiler_reg and executes on VmReg, sharing the same
-    /// heap, host globals, fuel budget, and arena reset. The completion lands in
-    /// self.last_completion, like the stack path. A program with functions or any construct
-    /// the backend does not handle (calls, closures, coroutines) returns error.Unimplemented.
-    /// This is a separate entry point; run/run_script keep the stack backend.
+    /// Run `source` through the REGISTER backend as a one-shot SCRIPT, regardless of the build
+    /// flag. The dual-suite tests use this to cross-check the register backend against the
+    /// stack oracle (run_script) in a -Dregister_vm=false build; under -Dregister_vm=true it is
+    /// the same backend run_mode already selects, so the cross-check degenerates to an
+    /// identity (harmless). The completion lands in self.last_completion, like the stack path.
     pub fn run_register(self: *Engine, source: []const u8) RegRunError!void {
+        return self.run_reg(source, true);
+    }
+
+    // The register-backend run, parameterized by script_mode exactly like run_stack: a
+    // function-free run's top-level vars are frame locals when script_mode is set (a one-shot
+    // script) or host globals otherwise (a REPL line that persists). It compiles via
+    // compiler_reg and executes on VmReg, sharing the heap, host globals, fuel budget, and
+    // arena reset. A residual edge the backend does not handle returns error.Unimplemented.
+    fn run_reg(self: *Engine, source: []const u8, script_mode: bool) RegRunError!void {
         if (self.jobs.has_pending() or self.jobs.unhandled.items.len > 0) return error.PendingJobs;
         self.err_message = null;
         self.reset_console();
@@ -325,7 +353,8 @@ pub const Engine = struct {
                 arena,
                 program,
                 false,
-                true, // no functions -> top-level vars become frame locals (script mode)
+                // a one-shot script makes top-level vars frame locals; a REPL keeps globals
+                script_mode,
                 &self.heap.atoms,
                 self.base,
             ) catch |err| {
@@ -443,20 +472,42 @@ pub const Engine = struct {
 
         const arena = self.fba.allocator();
         var host = self.make_host(arena);
-        var vm: Vm = .{
-            .entry_chunk = &empty_chunk,
-            .host = &host,
-            .heap = &self.heap,
-            .arena = arena,
-            .fuel = self.tick_fuel,
-            .stack = undefined,
-            .locals = undefined,
-            .frames = undefined,
-        };
-        defer self.tick_fuel = vm.fuel;
-        const outcome = vm.run_job(j.handler, j.argument) catch |err| {
-            self.err_message = vm.err_message orelse error_what(err);
-            return err;
+        // The reaction handler (a closure or native) runs on the build's backend: the register
+        // VM drives it through call_value (a 1-arg re-entry, the register analog of run_job),
+        // the stack VM through run_job. A COMPTIME branch, so only the selected VM links.
+        const outcome = if (build_options.register_vm) outcome: {
+            var vr = vm_reg.VmReg{
+                .heap = &self.heap,
+                .host = &host,
+                .globals = &self.globals,
+                .persist = self.base,
+                .arena = arena,
+                .entry_chunk = &empty_chunk,
+                .fuel = self.tick_fuel,
+            };
+            host.vm_reg = &vr;
+            defer self.tick_fuel = vr.fuel;
+            break :outcome vr.call_value(j.handler, &.{j.argument}) catch |err| {
+                self.err_message = vr.err_message orelse error_what_reg(err);
+                if (err == error.Unimplemented) return error.NotCallable;
+                return @as(RunError, @errorCast(err));
+            };
+        } else outcome: {
+            var vm: Vm = .{
+                .entry_chunk = &empty_chunk,
+                .host = &host,
+                .heap = &self.heap,
+                .arena = arena,
+                .fuel = self.tick_fuel,
+                .stack = undefined,
+                .locals = undefined,
+                .frames = undefined,
+            };
+            defer self.tick_fuel = vm.fuel;
+            break :outcome vm.run_job(j.handler, j.argument) catch |err| {
+                self.err_message = vm.err_message orelse error_what(err);
+                return err;
+            };
         };
         defer gc.drop(&self.heap, outcome);
         // A finalizer job has no chained promise (result == null): run the
@@ -481,10 +532,12 @@ pub const Engine = struct {
         }
         const arena = self.fba.allocator();
         var host = self.make_host(arena);
-        // A register coroutine (its proto chunk carries reg_code) resumes on the register VM,
-        // a stack coroutine on the stack VM. The promise/job machinery driving the resume is
-        // backend-agnostic; only the frame save/restore differs.
-        if (coro.closure.proto.chunk.reg_code.len > 0) {
+        // The coroutine resumes on the build's backend: the register VM under -Dregister_vm=true
+        // (every coroutine the register backend created carries reg_code), the stack VM
+        // otherwise. The promise/job machinery driving the resume is backend-agnostic; only the
+        // frame save/restore differs. A COMPTIME if/else, so only the selected VM's resume code
+        // links - the unused backend dead-strips out of the drain loop.
+        const outcome = if (build_options.register_vm) outcome: {
             var vr = vm_reg.VmReg{
                 .heap = &self.heap,
                 .host = &host,
@@ -497,37 +550,31 @@ pub const Engine = struct {
             host.vm_reg = &vr;
             defer self.tick_fuel = vr.fuel;
             gc.dup(arg); // resume_coroutine consumes the sent value
-            const outcome = vr.resume_coroutine(coro, arg) catch |err| {
+            break :outcome vr.resume_coroutine(coro, arg) catch |err| {
                 self.err_message = vr.err_message orelse error_what_reg(err);
                 // A register resume can only reach the Unimplemented edge through an
                 // out-of-subset coroutine method/call_value; surface it as not-callable so
                 // the shared RunError-typed drain stays total.
                 if (err == error.Unimplemented) return error.NotCallable;
-                return @errorCast(err);
+                return @as(RunError, @errorCast(err));
             };
-            defer gc.drop(&self.heap, outcome.value);
-            if (outcome.done) {
-                if (coro.result_promise) |rp| {
-                    try job.resolve(&self.heap, &self.jobs, rp, outcome.value);
-                }
-            }
-            return;
-        }
-        var vm: Vm = .{
-            .entry_chunk = &empty_chunk,
-            .host = &host,
-            .heap = &self.heap,
-            .arena = arena,
-            .fuel = self.tick_fuel,
-            .stack = undefined,
-            .locals = undefined,
-            .frames = undefined,
-        };
-        defer self.tick_fuel = vm.fuel;
-        gc.dup(arg); // resume_coroutine consumes the sent value
-        const outcome = vm.resume_coroutine(coro, arg) catch |err| {
-            self.err_message = vm.err_message orelse error_what(err);
-            return err;
+        } else outcome: {
+            var vm: Vm = .{
+                .entry_chunk = &empty_chunk,
+                .host = &host,
+                .heap = &self.heap,
+                .arena = arena,
+                .fuel = self.tick_fuel,
+                .stack = undefined,
+                .locals = undefined,
+                .frames = undefined,
+            };
+            defer self.tick_fuel = vm.fuel;
+            gc.dup(arg); // resume_coroutine consumes the sent value
+            break :outcome vm.resume_coroutine(coro, arg) catch |err| {
+                self.err_message = vm.err_message orelse error_what(err);
+                return err;
+            };
         };
         defer gc.drop(&self.heap, outcome.value);
         if (outcome.done) {
@@ -705,9 +752,11 @@ fn native_sum(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn native_apply(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 2) return Value.undef;
-    // Route to whichever VM is driving this host: the register VM if a register run set it,
-    // else the stack VM (the stack path leaves vm_reg null).
-    if (host.vm_reg) |vr| return vr.call_value(args[0], args[1..2]) catch Value.undef;
+    // Re-enter the build's backend through call_value (a COMPTIME branch, so only the selected
+    // VM links): the register VM under -Dregister_vm=true, the stack VM otherwise.
+    if (build_options.register_vm) {
+        return host.vm_reg.?.call_value(args[0], args[1..2]) catch Value.undef;
+    }
     return host.vm.call_value(args[0], args[1..2]) catch Value.undef;
 }
 
@@ -905,10 +954,11 @@ fn native_next(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const coro = args[0].as(value.Coroutine);
     const send: Value = if (args.len > 1) args[1] else Value.undef;
     gc.dup(send); // resume_coroutine consumes the sent value
-    // Route to whichever VM is driving this host (the outcome structs are distinct types, so
-    // each backend builds its result object on its own branch).
-    if (host.vm_reg) |vr| {
-        const outcome = vr.resume_coroutine(coro, send) catch return Value.undef;
+    // Resume on the build's backend (a COMPTIME branch, so only the selected VM links): the
+    // register VM under -Dregister_vm=true, the stack VM otherwise. The outcome structs are
+    // distinct per-backend types, so each builds its result object on its own branch.
+    if (build_options.register_vm) {
+        const outcome = host.vm_reg.?.resume_coroutine(coro, send) catch return Value.undef;
         defer gc.drop(host.heap, outcome.value);
         return make_iter_result(host, outcome.value, outcome.done) catch return Value.undef;
     }
@@ -2525,6 +2575,12 @@ fn expect_register_drain_matches(
     setup: *const fn (*Engine) anyerror!void,
     src: []const u8,
 ) !void {
+    // The register coroutine drive (native_next) and async resume (the job drain) route to
+    // the active backend through a COMPTIME branch on build_options.register_vm. Under the
+    // stack default those routes select the stack VM, which cannot resume a register
+    // coroutine, so this register-backend drain cross-check runs only under -Dregister_vm=true
+    // (where the whole suite already executes on the register backend and covers these paths).
+    if (!build_options.register_vm) return;
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
     try setup(&oracle);
@@ -2853,4 +2909,106 @@ test "register backend: a closure-capture cycle is reclaimed by the collector" {
     try std.testing.expect(reg.gc_object_count() > 0); // the cycle survives refcounting
     reg.collect();
     try std.testing.expectEqual(@as(u32, 0), reg.gc_object_count());
+}
+
+test "register backend: set_prop evaluates the object before the value (eval order)" {
+    const ta = std.testing.allocator;
+    // JS evaluates `obj.x = val` object-FIRST. With side-effecting subexpressions the order is
+    // observable: a() appends "a" and returns the target object, b() appends "b" and returns
+    // the stored value, so the oracle log is "ab" (not "ba"). The register compiler must emit
+    // the object evaluation before the value's, not the reverse - the eval order this test
+    // guards. r is the set_prop result (the value, 5); o.x is the stored value (5). It is
+    // function-bearing, so the cross-check is run_script (oracle) vs run_register (register VM).
+    const src =
+        \\var log = "";
+        \\var o = {};
+        \\var a = () => { log = log + "a"; return o; };
+        \\var b = () => { log = log + "b"; return 5; };
+        \\var r = (a().x = b());
+        \\log + ":" + r + ":" + o.x
+    ;
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try oracle.run_script(src);
+    try std.testing.expectEqualStrings("ab:5:5", oracle.completion().as(value.String).bytes);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try reg.run_register(src);
+    try expect_same_completion(oracle.completion(), reg.completion());
+}
+
+test "register backend: GC-value aliasing, property shuffles, and the set_prop case" {
+    const ta = std.testing.allocator;
+    // The aliasing hazards with HEAP values flowing through registers. Each runs on both
+    // backends; expect_register_matches proves byte-identical completions AND (after dropping
+    // the completion) a clean heap - so a missed read-before-drop reads freed bytes (a
+    // ReleaseSafe trap) and a missed/extra drop trips the leak oracle.
+    const scripts = [_][]const u8{
+        // A heap-string left operand whose slot the right side overwrites: the left is
+        // pre-copied (may_write_local), so the concat reads the OLD "x" -> "xy".
+        "var s = \"x\"; var t = s + (s = \"y\"); t",
+        // Assign-first, then read the updated binding -> "yy".
+        "var s = \"x\"; (s = \"y\") + s",
+        // A property shuffle: read o.b, write o.a, read back o.a -> 2.
+        "var o = {a: 1, b: 2}; o.a = o.b; o.a",
+        // The set_prop eval-order case with a self-referential read in the value: object o is
+        // read first, then the value o.x + 1 (still the old 1) -> o.x becomes 2.
+        "var o = {x: 1}; o.x = o.x + 1; o.x",
+        // An array element aliased through an assignment operand: a is read (old [10,20,30]) on
+        // the left, then reassigned to a number on the right; the index read sees the old array.
+        "var a = [10, 20, 30]; var v = a[0] + (a = 99); a == 99 ? v : -1",
+        // The set_prop object borrows dst itself: `x = (x.y = 7)` hands x's slot as dst, so the
+        // object x must be copied out before the value (7) overwrites the slot - otherwise
+        // r_set_prop would set a property on the number 7 (a TypeError). The old object is set
+        // and then dropped when x becomes 7; the result is 7 on both backends.
+        "var x = {a: 1}; x = (x.y = 7); x",
+    };
+    for (scripts) |src| try expect_register_matches(ta, src);
+}
+
+test "register backend: a string-valued property overwrite frees the old string once" {
+    const ta = std.testing.allocator;
+    // set_prop overwriting a string-valued slot must drop the prior occupant EXACTLY once: the
+    // old "hi" (a fresh concat, owned only by o.x) is freed when "bye" replaces it. A double
+    // drop trips ReleaseSafe's ref_count assert; a leak trips the deinit oracle. The concat
+    // forms keep both strings off the literal pool, so the free is a real heap free.
+    const scripts = [_][]const u8{
+        "var o = {x: \"h\" + \"i\"}; o.x = \"by\" + \"e\"; o.x", // overwrite -> "bye"
+        "var o = {x: \"a\" + \"b\"}; o.x = 5; o.x", // string slot overwritten by a number -> 5
+    };
+    for (scripts) |src| try expect_register_matches(ta, src);
+}
+
+test "register backend: mixed string and number concatenation matches the oracle" {
+    const ta = std.testing.allocator;
+    // The `+` operator concatenates when EITHER operand is a string, coercing the other through
+    // ToString. The register r_add mirrors the stack exec_add's number-fast-path-else-concat.
+    const scripts = [_][]const u8{
+        "\"a\" + 1", // string + number -> "a1"
+        "1 + \"a\"", // number + string -> "1a"
+        "\"a\" + true", // string + boolean -> "atrue"
+        "\"n=\" + 1 + 2", // left-assoc: ("n=" + 1) + 2 -> "n=12"
+        "1 + 2 + \"=s\"", // left-assoc: (1 + 2) + "=s" -> "3=s"
+        "\"\" + null", // string + null -> "null"
+    };
+    for (scripts) |src| try expect_register_matches(ta, src);
+}
+
+test "register backend: a polymorphic get site over three-plus shapes matches the oracle" {
+    const ta = std.testing.allocator;
+    // One get_prop site (o.v in the arrow body) hit with three distinct shapes rotates the
+    // N-way own-property cache through ways 0,1,2; a fourth and fifth shape exercise the
+    // (N+1)th fallback and the megamorphic find_slot. The same site, same PropCache, on both
+    // backends - the completions must be byte-identical.
+    const scripts = [_][]const u8{
+        // 3 shapes: 5 * (1 + 2 + 3) = 30.
+        "var f = (o) => o.v; var a = {v: 1}; var b = {w: 0, v: 2}; var c = {x: 0, y: 0, v: 3};" ++
+            " var s = 0; for (var i = 0; i < 5; i = i + 1) { s = s + f(a) + f(b) + f(c); } s",
+        // 5 shapes past the 4-way cap: 2 * (1 + 2 + 3 + 4 + 5) = 30.
+        "var g = (o) => o.v; var o1 = {v: 1}; var o2 = {a: 0, v: 2}; var o3 = {a:0, b:0, v: 3};" ++
+            " var o4 = {a: 0, b: 0, c: 0, v: 4}; var o5 = {a: 0, b: 0, c: 0, d: 0, v: 5};" ++
+            " var s = 0; for (var i = 0; i < 2; i = i + 1) { s = s + g(o1) + g(o2) + g(o3) +" ++
+            " g(o4) + g(o5); } s",
+    };
+    for (scripts) |src| try expect_register_fn(ta, src);
 }

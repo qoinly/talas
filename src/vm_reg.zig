@@ -1443,6 +1443,45 @@ test "vm_reg: make_object + init_prop + get_prop round-trips a property (R4 borr
     try testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
+test "vm_reg: overwriting a string-valued property frees the old string exactly once (R2)" {
+    var heap = gc.Heap.init(testing.allocator);
+    defer heap.deinit();
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    // o.x = "hi"; o.x = "bye"; o.x  - the strings are built by concat (r_add), so they are
+    // FRESH heap Strings (off the literal pool), owned only through the object slot. The
+    // overwrite's drop-old (R2) must free the old "hi" exactly once: a double-drop trips
+    // ReleaseSafe's ref_count assert, a missed drop leaks past the deinit oracle.
+    const k = try heap.atoms.intern(heap.gpa, "x");
+    var prop_ic = [_]bc.PropCache{.{ .atom = k }};
+    const consts = [_]bc.Constant{
+        .{ .bytes = "h" }, .{ .bytes = "i" }, .{ .bytes = "by" }, .{ .bytes = "e" },
+    };
+    var string_ic = [_]?*value.String{ null, null, null, null };
+    const code = [_]RInst{
+        .{ .op = .r_make_string, .dst = 1, .a = 0 }, // reg1 = "h"
+        .{ .op = .r_make_string, .dst = 2, .a = 1 }, // reg2 = "i"
+        .{ .op = .r_add, .dst = 1, .a = 1, .b = 2 }, // reg1 = "hi" (fresh heap String)
+        .{ .op = .r_make_object, .dst = 0, .a = 1 }, // reg0 = {} presized 1
+        .{ .op = .r_init_prop, .dst = 0, .a = 1, .b = 0 }, // o.x = "hi"
+        .{ .op = .r_make_string, .dst = 1, .a = 2 }, // reg1 = "by"
+        .{ .op = .r_make_string, .dst = 2, .a = 3 }, // reg2 = "e"
+        .{ .op = .r_add, .dst = 1, .a = 1, .b = 2 }, // reg1 = "bye"
+        .{ .op = .r_set_prop, .dst = 0, .a = 1, .b = 0 }, // o.x = "bye"; old "hi" freed once
+        .{ .op = .r_get_prop, .dst = 2, .a = 0, .b = 0 }, // reg2 = o.x
+        .{ .op = .r_halt, .a = 2 },
+    };
+    var chunk = reg_chunk(&code, &consts, 3);
+    chunk.prop_ic = &prop_ic;
+    chunk.string_ic = &string_ic;
+    var vr = VmReg{ .heap = &heap, .arena = fba.allocator(), .entry_chunk = &chunk };
+    const r = try vr.run();
+    try testing.expect(r.is(.string));
+    try testing.expectEqualStrings("bye", r.as(value.String).bytes);
+    gc.drop(&heap, r); // drop the completion; the object was freed at the frame unwind
+    try testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
 // A proto `(x) => x + 1`: param x in r0, a temp in r1, return the temp. param_count 1,
 // capture_count 0, reg_count 2, one numeric constant.
 fn inc_proto(consts: []const bc.Constant, code: []const RInst) bc.FnProto {

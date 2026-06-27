@@ -581,18 +581,34 @@ const RegCompiler = struct {
         self.free_to(base);
     }
 
-    // `obj.name = value`: the result is the value, so it is compiled into reg[dst]; r_set_prop
-    // then DUPs reg[dst] into the object (whose register is the op's dst field), leaving the
-    // value in reg[dst] as the expression's result.
+    // `obj.name = value`: OBJECT is evaluated BEFORE value - the oracle's order (compiler.zig
+    // compiles object then value; exec_set_prop pops value then object). The object lands in a
+    // register `o`, the value in reg[dst] (the expression's result), then r_set_prop DUPs
+    // reg[dst] into the object, leaving the value in reg[dst]. Two aliasing guards keep it
+    // faithful: the object operand is protected from a value-side store into its OWN local slot
+    // (`a.x = (a = e)`); and if the object borrowed dst itself (`x = (x.y = e)`, where the outer
+    // assign hands its own slot as dst), it is copied to a fresh temp before the value clobbers
+    // dst - so r_set_prop reads the object, not the just-stored value.
     fn compile_set_prop_to(
         self: *RegCompiler,
         sp: ast.Expr.SetProp,
         dst: u32,
         depth: u32,
     ) Error!void {
-        try self.compile_expr_to(sp.value, dst, depth + 1);
         const save = self.free_reg;
-        const o = try self.operand_reg(sp.object, null, depth + 1);
+        // Claim dst if it sits at the watermark, so a fresh object temp lands STRICTLY above it
+        // and the value (compiled into dst) is not clobbered. free_to below reopens dst without
+        // dropping it (free emits no drop); the value stays in reg.
+        if (dst == self.free_reg) _ = try self.reserve_reg();
+        var o = try self.operand_reg(sp.object, sp.value, depth + 1);
+        if (o == dst) {
+            // The object borrowed dst itself; copy it out before the value overwrites dst.
+            const t = try self.reserve_reg();
+            try self.emit(.r_mov, t, o, 0);
+            o = t;
+        }
+        try self.compile_expr_to(sp.value, dst, depth + 1);
+        assert(o != dst); // the object and the just-stored value occupy distinct registers
         try self.emit(.r_set_prop, o, dst, try self.add_prop_site(sp.name));
         self.free_to(save);
     }
