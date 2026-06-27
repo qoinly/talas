@@ -228,10 +228,7 @@ const Compiler = struct {
                     try self.emit(.store_local, slot);
                 }
             },
-            .expr => |expr| {
-                try self.compile_expr(expr, 0);
-                try self.emit(.pop, 0);
-            },
+            .expr => |expr| try self.compile_discard(expr, 0),
             .block => |stmts| {
                 for (stmts) |s| try self.compile_stmt(s, depth + 1);
             },
@@ -287,10 +284,7 @@ const Compiler = struct {
             exit = try self.emit_jump(.jump_if_false);
         }
         try self.compile_stmt(f.body.*, depth + 1);
-        if (f.update) |update| {
-            try self.compile_expr(update, 0);
-            try self.emit(.pop, 0);
-        }
+        if (f.update) |update| try self.compile_discard(update, 0);
         try self.emit(.jump, loop_start);
         if (exit) |e| self.patch_jump(e);
     }
@@ -334,6 +328,41 @@ const Compiler = struct {
                 try self.emit(.store_global, try self.add_constant(.{ .bytes = u.target }));
             },
             .capture => return error.AssignToNonLocal,
+        }
+    }
+
+    // Compile an assignment. keep=true leaves the value on the stack (assignment is an
+    // expression); keep=false (a statement or for-update, where the value is discarded)
+    // stores WITHOUT the dead dup the value-form needs - and the caller emits no pop, so a
+    // statement assignment is one store instead of dup+store+pop. A `const` rejects the store.
+    fn compile_assign(self: *Compiler, a: ast.Expr.Assign, depth: u32, keep: bool) Error!void {
+        assert(a.name.len > 0); // a resolvable target: the lexer never yields an empty identifier
+        try self.compile_expr(a.value, depth + 1);
+        switch (try self.resolve(a.name)) {
+            .local => |slot| {
+                if (self.local_const.items[slot]) return error.AssignToConst;
+                if (keep) try self.emit(.dup, 0);
+                try self.emit(.store_local, slot);
+            },
+            .global => {
+                if (self.is_const_global(a.name)) return error.AssignToConst;
+                if (keep) try self.emit(.dup, 0);
+                try self.emit(.store_global, try self.add_constant(.{ .bytes = a.name }));
+            },
+            .capture => return error.AssignToNonLocal,
+        }
+    }
+
+    // Compile an expression whose value is discarded (a statement or a for-update). An
+    // assignment stores in place (no dup, no pop); any other expression leaves one value
+    // that a single pop discards.
+    fn compile_discard(self: *Compiler, expr: *const ast.Expr, depth: u32) Error!void {
+        switch (expr.*) {
+            .assign => |a| try self.compile_assign(a, depth, false),
+            else => {
+                try self.compile_expr(expr, depth);
+                try self.emit(.pop, 0);
+            },
         }
     }
 
@@ -411,24 +440,7 @@ const Compiler = struct {
                     try self.emit(.call, @intCast(c.args.len));
                 }
             },
-            .assign => |a| {
-                try self.compile_expr(a.value, depth + 1);
-                switch (try self.resolve(a.name)) {
-                    // Leave the value on the stack: assignment is an expression. A
-                    // `const` binding rejects the store.
-                    .local => |slot| {
-                        if (self.local_const.items[slot]) return error.AssignToConst;
-                        try self.emit(.dup, 0);
-                        try self.emit(.store_local, slot);
-                    },
-                    .global => {
-                        if (self.is_const_global(a.name)) return error.AssignToConst;
-                        try self.emit(.dup, 0);
-                        try self.emit(.store_global, try self.add_constant(.{ .bytes = a.name }));
-                    },
-                    .capture => return error.AssignToNonLocal,
-                }
-            },
+            .assign => |a| try self.compile_assign(a, depth, true),
             .unary => |u| {
                 try self.compile_expr(u.operand, depth + 1);
                 switch (u.op) {

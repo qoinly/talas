@@ -843,6 +843,23 @@ test "engine: while, for, if/else, comparison, &&, !" {
     for (want, 0..) |w, i| try std.testing.expectEqualStrings(w, engine.console.items[i]);
 }
 
+test "engine: assignment as a value keeps its result (discard optimization is safe)" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try register_console(&engine);
+    // A statement assignment stores without the value-form dup; but an assignment USED as
+    // a value (chained, or inside a larger expression) must still leave its result.
+    try engine.run(
+        \\var x = 0; var y = 0; x = y = 7;
+        \\var a = 0; var b = (a = 5) + 1;
+        \\console.log(x); console.log(y); console.log(a); console.log(b);
+    );
+    const want = [_][]const u8{ "7", "7", "5", "6" };
+    try std.testing.expectEqual(want.len, engine.console.items.len);
+    for (want, 0..) |w, i| try std.testing.expectEqualStrings(w, engine.console.items[i]);
+}
+
 test "engine: an unbounded loop hits the instruction budget" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
