@@ -1052,7 +1052,10 @@ pub const Vm = struct {
         }
     }
 
-    fn exec_add(self: *Vm) Error!void {
+    // `+` is the hot arithmetic op; the number case must inline into the dispatch with no
+    // call. The string-concat case is rare and big, so it lives out-of-line in
+    // exec_add_concat (the same fast-inline / slow-out-of-line split as gc.drop).
+    inline fn exec_add(self: *Vm) Error!void {
         const b = self.pop();
         const a = self.pop();
         defer gc.drop(self.heap, a);
@@ -1061,6 +1064,10 @@ pub const Vm = struct {
             self.push(Value.num(a.as_number() + b.as_number()));
             return;
         }
+        return self.exec_add_concat(a, b);
+    }
+
+    fn exec_add_concat(self: *Vm, a: Value, b: Value) Error!void {
         const as = value.to_string(self.arena, a) catch return error.OutOfMemory;
         const bs = value.to_string(self.arena, b) catch return error.OutOfMemory;
         // Concatenate in the scratch arena, then copy onto the heap so the result
@@ -1073,7 +1080,7 @@ pub const Vm = struct {
     // The numeric binary operators (sub/mul/div/mod). Unlike add they never
     // concatenate: both operands coerce through JS ToNumber, so the result is
     // always a number (an immediate - no allocation, no heap value to manage).
-    fn exec_arith(self: *Vm, op: bc.Op) void {
+    inline fn exec_arith(self: *Vm, op: bc.Op) void {
         const b = self.pop();
         const a = self.pop();
         defer gc.drop(self.heap, a);
@@ -1107,7 +1114,7 @@ pub const Vm = struct {
         gc.drop(self.heap, b);
     }
 
-    fn exec_compare(self: *Vm, op: bc.Op) void {
+    inline fn exec_compare(self: *Vm, op: bc.Op) void {
         const b = self.pop();
         const a = self.pop();
         defer gc.drop(self.heap, a);
