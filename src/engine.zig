@@ -127,7 +127,19 @@ pub const Engine = struct {
         };
     }
 
+    /// Run `source` as a REPL line: top-level `var`s are globals that persist across
+    /// runs. The tests and the interactive REPL use this.
     pub fn run(self: *Engine, source: []const u8) RunError!void {
+        return self.run_mode(source, false);
+    }
+
+    /// Run `source` as a one-shot SCRIPT (a file / piped stdin): a function-free script's
+    /// top-level `var`s become frame locals (faster), since nothing persists or escapes.
+    pub fn run_script(self: *Engine, source: []const u8) RunError!void {
+        return self.run_mode(source, true);
+    }
+
+    fn run_mode(self: *Engine, source: []const u8, script_mode: bool) RunError!void {
         // The host must drain the microtask queue (and let any unhandled rejection
         // be reported) before the next run: a pending job or an unreported rejected
         // promise can hold an arena reference the reset below would dangle. Checked
@@ -185,6 +197,7 @@ pub const Engine = struct {
                 p.arena.allocator(),
                 program,
                 true,
+                false, // a function-bearing run keeps top-level globals (a closure may capture one)
                 &self.heap.atoms,
                 self.base,
             ) catch |err| {
@@ -197,6 +210,7 @@ pub const Engine = struct {
                 arena,
                 program,
                 false,
+                script_mode, // no functions -> a SCRIPT run's top-level vars become locals
                 &self.heap.atoms,
                 self.base,
             ) catch |err| {
@@ -841,6 +855,41 @@ test "engine: while, for, if/else, comparison, &&, !" {
     const want = [_][]const u8{ "45", "15", "big", "true", "true" };
     try std.testing.expectEqual(want.len, engine.console.items.len);
     for (want, 0..) |w, i| try std.testing.expectEqualStrings(w, engine.console.items[i]);
+}
+
+test "engine: script-mode top-level locals are observationally identical to REPL globals" {
+    const ta = std.testing.allocator;
+    // A function-free script: run_script compiles top-level `var`s as frame locals; run
+    // keeps them globals. The optimization must be INVISIBLE - identical output.
+    const src = "var x=5; var y=x+1; var s=0; for(var i=0;i<4;i=i+1){s=s+y;} console.log(s);";
+    var g = try Engine.init(ta);
+    defer g.deinit();
+    try register_console(&g);
+    try g.run(src); // REPL/global mode
+    var l = try Engine.init(ta);
+    defer l.deinit();
+    try register_console(&l);
+    try l.run_script(src); // script/local mode
+    try std.testing.expectEqual(@as(usize, 1), g.console.items.len);
+    try std.testing.expectEqualStrings("24", g.console.items[0]);
+    try std.testing.expectEqualStrings(g.console.items[0], l.console.items[0]);
+    // A script ENDING in a declaration: the re-loaded completion value must match too
+    // (emit_completion must load the binding the same way it was stored).
+    var gc2 = try Engine.init(ta);
+    defer gc2.deinit();
+    try gc2.run("var w = 42;");
+    var lc = try Engine.init(ta);
+    defer lc.deinit();
+    try lc.run_script("var w = 42;");
+    try std.testing.expectEqual(@as(f64, 42), gc2.completion().as_number());
+    try std.testing.expectEqual(gc2.completion().as_number(), lc.completion().as_number());
+    // A forward reference (the subset does not hoist) errors in BOTH modes - so the
+    // locals path introduces no observable change there either.
+    var c = try Engine.init(ta);
+    defer c.deinit();
+    try register_console(&c);
+    try std.testing.expectError(error.ReferenceError, c.run("z; var z = 1;"));
+    try std.testing.expectError(error.ReferenceError, c.run_script("z; var z = 1;"));
 }
 
 test "engine: assignment as a value keeps its result (discard optimization is safe)" {

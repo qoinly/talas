@@ -57,6 +57,12 @@ const Compiler = struct {
     // durable Program for a closure-bearing run. The fast scratch path (no
     // functions, nothing escapes) leaves them borrowed - no copy, no regression.
     durable_names: bool = false,
+    // When true, a top-level `var` compiles to a frame LOCAL instead of a host global
+    // (load_local vs the global hashmap). Set only for a SCRIPT run with NO functions:
+    // no functions means no closure can capture a top-level binding, so a local is
+    // observationally identical (the subset has no globalThis/this to expose it as a
+    // property). A REPL run keeps globals (cross-line persistence needs them).
+    top_level_locals: bool = false,
     code: std.ArrayList(bc.Inst) = .empty,
     constants: std.ArrayList(bc.Constant) = .empty,
     // One property-IC entry per get_prop/set_prop site; the op's operand indexes it.
@@ -218,9 +224,11 @@ const Compiler = struct {
                 } else {
                     try self.emit(.push_undef, 0);
                 }
-                // A top-level `var` is a global (spec-correct, and it persists
-                // across REPL lines); inside a function it stays a frame local.
-                if (self.enclosing == null) {
+                // A top-level `var` is a global so it persists across REPL lines and (in
+                // the subset's spec model) is a globalThis property; a script run with no
+                // functions makes it a frame LOCAL instead (top_level_locals) for speed.
+                // Inside a function it is always a frame local.
+                if (self.enclosing == null and !self.top_level_locals) {
                     if (decl.is_const) try self.const_globals.append(self.arena, decl.name);
                     try self.emit(.store_global, try self.add_constant(.{ .bytes = decl.name }));
                 } else {
@@ -247,9 +255,9 @@ const Compiler = struct {
 
     // Compiles the last direct top-level statement so it LEAVES its completion
     // value on the stack (halt captures it; the REPL echoes it). A bare expression
-    // or assignment yields its value; `var x = init` yields init re-loaded from the
-    // global (Bun-style: echo the declared value); a declaration without init, a
-    // loop, an if, or a block yields undefined.
+    // or assignment yields its value; `var x = init` yields init re-loaded from where
+    // it was stored (the global, or the script-mode frame local); a declaration without
+    // init, a loop, an if, or a block yields undefined.
     fn emit_completion(self: *Compiler, stmt: ast.Stmt) Error!void {
         assert(self.enclosing == null);
         switch (stmt) {
@@ -257,7 +265,13 @@ const Compiler = struct {
             .var_decl => |decl| {
                 assert(decl.name.len > 0);
                 try self.compile_stmt(stmt, 0);
-                try self.emit(.load_global, try self.add_constant(.{ .bytes = decl.name }));
+                // Re-load the just-declared binding as the completion value the SAME way
+                // compile_stmt stored it: a script-mode top-level local, else the global.
+                if (self.top_level_locals) {
+                    try self.emit(.load_local, self.resolve_local(decl.name).?);
+                } else {
+                    try self.emit(.load_global, try self.add_constant(.{ .bytes = decl.name }));
+                }
             },
             else => {
                 try self.compile_stmt(stmt, 0);
@@ -553,6 +567,7 @@ pub fn compile(
     arena: std.mem.Allocator,
     program: []const ast.Stmt,
     durable_names: bool,
+    top_level_locals: bool,
     atoms: *atom.AtomTable,
     persist: std.mem.Allocator,
 ) Error!bc.Chunk {
@@ -561,6 +576,7 @@ pub fn compile(
         .atoms = atoms,
         .persist = persist,
         .durable_names = durable_names,
+        .top_level_locals = top_level_locals,
     };
     // Pre-size the scratch lists from the statement count so the bump arena
     // keeps no doubled-then-abandoned buffers. Estimates clamp to the caps.
@@ -596,7 +612,7 @@ test "compile resolves a top-level var as a global, a function var as a local" {
     {
         const tokens = try lexer.tokenize(a, "var x = 7; x;");
         const program = try parser.parse(a, tokens);
-        const chunk = try compile(a, program, false, &atoms, a);
+        const chunk = try compile(a, program, false, false, &atoms, a);
         try std.testing.expectEqual(@as(u32, 0), chunk.local_count);
         var saw_store_global = false;
         var saw_load_global = false;
@@ -612,7 +628,7 @@ test "compile resolves a top-level var as a global, a function var as a local" {
     {
         const tokens = try lexer.tokenize(a, "var f = (p) => p;");
         const program = try parser.parse(a, tokens);
-        const chunk = try compile(a, program, false, &atoms, a);
+        const chunk = try compile(a, program, false, false, &atoms, a);
         try std.testing.expectEqual(@as(usize, 1), chunk.protos.len);
         const proto = chunk.protos[0];
         try std.testing.expectEqual(@as(u32, 1), proto.param_count);
@@ -633,7 +649,7 @@ test "compile emits a backpatched peek-jump for ||" {
     const parser = @import("parser.zig");
     const tokens = try lexer.tokenize(a, "var r = 0 || 1;");
     const program = try parser.parse(a, tokens);
-    const chunk = try compile(a, program, false, &atoms, a);
+    const chunk = try compile(a, program, false, false, &atoms, a);
     var jump_index: ?usize = null;
     for (chunk.code, 0..) |inst, i| {
         if (inst.op == .jump_if_true_peek) jump_index = i;
@@ -653,7 +669,7 @@ test "compile array literal and index emit make_array + get_index" {
     const parser = @import("parser.zig");
     const tokens = try lexer.tokenize(a, "var r = [1, 2, 3][1];");
     const program = try parser.parse(a, tokens);
-    const chunk = try compile(a, program, false, &atoms, a);
+    const chunk = try compile(a, program, false, false, &atoms, a);
     var saw_make = false;
     var saw_index = false;
     for (chunk.code) |inst| {
@@ -672,7 +688,7 @@ test "compile arrow emits make_closure and a proto" {
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
     const tokens = try lexer.tokenize(a, "var f = () => 1;");
-    const chunk = try compile(a, try parser.parse(a, tokens), false, &atoms, a);
+    const chunk = try compile(a, try parser.parse(a, tokens), false, false, &atoms, a);
     try std.testing.expectEqual(@as(usize, 1), chunk.protos.len);
     var saw_make_closure = false;
     for (chunk.code) |inst| {
@@ -692,7 +708,7 @@ test "compile arrow capturing an enclosing-function local records one capture" {
     // (those are globals, loaded via load_global, never captured). The inner
     // arrow captures `x`, which is the OUTER arrow's param (an enclosing local).
     const tokens = try lexer.tokenize(a, "var outer = (x) => (() => x);");
-    const chunk = try compile(a, try parser.parse(a, tokens), false, &atoms, a);
+    const chunk = try compile(a, try parser.parse(a, tokens), false, false, &atoms, a);
     // Top chunk: protos[0] is `outer`. The outer arrow takes no captures.
     const outer = chunk.protos[0];
     try std.testing.expectEqual(@as(u32, 0), outer.capture_count);
@@ -709,7 +725,7 @@ test "compile while emits a conditional and a backward jump" {
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
     const tokens = try lexer.tokenize(a, "var i = 0; while (i < 3) i = i + 1;");
-    const chunk = try compile(a, try parser.parse(a, tokens), false, &atoms, a);
+    const chunk = try compile(a, try parser.parse(a, tokens), false, false, &atoms, a);
     var saw_jif = false;
     var saw_jump = false;
     for (chunk.code) |inst| {
