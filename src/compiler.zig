@@ -8,6 +8,7 @@ const ast = @import("ast.zig");
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const limits = @import("limits.zig");
+const atom = @import("atom.zig");
 
 pub const Error = error{
     TooManyConstants,
@@ -21,6 +22,7 @@ pub const Error = error{
     AwaitOutsideAsync,
     CodeTooLong,
     NestingTooDeep,
+    TooManyAtoms,
     OutOfMemory,
 };
 
@@ -45,6 +47,11 @@ const Resolution = union(enum) { local: u32, capture: u32, global };
 
 const Compiler = struct {
     arena: std.mem.Allocator,
+    // The engine's atom table + its durable allocator: property-name keys are
+    // pre-interned to stable u32 atoms at compile time (the get_prop hot path then
+    // carries the atom, never a name). Engine-durable, so it outlives the arena.
+    atoms: *atom.AtomTable,
+    persist: std.mem.Allocator,
     enclosing: ?*Compiler = null,
     // When true the chunk must own its name bytes (it outlives the source): a
     // durable Program for a closure-bearing run. The fast scratch path (no
@@ -80,6 +87,13 @@ const Compiler = struct {
     fn patch_jump(self: *Compiler, index: u32) void {
         assert(index < self.code.items.len);
         self.code.items[index].operand = @intCast(self.code.items.len);
+    }
+
+    // Intern a compile-time property-name key to its stable atom (the get_prop
+    // operand). The atom is engine-durable, so it stays valid for every later run
+    // and for a persisted closure's bytecode.
+    fn intern_atom(self: *Compiler, name: []const u8) Error!u32 {
+        return self.atoms.intern(self.persist, name);
     }
 
     fn add_constant(self: *Compiler, c: bc.Constant) Error!u32 {
@@ -324,7 +338,7 @@ const Compiler = struct {
             },
             .member => |m| {
                 try self.compile_expr(m.object, depth + 1);
-                try self.emit(.get_prop, try self.add_constant(.{ .bytes = m.name }));
+                try self.emit(.get_prop, try self.intern_atom(m.name));
             },
             .index => |idx| {
                 try self.compile_expr(idx.object, depth + 1);
@@ -355,7 +369,7 @@ const Compiler = struct {
                     const m = c.callee.member;
                     try self.compile_expr(m.object, depth + 1);
                     try self.emit(.dup, 0);
-                    try self.emit(.get_prop, try self.add_constant(.{ .bytes = m.name }));
+                    try self.emit(.get_prop, try self.intern_atom(m.name));
                     for (c.args) |arg| try self.compile_expr(arg, depth + 1);
                     try self.emit(.call_method, @intCast(c.args.len));
                 } else {
@@ -430,6 +444,8 @@ const Compiler = struct {
     fn compile_arrow(self: *Compiler, arrow: ast.Expr.Arrow, depth: u32) Error!void {
         var sub = Compiler{
             .arena = self.arena,
+            .atoms = self.atoms,
+            .persist = self.persist,
             .enclosing = self,
             .durable_names = self.durable_names,
         };
@@ -461,6 +477,8 @@ const Compiler = struct {
         assert(gen.params.len <= limits.call_args_max);
         var sub = Compiler{
             .arena = self.arena,
+            .atoms = self.atoms,
+            .persist = self.persist,
             .enclosing = self,
             .durable_names = self.durable_names,
             .in_generator = !gen.is_async,
@@ -490,8 +508,15 @@ pub fn compile(
     arena: std.mem.Allocator,
     program: []const ast.Stmt,
     durable_names: bool,
+    atoms: *atom.AtomTable,
+    persist: std.mem.Allocator,
 ) Error!bc.Chunk {
-    var compiler = Compiler{ .arena = arena, .durable_names = durable_names };
+    var compiler = Compiler{
+        .arena = arena,
+        .atoms = atoms,
+        .persist = persist,
+        .durable_names = durable_names,
+    };
     // Pre-size the scratch lists from the statement count so the bump arena
     // keeps no doubled-then-abandoned buffers. Estimates clamp to the caps.
     const stmt_count: u32 = @intCast(program.len);
@@ -518,6 +543,7 @@ test "compile resolves a top-level var as a global, a function var as a local" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var atoms: atom.AtomTable = .{}; // arena-backed: freed with the arena
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
     // A top-level `var` is a global, so it stores/loads via the globals map
@@ -525,7 +551,7 @@ test "compile resolves a top-level var as a global, a function var as a local" {
     {
         const tokens = try lexer.tokenize(a, "var x = 7; x;");
         const program = try parser.parse(a, tokens);
-        const chunk = try compile(a, program, false);
+        const chunk = try compile(a, program, false, &atoms, a);
         try std.testing.expectEqual(@as(u32, 0), chunk.local_count);
         var saw_store_global = false;
         var saw_load_global = false;
@@ -541,7 +567,7 @@ test "compile resolves a top-level var as a global, a function var as a local" {
     {
         const tokens = try lexer.tokenize(a, "var f = (p) => p;");
         const program = try parser.parse(a, tokens);
-        const chunk = try compile(a, program, false);
+        const chunk = try compile(a, program, false, &atoms, a);
         try std.testing.expectEqual(@as(usize, 1), chunk.protos.len);
         const proto = chunk.protos[0];
         try std.testing.expectEqual(@as(u32, 1), proto.param_count);
@@ -557,11 +583,12 @@ test "compile emits a backpatched peek-jump for ||" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var atoms: atom.AtomTable = .{}; // arena-backed: freed with the arena
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
     const tokens = try lexer.tokenize(a, "var r = 0 || 1;");
     const program = try parser.parse(a, tokens);
-    const chunk = try compile(a, program, false);
+    const chunk = try compile(a, program, false, &atoms, a);
     var jump_index: ?usize = null;
     for (chunk.code, 0..) |inst, i| {
         if (inst.op == .jump_if_true_peek) jump_index = i;
@@ -576,11 +603,12 @@ test "compile array literal and index emit make_array + get_index" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var atoms: atom.AtomTable = .{}; // arena-backed: freed with the arena
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
     const tokens = try lexer.tokenize(a, "var r = [1, 2, 3][1];");
     const program = try parser.parse(a, tokens);
-    const chunk = try compile(a, program, false);
+    const chunk = try compile(a, program, false, &atoms, a);
     var saw_make = false;
     var saw_index = false;
     for (chunk.code) |inst| {
@@ -595,10 +623,11 @@ test "compile arrow emits make_closure and a proto" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var atoms: atom.AtomTable = .{}; // arena-backed: freed with the arena
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
     const tokens = try lexer.tokenize(a, "var f = () => 1;");
-    const chunk = try compile(a, try parser.parse(a, tokens), false);
+    const chunk = try compile(a, try parser.parse(a, tokens), false, &atoms, a);
     try std.testing.expectEqual(@as(usize, 1), chunk.protos.len);
     var saw_make_closure = false;
     for (chunk.code) |inst| {
@@ -611,13 +640,14 @@ test "compile arrow capturing an enclosing-function local records one capture" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var atoms: atom.AtomTable = .{}; // arena-backed: freed with the arena
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
     // Capturing happens only across function scopes, not for top-level vars
     // (those are globals, loaded via load_global, never captured). The inner
     // arrow captures `x`, which is the OUTER arrow's param (an enclosing local).
     const tokens = try lexer.tokenize(a, "var outer = (x) => (() => x);");
-    const chunk = try compile(a, try parser.parse(a, tokens), false);
+    const chunk = try compile(a, try parser.parse(a, tokens), false, &atoms, a);
     // Top chunk: protos[0] is `outer`. The outer arrow takes no captures.
     const outer = chunk.protos[0];
     try std.testing.expectEqual(@as(u32, 0), outer.capture_count);
@@ -630,10 +660,11 @@ test "compile while emits a conditional and a backward jump" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var atoms: atom.AtomTable = .{}; // arena-backed: freed with the arena
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
     const tokens = try lexer.tokenize(a, "var i = 0; while (i < 3) i = i + 1;");
-    const chunk = try compile(a, try parser.parse(a, tokens), false);
+    const chunk = try compile(a, try parser.parse(a, tokens), false, &atoms, a);
     var saw_jif = false;
     var saw_jump = false;
     for (chunk.code) |inst| {

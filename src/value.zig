@@ -8,6 +8,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const bc = @import("bytecode.zig");
 const gc = @import("gc.zig");
+const atom = @import("atom.zig");
 
 /// A host function callable from script. `ctx` is an opaque pointer the VM
 /// passes through (the host casts it back to its own type), so this file stays
@@ -289,16 +290,32 @@ pub const String = struct {
 
 pub const Object = struct {
     header: gc.GCHeader align(header_align),
-    props: std.StringHashMapUnmanaged(Value) = .{},
+    // Property keys are interned u32 atoms (atom.zig), not borrowed name slices, so a
+    // key needs no owned home here and the lookup is an integer compare.
+    props: std.AutoHashMapUnmanaged(u32, Value) = .{},
 
-    pub fn get(self: *const Object, name: []const u8) Value {
-        assert(name.len > 0);
-        return self.props.get(name) orelse Value.undef;
+    pub fn get(self: *const Object, key: u32) Value {
+        return self.props.get(key) orelse Value.undef;
     }
 
-    pub fn set(self: *Object, gpa: std.mem.Allocator, name: []const u8, v: Value) !void {
-        assert(name.len > 0);
-        try self.props.put(gpa, name, v);
+    pub fn set(self: *Object, gpa: std.mem.Allocator, key: u32, v: Value) !void {
+        try self.props.put(gpa, key, v);
+    }
+
+    /// Set by NAME: intern the name to an atom (owning the key) then store. The
+    /// caller still owns `v` on the error path (intern or the put may fail), exactly
+    /// as for set. For native-object builders and runtime keys (JSON, generators).
+    pub fn set_named(self: *Object, heap: *gc.Heap, name: []const u8, v: Value) !void {
+        const key = try heap.atoms.intern(heap.gpa, name);
+        try self.set(heap.gpa, key, v);
+    }
+
+    /// Look up by NAME without minting an atom: a never-interned name is a property of
+    /// no object, so it returns undefined. For tests and computed-key reads, off the
+    /// hot path (the bytecode hot path already carries the atom).
+    pub fn get_named(self: *const Object, atoms: *const atom.AtomTable, name: []const u8) Value {
+        const key = atoms.lookup(name) orelse return Value.undef;
+        return self.get(key);
     }
 };
 

@@ -12,6 +12,12 @@ pub const json_depth_max: u32 = 64;
 pub const const_pool_max: u32 = 4 * 1024;
 pub const array_len_max: u32 = 256;
 pub const proto_max: u32 = 256;
+
+/// Fail-fast ceiling on interned property-key atoms. Atoms are engine-durable and
+/// never reused, so this bounds total distinct property keys over the engine's life -
+/// a flood of distinct keys (e.g. adversarial JSON) hits this instead of growing the
+/// atom table without bound.
+pub const atom_count_max: u32 = 1 << 16;
 pub const capture_max: u32 = 64;
 pub const local_slot_max: u32 = 256;
 pub const code_len_max: u32 = 64 * 1024;

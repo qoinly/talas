@@ -43,6 +43,7 @@ pub const Error = error{
     NotCallable,
     CoroutineRunning,
     TooManyObjects,
+    TooManyAtoms,
     TooManyJobs,
     TooManyReactions,
     OutOfMemory,
@@ -262,7 +263,7 @@ pub const Vm = struct {
                 continue :dispatch inst.op;
             },
             .get_prop => {
-                try self.exec_get_prop(frame.chunk, inst.operand);
+                try self.exec_get_prop(inst.operand);
                 inst = try self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -486,23 +487,32 @@ pub const Vm = struct {
         self.host.globals.set_at(self.host.heap, slot, self.pop());
     }
 
-    fn exec_get_prop(self: *Vm, chunk: *const bc.Chunk, name_index: u32) Error!void {
-        const name = const_name(chunk, name_index);
+    fn exec_get_prop(self: *Vm, key_atom: u32) Error!void {
         const obj = self.pop();
         defer gc.drop(self.heap, obj);
         switch (obj.kind()) {
             .object => {
-                const prop = obj.as(value.Object).get(name);
+                // The operand is the pre-interned property atom, so no name hash on
+                // the hot path - a u32-keyed lookup.
+                const prop = obj.as(value.Object).get(key_atom);
                 gc.dup(prop);
                 self.push(prop);
             },
-            .array => self.push(length_or_undef(name, obj.as(value.Array).items.len)),
-            .string => self.push(length_or_undef(name, obj.as(value.String).bytes.len)),
+            // Array/string carry only an exotic `length` own property in this subset;
+            // resolve the atom to its name to compare (off the object hot path).
+            .array => {
+                const len = obj.as(value.Array).items.len;
+                self.push(length_or_undef(self.heap.atoms.name(key_atom), len));
+            },
+            .string => {
+                const len = obj.as(value.String).bytes.len;
+                self.push(length_or_undef(self.heap.atoms.name(key_atom), len));
+            },
             else => {
                 self.err_message = std.fmt.allocPrint(
                     self.arena,
                     "cannot read '{s}' of {s}",
-                    .{ name, obj.type_name() },
+                    .{ self.heap.atoms.name(key_atom), obj.type_name() },
                 ) catch null;
                 return error.TypeError;
             },
@@ -1134,7 +1144,7 @@ test "coroutine: the cycle collector frees a coroutine <-> object cycle" {
     var args = [_]Value{Value.ref(obj)};
     const coro = try h.vm.create_coroutine(clo, &args);
     // obj <-> coro: the coroutine holds obj in its saved locals; obj points back.
-    try obj.set(h.heap.gpa, "gen", Value.ref(coro));
+    try obj.set(h.heap.gpa, 0, Value.ref(coro));
     gc.dup(Value.ref(coro));
     gc.drop(&h.heap, Value.ref(coro));
     // coro <-> obj is an unreachable cycle; the closure hangs off coro inside it.

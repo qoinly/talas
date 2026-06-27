@@ -7,6 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const limits = @import("limits.zig");
 const value = @import("value.zig");
+const atom = @import("atom.zig");
 
 const Value = value.Value;
 
@@ -69,6 +70,9 @@ comptime {
 
 pub const Error = error{
     TooManyObjects,
+    // The atom table (hung off the heap) hit atom_count_max while interning a
+    // property key; a heap-level resource ceiling alongside TooManyObjects.
+    TooManyAtoms,
     OutOfMemory,
 };
 
@@ -90,6 +94,10 @@ pub const PendingFinalizer = struct {
 
 pub const Heap = struct {
     gpa: std.mem.Allocator,
+    // The interned property-key table (engine-durable, NOT GC-managed). Hung off the
+    // heap because the heap is already threaded to every object-creating site; freed
+    // wholesale at deinit, after the leak asserts (its bytes are not GC-charged).
+    atoms: atom.AtomTable = .{},
     list: ?*GCHeader = null,
     weak_list: ?*value.WeakRef = null,
     // Every FinalizationRegistry, threaded so a freed object can find the cells
@@ -142,6 +150,9 @@ pub const Heap = struct {
         assert(self.fin_list == null);
         assert(self.live_count == 0);
         assert(self.bytes_allocated == 0);
+        // The atom table is engine-durable and off the GC list, so it is freed after
+        // the leak asserts (its bytes were never charged to bytes_allocated).
+        self.atoms.deinit(self.gpa);
     }
 
     /// A new object enters at ref_count 1 (the creating reference) and at the
@@ -827,7 +838,7 @@ test "dropping a parent cascades through object and array children" {
     items[0] = Value.ref(child);
     const arr = try value.new_array(&heap, items);
     const parent = try value.new_object(&heap);
-    try parent.set(heap.gpa, "list", Value.ref(arr));
+    try parent.set(heap.gpa, 0, Value.ref(arr));
     try std.testing.expectEqual(@as(u32, 3), heap.live_count);
 
     // parent solely owns arr, arr solely owns child; one drop frees all three.
@@ -842,9 +853,9 @@ test "collect_cycles frees an unreachable object cycle" {
     defer heap.deinit();
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, "b", Value.ref(b));
+    try a.set(heap.gpa, 0, Value.ref(b));
     dup(Value.ref(b));
-    try b.set(heap.gpa, "a", Value.ref(a));
+    try b.set(heap.gpa, 0, Value.ref(a));
     dup(Value.ref(a));
     // Drop the local refs; a <-> b is now an unreachable cycle refcount cannot free.
     drop(&heap, Value.ref(a));
@@ -861,11 +872,11 @@ test "collect_cycles frees a longer unreachable cycle" {
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
     const c = try value.new_object(&heap);
-    try a.set(heap.gpa, "n", Value.ref(b));
+    try a.set(heap.gpa, 0, Value.ref(b));
     dup(Value.ref(b));
-    try b.set(heap.gpa, "n", Value.ref(c));
+    try b.set(heap.gpa, 0, Value.ref(c));
     dup(Value.ref(c));
-    try c.set(heap.gpa, "n", Value.ref(a));
+    try c.set(heap.gpa, 0, Value.ref(a));
     dup(Value.ref(a));
     drop(&heap, Value.ref(a));
     drop(&heap, Value.ref(b));
@@ -880,9 +891,9 @@ test "collect_cycles keeps a cycle reachable from an external root" {
     defer heap.deinit();
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, "b", Value.ref(b));
+    try a.set(heap.gpa, 0, Value.ref(b));
     dup(Value.ref(b));
-    try b.set(heap.gpa, "a", Value.ref(a));
+    try b.set(heap.gpa, 0, Value.ref(a));
     dup(Value.ref(a));
     // Drop only b's local ref; `a` stays externally referenced (this test holds it),
     // so the whole cycle is reachable and must survive with refcounts restored.
@@ -928,7 +939,7 @@ test "collect_cycles frees a cycle through array items" {
     const items = try heap.gpa.alloc(Value, 1);
     items[0] = Value.ref(obj);
     const arr = try value.new_array(&heap, items);
-    try obj.set(heap.gpa, "arr", Value.ref(arr));
+    try obj.set(heap.gpa, 0, Value.ref(arr));
     dup(Value.ref(arr));
     // arr's item owns obj, obj's prop owns arr; dropping the local ref leaves an
     // unreachable cycle through the array.
@@ -944,11 +955,11 @@ test "collect_cycles frees garbage but keeps a node it shares with a root" {
     const shared = try value.new_object(&heap);
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, "b", Value.ref(b));
+    try a.set(heap.gpa, 0, Value.ref(b));
     dup(Value.ref(b));
-    try b.set(heap.gpa, "a", Value.ref(a));
+    try b.set(heap.gpa, 0, Value.ref(a));
     dup(Value.ref(a));
-    try a.set(heap.gpa, "s", Value.ref(shared));
+    try a.set(heap.gpa, 1, Value.ref(shared));
     dup(Value.ref(shared));
     // a <-> b is an unreachable cycle; `shared` is kept by this test (a root) even
     // though the garbage cycle also references it.
@@ -992,9 +1003,9 @@ test "the cycle collector nulls a weak_ref into a collected cycle" {
     defer heap.deinit();
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, "b", Value.ref(b));
+    try a.set(heap.gpa, 0, Value.ref(b));
     dup(Value.ref(b));
-    try b.set(heap.gpa, "a", Value.ref(a));
+    try b.set(heap.gpa, 0, Value.ref(a));
     dup(Value.ref(a));
     // A weak ref to `a` does not keep the cycle alive.
     const wr = try value.new_weak_ref(&heap, Value.ref(a));
@@ -1012,9 +1023,9 @@ test "the cycle collector nulls a finalization cell into a collected cycle" {
     defer heap.deinit();
     const a = try value.new_object(&heap);
     const b = try value.new_object(&heap);
-    try a.set(heap.gpa, "b", Value.ref(b));
+    try a.set(heap.gpa, 0, Value.ref(b));
     dup(Value.ref(b));
-    try b.set(heap.gpa, "a", Value.ref(a));
+    try b.set(heap.gpa, 0, Value.ref(a));
     dup(Value.ref(a));
     // A registry weakly watches `a`; the registry survives the collection (we
     // hold the only reference), so its cell must not be left dangling at a's
@@ -1035,7 +1046,7 @@ test "a weak back-edge breaks a would-be cycle so refcount alone frees it" {
     defer heap.deinit();
     const obj = try value.new_object(&heap);
     const wr = try value.new_weak_ref(&heap, Value.ref(obj));
-    try obj.set(heap.gpa, "wr", Value.ref(wr));
+    try obj.set(heap.gpa, 0, Value.ref(wr));
     dup(Value.ref(wr));
     // obj -> wr is strong, wr -> obj is weak, so this is not a refcount cycle.
     drop(&heap, Value.ref(obj));
@@ -1078,7 +1089,7 @@ test "collect_cycles frees a promise <-> object cycle" {
     const p = try value.new_promise(&heap);
     p.state = .fulfilled;
     p.result = Value.ref(obj);
-    try obj.set(heap.gpa, "p", Value.ref(p));
+    try obj.set(heap.gpa, 0, Value.ref(p));
     dup(Value.ref(p));
     drop(&heap, Value.ref(p));
     try std.testing.expectEqual(@as(u32, 2), heap.live_count);

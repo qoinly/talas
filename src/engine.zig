@@ -178,13 +178,25 @@ pub const Engine = struct {
             };
             p.* = .{ .arena = std.heap.ArenaAllocator.init(self.base) };
             prog = p;
-            p.chunk = compiler.compile(p.arena.allocator(), program, true) catch |err| {
+            p.chunk = compiler.compile(
+                p.arena.allocator(),
+                program,
+                true,
+                &self.heap.atoms,
+                self.base,
+            ) catch |err| {
                 self.err_message = error_what(err);
                 return err;
             };
             break :entry &p.chunk;
         } else entry: {
-            scratch_chunk = compiler.compile(arena, program, false) catch |err| {
+            scratch_chunk = compiler.compile(
+                arena,
+                program,
+                false,
+                &self.heap.atoms,
+                self.base,
+            ) catch |err| {
                 self.err_message = error_what(err);
                 return err;
             };
@@ -451,6 +463,7 @@ fn error_what(e: RunError) []const u8 {
         error.NestingTooDeep => "nesting is too deep",
         error.TooManyJobs => "too many queued microtasks",
         error.TooManyConstants => "too many constants",
+        error.TooManyAtoms => "too many distinct property keys",
         error.TooManyLocals => "too many local variables",
         error.TooManyProtos => "too many functions",
         error.TooManyCaptures => "too many captured variables",
@@ -725,11 +738,11 @@ fn make_iter_result(host: *Host, val: Value, done: bool) gc.Error!Value {
     const obj = try value.new_object(host.heap);
     errdefer gc.drop(host.heap, Value.ref(obj));
     gc.dup(val); // the result object owns its own copy of the value
-    obj.set(host.heap.gpa, "value", val) catch |err| {
+    obj.set_named(host.heap, "value", val) catch |err| {
         gc.drop(host.heap, val);
         return err;
     };
-    try obj.set(host.heap.gpa, "done", Value.from_bool(done));
+    try obj.set_named(host.heap, "done", Value.from_bool(done));
     return Value.ref(obj);
 }
 

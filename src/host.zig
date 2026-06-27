@@ -142,7 +142,7 @@ pub fn console_log(ctx: *anyopaque, args: []const Value) Value {
 pub fn build_console(heap: *gc.Heap) gc.Error!*Object {
     const console_obj = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(console_obj));
-    try console_obj.set(heap.gpa, "log", Value.from_native(&console_log));
+    try console_obj.set_named(heap, "log", Value.from_native(&console_log));
     assert(console_obj.props.count() == 1);
     return console_obj;
 }
@@ -203,14 +203,14 @@ fn math_max(_: *anyopaque, args: []const Value) Value {
 pub fn build_math(heap: *gc.Heap) gc.Error!*Object {
     const math = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(math));
-    try math.set(heap.gpa, "floor", Value.from_native(&math_floor));
-    try math.set(heap.gpa, "ceil", Value.from_native(&math_ceil));
-    try math.set(heap.gpa, "round", Value.from_native(&math_round));
-    try math.set(heap.gpa, "abs", Value.from_native(&math_abs));
-    try math.set(heap.gpa, "sqrt", Value.from_native(&math_sqrt));
-    try math.set(heap.gpa, "pow", Value.from_native(&math_pow));
-    try math.set(heap.gpa, "min", Value.from_native(&math_min));
-    try math.set(heap.gpa, "max", Value.from_native(&math_max));
+    try math.set_named(heap, "floor", Value.from_native(&math_floor));
+    try math.set_named(heap, "ceil", Value.from_native(&math_ceil));
+    try math.set_named(heap, "round", Value.from_native(&math_round));
+    try math.set_named(heap, "abs", Value.from_native(&math_abs));
+    try math.set_named(heap, "sqrt", Value.from_native(&math_sqrt));
+    try math.set_named(heap, "pow", Value.from_native(&math_pow));
+    try math.set_named(heap, "min", Value.from_native(&math_min));
+    try math.set_named(heap, "max", Value.from_native(&math_max));
     assert(math.props.count() == 8);
     return math;
 }

@@ -15,13 +15,15 @@ pub const Error = error{
     InvalidJson,
     NestingTooDeep,
     TooManyObjects,
+    TooManyAtoms,
     OutOfMemory,
 };
 
 // Objects and arrays are built on the GC heap (so a script can hold them); their
 // payloads (props, items) use heap.gpa so the collector frees them. A string value
 // is a refcounted heap String (it may be stored and outlive the arena); object keys
-// stay arena-borrowed. A parse failure drops whatever subtree was built.
+// are interned to engine-durable atoms (set_named), so the parsed object owns no
+// borrowed key once the arena resets. A parse failure drops whatever subtree was built.
 const Parser = struct {
     src: []const u8,
     pos: usize = 0,
@@ -84,7 +86,7 @@ const Parser = struct {
             const child = try self.parse_value(depth + 1);
             // set MOVES child into obj; drop it only if the transfer itself fails.
             // An errdefer would double-drop once a separator error follows the move.
-            obj.set(self.heap.gpa, key, child) catch |err| {
+            obj.set_named(self.heap, key, child) catch |err| {
                 gc.drop(self.heap, child);
                 return err;
             };
@@ -221,13 +223,15 @@ test "json parses a nested object and array" {
     const v = try parse(&heap, arena.allocator(), src);
     defer gc.drop(&heap, v);
     try std.testing.expect(v.is(.object));
-    const items = v.as(value.Object).get("items");
+    const atoms = &heap.atoms;
+    const items = v.as(value.Object).get_named(atoms, "items");
     try std.testing.expect(items.is(.array));
     try std.testing.expectEqual(@as(usize, 1), items.as(value.Array).items.len);
     const first = items.as(value.Array).items[0].as(value.Object);
-    try std.testing.expectEqual(@as(f64, 1), first.get("id").as_number());
-    try std.testing.expectEqualStrings("alice", first.get("name").as(value.String).bytes);
-    try std.testing.expect(v.as(value.Object).get("ok").as_bool());
+    try std.testing.expectEqual(@as(f64, 1), first.get_named(atoms, "id").as_number());
+    const name = first.get_named(atoms, "name");
+    try std.testing.expectEqualStrings("alice", name.as(value.String).bytes);
+    try std.testing.expect(v.as(value.Object).get_named(atoms, "ok").as_bool());
 }
 
 test "json rejects malformed input and leaks nothing" {

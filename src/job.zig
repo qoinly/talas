@@ -24,6 +24,7 @@ pub const Error = error{
     TooManyJobs,
     TooManyReactions,
     TooManyObjects,
+    TooManyAtoms,
     OutOfMemory,
 };
 
@@ -427,12 +428,12 @@ fn make_settled_entry(heap: *gc.Heap, val: Value, is_rejection: bool) Error!Valu
     // it only if the transfer itself fails (obj does not own it yet).
     const status_text = if (is_rejection) "rejected" else "fulfilled";
     const status: Value = Value.ref(try value.new_string(heap, status_text));
-    obj.set(heap.gpa, "status", status) catch |err| {
+    obj.set_named(heap, "status", status) catch |err| {
         gc.drop(heap, status);
         return error_from(err);
     };
     gc.dup(val);
-    obj.set(heap.gpa, if (is_rejection) "reason" else "value", val) catch |err| {
+    obj.set_named(heap, if (is_rejection) "reason" else "value", val) catch |err| {
         gc.drop(heap, val);
         return error_from(err);
     };
@@ -448,9 +449,10 @@ fn drop_reaction(heap: *gc.Heap, reaction: Reaction) void {
     if (reaction.combinator) |cb| gc.drop(heap, Value.ref(cb));
 }
 
-fn error_from(err: std.mem.Allocator.Error) Error {
+fn error_from(err: error{ OutOfMemory, TooManyAtoms }) Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
+        error.TooManyAtoms => error.TooManyAtoms,
     };
 }
 
