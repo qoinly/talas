@@ -505,6 +505,10 @@ pub const Vm = struct {
         self.host.globals.set_at(self.host.heap, slot, self.pop());
     }
 
+    // OrdinaryGet: own property (via the IC), else the prototype chain. The two
+    // IC slots cover a monomorphic own hit (shape_id) and a monomorphic depth-1 proto
+    // hit (proto_shape_id guards the receiver, holder_id the frozen prototype shape;
+    // the holder is re-derived live, never cached as a pointer).
     fn exec_get_prop(self: *Vm, chunk: *const bc.Chunk, site: u32) Error!void {
         assert(site < chunk.prop_ic.len);
         const ic = &chunk.prop_ic[site];
@@ -513,30 +517,50 @@ pub const Vm = struct {
         switch (obj.kind()) {
             .object => {
                 const o = obj.as(value.Object);
-                // IC hot path: one id compare + an indexed load. A cached id is a
-                // stable never-reused shape id, so a stale entry only ever misses.
-                const prop = if (o.shape.id == ic.shape_id) blk: {
+                if (o.shape.id == ic.shape_id) { // own-property IC hit
                     assert(ic.slot < o.slots.len);
-                    break :blk o.slots[ic.slot];
-                } else blk: {
-                    // Miss: resolve through the shape, then warm the cache to it.
-                    const slot = o.shape.find_slot(ic.atom) orelse break :blk Value.undef;
+                    return self.push_dup(o.slots[ic.slot]);
+                }
+                if (o.shape.id == ic.proto_shape_id) { // depth-1 proto IC hit
+                    if (self.kind_proto(.object)) |h| {
+                        if (h.shape.id == ic.holder_id) {
+                            assert(ic.holder_slot < h.slots.len);
+                            return self.push_dup(h.slots[ic.holder_slot]);
+                        }
+                    }
+                }
+                if (o.shape.find_slot(ic.atom)) |slot| { // own miss -> resolve + warm
                     ic.shape_id = o.shape.id;
                     ic.slot = slot;
-                    break :blk o.slots[slot];
-                };
-                gc.dup(prop);
-                self.push(prop);
+                    return self.push_dup(o.slots[slot]);
+                }
+                if (self.proto_lookup(.object, ic.atom)) |hit| { // proto walk + warm
+                    ic.proto_shape_id = o.shape.id;
+                    ic.holder_id = hit.holder.shape.id;
+                    ic.holder_slot = hit.slot;
+                    return self.push_dup(hit.holder.slots[hit.slot]);
+                }
+                self.push(Value.undef);
             },
-            // Array/string carry only an exotic `length` own property in this subset;
-            // resolve the atom to its name to compare (off the object hot path).
+            // Array/string carry the exotic own `length`, then their kind prototype.
+            // No receiver shape to guard, so the proto lookup is uncached.
             .array => {
-                const len = obj.as(value.Array).items.len;
-                self.push(length_or_undef(self.heap.atoms.name(ic.atom), len));
+                if (self.is_length(ic.atom)) {
+                    return self.push(Value.num(@floatFromInt(obj.as(value.Array).items.len)));
+                }
+                if (self.proto_lookup(.array, ic.atom)) |hit| {
+                    return self.push_dup(hit.holder.slots[hit.slot]);
+                }
+                self.push(Value.undef);
             },
             .string => {
-                const len = obj.as(value.String).bytes.len;
-                self.push(length_or_undef(self.heap.atoms.name(ic.atom), len));
+                if (self.is_length(ic.atom)) {
+                    return self.push(Value.num(@floatFromInt(obj.as(value.String).bytes.len)));
+                }
+                if (self.proto_lookup(.string, ic.atom)) |hit| {
+                    return self.push_dup(hit.holder.slots[hit.slot]);
+                }
+                self.push(Value.undef);
             },
             else => {
                 self.err_message = std.fmt.allocPrint(
@@ -549,9 +573,32 @@ pub const Vm = struct {
         }
     }
 
-    fn length_or_undef(name: []const u8, len: usize) Value {
-        if (std.mem.eql(u8, name, "length")) return Value.num(@floatFromInt(len));
-        return Value.undef;
+    fn push_dup(self: *Vm, v: Value) void {
+        gc.dup(v); // the slot keeps its ref; the pushed copy needs its own
+        self.push(v);
+    }
+
+    fn is_length(self: *const Vm, atom: u32) bool {
+        return std.mem.eql(u8, self.heap.atoms.name(atom), "length");
+    }
+
+    fn kind_proto(self: *const Vm, k: value.Kind) ?*value.Object {
+        return self.heap.kind_proto[@intFromEnum(k)];
+    }
+
+    const ProtoHit = struct { holder: *value.Object, slot: u32 };
+
+    // Walks `k`'s prototype chain (kind_proto[k] -> .shape.proto -> ...), bounded by
+    // proto_chain_max. v1 intrinsic protos have a null proto, so this is depth-1.
+    fn proto_lookup(self: *const Vm, k: value.Kind, atom: u32) ?ProtoHit {
+        var holder = self.kind_proto(k) orelse return null;
+        var depth: u32 = 0;
+        while (true) {
+            assert(depth < limits.proto_chain_max);
+            depth += 1;
+            if (holder.shape.find_slot(atom)) |slot| return .{ .holder = holder, .slot = slot };
+            holder = holder.shape.proto orelse return null;
+        }
     }
 
     fn exec_make_object(self: *Vm, count: u32) Error!void {
@@ -682,8 +729,9 @@ pub const Vm = struct {
                 const fn_ptr = callee.as_native();
                 const ctx: *anyopaque = @ptrCast(self.host);
                 // The native borrows the args; we drop what we lent. It returns a
-                // fresh owned reference, so the result is pushed without a dup.
-                const result = fn_ptr(ctx, args[0..argc]);
+                // fresh owned reference, so the result is pushed without a dup. A plain
+                // call has no receiver, so `this` is undefined.
+                const result = fn_ptr(ctx, Value.undef, args[0..argc]);
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, callee);
                 self.push(result);
@@ -729,7 +777,9 @@ pub const Vm = struct {
             .native => {
                 const fn_ptr = method.as_native();
                 const ctx: *anyopaque = @ptrCast(self.host);
-                const result = fn_ptr(ctx, args[0..argc]);
+                // The native receives the receiver as `this` (borrowed); the VM still
+                // owns and drops it after the call.
+                const result = fn_ptr(ctx, receiver, args[0..argc]);
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, method);
                 gc.drop(self.heap, receiver);
@@ -782,7 +832,7 @@ pub const Vm = struct {
         switch (callee.kind()) {
             .native => {
                 const ctx: *anyopaque = @ptrCast(self.host);
-                return callee.as_native()(ctx, args);
+                return callee.as_native()(ctx, Value.undef, args);
             },
             .closure => {
                 const clo = callee.as(Closure);

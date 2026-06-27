@@ -79,8 +79,15 @@ pub const global_ic_unresolved: u32 = std.math.maxInt(u32);
 /// and re-resolve - the refcount GC needs no IC-invalidation hook.
 pub const PropCache = struct {
     atom: u32,
+    // Own-property cache: the receiver shape whose own slot holds the property.
     shape_id: u64 = prop_ic_unresolved,
     slot: u32 = 0,
+    // Depth-1 prototype cache: when the property is INHERITED, proto_shape_id guards
+    // the receiver shape and holder_id guards the (frozen) prototype's shape; the
+    // holder itself is re-derived live (never a cached pointer), so it cannot dangle.
+    proto_shape_id: u64 = prop_ic_unresolved,
+    holder_id: u64 = prop_ic_unresolved,
+    holder_slot: u32 = 0,
 };
 pub const prop_ic_unresolved: u64 = std.math.maxInt(u64);
 

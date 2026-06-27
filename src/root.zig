@@ -9,11 +9,15 @@ const inspect = @import("inspect.zig");
 
 pub const Engine = engine.Engine;
 pub const RunError = engine.RunError;
-// Host-global registrars: every host global is opt-in (the engine builds none). A
-// host calls these after Engine.init; register_std is the default console + Math
-// bundle, or call register_console / register_math individually for a smaller surface.
+// Host-global registrars: every host global is opt-in (the engine builds none). A host
+// calls these after Engine.init; register_std is the default bundle (console + Math +
+// the intrinsic prototypes), or call the individual registrars for a smaller surface.
 pub const register_console = engine.register_console;
 pub const register_math = engine.register_math;
+pub const register_object_proto = engine.register_object_proto;
+pub const register_array_proto = engine.register_array_proto;
+pub const register_string_proto = engine.register_string_proto;
+pub const register_prototypes = engine.register_prototypes;
 pub const register_std = engine.register_std;
 pub const NativeFn = value.NativeFn;
 pub const Value = value.Value;

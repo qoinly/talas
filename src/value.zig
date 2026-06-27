@@ -11,10 +11,11 @@ const gc = @import("gc.zig");
 const atom = @import("atom.zig");
 const limits = @import("limits.zig");
 
-/// A host function callable from script. `ctx` is an opaque pointer the VM
-/// passes through (the host casts it back to its own type), so this file stays
-/// free of any VM or host import cycle.
-pub const NativeFn = *const fn (ctx: *anyopaque, args: []const Value) Value;
+/// A host function callable from script. `ctx` is an opaque pointer the VM passes
+/// through (the host casts it back to its own type), so this file stays free of any VM
+/// or host import cycle. `this` is the method receiver (borrowed - the VM owns and
+/// drops it), or Value.undef for a plain (non-method) call.
+pub const NativeFn = *const fn (ctx: *anyopaque, this: Value, args: []const Value) Value;
 
 /// Each object over-aligns its `header` to the widest value alignment so Zig's
 /// field-reordering layout keeps it at offset 0 (which @fieldParentPtr and the

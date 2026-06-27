@@ -34,6 +34,9 @@ pub const shape_hashed_threshold: u32 = 8;
 /// get_prop/set_prop). Sites scale with code length, so this stays below the practical
 /// code_len_max site count and a pathological chunk hits it instead of growing the IC.
 pub const ic_site_max: u32 = code_len_max;
+/// Bounds the prototype-chain walk in get_prop. Intrinsic prototypes have a null proto
+/// (depth 1) in this subset, so this is an asserted backstop like shape_depth_max.
+pub const proto_chain_max: u32 = 64;
 pub const capture_max: u32 = 64;
 pub const local_slot_max: u32 = 256;
 pub const code_len_max: u32 = 64 * 1024;

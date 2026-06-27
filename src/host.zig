@@ -123,7 +123,7 @@ pub const Host = struct {
 /// console.log: coerce each argument to a string, join with spaces, and append
 /// the line to the captured console output. The line is owned by the persistent
 /// allocator so it survives the per-run arena reset.
-pub fn console_log(ctx: *anyopaque, args: []const Value) Value {
+pub fn console_log(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
     var line: std.ArrayList(u8) = .empty;
@@ -153,30 +153,30 @@ fn math_arg(args: []const Value, i: usize) f64 {
     return value.to_number(if (i < args.len) args[i] else Value.undef);
 }
 
-fn math_floor(_: *anyopaque, args: []const Value) Value {
+fn math_floor(_: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(@floor(math_arg(args, 0)));
 }
-fn math_ceil(_: *anyopaque, args: []const Value) Value {
+fn math_ceil(_: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(@ceil(math_arg(args, 0)));
 }
-fn math_round(_: *anyopaque, args: []const Value) Value {
+fn math_round(_: *anyopaque, _: Value, args: []const Value) Value {
     // JS rounds a .5 toward +Infinity (floor(x + 0.5)), unlike @round which rounds
     // half away from zero.
     return Value.num(@floor(math_arg(args, 0) + 0.5));
 }
-fn math_abs(_: *anyopaque, args: []const Value) Value {
+fn math_abs(_: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(@abs(math_arg(args, 0)));
 }
-fn math_sqrt(_: *anyopaque, args: []const Value) Value {
+fn math_sqrt(_: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(@sqrt(math_arg(args, 0)));
 }
-fn math_pow(_: *anyopaque, args: []const Value) Value {
+fn math_pow(_: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(std.math.pow(f64, math_arg(args, 0), math_arg(args, 1)));
 }
 
 // Math.min()/max() are variadic; with no argument they are +/-Infinity, and any
 // NaN argument makes the result NaN.
-fn math_min(_: *anyopaque, args: []const Value) Value {
+fn math_min(_: *anyopaque, _: Value, args: []const Value) Value {
     assert(args.len <= limits.call_args_max);
     var m: f64 = std.math.inf(f64);
     for (args) |a| {
@@ -186,7 +186,7 @@ fn math_min(_: *anyopaque, args: []const Value) Value {
     }
     return Value.num(m);
 }
-fn math_max(_: *anyopaque, args: []const Value) Value {
+fn math_max(_: *anyopaque, _: Value, args: []const Value) Value {
     assert(args.len <= limits.call_args_max);
     var m: f64 = -std.math.inf(f64);
     for (args) |a| {
@@ -213,4 +213,111 @@ pub fn build_math(heap: *gc.Heap) gc.Error!*Object {
     try math.set_named(heap, "max", Value.from_native(&math_max));
     assert(math.shape.prop_count == 8);
     return math;
+}
+
+// ---- intrinsic prototypes (opt-in, like console/Math) ----
+// Each method borrows `this` (the VM owns and drops the receiver). A method that keeps
+// or returns a reference dups/transfers it; a fresh result is a new owned reference.
+
+fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object) or args.len < 1 or !args[0].is(.string)) return Value.from_bool(false);
+    // lookup (not intern): a never-seen key is a property of no object, and an
+    // adversarial computed key must not grow the atom table.
+    const key = host.heap.atoms.lookup(args[0].as(value.String).bytes) orelse
+        return Value.from_bool(false);
+    return Value.from_bool(this.as(Object).shape.find_slot(key) != null);
+}
+
+fn object_to_string(ctx: *anyopaque, _: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const s = value.new_string(host.heap, "[object Object]") catch return Value.undef;
+    return Value.ref(s);
+}
+
+pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
+    const p = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(p));
+    try p.set_named(heap, "hasOwnProperty", Value.from_native(&object_has_own));
+    try p.set_named(heap, "toString", Value.from_native(&object_to_string));
+    assert(p.shape.prop_count == 2);
+    return p;
+}
+
+fn array_push(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.array)) return Value.undef;
+    const arr = this.as(value.Array);
+    const old = arr.items.len;
+    if (old + args.len > limits.array_len_max) return Value.undef;
+    // Array items are not GC-charged (new_array/free_cell bill only the cell), so the
+    // realloc must not account either.
+    const grown = host.heap.gpa.realloc(arr.items, old + args.len) catch return Value.undef;
+    arr.items = grown;
+    for (args, 0..) |a, i| {
+        gc.dup(a); // the array's new slot owns its own ref
+        grown[old + i] = a;
+    }
+    return Value.num(@floatFromInt(arr.items.len));
+}
+
+fn array_pop(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.array)) return Value.undef;
+    const arr = this.as(value.Array);
+    if (arr.items.len == 0) return Value.undef;
+    const n = arr.items.len - 1;
+    const last = arr.items[n]; // its ref transfers out to the caller
+    arr.items[n] = Value.undef; // remove it from the array first, so no slot still owns it
+    // Shrink to fit (a shrink realloc keeps the live length exact for free_cell). If the
+    // allocator declines - which std allocators never do for a shrink - the array keeps
+    // its length with a trailing undef, which is memory-safe (the popped ref is out).
+    if (host.heap.gpa.realloc(arr.items, n)) |shrunk| arr.items = shrunk else |_| {}
+    return last;
+}
+
+pub fn build_array_proto(heap: *gc.Heap) gc.Error!*Object {
+    const p = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(p));
+    try p.set_named(heap, "push", Value.from_native(&array_push));
+    try p.set_named(heap, "pop", Value.from_native(&array_pop));
+    assert(p.shape.prop_count == 2);
+    return p;
+}
+
+fn string_to_upper(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.string)) return Value.undef;
+    const src = this.as(value.String).bytes;
+    const buf = host.arena.alloc(u8, src.len) catch return Value.undef; // scratch
+    for (src, 0..) |c, i| buf[i] = std.ascii.toUpper(c);
+    const s = value.new_string(host.heap, buf) catch return Value.undef; // copies to the heap
+    return Value.ref(s);
+}
+
+fn string_char_at(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.string)) return Value.undef;
+    const bytes = this.as(value.String).bytes;
+    const idx = if (args.len > 0) value.to_number(args[0]) else 0;
+    const in_range = idx >= 0 and @floor(idx) == idx and idx < @as(f64, @floatFromInt(bytes.len));
+    const slice: []const u8 = if (in_range) bytes[@intFromFloat(idx)..][0..1] else "";
+    const s = value.new_string(host.heap, slice) catch return Value.undef;
+    return Value.ref(s);
+}
+
+fn string_index_of(_: *anyopaque, this: Value, args: []const Value) Value {
+    if (!this.is(.string) or args.len < 1 or !args[0].is(.string)) return Value.num(-1);
+    const pos = std.mem.indexOf(u8, this.as(value.String).bytes, args[0].as(value.String).bytes);
+    return Value.num(if (pos) |p| @floatFromInt(p) else -1);
+}
+
+pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
+    const p = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(p));
+    try p.set_named(heap, "toUpperCase", Value.from_native(&string_to_upper));
+    try p.set_named(heap, "charAt", Value.from_native(&string_char_at));
+    try p.set_named(heap, "indexOf", Value.from_native(&string_index_of));
+    assert(p.shape.prop_count == 3);
+    return p;
 }

@@ -15,6 +15,9 @@ const Host = @import("host.zig").Host;
 const Globals = @import("host.zig").Globals;
 const build_console = @import("host.zig").build_console;
 const build_math = @import("host.zig").build_math;
+const build_object_proto = @import("host.zig").build_object_proto;
+const build_array_proto = @import("host.zig").build_array_proto;
+const build_string_proto = @import("host.zig").build_string_proto;
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -521,7 +524,7 @@ fn line_col(source: []const u8, pos: u32) struct { line: u32, col: u32 } {
 
 const json = @import("json.zig");
 
-fn native_sum(ctx: *anyopaque, args: []const Value) Value {
+fn native_sum(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
     var total: f64 = 0;
     for (args) |arg| {
@@ -530,32 +533,32 @@ fn native_sum(ctx: *anyopaque, args: []const Value) Value {
     return Value.num(total);
 }
 
-fn native_apply(ctx: *anyopaque, args: []const Value) Value {
+fn native_apply(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 2) return Value.undef;
     return host.vm.call_value(args[0], args[1..2]) catch Value.undef;
 }
 
-fn native_parse_json(ctx: *anyopaque, args: []const Value) Value {
+fn native_parse_json(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or !args[0].is(.string)) return Value.undef;
     return json.parse(host.heap, host.arena, args[0].as(value.String).bytes) catch Value.undef;
 }
 
-fn native_array_len(ctx: *anyopaque, args: []const Value) Value {
+fn native_array_len(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
     if (args.len < 1 or !args[0].is(.array)) return Value.undef;
     return Value.num(@floatFromInt(args[0].as(value.Array).items.len));
 }
 
-fn native_weak_ref(ctx: *anyopaque, args: []const Value) Value {
+fn native_weak_ref(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or !args[0].is_gc()) return Value.undef;
     const wr = value.new_weak_ref(host.heap, args[0]) catch return Value.undef;
     return Value.ref(wr);
 }
 
-fn native_deref(ctx: *anyopaque, args: []const Value) Value {
+fn native_deref(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
     if (args.len < 1 or !args[0].is(.weak_ref)) return Value.undef;
     // deref borrows the target; dup it so the VM owns the returned reference.
@@ -566,7 +569,7 @@ fn native_deref(ctx: *anyopaque, args: []const Value) Value {
 
 // A fresh promise already resolved with the first argument. The script surface
 // for testing Promises until a Promise global with methods lands.
-fn native_promise_resolve(ctx: *anyopaque, args: []const Value) Value {
+fn native_promise_resolve(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const p = value.new_promise(host.heap) catch return Value.undef;
     const val: Value = if (args.len > 0) args[0] else Value.undef;
@@ -578,7 +581,7 @@ fn native_promise_resolve(ctx: *anyopaque, args: []const Value) Value {
 }
 
 // A fresh promise that never settles - for exercising suspended-forever async.
-fn native_pending(ctx: *anyopaque, args: []const Value) Value {
+fn native_pending(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = args;
     const host: *Host = @ptrCast(@alignCast(ctx));
     const p = value.new_promise(host.heap) catch return Value.undef;
@@ -586,7 +589,7 @@ fn native_pending(ctx: *anyopaque, args: []const Value) Value {
 }
 
 // A fresh promise already rejected with the first argument.
-fn native_promise_reject(ctx: *anyopaque, args: []const Value) Value {
+fn native_promise_reject(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const p = value.new_promise(host.heap) catch return Value.undef;
     const reason: Value = if (args.len > 0) args[0] else Value.undef;
@@ -599,7 +602,7 @@ fn native_promise_reject(ctx: *anyopaque, args: []const Value) Value {
 
 // promiseThen(p, onFulfilled): registers the fulfillment handler and returns the
 // chained result promise.
-fn native_promise_then(ctx: *anyopaque, args: []const Value) Value {
+fn native_promise_then(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 2 or !args[0].is(.promise)) return Value.undef;
     const p = args[0].as(value.Promise);
@@ -609,7 +612,7 @@ fn native_promise_then(ctx: *anyopaque, args: []const Value) Value {
 
 // promiseCatch(p, onRejected): registers a rejection handler, returning the
 // chained result promise.
-fn native_promise_catch(ctx: *anyopaque, args: []const Value) Value {
+fn native_promise_catch(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 2 or !args[0].is(.promise)) return Value.undef;
     const p = args[0].as(value.Promise);
@@ -679,22 +682,22 @@ fn settle_empty_combinator(host: *Host, result: *value.Promise, kind: value.Comb
     gc.drop(host.heap, r);
 }
 
-fn native_promise_all(ctx: *anyopaque, args: []const Value) Value {
+fn native_promise_all(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return make_combinator(@ptrCast(@alignCast(ctx)), args, .all);
 }
-fn native_promise_race(ctx: *anyopaque, args: []const Value) Value {
+fn native_promise_race(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return make_combinator(@ptrCast(@alignCast(ctx)), args, .race);
 }
-fn native_promise_all_settled(ctx: *anyopaque, args: []const Value) Value {
+fn native_promise_all_settled(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return make_combinator(@ptrCast(@alignCast(ctx)), args, .all_settled);
 }
-fn native_promise_any(ctx: *anyopaque, args: []const Value) Value {
+fn native_promise_any(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return make_combinator(@ptrCast(@alignCast(ctx)), args, .any);
 }
 
 // finalizationRegistry(cleanup): a registry whose cleanup callback fires (with a
 // registered held value) once a registered target is collected.
-fn native_finalization_registry(ctx: *anyopaque, args: []const Value) Value {
+fn native_finalization_registry(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 1) return Value.undef;
     gc.dup(args[0]); // the registry owns the callback
@@ -708,7 +711,7 @@ fn native_finalization_registry(ctx: *anyopaque, args: []const Value) Value {
 // registryRegister(reg, target, held): watch `target` weakly; when it is freed,
 // `held` is handed to the registry's cleanup callback. A non-GC target (which can
 // never be collected) is rejected.
-fn native_registry_register(ctx: *anyopaque, args: []const Value) Value {
+fn native_registry_register(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 3 or !args[0].is(.finalization_registry)) return Value.undef;
     if (!args[1].is_gc()) return Value.undef;
@@ -723,7 +726,7 @@ fn native_registry_register(ctx: *anyopaque, args: []const Value) Value {
 
 // next(gen, sendValue): resumes a generator coroutine and returns a fresh
 // { value, done } object - the script surface for iterating a generator.
-fn native_next(ctx: *anyopaque, args: []const Value) Value {
+fn native_next(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or !args[0].is(.coroutine)) return Value.undef;
     assert(args[0].is(.coroutine));
@@ -1212,6 +1215,54 @@ test "engine: the property inline cache warms, hits, and re-resolves across shap
     try std.testing.expectEqual(@as(f64, 6), engine.completion().as_number());
 }
 
+test "engine: intrinsic prototype methods on objects, strings, and arrays" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try register_prototypes(&engine);
+    // Object.prototype.hasOwnProperty / toString.
+    try engine.run("({a: 1}).hasOwnProperty(\"a\");");
+    try std.testing.expect(engine.completion().as_bool());
+    try engine.run("({a: 1}).hasOwnProperty(\"z\");");
+    try std.testing.expect(!engine.completion().as_bool());
+    try engine.run("({}).toString();");
+    const ts = engine.completion().as(value.String).bytes;
+    try std.testing.expectEqualStrings("[object Object]", ts);
+    // String.prototype, plus the exotic length that needs no prototype.
+    try engine.run("\"abc\".toUpperCase();");
+    try std.testing.expectEqualStrings("ABC", engine.completion().as(value.String).bytes);
+    try engine.run("\"abcb\".indexOf(\"b\");");
+    try std.testing.expectEqual(@as(f64, 1), engine.completion().as_number());
+    try engine.run("\"hello\".length;");
+    try std.testing.expectEqual(@as(f64, 5), engine.completion().as_number());
+    // Array.prototype + this-binding: push mutates the receiver, pop transfers it out.
+    try engine.run("var a = [1, 2]; a.push(9); a[2];");
+    try std.testing.expectEqual(@as(f64, 9), engine.completion().as_number());
+    try engine.run("a.pop();");
+    try std.testing.expectEqual(@as(f64, 9), engine.completion().as_number());
+    try engine.run("a.length;");
+    try std.testing.expectEqual(@as(f64, 2), engine.completion().as_number());
+    // The depth-1 proto IC: a method read in a loop warms once, then hits.
+    try engine.run("var o2={};var s=\"\";for(var i=0;i<3;i=i+1)s=o2.toString();s;");
+    const loop_s = engine.completion().as(value.String).bytes;
+    try std.testing.expectEqualStrings("[object Object]", loop_s);
+}
+
+test "engine: an unregistered prototype leaves methods undefined, the exotic length stays" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try register_object_proto(&engine); // string proto deliberately omitted
+    try engine.run("\"x\".toUpperCase;");
+    try std.testing.expect(engine.completion().is(.undef));
+    try engine.run("\"x\".length;"); // the exotic own length works without a prototype
+    try std.testing.expectEqual(@as(f64, 1), engine.completion().as_number());
+    try std.testing.expectError(error.NotCallable, engine.run("\"x\".toUpperCase();"));
+    // The registered object prototype still resolves.
+    try engine.run("({a: 1}).hasOwnProperty(\"a\");");
+    try std.testing.expect(engine.completion().as_bool());
+}
+
 test "engine: bind_completion exposes the last value as a global, skipping undefined" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
@@ -1690,13 +1741,43 @@ pub fn register_console(engine: *Engine) !void {
     try engine.define_global("console", Value.ref(console));
 }
 
-/// The default host bundle (console + Math) for hosts that want the standard set; a
-/// sandboxed host instead calls only the registrars it chooses. A build that calls no
-/// registrar links none of their code (dead-code elimination), so the footprint is
-/// pay-for-what-you-use.
+// Installs `p` as the kind's prototype, dropping any prior occupant (a re-register
+// replaces rather than leaks). The heap owns the stored ref.
+fn set_kind_proto(engine: *Engine, k: value.Kind, p: *value.Object) void {
+    const slot = &engine.heap.kind_proto[@intFromEnum(k)];
+    if (slot.*) |old| gc.drop(&engine.heap, Value.ref(old));
+    slot.* = p;
+}
+
+/// Installs an intrinsic prototype for a kind into heap.kind_proto, which OWNS the one
+/// ref (dropped at deinit). get_prop on a value of that kind resolves inherited methods
+/// through it. Opt-in: a host that omits a registrar leaves the slot null, so `x.foo`
+/// is a clean undefined / TypeError and the unregistered methods are DCE'd.
+pub fn register_object_proto(engine: *Engine) !void {
+    set_kind_proto(engine, .object, try build_object_proto(&engine.heap));
+}
+pub fn register_array_proto(engine: *Engine) !void {
+    set_kind_proto(engine, .array, try build_array_proto(&engine.heap));
+}
+pub fn register_string_proto(engine: *Engine) !void {
+    set_kind_proto(engine, .string, try build_string_proto(&engine.heap));
+}
+
+/// The intrinsic prototype bundle (Object/Array/String).
+pub fn register_prototypes(engine: *Engine) !void {
+    try register_object_proto(engine);
+    try register_array_proto(engine);
+    try register_string_proto(engine);
+}
+
+/// The default host bundle (console + Math + the intrinsic prototypes) for hosts that
+/// want the standard set; a sandboxed host instead calls only the registrars it
+/// chooses. A build that calls no registrar links none of their code (dead-code
+/// elimination), so the footprint is pay-for-what-you-use.
 pub fn register_std(engine: *Engine) !void {
     try register_console(engine);
     try register_math(engine);
+    try register_prototypes(engine);
 }
 
 test "engine: promiseAll resolves with the array of values" {

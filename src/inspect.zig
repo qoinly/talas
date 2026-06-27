@@ -221,7 +221,7 @@ test "inspect bounds a shared array DAG instead of expanding it exponentially" {
 
 test "inspect a function is labelled, not called" {
     const Dummy = struct {
-        fn f(_: *anyopaque, _: []const Value) Value {
+        fn f(_: *anyopaque, _: Value, _: []const Value) Value {
             return Value.undef;
         }
     };

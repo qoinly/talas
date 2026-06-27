@@ -114,6 +114,13 @@ pub const Heap = struct {
     next_shape_id: u64 = 0,
     root_shape: ?*value.Shape = null,
     shape_count: u32 = 0,
+    // Intrinsic prototypes, engine-rooted and OWNING, indexed by @intFromEnum(Kind).
+    // Only .object/.array/.string are populated (their opt-in registrars); the rest
+    // stay null so an unregistered proto makes `x.foo` a clean undefined / TypeError.
+    // The heap owns one ref each and drops them at deinit (like root_shape); they are
+    // external roots the collector never decrefs, so a held proto survives collection.
+    kind_proto: [@typeInfo(value.Kind).@"enum".fields.len]?*value.Object =
+        .{null} ** @typeInfo(value.Kind).@"enum".fields.len,
     list: ?*GCHeader = null,
     weak_list: ?*value.WeakRef = null,
     // Every FinalizationRegistry, threaded so a freed object can find the cells
@@ -170,6 +177,13 @@ pub const Heap = struct {
             drop(self, pf.held);
         }
         self.pending_finalizers.deinit(self.gpa);
+        // Drop the engine-rooted intrinsic prototypes (their native-fn slots are
+        // immediates; their owning shape chains release back toward root_shape). Before
+        // root_shape, since a proto's shapes own root as their chain's parent.
+        for (&self.kind_proto) |*slot| if (slot.*) |p| {
+            slot.* = null;
+            drop(self, Value.ref(p));
+        };
         // The engine-rooted empty shape is the heap's own cell: by here all user
         // objects (and thus their child shapes) are freed, so root is a leaf whose
         // drop reclaims exactly one cell. Drop it before the leak asserts.
