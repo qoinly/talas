@@ -843,6 +843,16 @@ test "engine: while, for, if/else, comparison, &&, !" {
     for (want, 0..) |w, i| try std.testing.expectEqualStrings(w, engine.console.items[i]);
 }
 
+test "engine: an unbounded loop hits the instruction budget" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    // The fuel bound moved off the per-op path onto the loop back-edge (the jump op);
+    // an infinite loop must still terminate with FuelExhausted, not hang.
+    const loop = "var i = 0; while (i < 1) { i = i; }";
+    try std.testing.expectError(error.FuelExhausted, engine.run(loop));
+}
+
 test "engine: a registered native is callable from script" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
