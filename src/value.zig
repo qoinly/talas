@@ -636,23 +636,23 @@ pub fn new_string(heap: *gc.Heap, bytes: []const u8) gc.Error!*String {
     return s;
 }
 
-/// A heap String for `bytes`, interned in the engine-durable pool so a repeated literal
-/// (a loop body, or the same literal across runs) reuses one String instead of building
-/// a fresh one each execution. The returned String carries ONE ref for the caller; the
-/// pool keeps its own. Past string_pool_max a fresh uncached String is returned.
-pub fn intern_string(heap: *gc.Heap, bytes: []const u8) gc.Error!*String {
+/// The pooled heap String for `bytes`, pooling a new one if absent; null if the pool is
+/// full or a put fails (the caller then builds an uncached String). The returned String is
+/// owned by the POOL - no caller ref - and, since the pool never evicts, stays valid for
+/// the engine's life, so a caller may cache the pointer and dup it per use.
+pub fn pooled_string(heap: *gc.Heap, bytes: []const u8) gc.Error!?*String {
     if (heap.string_pool.get(bytes)) |s| {
         assert(std.mem.eql(u8, s.bytes, bytes)); // the pool returned the right String
-        gc.dup(Value.ref(s));
         return s;
     }
-    const s = try new_string(heap, bytes); // ref_count 1
-    if (heap.string_pool.count() < limits.string_pool_max) {
-        // Key on the String's own bytes (no extra copy); the pool keeps this ref and the
-        // caller gets the dup. On a put OOM the String is returned uncached (still valid).
-        heap.string_pool.put(heap.gpa, s.bytes, s) catch return s;
-        gc.dup(Value.ref(s));
-    }
+    if (heap.string_pool.count() >= limits.string_pool_max) return null;
+    const s = try new_string(heap, bytes); // ref_count 1 = the pool's ref
+    // Key on the String's own bytes (no extra copy). On a put OOM the pool must hold no
+    // half-inserted ref, so free this one and report uncached (the caller builds its own).
+    heap.string_pool.put(heap.gpa, s.bytes, s) catch {
+        gc.drop(heap, Value.ref(s));
+        return null;
+    };
     return s;
 }
 

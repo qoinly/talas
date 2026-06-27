@@ -32,6 +32,7 @@ pub const empty_chunk = bc.Chunk{
     .local_count = 0,
     .global_ic = &.{},
     .prop_ic = &.{},
+    .string_ic = &.{},
 };
 
 pub const Error = error{
@@ -209,9 +210,22 @@ pub const Vm = struct {
                 continue :dispatch inst.op;
             },
             .make_string => {
-                const c = frame.chunk.constants[inst.operand];
-                assert(c == .bytes);
-                self.push(Value.ref(try value.intern_string(self.heap, c.bytes)));
+                const idx = inst.operand;
+                // Warm path: the interned String for this literal is cached at the site,
+                // so a repeated literal dups it with no string-pool hash. Cold path: pool
+                // it and cache the durable pointer; uncacheable only if the pool is full.
+                if (frame.chunk.string_ic[idx]) |s| {
+                    self.push_dup(Value.ref(s));
+                } else {
+                    const c = frame.chunk.constants[idx];
+                    assert(c == .bytes);
+                    if (try value.pooled_string(self.heap, c.bytes)) |s| {
+                        frame.chunk.string_ic[idx] = s;
+                        self.push_dup(Value.ref(s));
+                    } else {
+                        self.push(Value.ref(try value.new_string(self.heap, c.bytes)));
+                    }
+                }
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -1191,6 +1205,7 @@ fn gen_proto(
             .local_count = local_count,
             .global_ic = &.{}, // the hand-built test chunks access no globals
             .prop_ic = &.{}, // and no properties
+            .string_ic = &.{}, // and intern no string literals
         },
         .param_count = param_count,
         .capture_count = 0,

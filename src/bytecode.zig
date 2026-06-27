@@ -104,6 +104,11 @@ pub const Chunk = struct {
     // Per-site property inline cache: a get_prop/set_prop's operand indexes this.
     // Mutable elements despite the const Chunk - the cache warms during the run.
     prop_ic: []PropCache,
+    // Per-constant interned-string cache, sized to constants.len: string_ic[operand]
+    // holds the pooled heap String a make_string at that bytes-constant interned, so a
+    // repeated literal skips the string-pool hash. Non-owning - the engine string pool
+    // owns the ref and never evicts, so the pointer stays valid for the chunk's life.
+    string_ic: []?*value.String,
 };
 
 pub const FnProto = struct {

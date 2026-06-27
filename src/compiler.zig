@@ -194,6 +194,10 @@ const Compiler = struct {
         // (a name-constant index) is always an in-bounds cache index.
         const global_ic = try self.arena.alloc(u32, self.constants.items.len);
         @memset(global_ic, bc.global_ic_unresolved);
+        // The interned-string cache: one slot per constant, all null until make_string
+        // warms them. Sized to the full pool so a make_string operand is always in bounds.
+        const string_ic = try self.arena.alloc(?*value.String, self.constants.items.len);
+        @memset(string_ic, null);
         return .{
             .code = self.code.items,
             .constants = self.constants.items,
@@ -201,6 +205,7 @@ const Compiler = struct {
             .local_count = @intCast(self.locals.items.len),
             .global_ic = global_ic,
             .prop_ic = self.prop_ic.items, // already unresolved-initialized per site
+            .string_ic = string_ic,
         };
     }
 
