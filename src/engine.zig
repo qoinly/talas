@@ -31,6 +31,8 @@ const symbol_b = @import("builtins/symbol.zig");
 const date_b = @import("builtins/date.zig");
 const function_b = @import("builtins/function.zig");
 const error_b = @import("builtins/error.zig");
+const set_b = @import("builtins/set.zig");
+const map_b = @import("builtins/map.zig");
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -2184,6 +2186,20 @@ pub fn register_error(engine: *Engine) !void {
     try error_b.register_error(&engine.globals, &engine.heap);
 }
 
+/// Registers the `Set` global (the constructable `new Set([iterable])` and Set.prototype:
+/// add/has/delete/clear/size/forEach). A Set instance is a plain object backed by an ordered
+/// elements array under a reserved key.
+pub fn register_set(engine: *Engine) !void {
+    try set_b.register_set(&engine.globals, &engine.heap);
+}
+
+/// Registers the `Map` global (the constructable `new Map([entries])` and Map.prototype:
+/// set/get/has/delete/clear/size/forEach). A Map instance is a plain object backed by parallel
+/// ordered key/value arrays under reserved keys.
+pub fn register_map(engine: *Engine) !void {
+    try map_b.register_map(&engine.globals, &engine.heap);
+}
+
 /// The standard bundle, in registration order. Adding a built-in to the default set is now a
 /// SINGLE list entry here (no separate edit to register_std), which removes the recurring
 /// merge conflict in the function body. `register_std` iterates this list. Order matters: the
@@ -2203,6 +2219,8 @@ const std_registrars = .{
     register_date,
     register_function,
     register_error,
+    register_set,
+    register_map,
 };
 
 /// The default host bundle (console + Math + the intrinsic prototypes + Object/String/JSON/

@@ -1,0 +1,367 @@
+//! The `Set` global: the constructable `new Set([iterable])` and Set.prototype (add/has/delete/
+//! clear/size/forEach). A Set instance is a plain object whose elements live in an ordered Array
+//! under a reserved leading-NUL key the lexer cannot produce, with its prototype set to
+//! Set.prototype. Opt-in, like Math.
+//!
+//! Element identity is SameValueZero (NaN matches NaN, -0 is stored as +0), and insertion order
+//! is preserved (the backing Array). `size` is a METHOD (`set.size()`), not the spec accessor:
+//! this subset models no getters. `Set(...)` without `new` is rejected (NotCallable) since the
+//! constructor carries no call handler, and `s instanceof Set` is false (op_instanceof needs a
+//! closure right-hand side) - the same core gaps Date has.
+//!
+//! The constructor accepts an ARRAY argument as its iterable (the subset has no for-of / iterator
+//! protocol a host object could drive), populating the set from the array's elements; any other
+//! argument builds an empty set.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const value = @import("../value.zig");
+const gc = @import("../gc.zig");
+const limits = @import("../limits.zig");
+const host_iface = @import("../host.zig");
+const common = @import("common.zig");
+
+const Value = value.Value;
+const Object = value.Object;
+const Array = value.Array;
+const Host = host_iface.Host;
+const Globals = host_iface.Globals;
+
+const arg_at = common.arg_at;
+
+// The elements Array lives under this reserved key (a leading NUL the lexer cannot produce, so it
+// reads as no ordinary property), like Date's time-value key and the call/construct handler keys.
+const set_data_key = "\x00set";
+
+// SameValueZero: strict equality, except NaN matches NaN, so a stored NaN is found again (strict
+// `===` would miss it). +0 and -0 already compare equal under strict_equal's number `==`.
+fn same_value_zero(a: Value, b: Value) bool {
+    if (value.strict_equal(a, b)) return true;
+    if (a.is(.number) and b.is(.number)) {
+        return std.math.isNan(a.as_number()) and std.math.isNan(b.as_number());
+    }
+    return false;
+}
+
+// The spec stores -0 as +0 (so a later has(+0) finds it and forEach yields +0). Any other value
+// passes through unchanged. The result is borrowed (an immediate or the caller's value).
+fn normalize_key(v: Value) Value {
+    if (v.is(.number) and v.as_number() == 0) return Value.num(0);
+    return v;
+}
+
+// The elements Array of a Set instance, or null when `this` is not a Set (no reserved data slot).
+fn data_array(host: *Host, this: Value) ?*Array {
+    if (!this.is(.object)) return null;
+    const v = this.as(Object).get_named(&host.heap.atoms, set_data_key);
+    return if (v.is(.array)) v.as(Array) else null;
+}
+
+// The index of `key` in `arr` under SameValueZero, or null if absent. A bounded linear scan.
+fn index_of(arr: *const Array, key: Value) ?usize {
+    for (arr.items, 0..) |elem, i| {
+        assert(i < limits.array_len_max);
+        if (same_value_zero(elem, key)) return i;
+    }
+    return null;
+}
+
+// Append `v` (dup'd into its new slot) to `arr`, growing the gpa-owned backing store by one. The
+// items are not GC-charged (new_array bills only the cell), so the realloc must not account.
+fn arr_push(heap: *gc.Heap, arr: *Array, v: Value) gc.Error!void {
+    const old = arr.items.len;
+    if (old + 1 > limits.array_len_max) return error.OutOfMemory;
+    const grown = try heap.gpa.realloc(arr.items, old + 1);
+    arr.items = grown;
+    gc.dup(v); // the new slot owns its own ref
+    grown[old] = v;
+}
+
+// Remove index `i` from `arr`, dropping its occupant and shifting the tail down one, then shrink.
+// A std allocator never declines a shrink; on the impossible failure the duplicate tail slot is
+// blanked so no slot double-owns its value.
+fn arr_remove(heap: *gc.Heap, arr: *Array, i: usize) void {
+    const len = arr.items.len;
+    assert(i < len);
+    gc.drop(heap, arr.items[i]);
+    std.mem.copyForwards(Value, arr.items[i .. len - 1], arr.items[i + 1 .. len]);
+    if (heap.gpa.realloc(arr.items, len - 1)) |shrunk|
+        arr.items = shrunk
+    else |_|
+        arr.items[len - 1] = Value.undef;
+}
+
+// Drop every element and reset `arr` to empty (freeing the backing store). Allocator.free is a
+// no-op on the zero-length slice a fresh/cleared array carries, so this is always safe.
+fn arr_clear(heap: *gc.Heap, arr: *Array) void {
+    for (arr.items) |v| gc.drop(heap, v);
+    heap.gpa.free(arr.items);
+    arr.items = &.{};
+}
+
+// Set.prototype.add(value): insert `value` if absent (SameValueZero), preserving insertion order,
+// and return the receiver. A non-Set receiver is undefined (a spec TypeError this subset cannot
+// throw).
+fn set_add(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const arr = data_array(host, this) orelse return Value.undef;
+    const key = normalize_key(arg_at(args, 0));
+    if (index_of(arr, key) == null) arr_push(host.heap, arr, key) catch return Value.undef;
+    gc.dup(this); // the returned receiver is owned by the caller
+    return this;
+}
+
+// Set.prototype.has(value): whether `value` is an element (SameValueZero).
+fn set_has(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const arr = data_array(host, this) orelse return Value.from_bool(false);
+    return Value.from_bool(index_of(arr, arg_at(args, 0)) != null);
+}
+
+// Set.prototype.delete(value): remove `value` if present, returning whether it was there.
+fn set_delete(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const arr = data_array(host, this) orelse return Value.from_bool(false);
+    if (index_of(arr, arg_at(args, 0))) |i| {
+        assert(i < arr.items.len);
+        arr_remove(host.heap, arr, i);
+        return Value.from_bool(true);
+    }
+    return Value.from_bool(false);
+}
+
+// Set.prototype.clear(): remove every element. Returns undefined.
+fn set_clear(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const arr = data_array(host, this) orelse return Value.undef;
+    arr_clear(host.heap, arr);
+    return Value.undef;
+}
+
+// Set.prototype.size(): the element count. A METHOD in this subset (no getters), so it is called
+// `set.size()` rather than read `set.size`.
+fn set_size(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const arr = data_array(host, this) orelse return Value.undef;
+    assert(arr.items.len <= limits.array_len_max);
+    return Value.num(@floatFromInt(arr.items.len));
+}
+
+// Set.prototype.forEach(cb[, thisArg]): call cb(value, value, set) for each element in insertion
+// order, re-entering the VM through call_with_this. The iterated index re-reads the (possibly
+// mutated) backing store each step, so an element added during iteration is visited and a removed
+// one shifts the cursor - the honest array semantics, identical on both backends. A callback that
+// THROWS stops iteration (the held element ref is released). For Set, the key equals the value, so
+// the second callback argument repeats the first.
+fn set_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const arr = data_array(host, this) orelse return Value.undef;
+    if (args.len < 1) return Value.undef;
+    const cb = args[0];
+    const this_arg = arg_at(args, 1);
+    var i: usize = 0;
+    while (i < arr.items.len) : (i += 1) {
+        assert(i < limits.array_len_max);
+        const v = arr.items[i];
+        gc.dup(v); // own a ref across the callback (it may delete this element's slot)
+        const r = host.call_with_this(cb, this_arg, &.{ v, v, this }) catch {
+            gc.drop(host.heap, v);
+            return Value.undef;
+        };
+        gc.drop(host.heap, r); // forEach ignores the callback's result
+        gc.drop(host.heap, v); // release the held element ref
+    }
+    return Value.undef;
+}
+
+// Re-root `obj` onto Set.prototype, found via the registered global (set_proto dups it). A missing
+// Set global leaves the instance prototype-less; it still carries its data array.
+fn set_instance_proto(host: *Host, obj: *Object) gc.Error!void {
+    const ctor = host.global("Set") orelse return;
+    if (!ctor.is(.object)) return;
+    const proto_v = ctor.as(Object).get_named(&host.heap.atoms, "prototype");
+    if (proto_v.is(.object)) try value.set_proto(host.heap, obj, proto_v.as(Object));
+}
+
+// `new Set([iterable])`: a fresh instance carrying an ordered elements Array, prototype set to
+// Set.prototype. An ARRAY argument seeds the set (each element added with SameValueZero dedup);
+// any other argument builds an empty set (the subset has no general iterator protocol).
+fn js_set_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const obj = value.new_object(host.heap) catch return Value.undef;
+    set_instance_proto(host, obj) catch {
+        gc.drop(host.heap, Value.ref(obj));
+        return Value.undef;
+    };
+    const arr = value.new_array(host.heap, &.{}) catch {
+        gc.drop(host.heap, Value.ref(obj));
+        return Value.undef;
+    };
+    obj.set_named(host.heap, set_data_key, Value.ref(arr)) catch {
+        gc.drop(host.heap, Value.ref(arr));
+        gc.drop(host.heap, Value.ref(obj));
+        return Value.undef;
+    };
+    if (args.len >= 1 and args[0].is(.array)) {
+        for (args[0].as(Array).items) |elem| {
+            const key = normalize_key(elem);
+            if (index_of(arr, key) != null) continue;
+            arr_push(host.heap, arr, key) catch {
+                gc.drop(host.heap, Value.ref(obj)); // drops the data array + its elements
+                return Value.undef;
+            };
+        }
+    }
+    return Value.ref(obj);
+}
+
+pub fn build_set_proto(heap: *gc.Heap) gc.Error!*Object {
+    const p = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(p));
+    try p.set_named(heap, "add", Value.from_native(&set_add));
+    try p.set_named(heap, "has", Value.from_native(&set_has));
+    try p.set_named(heap, "delete", Value.from_native(&set_delete));
+    try p.set_named(heap, "clear", Value.from_native(&set_clear));
+    try p.set_named(heap, "size", Value.from_native(&set_size));
+    try p.set_named(heap, "forEach", Value.from_native(&set_for_each));
+    assert(p.shape.prop_count == 6);
+    return p;
+}
+
+/// Builds the `Set` constructor object: the reserved construct handler (so `new Set(...)` builds
+/// an instance), a `prototype` property (Set.prototype), and the `prototype.constructor === Set`
+/// back-link (a cycle the collector reclaims). NOT callable: no call handler, so `Set()` without
+/// `new` is rejected (NotCallable), as the spec's TypeError approximation.
+pub fn build_set(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
+    const o = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(o));
+    try o.set_named(heap, value.construct_handler_key, Value.from_native(&js_set_construct));
+    gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on Set.prototype
+    o.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
+        gc.drop(heap, Value.ref(proto));
+        return e;
+    };
+    gc.dup(Value.ref(o)); // the back-link's `constructor` slot owns a ref on Set
+    proto.set_named(heap, "constructor", Value.ref(o)) catch |e| {
+        gc.drop(heap, Value.ref(o));
+        return e;
+    };
+    assert(o.shape.prop_count == 2);
+    return o;
+}
+
+/// Registers the `Set` global (the constructable surface and Set.prototype). Opt-in, like Math.
+pub fn register_set(globals: *Globals, heap: *gc.Heap) !void {
+    const proto = try build_set_proto(heap); // rc1; the Set object's prototype slot takes a dup
+    errdefer gc.drop(heap, Value.ref(proto));
+    const obj = try build_set(heap, proto);
+    try host_iface.define_global(globals, heap, "Set", Value.ref(obj));
+    gc.drop(heap, Value.ref(proto)); // the prototype slot holds its own dup; drop the builder ref
+}
+
+test "build_set frees every partial allocation and leaks nothing under OOM" {
+    // Sweep an injected allocation failure across the whole build. Each partial build must unwind
+    // to no live user object, and on success the Set <-> prototype.constructor cycle (rooted only
+    // through the dropped builder refs) must be reclaimed by heap.deinit's collection - every case
+    // is the leak oracle (heap.deinit asserts live_count == 0).
+    var fail_index: usize = 0;
+    while (fail_index < 80) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
+        var heap = gc.Heap.init(failing.allocator());
+        defer heap.deinit();
+        const proto = build_set_proto(&heap) catch {
+            failing.fail_index = std.math.maxInt(usize);
+            try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+            continue;
+        };
+        const built = build_set(&heap, proto);
+        failing.fail_index = std.math.maxInt(usize);
+        if (built) |obj| {
+            gc.drop(&heap, Value.ref(obj)); // drop the Set root; the cycle survives to deinit
+        } else |err| {
+            try std.testing.expect(err == error.OutOfMemory);
+        }
+        gc.drop(&heap, Value.ref(proto)); // release the proto builder ref either way
+    }
+}
+
+test "Set: the constructor + core methods match the oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // The function-free surface (no forEach): construction, add/has/delete/clear/size, the
+    // SameValueZero identity (NaN matches NaN, -0 stored as +0), and array-seeded construction.
+    // Each case ends in a string; both backends must agree and the heap returns to baseline.
+    const cases = [_][2][]const u8{
+        .{ "String(typeof new Set())", "object" },
+        .{ "var s=new Set(); String(s.size())", "0" },
+        .{ "var s=new Set(); s.add(1); s.add(2); String(s.size())", "2" },
+        .{ "var s=new Set(); s.add(1); s.add(1); String(s.size())", "1" }, // dedup
+        .{ "var s=new Set(); s.add(1); String(s.has(1))", "true" },
+        .{ "var s=new Set(); String(s.has(1))", "false" },
+        .{ "var s=new Set(); s.add(1); String(s.delete(1))", "true" },
+        .{ "var s=new Set(); String(s.delete(1))", "false" },
+        .{ "var s=new Set(); s.add(1); s.delete(1); String(s.size())", "0" },
+        .{ "var s=new Set(); s.add(1); s.add(2); s.clear(); String(s.size())", "0" },
+        // add returns the receiver, so calls chain.
+        .{ "var s=new Set(); String(s.add(1)===s)", "true" },
+        // NaN matches NaN under SameValueZero; -0 is stored and found as +0.
+        .{ "var s=new Set(); s.add(Number.NaN); s.add(Number.NaN); String(s.size())", "1" },
+        .{ "var s=new Set(); s.add(Number.NaN); String(s.has(Number.NaN))", "true" },
+        .{ "var s=new Set(); s.add(-0); String(s.has(0))", "true" },
+        // objects compare by identity.
+        .{ "var o={}; var s=new Set(); s.add(o); s.add(o); String(s.size())", "1" },
+        .{ "var s=new Set(); s.add({}); s.add({}); String(s.size())", "2" },
+        // an array argument seeds the set (with dedup).
+        .{ "String(new Set([1,2,2,3]).size())", "3" },
+        .{ "String(new Set([1,2,3]).has(2))", "true" },
+        // strings are distinct from numbers (===).
+        .{ "var s=new Set(); s.add(1); String(s.has(\"1\"))", "false" },
+        .{ "String(Set.prototype.constructor===Set)", "true" },
+        // a re-add after delete works (the slot was reusable).
+        .{ "var s=new Set(); s.add(1); s.delete(1); s.add(1); String(s.has(1))", "true" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Set.prototype.forEach matches the stack oracle on both backends" {
+    const ta = std.testing.allocator;
+    const engine_mod = @import("../engine.zig");
+    // forEach re-enters the VM through call_with_this. Each script ends in a NUMBER so the public
+    // expect_fn_num drives both backends and compares the completions; the per-engine deinit's
+    // live_count assert is the leak oracle (a per-run ref leak would fail teardown).
+    const cases = [_]struct { src: []const u8, want: f64 }{
+        // sum 1+2+3 in insertion order -> 6
+        .{
+            .src = "var s=new Set();s.add(1);s.add(2);s.add(3);var t=0;s.forEach((v)=>{t=t+v;});t",
+            .want = 6,
+        },
+        // the callback receives (value, key, set) with key === value for a Set -> 10
+        .{
+            .src = "var s=new Set();s.add(5);var r=0;s.forEach((v,k)=>{r=v+k;});r",
+            .want = 10,
+        },
+        // the third argument is the set itself -> 1
+        .{
+            .src = "var s=new Set();s.add(1);var ok=0;s.forEach((v,k,c)=>{ok=(c===s)?1:0;});ok",
+            .want = 1,
+        },
+        // thisArg binds into the callback -> 9
+        .{
+            .src = "var s=new Set();s.add(9);var r=0;s.forEach(function(v){r=this.n;},{n:9});r",
+            .want = 9,
+        },
+        // an empty set never calls back -> 0
+        .{ .src = "var s=new Set();var c=0;s.forEach((v)=>{c=c+1;});c", .want = 0 },
+        // deleting the current element shifts the cursor past its successor (honest array
+        // semantics): visiting 1 then 2 (which deletes 2) ends iteration -> 3, never reaching 3
+        .{
+            .src = "var s=new Set();s.add(1);s.add(2);s.add(3);var t=0;" ++
+                "s.forEach((v)=>{if(v===2)s.delete(2);t=t+v;});t",
+            .want = 3,
+        },
+    };
+    for (cases) |c| try engine_mod.expect_fn_num(ta, c.src, c.want);
+}
