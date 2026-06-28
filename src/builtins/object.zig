@@ -127,7 +127,11 @@ pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "toLocaleString", Value.from_native(&object_to_locale_string));
     try p.set_named(heap, "valueOf", Value.from_native(&object_value_of));
     try p.set_named(heap, "isPrototypeOf", Value.from_native(&object_is_prototype_of));
-    try p.set_named(heap, "propertyIsEnumerable", Value.from_native(&object_property_is_enumerable));
+    try p.set_named(
+        heap,
+        "propertyIsEnumerable",
+        Value.from_native(&object_property_is_enumerable),
+    );
     assert(p.shape.prop_count == 6);
     return p;
 }
