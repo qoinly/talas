@@ -3454,6 +3454,11 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "(2).toFixed(2)", "2.00" },
         .{ "(3.14159).toFixed(2)", "3.14" },
         .{ "(0).toFixed(0)", "0" },
+        .{ "(123.456).toExponential(2)", "1.23e+2" }, // a non-negative exponent keeps its '+'
+        .{ "(123.456).toExponential()", "1.23456e+2" },
+        .{ "(0.001).toExponential(2)", "1.00e-3" },
+        .{ "(5).toExponential(0)", "5e+0" },
+        .{ "(255).toLocaleString()", "255" }, // no locale data: plain base-10 text
         .{ "String((42).valueOf())", "42" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
