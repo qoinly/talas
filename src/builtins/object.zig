@@ -449,16 +449,31 @@ fn object_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return object_array_of(host.heap, items);
 }
 
-/// Object.getPrototypeOf: a plain object's shape carries no proto (it inherits the intrinsic
-/// Object.prototype via the kind table), so a null shape.proto reports that intrinsic. A
-/// non-object yields null (no primitive boxing in this subset).
+/// Object.getPrototypeOf(o): the [[Prototype]] of ToObject(o). A plain object's shape carries no
+/// proto (it inherits the intrinsic Object.prototype via the kind table), so a null shape.proto
+/// reports that intrinsic. An array, a function, or a boxed primitive (string/number/boolean/
+/// symbol) reports its kind's intrinsic prototype - the ToObject wrapper's [[Prototype]]. Only
+/// undefined and null (which the spec rejects with a TypeError this native cannot raise) yield
+/// null.
 fn object_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    if (args.len < 1 or !args[0].is(.object)) return Value.nul;
-    const obj = args[0].as(Object);
-    assert(obj.slots.len >= obj.shape.prop_count);
-    const proto = obj.shape.proto orelse host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    const a = common.arg_at(args, 0);
+    const kp = host.heap.kind_proto;
+    const proto: ?*Object = switch (a.kind()) {
+        .object => blk: {
+            const obj = a.as(Object);
+            assert(obj.slots.len >= obj.shape.prop_count);
+            break :blk obj.shape.proto orelse kp[@intFromEnum(value.Kind.object)];
+        },
+        .array => kp[@intFromEnum(value.Kind.array)],
+        .string => kp[@intFromEnum(value.Kind.string)],
+        .number => kp[@intFromEnum(value.Kind.number)],
+        .boolean => kp[@intFromEnum(value.Kind.boolean)],
+        .symbol => kp[@intFromEnum(value.Kind.symbol)],
+        .closure, .native => kp[@intFromEnum(value.Kind.closure)],
+        else => null, // undefined/null (a spec TypeError) and proto-less host kinds
+    };
     if (proto) |p| {
         gc.dup(Value.ref(p)); // the returned reference is owned by the caller
         return Value.ref(p);
@@ -1069,4 +1084,11 @@ test "engine: Object prototype methods, key ordering, symbols, and integrity" {
     // assign copies a string source's chars by index.
     try engine.run("JSON.stringify(Object.assign({}, 'xy'));");
     try std.testing.expectEqualStrings("{\"0\":\"x\",\"1\":\"y\"}", S.str(&engine));
+    // getPrototypeOf reports each kind's intrinsic prototype (the ToObject wrapper proto).
+    // (The String global is a bare coercion native with no reachable `.prototype` here, so the
+    // string case is covered by the unit logic rather than an in-engine identity comparison.)
+    try engine.run("Object.getPrototypeOf([]) === Array.prototype;");
+    try std.testing.expect(engine.completion().as_bool());
+    try engine.run("Object.getPrototypeOf(0) === Number.prototype;");
+    try std.testing.expect(engine.completion().as_bool());
 }
