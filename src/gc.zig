@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const limits = @import("limits.zig");
 const value = @import("value.zig");
 const atom = @import("atom.zig");
+const bc = @import("bytecode.zig");
 
 const Value = value.Value;
 
@@ -589,6 +590,8 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
         .closure => {
             const clo: *value.Closure = parent_of(value.Closure, header);
             for (clo.captures) |child| decref_child(heap, child, pending);
+            if (clo.props) |pr| decref_child(heap, Value.ref(pr), pending);
+            if (clo.proto_shape) |s| decref_child(heap, Value.ref(s), pending);
         },
         // A WeakRef's target is a non-owning edge: no owned children to walk.
         .weak_ref => {},
@@ -734,6 +737,8 @@ fn decref_internal(header: *GCHeader) void {
         .closure => {
             const clo: *value.Closure = parent_of(value.Closure, header);
             for (clo.captures) |child| decref_one(child);
+            if (clo.props) |pr| decref_one(Value.ref(pr));
+            if (clo.proto_shape) |s| decref_one(Value.ref(s));
         },
         // A WeakRef's target is a non-owning edge, so it has no children to walk.
         .weak_ref => {},
@@ -797,6 +802,8 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
         .closure => {
             const clo: *value.Closure = parent_of(value.Closure, header);
             for (clo.captures) |child| restore_one(child, worklist, top, cap);
+            if (clo.props) |pr| restore_one(Value.ref(pr), worklist, top, cap);
+            if (clo.proto_shape) |s| restore_one(Value.ref(s), worklist, top, cap);
         },
         .weak_ref => {},
         .promise => {
@@ -1058,6 +1065,42 @@ test "collect_cycles frees a shape-proto cycle and returns to the rooted baselin
     drop(&heap, Value.ref(a));
     drop(&heap, Value.ref(b));
     try std.testing.expectEqual(@as(u32, 2), heap.user_live_count()); // a, b held only by the cycle
+    collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+    try std.testing.expectEqual(@as(u32, 1), heap.live_count); // only the rooted shape remains
+}
+
+// A minimal proto for a closure that never runs (empty chunk, no params/captures).
+fn test_fn_proto() bc.FnProto {
+    return .{
+        .chunk = .{
+            .code = &.{},
+            .constants = &.{},
+            .protos = &.{},
+            .local_count = 0,
+            .global_ic = &.{},
+            .prop_ic = &.{},
+            .string_ic = &.{},
+        },
+        .param_count = 0,
+        .capture_count = 0,
+    };
+}
+
+test "collect_cycles frees a closure-prototype cycle and returns to the rooted baseline" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const proto = test_fn_proto();
+    const clo = try value.new_closure(&heap, &proto, &.{}, null);
+    // Vivify f.prototype (P) with its .constructor back-link, and mint the per-instance
+    // shape (clo -> proto_shape -> P). The throwaway instance is dropped so only the cycle
+    // remains: clo -> props -> "prototype" -> P -> "constructor" -> clo, plus
+    // clo -> proto_shape -> P. Refcounting alone cannot free this; the collector must.
+    _ = try value.closure_prototype(&heap, clo);
+    const inst = try value.construct_object(&heap, clo);
+    drop(&heap, Value.ref(inst));
+    drop(&heap, Value.ref(clo)); // now held only through P.constructor
+    try std.testing.expectEqual(@as(u32, 3), heap.user_live_count()); // clo, props, P
     collect_cycles(&heap);
     try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
     try std.testing.expectEqual(@as(u32, 1), heap.live_count); // only the rooted shape remains

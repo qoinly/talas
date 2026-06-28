@@ -1284,6 +1284,10 @@ pub const VmReg = struct {
         return std.mem.eql(u8, self.heap.atoms.name(atom), "length");
     }
 
+    fn is_named(self: *const VmReg, atom: u32, name: []const u8) bool {
+        return std.mem.eql(u8, self.heap.atoms.name(atom), name);
+    }
+
     fn kind_proto(self: *const VmReg, k: value.Kind) ?*value.Object {
         return self.heap.kind_proto[@intFromEnum(k)];
     }
@@ -1322,7 +1326,10 @@ pub const VmReg = struct {
                     }
                 }
                 if (sid == ic.proto_shape_id) {
-                    if (self.kind_proto(.object)) |h| {
+                    // Re-derive the holder from the RECEIVER (its own proto, else the
+                    // intrinsic), never from kind_proto directly - the holder is
+                    // receiver-specific once objects carry per-object prototypes.
+                    if (o.shape.proto orelse self.kind_proto(.object)) |h| {
                         if (h.shape.id == ic.holder_id) {
                             assert(ic.holder_slot < h.slots.len);
                             return dup_value(h.slots[ic.holder_slot]);
@@ -1333,7 +1340,7 @@ pub const VmReg = struct {
                     ic.warm_own(sid, slot);
                     return dup_value(o.slots[slot]);
                 }
-                if (self.proto_lookup(.object, ic.atom)) |hit| {
+                if (value.object_proto_lookup(self.heap, o, ic.atom)) |hit| {
                     ic.proto_shape_id = o.shape.id;
                     ic.holder_id = hit.holder.shape.id;
                     ic.holder_slot = hit.slot;
@@ -1359,6 +1366,17 @@ pub const VmReg = struct {
                 }
                 return Value.undef;
             },
+            // A function reads `prototype` (auto-vivified) or one of its own statics; an
+            // absent static is undefined. The result is borrowed from the closure's props,
+            // so dup_value hands back an owned copy.
+            .closure => {
+                const clo = obj.as(Closure);
+                if (self.is_named(ic.atom, "prototype")) {
+                    return dup_value(Value.ref(try value.closure_prototype(self.heap, clo)));
+                }
+                if (clo.props) |props| return dup_value(props.get(ic.atom));
+                return Value.undef;
+            },
             else => {
                 self.err_message = std.fmt.allocPrint(
                     self.arena,
@@ -1377,6 +1395,18 @@ pub const VmReg = struct {
         assert(site < chunk.prop_ic.len);
         const ic = &chunk.prop_ic[site];
         if (!obj.is(.object)) {
+            // A function takes its own statics: store into the closure's props. The value
+            // stays owned by its register, so DUP it in (the register VM's ownership rule,
+            // copied verbatim from the own-key path below).
+            if (obj.is(.closure)) {
+                const props = try value.closure_props(self.heap, obj.as(Closure));
+                gc.dup(v);
+                props.set(self.heap, ic.atom, v) catch |e| {
+                    gc.drop(self.heap, v);
+                    return e;
+                };
+                return;
+            }
             self.err_message = std.fmt.allocPrint(
                 self.arena,
                 "cannot set '{s}' of {s}",

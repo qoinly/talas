@@ -470,6 +470,15 @@ pub const Closure = struct {
     // outlives the run that compiled it (released when the closure is freed). Null
     // only for test closures built without a real program.
     program: ?*bc.Program = null,
+    // The function's own properties (statics, plus the auto-vivified `prototype`),
+    // lazily created on first write/read. An OWNING edge dropped through the GC
+    // children-walk, not free_cell. Null until a property is first stored.
+    props: ?*Object = null,
+    // The empty shape every `new f()` instance starts at: its `.proto` is this
+    // function's `prototype` object. Minted once, then shared by all instances so
+    // they collapse onto one shape tree. An OWNING edge (the GC children-walk drops
+    // it); null until the first construction.
+    proto_shape: ?*Shape = null,
 };
 
 pub const PromiseState = enum { pending, fulfilled, rejected };
@@ -668,9 +677,117 @@ pub fn new_closure(
     clo.proto = proto;
     clo.captures = captures;
     clo.program = program;
+    clo.props = null; // create() only inits the header, so null the lazy edges here
+    clo.proto_shape = null;
     if (program) |p| p.retain();
     assert(clo.header.ref_count == 1);
     return clo;
+}
+
+/// The resolved prototype holder for a property miss: the object carrying the key and
+/// the slot inside it. The shared object_proto_lookup returns this; the VM warms its
+/// proto inline-cache from the holder's shape id and slot.
+pub const ProtoHit = struct { holder: *Object, slot: u32 };
+
+/// The closure's own-property object, created on first use and reused after. The
+/// closure OWNS the one ref (transferred here from new_object), so the GC children-walk
+/// drops it; both VMs route every function-static write/read through this one helper.
+pub fn closure_props(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
+    if (clo.props) |p| return p;
+    const p = try new_object(heap); // ref 1, transferred to the closure
+    clo.props = p;
+    return p;
+}
+
+/// The function's `prototype` object (`f.prototype`), auto-vivified on first access with
+/// a `.constructor` back-link to the function. The returned object is owned by the
+/// closure's props (the caller borrows it), so `f.prototype` and `x instanceof f` always
+/// agree on identity. The back-link forms a clo<->prototype cycle the cycle collector
+/// reclaims when both die.
+pub fn closure_prototype(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
+    const props = try closure_props(heap, clo);
+    const proto_atom = try heap.atoms.intern(heap.gpa, "prototype");
+    if (props.get(proto_atom).is(.object)) return props.get(proto_atom).as(Object);
+    const p = try new_object(heap);
+    errdefer gc.drop(heap, Value.ref(p)); // unwinds the constructor edge too
+    const ctor_atom = try heap.atoms.intern(heap.gpa, "constructor");
+    gc.dup(Value.ref(clo)); // the prototype's .constructor owns a ref on the function
+    p.set(heap, ctor_atom, Value.ref(clo)) catch |e| {
+        gc.drop(heap, Value.ref(clo));
+        return e;
+    };
+    try props.set(heap, proto_atom, Value.ref(p)); // props takes p's ref 1
+    return p;
+}
+
+/// A fresh instance for `new f()` (ref 1, owned by the caller). Its starting shape is
+/// the closure's per-instance shape - an empty shape whose `.proto` is `f.prototype` -
+/// minted once and shared by every instance so they collapse onto one shape tree (the
+/// "same keys -> one shape" inline-cache invariant holds with no heap-side map).
+pub fn construct_object(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
+    if (clo.proto_shape == null) {
+        const proto = try closure_prototype(heap, clo); // f.prototype, vivified
+        if (heap.shape_count >= limits.shape_count_max) return error.TooManyShapes;
+        const shape = try heap.create(Shape, .shape);
+        heap.shape_count += 1;
+        shape.id = heap.next_shape_id;
+        shape.parent = null; // a root-like shape, distinguished only by a non-null proto
+        shape.parent_id = 0;
+        shape.key_atom = 0;
+        shape.key_flags = 0;
+        shape.proto = proto;
+        shape.slot_index = 0;
+        shape.prop_count = 0;
+        shape.hashed = null;
+        heap.next_shape_id += 1;
+        gc.dup(Value.ref(proto)); // the shape owns its proto edge
+        clo.proto_shape = shape; // the closure owns the per-instance shape (ref 1)
+    }
+    const shape = clo.proto_shape.?;
+    const obj = try heap.create(Object, .object);
+    obj.shape = shape;
+    gc.dup(Value.ref(shape)); // the instance owns a ref on its starting shape
+    obj.slots = &.{};
+    assert(obj.header.ref_count == 1);
+    return obj;
+}
+
+/// Pure: does `x`'s prototype chain reach `proto`? Walks the `x.shape.proto` links,
+/// bounded by proto_chain_max. Only an object carries a shape chain, so a non-object is
+/// never an instance. A VM `instanceof` op layers RHS-callability over this bounded walk.
+pub fn instance_of_chain(x: Value, proto: *const Object) bool {
+    if (!x.is(.object)) return false;
+    var shape = x.as(Object).shape;
+    var depth: u32 = 0;
+    while (shape.proto) |p| {
+        assert(depth < limits.proto_chain_max);
+        depth += 1;
+        if (p == proto) return true;
+        shape = p.shape;
+    }
+    return false;
+}
+
+/// Resolve `atom` along an OBJECT receiver's prototype chain: start at the receiver's
+/// own prototype (`o.shape.proto`), walk the `.shape.proto` links, then fall through to
+/// the intrinsic Object.prototype once. Bounded by proto_chain_max. Returns the holder
+/// and slot, or null if no prototype carries the key. Single-sourced so both VMs walk
+/// identically.
+pub fn object_proto_lookup(heap: *gc.Heap, o: *const Object, key: u32) ?ProtoHit {
+    const intrinsic = heap.kind_proto[@intFromEnum(Kind.object)];
+    var holder = o.shape.proto orelse intrinsic orelse return null;
+    var depth: u32 = 0;
+    while (true) {
+        assert(depth < limits.proto_chain_max);
+        depth += 1;
+        if (holder.shape.find_slot(key)) |slot| return .{ .holder = holder, .slot = slot };
+        if (holder.shape.proto) |next| {
+            holder = next;
+        } else if (intrinsic) |i| {
+            if (holder == i) return null; // already at Object.prototype: the chain ends
+            holder = i; // end of the user chain -> consult Object.prototype once
+        } else return null;
+    }
 }
 
 pub fn new_weak_ref(heap: *gc.Heap, target: Value) gc.Error!*WeakRef {
@@ -892,4 +1009,88 @@ test "array to_string joins with commas and is truthy" {
     const s = try to_string(arena.allocator(), Value.ref(&array));
     try std.testing.expectEqualStrings("1,a,2", s);
     try std.testing.expect(Value.ref(&array).is_truthy());
+}
+
+// A minimal proto for a test closure that never runs: an empty chunk, no params/captures.
+fn test_fn_proto() bc.FnProto {
+    return .{
+        .chunk = .{
+            .code = &.{},
+            .constants = &.{},
+            .protos = &.{},
+            .local_count = 0,
+            .global_ic = &.{},
+            .prop_ic = &.{},
+            .string_ic = &.{},
+        },
+        .param_count = 0,
+        .capture_count = 0,
+    };
+}
+
+test "closure_prototype vivifies f.prototype with a constructor back-link" {
+    var heap = gc.Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const proto = test_fn_proto();
+    const clo = try new_closure(&heap, &proto, &.{}, null);
+    const p = try closure_prototype(&heap, clo);
+    // Idempotent: a second read returns the same object, not a fresh one.
+    try std.testing.expect((try closure_prototype(&heap, clo)) == p);
+    // The .constructor back-link points at the function (closure_prototype and
+    // closure_props share the one props object, so f.prototype is stable identity).
+    const ctor_atom = heap.atoms.lookup("constructor").?;
+    try std.testing.expect(p.get(ctor_atom).is(.closure));
+    try std.testing.expect(p.get(ctor_atom).as(Closure) == clo);
+    // The closure<->prototype constructor cycle is unreachable once the local ref drops;
+    // the cycle collector reclaims it so deinit sees no leak.
+    gc.drop(&heap, Value.ref(clo));
+    gc.collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "construct_object instances inherit through f.prototype and answer instance_of_chain" {
+    var heap = gc.Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const proto = test_fn_proto();
+    const clo = try new_closure(&heap, &proto, &.{}, null);
+    const fp = try closure_prototype(&heap, clo);
+    const inst = try construct_object(&heap, clo);
+    // The instance's starting shape carries f.prototype as its proto, so the chain walk
+    // reaches it. A second instance shares the one per-instance shape.
+    const inst2 = try construct_object(&heap, clo);
+    try std.testing.expect(inst.shape == inst2.shape);
+    try std.testing.expect(instance_of_chain(Value.ref(inst), fp));
+    try std.testing.expect(instance_of_chain(Value.ref(inst2), fp));
+    // A plain object and a non-object are not instances.
+    const other = try new_object(&heap);
+    try std.testing.expect(!instance_of_chain(Value.ref(other), fp));
+    try std.testing.expect(!instance_of_chain(Value.num(1), fp));
+    gc.drop(&heap, Value.ref(other));
+    gc.drop(&heap, Value.ref(inst));
+    gc.drop(&heap, Value.ref(inst2));
+    gc.drop(&heap, Value.ref(clo));
+    gc.collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "object_proto_lookup walks a user prototype then falls through to Object.prototype" {
+    var heap = gc.Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const m_atom = try heap.atoms.intern(heap.gpa, "m");
+    const k_atom = try heap.atoms.intern(heap.gpa, "k");
+    // parent carries m; o's shape proto points at parent (hand-wired, no `new` here).
+    const parent = try new_object(&heap);
+    try parent.set(&heap, m_atom, Value.num(5));
+    const o = try new_object(&heap);
+    try o.set(&heap, k_atom, Value.undef); // transition o off the shared root shape
+    o.shape.proto = parent;
+    gc.dup(Value.ref(parent)); // the shape owns its proto edge
+    // m resolves through the user prototype; a missing key returns null (no intrinsic set).
+    const hit = object_proto_lookup(&heap, o, m_atom).?;
+    try std.testing.expect(hit.holder == parent);
+    try std.testing.expectEqual(@as(f64, 5), parent.slots[hit.slot].as_number());
+    try std.testing.expect(object_proto_lookup(&heap, o, k_atom) == null);
+    gc.drop(&heap, Value.ref(o));
+    gc.drop(&heap, Value.ref(parent));
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }

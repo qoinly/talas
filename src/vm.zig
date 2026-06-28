@@ -674,8 +674,11 @@ pub const Vm = struct {
                         return self.push_dup(o.slots[ic.own_slot[w]]);
                     }
                 }
-                if (sid == ic.proto_shape_id) { // depth-1 proto IC hit
-                    if (self.kind_proto(.object)) |h| {
+                if (sid == ic.proto_shape_id) { // proto IC hit, holder at depth 1 from o
+                    // Re-derive the holder from the RECEIVER (its own proto, else the
+                    // intrinsic), never from kind_proto directly: a per-object prototype
+                    // makes the holder receiver-specific.
+                    if (o.shape.proto orelse self.kind_proto(.object)) |h| {
                         if (h.shape.id == ic.holder_id) {
                             assert(ic.holder_slot < h.slots.len);
                             return self.push_dup(h.slots[ic.holder_slot]);
@@ -688,7 +691,7 @@ pub const Vm = struct {
                     ic.warm_own(sid, slot);
                     return self.push_dup(o.slots[slot]);
                 }
-                if (self.proto_lookup(.object, ic.atom)) |hit| { // proto walk + warm
+                if (value.object_proto_lookup(self.heap, o, ic.atom)) |hit| { // proto walk + warm
                     ic.proto_shape_id = o.shape.id;
                     ic.holder_id = hit.holder.shape.id;
                     ic.holder_slot = hit.slot;
@@ -716,6 +719,17 @@ pub const Vm = struct {
                 }
                 self.push(Value.undef);
             },
+            // A function reads `prototype` (auto-vivified) or one of its own statics; an
+            // absent static is undefined. The result is borrowed from the closure's props,
+            // so push_dup gives the pushed copy its own ref.
+            .closure => {
+                const clo = obj.as(Closure);
+                if (self.is_named(ic.atom, "prototype")) {
+                    return self.push_dup(Value.ref(try value.closure_prototype(self.heap, clo)));
+                }
+                if (clo.props) |props| return self.push_dup(props.get(ic.atom));
+                self.push(Value.undef);
+            },
             else => {
                 self.err_message = std.fmt.allocPrint(
                     self.arena,
@@ -734,6 +748,10 @@ pub const Vm = struct {
 
     fn is_length(self: *const Vm, atom: u32) bool {
         return std.mem.eql(u8, self.heap.atoms.name(atom), "length");
+    }
+
+    fn is_named(self: *const Vm, atom: u32, name: []const u8) bool {
+        return std.mem.eql(u8, self.heap.atoms.name(atom), name);
     }
 
     fn kind_proto(self: *const Vm, k: value.Kind) ?*value.Object {
@@ -781,6 +799,20 @@ pub const Vm = struct {
         const obj = self.pop();
         defer gc.drop(self.heap, obj);
         if (!obj.is(.object)) {
+            // A function takes its own statics: store into the closure's props, MOVING the
+            // popped ref in (the stack VM's ownership rule), then leave v as the result.
+            if (obj.is(.closure)) {
+                const props = value.closure_props(self.heap, obj.as(Closure)) catch |e| {
+                    gc.drop(self.heap, v);
+                    return e;
+                };
+                props.set(self.heap, ic.atom, v) catch |e| {
+                    gc.drop(self.heap, v);
+                    return e;
+                };
+                gc.dup(v); // the moved ref now lives in props; the result keeps its own
+                return self.push(v);
+            }
             gc.drop(self.heap, v);
             self.err_message = std.fmt.allocPrint(
                 self.arena,

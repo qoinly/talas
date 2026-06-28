@@ -2992,6 +2992,57 @@ test "register backend: an object self-cycle is reclaimed by the collector" {
     try std.testing.expectEqual(@as(u32, 0), reg.gc_object_count());
 }
 
+test "register backend: closure properties and function prototypes match the oracle" {
+    const ta = std.testing.allocator;
+    // The OOP property layer: function statics, the auto-vivified `prototype` and its
+    // `constructor` back-link, a function-valued static then called, and a missing static
+    // reading undefined. Each runs on BOTH backends with byte-identical completions; the
+    // deinit gate proves the closure<->prototype cycle collects with no leak.
+    const scripts = [_][]const u8{
+        "function f(){} f.x = 7; f.x", // a function static -> 7
+        "function C(){} C.prototype.m = 5; C.prototype.m", // a property on f.prototype -> 5
+        "function C(){} typeof C.prototype", // prototype auto-vivifies to an object -> "object"
+        "function C(){} C.prototype.constructor === C", // the constructor back-link -> true
+        // a function-valued static, read back through the closure prop and called -> 9
+        "function f(){} f.thrower = function(){ return 9; }; f.thrower()",
+        "function f(){} typeof f.nope", // a missing static reads undefined -> "undefined"
+        "function f(){} f.a = 1; f.b = 2; f.a + f.b", // two statics on one function -> 3
+    };
+    for (scripts) |src| try expect_register_fn(ta, src);
+}
+
+// Build an object with a hand-wired USER prototype: `parent` carries m=5, and `o` gets a
+// non-root shape whose proto is parent. Registered as the global `o` so a script can read
+// the inherited property through object_proto_lookup.
+fn build_proto_inherit(engine: *Engine) !void {
+    const m = try engine.heap.atoms.intern(engine.heap.gpa, "m");
+    const k = try engine.heap.atoms.intern(engine.heap.gpa, "own");
+    const parent = try value.new_object(&engine.heap); // ref 1
+    try parent.set(&engine.heap, m, Value.num(5));
+    const o = try value.new_object(&engine.heap);
+    try o.set(&engine.heap, k, Value.num(1)); // transition o off the shared root shape
+    o.shape.proto = parent; // transfer parent's ref to the (owning) shape proto edge
+    try engine.define_global("o", Value.ref(o)); // transfers o's ref to the global
+}
+
+test "register backend: an object's user prototype resolves an inherited property" {
+    const ta = std.testing.allocator;
+    // object_proto_lookup must start at the RECEIVER's own prototype (parent), not the null
+    // intrinsic - the old kind_proto-only walk would read undefined here. Looping warms the
+    // proto IC, exercising the holder re-derivation on the warm-hit path; both backends agree.
+    const src = "var s = 0; var i = 0; while (i < 4) { s = s + o.m; i = i + 1; } s"; // 5*4 -> 20
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try build_proto_inherit(&oracle);
+    try oracle.run_script(src);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try build_proto_inherit(&reg);
+    try reg.run_register(src);
+    try std.testing.expectEqual(@as(f64, 20), reg.completion().as_number());
+    try expect_same_completion(oracle.completion(), reg.completion());
+}
+
 // Run `src` through the stack oracle (run_script) and the register backend, asserting the
 // completions are byte-identical. A function-bearing script stores closures in globals (they
 // persist across runs), so the no-leak guarantee is the deinit assert (it drops the globals,
