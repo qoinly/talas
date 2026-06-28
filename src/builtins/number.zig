@@ -21,6 +21,22 @@ const str_to_integer = common.str_to_integer;
 
 const number_max_safe: f64 = 9007199254740991; // 2^53 - 1
 
+// The reserved own key (leading NUL, unreachable from any lexer identifier) under which a Number
+// wrapper object (`new Number(x)`, and Number.prototype itself) stores its boxed [[NumberData]].
+const number_data_key = "\x00number_data";
+
+// thisNumberValue: a primitive number is itself; a Number wrapper object unboxes its data slot;
+// anything else has no number value (null). The Number.prototype methods coerce through this so
+// they work both on a primitive receiver and on a `new Number(x)` / Number.prototype receiver.
+fn this_number(host: *Host, this: Value) ?f64 {
+    if (this.is(.number)) return this.as_number();
+    if (this.is(.object)) {
+        const v = this.as(Object).get_named(&host.heap.atoms, number_data_key);
+        if (v.is(.number)) return v.as_number();
+    }
+    return null;
+}
+
 // The Number.isX predicates do NOT coerce: a non-number argument is always false. (The
 // bare-global isNaN/isFinite below DO coerce through ToNumber - a separate contract.)
 fn number_is_finite(_: *anyopaque, _: Value, args: []const Value) Value {
@@ -144,9 +160,10 @@ pub fn js_parse_float(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(parse_float_impl(text));
 }
 
-fn number_value_of(_: *anyopaque, this: Value, _: []const Value) Value {
-    if (!this.is(.number)) return Value.undef;
-    return this; // a primitive number is an immediate - no refcount to balance
+fn number_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const n = this_number(host, this) orelse return Value.undef;
+    return Value.num(n); // a number is an immediate - no refcount to balance
 }
 
 const radix_digits = "0123456789abcdefghijklmnopqrstuvwxyz";
@@ -197,8 +214,7 @@ fn number_to_radix(arena: std.mem.Allocator, n: f64, radix: u8) std.mem.Allocato
 
 fn number_to_string_method(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.number)) return Value.undef;
-    const n = this.as_number();
+    const n = this_number(host, this) orelse return Value.undef;
     const radix_arg = arg_at(args, 0);
     if (radix_arg.is(.undef)) {
         const text = value.number_to_string(host.arena, n) catch return Value.undef;
@@ -222,13 +238,12 @@ fn number_to_string_method(ctx: *anyopaque, this: Value, args: []const Value) Va
 // Magnitudes at or above 1e21 fall back to ToString, matching the spec.
 fn number_to_fixed(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.number)) return Value.undef;
+    const n = this_number(host, this) orelse return Value.undef;
     const digits_f = str_to_integer(arg_at(args, 0));
     if (digits_f < 0 or digits_f > 100) return Value.undef; // a RangeError; natives cannot throw
     assert(digits_f >= 0);
     assert(digits_f <= 100);
     const digits: usize = @intFromFloat(digits_f);
-    const n = this.as_number();
     const text = if (std.math.isNan(n) or @abs(n) >= 1e21)
         value.number_to_string(host.arena, n) catch return Value.undef
     else
@@ -253,8 +268,7 @@ fn fix_exponent_sign(arena: std.mem.Allocator, s: []const u8) std.mem.Allocator.
 // or as many as needed when the argument is absent. NaN / Infinity keep their words.
 fn number_to_exponential(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.number)) return Value.undef;
-    const n = this.as_number();
+    const n = this_number(host, this) orelse return Value.undef;
     if (!std.math.isFinite(n)) {
         const text = value.number_to_string(host.arena, n) catch return Value.undef;
         const s = value.new_string(host.heap, text) catch return Value.undef;
@@ -280,8 +294,8 @@ fn number_to_exponential(ctx: *anyopaque, this: Value, args: []const Value) Valu
 // toString (base 10) - no digit grouping.
 fn number_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.number)) return Value.undef;
-    const text = value.number_to_string(host.arena, this.as_number()) catch return Value.undef;
+    const n = this_number(host, this) orelse return Value.undef;
+    const text = value.number_to_string(host.arena, n) catch return Value.undef;
     const s = value.new_string(host.heap, text) catch return Value.undef;
     return Value.ref(s);
 }
@@ -348,8 +362,7 @@ fn format_precision(arena: std.mem.Allocator, x_in: f64, p: usize) std.mem.Alloc
 // precision outside [1,100] is a RangeError in the spec (returned as undefined here).
 fn number_to_precision(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.number)) return Value.undef;
-    const n = this.as_number();
+    const n = this_number(host, this) orelse return Value.undef;
     const prec_arg = arg_at(args, 0);
     if (prec_arg.is(.undef) or !std.math.isFinite(n)) {
         const text = value.number_to_string(host.arena, n) catch return Value.undef;
@@ -376,6 +389,28 @@ fn js_number(_: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(n);
 }
 
+// new Number(x): a Number wrapper object whose prototype is Number.prototype and whose reserved
+// data slot boxes ToNumber(x) (or +0 with no argument). this_number unboxes it, so a
+// Number.prototype method called on the wrapper sees the boxed primitive.
+fn number_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const heap = host.heap;
+    const n = if (args.len == 0) 0 else value.to_number(args[0]);
+    const obj = value.new_object(heap) catch return Value.undef; // ref 1, returned to the VM
+    if (heap.kind_proto[@intFromEnum(value.Kind.number)]) |p| {
+        value.set_proto(heap, obj, p) catch {
+            gc.drop(heap, Value.ref(obj));
+            return Value.undef;
+        };
+    }
+    obj.set_named(heap, number_data_key, Value.num(n)) catch {
+        gc.drop(heap, Value.ref(obj));
+        return Value.undef;
+    };
+    return Value.ref(obj);
+}
+
 pub fn build_number_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
@@ -385,7 +420,10 @@ pub fn build_number_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "toExponential", Value.from_native(&number_to_exponential));
     try p.set_named(heap, "toLocaleString", Value.from_native(&number_to_locale_string));
     try p.set_named(heap, "valueOf", Value.from_native(&number_value_of));
-    assert(p.shape.prop_count == 6);
+    // Number.prototype is itself a Number exotic with [[NumberData]] +0, so a bare
+    // Number.prototype.toString() / valueOf() resolves through this_number to "0" / 0.
+    try p.set_named(heap, number_data_key, Value.num(0));
+    assert(p.shape.prop_count == 7);
     return p;
 }
 
@@ -395,10 +433,10 @@ pub fn build_number_proto(heap: *gc.Heap) gc.Error!*Object {
 pub fn build_number(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
-    // The reserved call handler makes `Number(x)` invocable (a ToNumber coercion). Number is
-    // not constructable here (a `new Number(x)` wrapper needs an internal-slot box this subset
-    // does not model), so no construct handler is installed.
+    // The reserved call/construct handlers make `Number(x)` a ToNumber coercion and
+    // `new Number(x)` a Number wrapper object (the data slot boxes [[NumberData]]).
     try o.set_named(heap, value.call_handler_key, Value.from_native(&js_number));
+    try o.set_named(heap, value.construct_handler_key, Value.from_native(&number_construct));
     try o.set_named(heap, "isFinite", Value.from_native(&number_is_finite));
     try o.set_named(heap, "isNaN", Value.from_native(&number_is_nan));
     try o.set_named(heap, "isInteger", Value.from_native(&number_is_integer));
@@ -418,7 +456,7 @@ pub fn build_number(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(proto)); // set keeps the caller's ref on its error path
         return err;
     };
-    assert(o.shape.prop_count == 16);
+    assert(o.shape.prop_count == 17);
     return o;
 }
 
@@ -516,6 +554,13 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "String(Infinity === Number.POSITIVE_INFINITY)", "true" },
         .{ "String(NaN !== NaN)", "true" }, // NaN is the one value not equal to itself
         .{ "String(isNaN(NaN))", "true" },
+        // new Number(x): a wrapper object whose methods unbox the boxed [[NumberData]].
+        .{ "new Number(255).toString(16)", "ff" },
+        .{ "new Number(-1).toString()", "-1" },
+        .{ "String(new Number(42).valueOf())", "42" },
+        .{ "String(typeof new Number(1))", "object" }, // a wrapper is an object
+        .{ "Number.prototype.toString()", "0" }, // the proto boxes +0
+        .{ "new Number(Number.NaN).toString()", "NaN" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

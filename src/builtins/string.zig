@@ -40,14 +40,29 @@ fn str_clamp_abs(n: f64, len: usize) usize {
     return out;
 }
 
+// The reserved own key (leading NUL, unreachable from any lexer identifier) under which a String
+// wrapper object (`new String(x)`, and String.prototype itself) stores its boxed [[StringData]].
+const string_data_key = "\x00string_data";
+
+// The boxed primitive of a String wrapper (an object carrying the reserved string-data slot),
+// or null for any other object. Lets a String.prototype method unbox a `new String(x)` receiver.
+fn wrapper_bytes(host: *Host, o: *Object) ?[]const u8 {
+    const v = o.get_named(&host.heap.atoms, string_data_key);
+    return if (v.is(.string)) v.as(value.String).bytes else null;
+}
+
 // The method receiver as a byte string: RequireObjectCoercible + ToString. A primitive string
-// borrows its own bytes (the common path); any other value is ToString'd into arena scratch, so
-// `String.prototype.slice.call(123)` sees "123". Returns null only on the OOM scratch path (the
-// caller yields its no-receiver default). LIMITATION: null/undefined are a TypeError in the spec
-// (a native cannot raise it) so they coerce to "null"/"undefined"; an object with a user toString
-// renders as "[object Object]" since value.to_string does not re-enter a user callback.
+// borrows its own bytes (the common path); a String wrapper unboxes its data slot; any other
+// value is ToString'd into arena scratch, so `String.prototype.slice.call(123)` sees "123".
+// Returns null only on the OOM scratch path (the caller yields its no-receiver default).
+// LIMITATION: null/undefined are a TypeError in the spec (a native cannot raise it) so they
+// coerce to "null"/"undefined"; a plain object with a user toString renders as "[object Object]"
+// since value.to_string does not re-enter a user callback.
 fn this_string(host: *Host, this: Value) ?[]const u8 {
     if (this.is(.string)) return this.as(value.String).bytes;
+    if (this.is(.object)) {
+        if (wrapper_bytes(host, this.as(Object))) |b| return b;
+    }
     return value.to_string(host.arena, this) catch null;
 }
 
@@ -331,12 +346,23 @@ fn string_pad_end(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return string_pad(host, bytes, args, false);
 }
 
-// String.prototype.toString / valueOf: a primitive string receiver returns itself. The
-// receiver is borrowed (the VM drops it), so own a copy on the way out.
-fn string_value_of(_: *anyopaque, this: Value, _: []const Value) Value {
-    if (!this.is(.string)) return Value.undef;
-    gc.dup(this);
-    return this;
+// String.prototype.toString / valueOf: a primitive string receiver returns itself; a String
+// wrapper returns its boxed primitive. The result is borrowed by the VM, so own a copy on the
+// way out. A non-String receiver is a TypeError in the spec (returned as undefined here).
+fn string_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (this.is(.string)) {
+        gc.dup(this);
+        return this;
+    }
+    if (this.is(.object)) {
+        const v = this.as(Object).get_named(&host.heap.atoms, string_data_key);
+        if (v.is(.string)) {
+            gc.dup(v);
+            return v;
+        }
+    }
+    return Value.undef;
 }
 
 // String.prototype.localeCompare: this engine carries no locale data, so it orders by raw byte
@@ -644,6 +670,37 @@ fn string_raw(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(s);
 }
 
+// new String(x): a String wrapper object whose prototype is the intrinsic String.prototype and
+// whose reserved data slot owns the boxed primitive ToString(x) (or "" with no argument).
+// this_string unboxes it, so a String.prototype method called on the wrapper sees the primitive.
+fn string_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const heap = host.heap;
+    const text = if (args.len == 0)
+        ""
+    else
+        value.to_string(host.arena, args[0]) catch return Value.undef;
+    const data = value.new_string(heap, text) catch return Value.undef; // rc1; the slot owns it
+    const obj = value.new_object(heap) catch {
+        gc.drop(heap, Value.ref(data));
+        return Value.undef;
+    };
+    if (heap.kind_proto[@intFromEnum(value.Kind.string)]) |p| {
+        value.set_proto(heap, obj, p) catch {
+            gc.drop(heap, Value.ref(data));
+            gc.drop(heap, Value.ref(obj));
+            return Value.undef;
+        };
+    }
+    obj.set_named(heap, string_data_key, Value.ref(data)) catch {
+        gc.drop(heap, Value.ref(data)); // set did not consume the ref on its error path
+        gc.drop(heap, Value.ref(obj));
+        return Value.undef;
+    };
+    return Value.ref(obj);
+}
+
 pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
@@ -680,7 +737,14 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "localeCompare", Value.from_native(&string_locale_compare));
     try p.set_named(heap, "toString", Value.from_native(&string_value_of));
     try p.set_named(heap, "valueOf", Value.from_native(&string_value_of));
-    assert(p.shape.prop_count == 32);
+    // String.prototype is itself a String exotic with [[StringData]] "", so a bare
+    // String.prototype.toString() / charAt(0) resolves through this_string to "".
+    const empty = try value.new_string(heap, "");
+    p.set_named(heap, string_data_key, Value.ref(empty)) catch |err| {
+        gc.drop(heap, Value.ref(empty));
+        return err;
+    };
+    assert(p.shape.prop_count == 33);
     return p;
 }
 
@@ -693,6 +757,7 @@ pub fn build_string(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
     try o.set_named(heap, value.call_handler_key, Value.from_native(&js_string));
+    try o.set_named(heap, value.construct_handler_key, Value.from_native(&string_construct));
     try o.set_named(heap, "fromCharCode", Value.from_native(&string_from_char_code));
     try o.set_named(heap, "fromCodePoint", Value.from_native(&string_from_code_point));
     try o.set_named(heap, "raw", Value.from_native(&string_raw));
@@ -701,7 +766,7 @@ pub fn build_string(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(proto));
         return err;
     };
-    assert(o.shape.prop_count == 5);
+    assert(o.shape.prop_count == 6);
     return o;
 }
 
@@ -837,6 +902,13 @@ test "String.prototype: replace/replaceAll/split/normalize match the oracle on b
         .{ "Number.prototype.cc = String.prototype.concat; (12).cc(\"y\")", "12y" },
         .{ "Boolean.prototype.up = String.prototype.toUpperCase; (true).up()", "TRUE" },
         .{ "Number.prototype.sub = String.prototype.substring; (98765).sub(1, 3)", "87" },
+        // new String(x): a wrapper object whose methods unbox the boxed [[StringData]].
+        .{ "new String(\"this is a string\").substring(0, 4)", "this" },
+        .{ "new String(\"hi\").toUpperCase()", "HI" },
+        .{ "new String(\"abc\").valueOf()", "abc" },
+        .{ "new String(\"abc\").toString()", "abc" },
+        .{ "String(typeof new String(\"x\"))", "object" }, // a wrapper is an object
+        .{ "String(String.prototype.charAt(0).length)", "0" }, // the proto boxes ""
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
