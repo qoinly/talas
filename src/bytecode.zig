@@ -35,11 +35,15 @@ pub const Op = enum(u8) {
     new_op, // operand: argc -> pop argc args + constructor, construct an instance, enter a frame
     load_this, // push a dup of the current frame's `this` binding (undefined in a plain call)
     instance_of, // pop ctor, pop x, push (x's prototype chain reaches ctor.prototype)
+    in_op, // pop obj, pop key, push (key in obj, own or inherited); non-object obj -> TypeError
+    delete_prop, // operand: property atom -> pop obj, remove the own atom, push true
+    delete_index, // pop key, pop obj, remove the own key, push true
     add, // pop b, pop a, push a + b (number add, else string concat)
     sub, // pop b, pop a, push toNumber(a) - toNumber(b)
     mul, // pop b, pop a, push toNumber(a) * toNumber(b)
     div, // pop b, pop a, push toNumber(a) / toNumber(b) (IEEE: x/0 -> Infinity)
     mod, // pop b, pop a, push toNumber(a) % toNumber(b) (truncated remainder)
+    exp, // pop b, pop a, push toNumber(a) ** toNumber(b) (IEEE pow)
     neg, // pop a, push -toNumber(a)
     lt, // pop b, pop a, push a < b
     gt, // pop b, pop a, push a > b
@@ -112,6 +116,7 @@ pub const ROp = enum(u8) {
     r_mul, // reg[dst] = ToNumber(a) * ToNumber(b)
     r_div, // reg[dst] = ToNumber(a) / ToNumber(b)   (IEEE: x/0 -> +/-Infinity)
     r_mod, // reg[dst] = ToNumber(a) % ToNumber(b)   (truncated remainder; %0 -> NaN)
+    r_exp, // reg[dst] = ToNumber(a) ** ToNumber(b)  (IEEE pow)
     r_neg, // reg[dst] = -ToNumber(reg[a])
     // Comparison / equality / logical-not / typeof.
     r_lt, // reg[dst] = reg[a] <  reg[b]
@@ -123,6 +128,9 @@ pub const ROp = enum(u8) {
     r_abstract_eq, // reg[dst] = reg[a] == reg[b] (abstract equality)
     r_abstract_ne, // reg[dst] = reg[a] != reg[b] (abstract inequality)
     r_instanceof, // reg[dst] = (reg[a]'s prototype chain reaches reg[b].prototype)
+    r_in, // reg[dst] = (reg[a] in reg[b], own or inherited); non-object reg[b] -> TypeError
+    r_delete_prop, // reg[dst] = true after removing own prop_ic[b].atom from reg[a]
+    r_delete_index, // reg[dst] = true after removing own key reg[b] from reg[a]
     r_not, // reg[dst] = !truthy(reg[a])
     r_type_of, // reg[dst] = new String of reg[a]'s typeof name
     // Control flow (fuel-checked at the back-edge, exactly as the stack VM).

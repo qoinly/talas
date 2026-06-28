@@ -24,10 +24,11 @@ pub const Error = error{
     OutOfMemory,
 };
 
-const BinInfo = struct { prec: u8, op: ast.Expr.BinaryOp };
+const BinInfo = struct { prec: u8, op: ast.Expr.BinaryOp, right_assoc: bool = false };
 
 // Tightest-binding last: `||` < `&&` < equality < relational < additive <
-// multiplicative. So `*` `/` `%` (prec 6) bind tighter than `+` `-` (prec 5).
+// multiplicative < exponent. So `*` `/` `%` (prec 6) bind tighter than `+` `-` (prec 5),
+// and `**` (prec 7, right-associative) tighter still.
 fn binop_info(kind: TokenKind) ?BinInfo {
     return switch (kind) {
         .or_or => .{ .prec = 1, .op = .or_ },
@@ -40,14 +41,18 @@ fn binop_info(kind: TokenKind) ?BinInfo {
         .gt => .{ .prec = 4, .op = .gt },
         .le => .{ .prec = 4, .op = .le },
         .ge => .{ .prec = 4, .op = .ge },
-        // `instanceof` binds at the relational band: `a + b instanceof C` is
-        // `(a + b) instanceof C`, and `x instanceof A && y` is `(x instanceof A) && y`.
+        // `instanceof` and `in` bind at the relational band: `a + b instanceof C` is
+        // `(a + b) instanceof C`, and `x in obj && y` is `(x in obj) && y`.
         .kw_instanceof => .{ .prec = 4, .op = .instanceof },
+        .kw_in => .{ .prec = 4, .op = .in_ },
         .plus => .{ .prec = 5, .op = .add },
         .minus => .{ .prec = 5, .op = .sub },
         .star => .{ .prec = 6, .op = .mul },
         .slash => .{ .prec = 6, .op = .div },
         .percent => .{ .prec = 6, .op = .mod },
+        // `**` binds tighter than the multiplicatives and is RIGHT-associative, so
+        // `2 ** 3 ** 2` parses as `2 ** (3 ** 2)`.
+        .star_star => .{ .prec = 7, .op = .exp, .right_assoc = true },
         else => null,
     };
 }
@@ -129,15 +134,19 @@ const Parser = struct {
             .kw_var, .kw_let, .kw_const => return self.parse_var_decl(),
             .kw_return => return self.parse_return(),
             .kw_while => return self.parse_while(),
+            .kw_do => return self.parse_do_while(),
             .kw_for => return self.parse_for(),
             .kw_if => return self.parse_if(),
             .kw_throw => return self.parse_throw(),
             .kw_try => return self.parse_try(),
             .kw_switch => return self.parse_switch(),
             .kw_break => return self.parse_break(),
+            .kw_continue => return self.parse_continue(),
             .lbrace => return self.parse_block(),
             else => {
-                const expr = try self.parse_expr(0);
+                // An expression statement admits the comma operator: `a, b;` evaluates both
+                // and yields b.
+                const expr = try self.parse_sequence(0);
                 _ = self.eat_semicolon();
                 return .{ .expr = expr };
             },
@@ -201,6 +210,18 @@ const Parser = struct {
         return .{ .while_ = .{ .cond = cond, .body = body } };
     }
 
+    // `do <stmt> while ( <cond> ) ;` - the body runs once, then repeats while cond is truthy.
+    fn parse_do_while(self: *Parser) Error!ast.Stmt {
+        _ = self.advance(); // do
+        const body = try self.parse_stmt_ptr();
+        _ = try self.expect(.kw_while);
+        _ = try self.expect(.lparen);
+        const cond = try self.parse_expr(0);
+        _ = try self.expect(.rparen);
+        _ = self.eat_semicolon();
+        return .{ .do_while = .{ .body = body, .cond = cond } };
+    }
+
     fn parse_for(self: *Parser) Error!ast.Stmt {
         _ = self.advance();
         _ = try self.expect(.lparen);
@@ -208,10 +229,10 @@ const Parser = struct {
         if (self.peek().kind != .semicolon) init_stmt = try self.parse_for_init();
         _ = try self.expect(.semicolon);
         var cond: ?*ast.Expr = null;
-        if (self.peek().kind != .semicolon) cond = try self.parse_expr(0);
+        if (self.peek().kind != .semicolon) cond = try self.parse_sequence(0);
         _ = try self.expect(.semicolon);
         var update: ?*ast.Expr = null;
-        if (self.peek().kind != .rparen) update = try self.parse_expr(0);
+        if (self.peek().kind != .rparen) update = try self.parse_sequence(0);
         _ = try self.expect(.rparen);
         const body = try self.parse_stmt_ptr();
         return .{ .for_ = .{ .init = init_stmt, .cond = cond, .update = update, .body = body } };
@@ -230,7 +251,8 @@ const Parser = struct {
             }
             node.* = .{ .var_decl = .{ .name = name, .value = value } };
         } else {
-            node.* = .{ .expr = try self.parse_expr(0) };
+            // A bare for-init admits the comma operator: `for (i = 0, j = 10; ...)`.
+            node.* = .{ .expr = try self.parse_sequence(0) };
         }
         return node;
     }
@@ -258,6 +280,25 @@ const Parser = struct {
     fn parse_expr(self: *Parser, depth: u32) Error!*ast.Expr {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         return self.parse_assign(depth);
+    }
+
+    // The comma/sequence operator, the loosest-binding expression form: `a, b, c`. A single
+    // operand returns the assignment expression unwrapped (the common case, no node); two or
+    // more collect into a sequence node whose value is the last operand. Called only where the
+    // grammar admits the comma operator (an expression statement, a parenthesized group, the
+    // for-header clauses) - never an argument list / array literal, where a comma separates
+    // elements and parse_expr (assignment level) stops at it.
+    fn parse_sequence(self: *Parser, depth: u32) Error!*ast.Expr {
+        const first = try self.parse_expr(depth);
+        if (self.peek().kind != .comma) return first;
+        var items: std.ArrayList(*ast.Expr) = .empty;
+        try items.append(self.arena, first);
+        while (self.peek().kind == .comma) {
+            _ = self.advance();
+            try items.append(self.arena, try self.parse_expr(depth + 1));
+        }
+        assert(items.items.len >= 2);
+        return self.new_expr(.{ .sequence = items.items });
     }
 
     fn parse_assign(self: *Parser, depth: u32) Error!*ast.Expr {
@@ -321,7 +362,11 @@ const Parser = struct {
         while (binop_info(self.peek().kind)) |info| {
             if (info.prec < min_prec) break;
             _ = self.advance();
-            const right = try self.parse_binary(depth, info.prec + 1);
+            // A right-associative operator (`**`) re-enters at its OWN precedence so a
+            // same-precedence operator on the right binds first; a left-associative one
+            // re-enters one level tighter so it does not.
+            const next_min = if (info.right_assoc) info.prec else info.prec + 1;
+            const right = try self.parse_binary(depth, next_min);
             left = try self.new_expr(.{
                 .binary = .{ .op = info.op, .left = left, .right = right },
             });
@@ -351,6 +396,18 @@ const Parser = struct {
             _ = self.advance();
             const operand = try self.parse_unary(depth + 1);
             return self.new_expr(.{ .unary = .{ .op = .typeof_, .operand = operand } });
+        }
+        // `delete ref` removes a property; `void expr` evaluates then yields undefined. Both
+        // bind as prefix unary operators (tighter than any binary), like typeof.
+        if (self.peek().kind == .kw_delete) {
+            _ = self.advance();
+            const operand = try self.parse_unary(depth + 1);
+            return self.new_expr(.{ .unary = .{ .op = .delete_, .operand = operand } });
+        }
+        if (self.peek().kind == .kw_void) {
+            _ = self.advance();
+            const operand = try self.parse_unary(depth + 1);
+            return self.new_expr(.{ .unary = .{ .op = .void_, .operand = operand } });
         }
         // await is a unary operator: it binds tighter than every binary operator,
         // so `await a + b` is `(await a) + b`.
@@ -640,6 +697,13 @@ const Parser = struct {
         return .break_;
     }
 
+    // `continue ;` - jumps to the nearest enclosing loop's continue target (no label grammar).
+    fn parse_continue(self: *Parser) Error!ast.Stmt {
+        _ = self.advance(); // continue
+        _ = self.eat_semicolon();
+        return .continue_;
+    }
+
     // Parses the tail of a `function` form once the `function` keyword is consumed and
     // `is_async` is known: an optional `*` (generator), an optional name, `(params)`, and
     // `{block}`. A named function expression's name binds only inside its own body (the
@@ -727,7 +791,8 @@ const Parser = struct {
             .lbrace => self.parse_object(depth),
             .lparen => blk: {
                 if (self.arrow_ahead()) break :blk try self.parse_arrow(depth);
-                const inner = try self.parse_expr(depth + 1);
+                // A parenthesized group admits the comma operator: `(1, 2, 3)` yields 3.
+                const inner = try self.parse_sequence(depth + 1);
                 _ = try self.expect(.rparen);
                 break :blk inner;
             },

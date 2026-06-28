@@ -44,6 +44,8 @@ pub const Error = error{
     AwaitOutsideAsync,
     // A `break` with no enclosing loop or switch to exit.
     IllegalBreak,
+    // A `continue` with no enclosing loop to jump to.
+    IllegalContinue,
     // A `yield`/`await` inside a try region, which the handler model does not span.
     TryAcrossYield,
     // A node the parser builds but the compiler has no codegen for (a try with a finally
@@ -84,6 +86,8 @@ fn rop_of(op: ast.Expr.BinaryOp) ROp {
         .strict_eq => .r_eq,
         .strict_ne => .r_ne,
         .instanceof => .r_instanceof,
+        .in_ => .r_in,
+        .exp => .r_exp,
         // Short-circuit ops compile to jumps, handled before this map, so they never reach it.
         .or_, .and_ => unreachable,
     };
@@ -124,6 +128,9 @@ fn b_is_reg(op: ROp) bool {
         .r_call, .r_call_method, .r_new => false,
         .r_jump_if_false, .r_jump_if_true => false,
         .r_yield, .r_await => false,
+        // r_delete_prop's b is the property-IC site carrying the atom; r_delete_index's b is
+        // the key register.
+        .r_delete_prop => false,
         else => true,
     };
 }
@@ -189,10 +196,16 @@ const RegCompiler = struct {
     // carry the handler stack, so an fp-keyed handler cannot span a suspension.
     try_depth: u32 = 0,
     // The break-target stack: each pending forward jump emitted by a `break`, to be patched to
-    // the end of the nearest enclosing switch. break_depth counts the enclosing breakable
-    // regions; a `break` outside one (break_depth == 0) is a syntax error.
+    // the end of the nearest enclosing loop or switch. break_depth counts the enclosing
+    // breakable regions; a `break` outside one (break_depth == 0) is a syntax error.
     break_sites: std.ArrayList(u32) = .empty,
     break_depth: u32 = 0,
+    // The continue-target stack: each pending jump emitted by a `continue`, patched to the
+    // nearest enclosing LOOP's continue target (a for-update, or a while/do-while cond test) -
+    // a switch is not a continue target. continue_depth counts the enclosing loops; a
+    // `continue` outside one is a syntax error.
+    continue_sites: std.ArrayList(u32) = .empty,
+    continue_depth: u32 = 0,
 
     // The watermark allocator state.
     free_reg: u32 = 0, // high-water cursor; a freed temp is reclaimed lazily, not dropped
@@ -244,6 +257,15 @@ const RegCompiler = struct {
         assert(index < self.code.items.len);
         assert(self.code.items.len <= 1 << 16); // the target must fit RInst.a (u16)
         self.code.items[index].a = @intCast(self.code.items.len);
+    }
+
+    // Patch an unconditional jump to a KNOWN target ip (a backward continue target, e.g. a
+    // while loop's cond test), rather than to the current end like patch_jump_uncond.
+    fn patch_jump_uncond_to(self: *RegCompiler, index: u32, target: u32) void {
+        assert(index < self.code.items.len);
+        assert(target <= 1 << 16); // the target must fit RInst.a (u16)
+        assert(self.code.items[index].op == .r_jump);
+        self.code.items[index].a = @intCast(target);
     }
 
     // Patch an r_push_handler's catch_pc (its `a`, a code target) once the catch entry is known.
@@ -425,6 +447,7 @@ const RegCompiler = struct {
             .fn_decl => |func| try self.prereserve_fn(func.name.?),
             .block => |stmts| try self.prescan_vars(stmts, depth + 1),
             .while_ => |w| try self.prescan_stmt(w.body.*, depth + 1),
+            .do_while => |dw| try self.prescan_stmt(dw.body.*, depth + 1),
             .for_ => |f| {
                 if (f.init) |init_stmt| try self.prescan_stmt(init_stmt.*, depth + 1);
                 try self.prescan_stmt(f.body.*, depth + 1);
@@ -449,8 +472,8 @@ const RegCompiler = struct {
             },
             .switch_ => |sw| for (sw.cases) |case| try self.prescan_vars(case.body, depth + 1),
             // An expression statement (including a nested function body, its own scope), a
-            // return, a throw, and a break declare no slot in THIS scope.
-            .expr, .return_, .throw_, .break_ => {},
+            // return, a throw, a break, and a continue declare no slot in THIS scope.
+            .expr, .return_, .throw_, .break_, .continue_ => {},
         }
     }
 
@@ -597,6 +620,20 @@ const RegCompiler = struct {
             },
             .binary => |b| try self.compile_binary_to(b, dst, depth),
             .unary => |u| {
+                // `delete` and `void` are not plain "evaluate then apply" unaries.
+                if (u.op == .delete_) {
+                    try self.compile_delete_to(u.operand, dst, depth);
+                    return;
+                }
+                if (u.op == .void_) {
+                    // Evaluate the operand for effect into a throwaway temp, then yield undefined.
+                    const save = self.free_reg;
+                    const t = try self.reserve_reg();
+                    try self.compile_expr_to(u.operand, t, depth + 1);
+                    self.free_to(save);
+                    try self.emit(.r_undef, dst, 0, 0);
+                    return;
+                }
                 // `typeof x` on a bare identifier that resolves to a (possibly missing)
                 // global must yield "undefined", not throw: load it without the throwing
                 // r_load_global. Every other operand (and typeof of a local/capture) reads
@@ -617,6 +654,7 @@ const RegCompiler = struct {
                     .not => .r_not,
                     .neg => .r_neg,
                     .typeof_ => .r_type_of, // typeof yields a fresh String of the type name
+                    .delete_, .void_ => unreachable, // handled above
                 };
                 try self.emit(op, dst, a, 0);
                 self.shrink_after(a);
@@ -654,8 +692,56 @@ const RegCompiler = struct {
                 if (self.try_depth > 0) return error.TryAcrossYield;
                 try self.compile_suspend(.r_await, operand, dst, depth);
             },
+            .sequence => |exprs| {
+                // Evaluate each operand left-to-right; all but the last go to a throwaway temp,
+                // the last lands in dst (the sequence's value).
+                assert(exprs.len >= 2);
+                for (exprs[0 .. exprs.len - 1]) |seq_e| {
+                    const save = self.free_reg;
+                    const t = try self.reserve_reg();
+                    try self.compile_expr_to(seq_e, t, depth + 1);
+                    self.free_to(save);
+                }
+                try self.compile_expr_to(exprs[exprs.len - 1], dst, depth + 1);
+            },
             .this_ => try self.emit(.r_load_this, dst, 0, 0),
             .new_ => |n| try self.compile_new_to(n, dst, depth),
+        }
+    }
+
+    // `delete operand` into reg[dst]. A property reference removes the own key and yields true;
+    // a bare identifier is a binding (not deletable) and yields false WITHOUT evaluating it; any
+    // other operand is evaluated for effect, discarded, and yields true.
+    fn compile_delete_to(
+        self: *RegCompiler,
+        operand: *const ast.Expr,
+        dst: u32,
+        depth: u32,
+    ) Error!void {
+        switch (operand.*) {
+            .member => |m| {
+                const save = self.free_reg;
+                const o = try self.operand_reg(m.object, null, depth + 1);
+                // r_delete_prop reads reg[o] (the object) before writing the boolean result, so
+                // dst may alias the object register.
+                try self.emit(.r_delete_prop, dst, o, try self.add_prop_site(m.name));
+                self.free_to(save);
+            },
+            .index => |idx| {
+                const save = self.free_reg;
+                const o = try self.operand_reg(idx.object, idx.key, depth + 1);
+                const k = try self.operand_reg(idx.key, null, depth + 1);
+                try self.emit(.r_delete_index, dst, o, k);
+                self.free_to(save);
+            },
+            .ident => try self.emit(.r_false, dst, 0, 0), // a binding cannot be deleted
+            else => {
+                const save = self.free_reg;
+                const t = try self.reserve_reg();
+                try self.compile_expr_to(operand, t, depth + 1);
+                self.free_to(save);
+                try self.emit(.r_true, dst, 0, 0);
+            },
         }
     }
 
@@ -1053,6 +1139,7 @@ const RegCompiler = struct {
             .fn_decl => |func| try self.emit_fn_decl(func.*, depth),
             .block => |stmts| try self.hoist_fn_decls(stmts, depth + 1),
             .while_ => |w| try self.hoist_fn_stmt(w.body.*, depth + 1),
+            .do_while => |dw| try self.hoist_fn_stmt(dw.body.*, depth + 1),
             .for_ => |f| {
                 if (f.init) |init_stmt| try self.hoist_fn_stmt(init_stmt.*, depth + 1);
                 try self.hoist_fn_stmt(f.body.*, depth + 1);
@@ -1069,7 +1156,7 @@ const RegCompiler = struct {
                 if (t.finally_block) |fb| try self.hoist_fn_decls(fb, depth + 1);
             },
             .switch_ => |sw| for (sw.cases) |case| try self.hoist_fn_decls(case.body, depth + 1),
-            .var_decl, .expr, .return_, .throw_, .break_ => {},
+            .var_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
         }
     }
 
@@ -1132,6 +1219,7 @@ const RegCompiler = struct {
             .expr => |expr| try self.compile_discard(expr, depth + 1),
             .block => |stmts| for (stmts) |s| try self.compile_stmt(s, depth + 1),
             .while_ => |w| try self.compile_while(w, depth),
+            .do_while => |dw| try self.compile_do_while(dw, depth),
             .for_ => |f| try self.compile_for(f, depth),
             .if_ => |i| try self.compile_if(i, depth),
             .return_ => |val| {
@@ -1159,10 +1247,17 @@ const RegCompiler = struct {
             .switch_ => |sw| try self.compile_switch(sw, depth),
             .break_ => {
                 // A break outside any switch/loop is a syntax error; else emit a forward jump
-                // (target patched to the enclosing switch's end) and record it.
+                // (target patched to the enclosing region's end) and record it.
                 if (self.break_depth == 0) return error.IllegalBreak;
                 const j = try self.emit_jump_uncond();
                 try self.break_sites.append(self.arena, j);
+            },
+            .continue_ => {
+                // A continue outside any loop is a syntax error; else emit a jump recorded for
+                // the nearest enclosing loop to patch to its continue target.
+                if (self.continue_depth == 0) return error.IllegalContinue;
+                const j = try self.emit_jump_uncond();
+                try self.continue_sites.append(self.arena, j);
             },
         }
     }
@@ -1291,6 +1386,38 @@ const RegCompiler = struct {
         }
     }
 
+    // Enter a loop's break/continue region: record the site-stack bases and bump both depths.
+    // exit_loop patches this loop's break sites to the loop end and its continue sites to the
+    // continue target, then trims both back. A nested loop/switch claims its own base, so each
+    // region patches only its own sites (LIFO).
+    const LoopRegion = struct { break_base: usize, continue_base: usize };
+
+    fn enter_loop(self: *RegCompiler) LoopRegion {
+        const region: LoopRegion = .{
+            .break_base = self.break_sites.items.len,
+            .continue_base = self.continue_sites.items.len,
+        };
+        self.break_depth += 1;
+        self.continue_depth += 1;
+        return region;
+    }
+
+    // Patch this loop's continue sites to `continue_target` and its break sites to the current
+    // end (the loop exit), then trim both stacks and drop the depths. break and continue jumps
+    // are unconditional (their target rides RInst.a).
+    fn exit_loop(self: *RegCompiler, region: LoopRegion, continue_target: u32) void {
+        self.break_depth -= 1;
+        self.continue_depth -= 1;
+        for (self.continue_sites.items[region.continue_base..]) |j| {
+            self.patch_jump_uncond_to(j, continue_target);
+        }
+        self.continue_sites.shrinkRetainingCapacity(region.continue_base);
+        for (self.break_sites.items[region.break_base..]) |j| self.patch_jump_uncond(j);
+        self.break_sites.shrinkRetainingCapacity(region.break_base);
+        assert(self.continue_sites.items.len == region.continue_base);
+        assert(self.break_sites.items.len == region.break_base);
+    }
+
     fn compile_while(self: *RegCompiler, w: ast.Stmt.While, depth: u32) Error!void {
         const loop_start: u32 = @intCast(self.code.items.len);
         const save = self.free_reg;
@@ -1298,9 +1425,30 @@ const RegCompiler = struct {
         try self.compile_expr_to(w.cond, c, depth + 1);
         const exit = try self.emit_jump_cond(.r_jump_if_false, c);
         self.free_to(save); // the cond temp is dead before the body
+        const region = self.enter_loop();
         try self.compile_stmt(w.body.*, depth + 1);
         try self.emit(.r_jump, 0, loop_start, 0);
         self.patch_jump_cond(exit);
+        // continue re-tests the condition: its target is the loop's cond test (loop_start).
+        self.exit_loop(region, loop_start);
+    }
+
+    // `do { body } while (cond)`: the body runs once, then a conditional back-edge repeats it
+    // while cond stays truthy. continue jumps to the cond test (continue_target).
+    fn compile_do_while(self: *RegCompiler, dw: ast.Stmt.DoWhile, depth: u32) Error!void {
+        const loop_start: u32 = @intCast(self.code.items.len);
+        const region = self.enter_loop();
+        try self.compile_stmt(dw.body.*, depth + 1);
+        const continue_target: u32 = @intCast(self.code.items.len);
+        const save = self.free_reg;
+        const c = try self.reserve_reg();
+        try self.compile_expr_to(dw.cond, c, depth + 1);
+        // cond false: fall through to the exit; cond true: take the back-edge to the body.
+        const exit = try self.emit_jump_cond(.r_jump_if_false, c);
+        self.free_to(save);
+        try self.emit(.r_jump, 0, loop_start, 0);
+        self.patch_jump_cond(exit);
+        self.exit_loop(region, continue_target);
     }
 
     fn compile_for(self: *RegCompiler, f: ast.Stmt.For, depth: u32) Error!void {
@@ -1316,13 +1464,16 @@ const RegCompiler = struct {
             exit = try self.emit_jump_cond(.r_jump_if_false, c);
             self.free_to(save);
         }
+        const region = self.enter_loop();
         try self.compile_stmt(f.body.*, depth + 1);
-        if (f.update) |update| {
-            self.stmt_reset(); // the body's temps are dead; the update reuses their slots
-            try self.compile_discard(update, depth + 1);
-        }
+        // continue runs the update then re-tests: its target is the update (or the back-edge
+        // when there is no update).
+        self.stmt_reset(); // the body's temps are dead; the update reuses their slots
+        const continue_target: u32 = @intCast(self.code.items.len);
+        if (f.update) |update| try self.compile_discard(update, depth + 1);
         try self.emit(.r_jump, 0, loop_start, 0);
         if (exit) |e| self.patch_jump_cond(e);
+        self.exit_loop(region, continue_target);
     }
 
     fn compile_if(self: *RegCompiler, i: ast.Stmt.If, depth: u32) Error!void {

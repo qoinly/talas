@@ -684,6 +684,15 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_exp => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const an = value.to_number(self.reg[base + i.a]); // R3: read both before write
+                const bn = value.to_number(self.reg[base + i.b]);
+                self.write(base + i.dst, Value.num(std.math.pow(f64, an, bn))); // IEEE pow
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_neg => {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -764,6 +773,42 @@ pub const VmReg = struct {
                 // boolean result write drops dst, so a dst aliasing either operand is safe.
                 const result = try self.op_instanceof(self.reg[base + i.a], self.reg[base + i.b]);
                 self.write(base + i.dst, result);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_in => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // R3: key=reg[a], obj=reg[b] are read before the boolean result write drops dst.
+                const result = try self.op_in(self.reg[base + i.a], self.reg[base + i.b]);
+                self.write(base + i.dst, result);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_delete_prop => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // The object stays in reg[a] (borrowed); the deletion mutates the object before
+                // the boolean result write, so a dst aliasing the object register is safe.
+                const atom_id = frame.chunk.prop_ic[i.b].atom;
+                const obj = self.reg[base + i.a];
+                if (obj.is(.object)) {
+                    _ = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
+                }
+                self.write(base + i.dst, Value.from_bool(true));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_delete_index => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const obj = self.reg[base + i.a];
+                if (obj.is(.object)) {
+                    if (try self.key_atom_lookup(self.reg[base + i.b])) |atom_id| {
+                        _ = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
+                    }
+                }
+                self.write(base + i.dst, Value.from_bool(true));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -1015,6 +1060,28 @@ pub const VmReg = struct {
         }
         const proto = try value.closure_prototype(self.heap, ctor.as(Closure));
         return Value.from_bool(value.instance_of_chain(x, proto));
+    }
+
+    // `key in obj`: HasProperty (own OR inherited). The RHS must be an object (else TypeError);
+    // the LHS coerces to a property key, resolved WITHOUT interning - a never-interned key is no
+    // object's property, so a lookup miss is false directly. Both operands are borrowed (they
+    // stay in their registers), so this never drops them. Mirrors the stack VM's exec_in.
+    fn op_in(self: *VmReg, key: Value, obj: Value) Error!Value {
+        if (!obj.is(.object)) {
+            self.err_message = "Cannot use 'in' operator on a non-object";
+            return error.TypeError;
+        }
+        const atom_id = (try self.key_atom_lookup(key)) orelse return Value.from_bool(false);
+        return Value.from_bool(value.has_property(self.heap, obj.as(value.Object), atom_id));
+    }
+
+    // The interned atom for a property key, or null if it was never interned (so it is the
+    // property of nothing). A string key reads its bytes directly (allocation-free); any other
+    // key coerces to a string in the scratch arena first. Mirrors the stack VM's helper.
+    fn key_atom_lookup(self: *VmReg, key: Value) Error!?u32 {
+        if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
+        const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
+        return self.heap.atoms.lookup(s);
     }
 
     // Enters a closure frame: MOVE each arg into a param slot (extras dropped), then blank

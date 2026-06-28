@@ -27,6 +27,12 @@ pub const Expr = union(enum) {
     func: *const Func,
     yield_: *Expr,
     await_: *Expr,
+    // A comma/sequence expression `a, b, c`: each operand is evaluated left-to-right for
+    // effect, and the LAST operand's value is the result. Built only where the grammar admits
+    // the comma operator (a parenthesized group, an expression statement, the for-header
+    // clauses) - never an argument list or array literal, where a comma separates elements.
+    // Always two or more operands.
+    sequence: []const *Expr,
     // `this` inside a function body; a void tag like null_/undefined_.
     this_,
     // `new Callee(args)` / `new Callee`. The callee is the constructed function plus any
@@ -59,6 +65,8 @@ pub const Expr = union(enum) {
         strict_eq, // === (strict equality)
         strict_ne, // !== (strict inequality)
         instanceof,
+        in_, // `k in obj`: true iff obj has property k (own or inherited)
+        exp, // `a ** b`: exponentiation (right-associative)
     };
     // An arrow returns its expression body (`(x) => e`), or - for a block body
     // (`(x) => { ... }`) - via an explicit `return` or undefined off the end.
@@ -79,7 +87,11 @@ pub const Expr = union(enum) {
     };
     pub const Assign = struct { name: []const u8, value: *Expr };
     pub const Unary = struct { op: UnaryOp, operand: *Expr };
-    pub const UnaryOp = enum { not, neg, typeof_ };
+    // `delete` removes a property and `void` discards its operand; both join `!`/`-`/`typeof`
+    // as prefix unary operators. delete's operand is a member/index reference (a bare
+    // identifier deletes nothing and yields false); void evaluates its operand and yields
+    // undefined.
+    pub const UnaryOp = enum { not, neg, typeof_, delete_, void_ };
     pub const Ternary = struct { cond: *Expr, then_: *Expr, else_: *Expr };
     // `++`/`--` on a named binding. prefix yields the new value, postfix the old.
     pub const Update = struct { inc: bool, prefix: bool, target: []const u8 };
@@ -103,13 +115,19 @@ pub const Stmt = union(enum) {
     // `try { } catch (e) { } finally { }`. Boxed: several optional fields, wider than a pointer.
     try_: *const Try,
     switch_: Switch,
+    // `do { body } while (cond);` - runs the body once, then while cond stays truthy.
+    do_while: DoWhile,
     // `break;` - exits the nearest enclosing loop or switch; a void tag (no labels).
     break_,
+    // `continue;` - jumps to the nearest enclosing loop's continue target (its update/cond);
+    // a void tag (no labels). Unlike break, a switch is not a continue target.
+    continue_,
 
     // var / let / const all declare one binding kind here; only is_const is tracked,
     // to reject reassignment. Block scoping and TDZ are not modeled.
     pub const VarDecl = struct { name: []const u8, value: ?*Expr, is_const: bool = false };
     pub const While = struct { cond: *Expr, body: *Stmt };
+    pub const DoWhile = struct { body: *Stmt, cond: *Expr };
     pub const For = struct { init: ?*Stmt, cond: ?*Expr, update: ?*Expr, body: *Stmt };
     pub const If = struct { cond: *Expr, then: *Stmt, else_: ?*Stmt };
     // A try statement. catch_binding is the `catch (e)` name (null for a bare `catch {}` or a

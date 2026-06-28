@@ -910,6 +910,69 @@ pub fn instance_of_chain(x: Value, proto: *const Object) bool {
     return false;
 }
 
+/// Does object `o` have property `atom`, own OR inherited through its prototype chain (the
+/// `in` operator's HasProperty)? Single-sourced so both VMs answer identically. Pure +
+/// allocator-free: own membership is a shape walk, inheritance the shared proto lookup.
+pub fn has_property(heap: *gc.Heap, o: *const Object, key: u32) bool {
+    if (o.shape.find_slot(key) != null) return true;
+    return object_proto_lookup(heap, o, key) != null;
+}
+
+/// Remove own property `atom` from `obj`, returning whether it is now absent (always true in
+/// this subset: every own property is configurable, and an already-absent key is a no-op
+/// success). REAL removal: the object transitions to a freshly built shape carrying every
+/// OTHER key in insertion order (shared via the shape-hash when an equal layout already
+/// exists), and the removed slot's value ref is dropped exactly once. Leak-safe: on error
+/// `obj` is left exactly as it was (the new slot buffer holds only copied bit-patterns, whose
+/// real refs still live in obj.slots, so discarding it drops nothing); on success the old
+/// (possibly shared) shape is released, the compacted slot buffer replaces the old one, and
+/// the heap byte total is adjusted for the shrink.
+pub fn delete_key(heap: *gc.Heap, obj: *Object, key: u32) gc.Error!bool {
+    const old_slot = obj.shape.find_slot(key) orelse return true; // absent: nothing to remove
+    const n = obj.shape.prop_count;
+    assert(n > 0);
+    assert(old_slot < n);
+    // Snapshot the current key layout in slot order before the shape is rebuilt.
+    const keys = try heap.gpa.alloc(u32, n);
+    defer heap.gpa.free(keys);
+    _ = own_atoms(obj, keys);
+    // The compacted slot buffer: one fewer entry, the surviving values re-laid in key order.
+    const new_slots: []Value = if (n > 1) try heap.gpa.alloc(Value, n - 1) else &.{};
+    errdefer if (n > 1) heap.gpa.free(new_slots);
+    // Build the new shape chain from a fresh proto-root, preserving every key but `key`.
+    var tip = try proto_root(heap, obj.shape.proto); // ref 1, owns its proto edge
+    errdefer gc.drop(heap, Value.ref(tip));
+    var dst: u32 = 0;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        if (keys[i] == key) continue;
+        const child = try get_or_create_child(heap, tip, keys[i], 0);
+        gc.drop(heap, Value.ref(tip)); // the child owns tip as its parent now
+        tip = child;
+        assert(dst < n - 1);
+        new_slots[dst] = obj.slots[i]; // copy the surviving value; the ref transfers on commit
+        dst += 1;
+    }
+    assert(dst == n - 1);
+    assert(tip.prop_count == n - 1);
+    // Commit (no further failure point): drop the removed value once, release the old shape +
+    // slot buffer, and install the rebuilt shape and compacted slots.
+    const removed = obj.slots[old_slot];
+    const old_len = obj.slots.len;
+    gc.drop(heap, removed);
+    gc.drop(heap, Value.ref(obj.shape)); // release the old (possibly shared) shape
+    heap.gpa.free(obj.slots); // a plain free moves the surviving refs to new_slots, not a drop
+    obj.shape = tip; // transfers tip's ref to the object
+    obj.slots = new_slots;
+    // Adjust the GC-heap byte total for the slot-buffer shrink (old freed, new charged).
+    const freed = old_len * @sizeOf(Value);
+    assert(heap.bytes_allocated >= freed);
+    heap.bytes_allocated -= freed;
+    heap.account_alloc((n - 1) * @sizeOf(Value));
+    assert(obj.slots.len >= obj.shape.prop_count);
+    return true;
+}
+
 /// Resolve `atom` along an OBJECT receiver's prototype chain: start at the receiver's
 /// own prototype (`o.shape.proto`), walk the `.shape.proto` links, then fall through to
 /// the intrinsic Object.prototype once. Bounded by proto_chain_max. Returns the holder
