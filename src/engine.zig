@@ -29,6 +29,7 @@ const reflect_b = @import("builtins/reflect.zig");
 const boolean_b = @import("builtins/boolean.zig");
 const symbol_b = @import("builtins/symbol.zig");
 const date_b = @import("builtins/date.zig");
+const error_b = @import("builtins/error.zig");
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -2241,9 +2242,15 @@ pub fn register_date(engine: *Engine) !void {
     try date_b.register_date(&engine.globals, &engine.heap);
 }
 
+/// Registers the `Error` global constructor + Error.prototype and the six NativeError subclasses
+/// (TypeError/RangeError/SyntaxError/ReferenceError/EvalError/URIError).
+pub fn register_error(engine: *Engine) !void {
+    try error_b.register_error(&engine.globals, &engine.heap);
+}
+
 /// The default host bundle (console + Math + the intrinsic prototypes + Object/String/JSON/
-/// Number/Reflect/Boolean/Date) for hosts that want the standard set; a sandboxed host instead
-/// calls only the registrars it chooses.
+/// Number/Reflect/Boolean/Date/Error) for hosts that want the standard set; a sandboxed host
+/// instead calls only the registrars it chooses.
 pub fn register_std(engine: *Engine) !void {
     try register_console(engine);
     try register_math(engine);
@@ -2257,6 +2264,7 @@ pub fn register_std(engine: *Engine) !void {
     try register_boolean(engine);
     try register_symbol(engine);
     try register_date(engine);
+    try register_error(engine);
 }
 
 test "engine: promiseAll resolves with the array of values" {
@@ -3681,6 +3689,34 @@ test "Date.now reports the host-injected time, never the OS clock" {
     e.set_time(9000000000000000); // > 8.64e15
     try e.run("new Date().getTime()");
     try std.testing.expect(std.math.isNan(e.completion().as_number()));
+}
+
+test "Error: the constructor + subclass battery matches the oracle on both backends" {
+    const ta = std.testing.allocator;
+    // new Error / new TypeError(...) build instances with an own message and an inherited name;
+    // toString joins them; subclass prototypes chain to Error.prototype. Every case ends in a
+    // string; both backends must agree and the heap returns to baseline.
+    const cases = [_][2][]const u8{
+        .{ "new Error(\"boom\").message", "boom" },
+        .{ "new Error(\"boom\").name", "Error" }, // inherited from Error.prototype
+        .{ "new Error(\"boom\").toString()", "Error: boom" },
+        .{ "new Error().message", "" }, // no argument -> inherited empty message
+        .{ "new Error().toString()", "Error" },
+        .{ "new TypeError(\"x\").name", "TypeError" },
+        .{ "new TypeError(\"x\").toString()", "TypeError: x" },
+        .{ "new RangeError(\"y\").message", "y" },
+        .{ "new ReferenceError(\"r\").toString()", "ReferenceError: r" },
+        .{ "new SyntaxError(\"s\").toString()", "SyntaxError: s" },
+        .{ "new EvalError(\"e\").name", "EvalError" },
+        .{ "new URIError(\"u\").name", "URIError" },
+        .{ "TypeError(\"z\").message", "z" }, // callable without new
+        .{ "Error.prototype.name", "Error" },
+        .{ "TypeError.prototype.name", "TypeError" },
+        .{ "String(typeof new TypeError())", "object" },
+        // the subclass prototype chains to Error.prototype.
+        .{ "String(Object.getPrototypeOf(TypeError.prototype) === Error.prototype)", "true" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
 
 test "register backend: an object self-cycle is reclaimed by the collector" {
