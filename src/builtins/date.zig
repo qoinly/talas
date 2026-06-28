@@ -75,10 +75,18 @@ fn date_now(ctx: *anyopaque, _: Value, _: []const Value) Value {
     return Value.num(@floatFromInt(host.time_ms));
 }
 
-// The epoch ms for a set of UTC calendar fields (month 0-based). A two-digit year (0..99) maps
-// to 1900+year. Any NaN field, or a year past the Date range, yields NaN. Shared by Date.UTC and
-// the multi-argument `new Date(...)`.
-fn fields_to_ms(
+// i64 field -> f64, the cast every setter spells when feeding a current field back into
+// make_time_value. A free function keeps the call sites under the column bound.
+fn fi(n: i64) f64 {
+    assert(n >= -8_700_000_000);
+    assert(n <= 8_700_000_000);
+    return @floatFromInt(n);
+}
+
+// The epoch ms for a set of UTC calendar fields (month 0-based, year taken literally - NO
+// two-digit remap). Any NaN field, or a year past the Date range, yields NaN. The shared core
+// of fields_to_ms (Date.UTC / new Date) and every field SETTER (which must NOT remap the year).
+fn make_time_value(
     year: f64,
     month: f64,
     day: f64,
@@ -91,8 +99,7 @@ fn fields_to_ms(
     if (std.math.isNan(year + month + day + hours + minutes + seconds + millis)) {
         return std.math.nan(f64);
     }
-    var y = @trunc(year);
-    if (y >= 0 and y <= 99) y = 1900 + y;
+    const y = @trunc(year);
     const mo = @trunc(month);
     const ym = y + @floor(mo / 12.0);
     const month_index = mo - @floor(mo / 12.0) * 12.0;
@@ -108,6 +115,23 @@ fn fields_to_ms(
         @trunc(seconds) * ms_per_sec +
         @trunc(millis);
     return time_clip(t);
+}
+
+// The epoch ms for a set of UTC calendar fields (month 0-based). A two-digit year (0..99) maps
+// to 1900+year, then make_time_value does the civil math. Shared by Date.UTC and the
+// multi-argument `new Date(...)`; the setters bypass this remap and call make_time_value.
+fn fields_to_ms(
+    year: f64,
+    month: f64,
+    day: f64,
+    hours: f64,
+    minutes: f64,
+    seconds: f64,
+    millis: f64,
+) f64 {
+    var y = @trunc(year);
+    if (y >= 0 and y <= 99) y = 1900 + y;
+    return make_time_value(y, month, day, hours, minutes, seconds, millis);
 }
 
 /// Date.UTC(year, month, day, hours, minutes, seconds, ms): the epoch ms for the UTC calendar
@@ -383,6 +407,308 @@ fn date_set_time(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return Value.num(t);
 }
 
+// The RAW stored time value of a Date instance as an f64 (NaN included), or null when `this`
+// is not a Date instance (no reserved time slot). Unlike instance_time, an invalid (NaN) Date
+// is NOT folded into null - the setters must distinguish "not a Date" from "a Date holding NaN".
+fn date_time_raw(host: *Host, this: Value) ?f64 {
+    if (!this.is(.object)) return null;
+    const v = this.as(Object).get_named(&host.heap.atoms, date_value_key);
+    return if (v.is(.number)) v.as_number() else null;
+}
+
+// Store `t` (already TimeClip'd by make_time_value) as the instance's time and return it as a
+// number. A failed store yields undefined (the spec cannot run out of memory here).
+fn store_time(host: *Host, this: Value, t: f64) Value {
+    assert(this.is(.object));
+    assert(std.math.isNan(t) or @abs(t) <= time_value_max);
+    this.as(Object).set_named(host.heap, date_value_key, Value.num(t)) catch return Value.undef;
+    return Value.num(t);
+}
+
+// The current calendar fields of a setter's receiver, or null when `this` is not a Date. When the
+// stored time is NaN, `reset_nan` chooses whether to seed from the epoch (setFullYear/setYear, the
+// only setters that revive an invalid Date) or to report the NaN so the caller stores NaN back.
+fn setter_fields(host: *Host, this: Value, reset_nan: bool) ?Fields {
+    const raw = date_time_raw(host, this) orelse return null;
+    if (std.math.isNan(raw)) {
+        if (!reset_nan) return null;
+        return decompose(0); // +0: setFullYear/setYear revive an invalid Date from the epoch
+    }
+    assert(@abs(raw) <= time_value_max);
+    return decompose(@intFromFloat(raw));
+}
+
+// The shared NaN/non-Date tail for a setter whose receiver has no usable fields: undefined when
+// `this` is not a Date, else store NaN back (the only way to reach here is an invalid Date that
+// does not revive). Spelled once so each setter's guard clause stays one line.
+fn setter_invalid(host: *Host, this: Value) Value {
+    if (date_time_raw(host, this) == null) return Value.undef; // not a Date
+    return store_time(host, this, std.math.nan(f64));
+}
+
+// setFullYear(year[, month[, date]]) / setUTCFullYear (no local zone, so identical): replace the
+// year (and optionally month/date), keeping the time-of-day, and revive an invalid Date from the
+// epoch. A non-Date receiver is undefined (a spec TypeError this subset cannot throw).
+fn date_set_full_year(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object)) return Value.undef;
+    const f = setter_fields(host, this, true) orelse return setter_invalid(host, this);
+    assert(f.month >= 0 and f.month <= 11);
+    assert(f.day >= 1 and f.day <= 31);
+    const y = value.to_number(arg_at(args, 0));
+    const mo = if (args.len > 1) value.to_number(args[1]) else fi(f.month);
+    const d = if (args.len > 2) value.to_number(args[2]) else fi(f.day);
+    const h = fi(f.hours);
+    const mi = fi(f.minutes);
+    const s = fi(f.seconds);
+    const ms = fi(f.millis);
+    return store_time(host, this, make_time_value(y, mo, d, h, mi, s, ms));
+}
+
+// setMonth(month[, date]): replace the month (and optionally date). An invalid Date stays invalid.
+fn date_set_month(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object)) return Value.undef;
+    const f = setter_fields(host, this, false) orelse return setter_invalid(host, this);
+    assert(f.month >= 0 and f.month <= 11);
+    assert(f.day >= 1 and f.day <= 31);
+    const y = fi(f.year);
+    const mo = value.to_number(arg_at(args, 0));
+    const d = if (args.len > 1) value.to_number(args[1]) else fi(f.day);
+    const h = fi(f.hours);
+    const mi = fi(f.minutes);
+    const s = fi(f.seconds);
+    const ms = fi(f.millis);
+    return store_time(host, this, make_time_value(y, mo, d, h, mi, s, ms));
+}
+
+// setDate(date): replace the day of the month. An invalid Date stays invalid.
+fn date_set_date(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object)) return Value.undef;
+    const f = setter_fields(host, this, false) orelse return setter_invalid(host, this);
+    assert(f.month >= 0 and f.month <= 11);
+    assert(f.hours >= 0 and f.hours <= 23);
+    const y = fi(f.year);
+    const mo = fi(f.month);
+    const d = value.to_number(arg_at(args, 0));
+    const h = fi(f.hours);
+    const mi = fi(f.minutes);
+    const s = fi(f.seconds);
+    const ms = fi(f.millis);
+    return store_time(host, this, make_time_value(y, mo, d, h, mi, s, ms));
+}
+
+// setHours(hours[, min[, sec[, ms]]]): replace the time-of-day fields from hours onward, each
+// trailing field defaulting to the current value. An invalid Date stays invalid.
+fn date_set_hours(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object)) return Value.undef;
+    const f = setter_fields(host, this, false) orelse return setter_invalid(host, this);
+    assert(f.minutes >= 0 and f.minutes <= 59);
+    assert(f.seconds >= 0 and f.seconds <= 59);
+    const y = fi(f.year);
+    const mo = fi(f.month);
+    const d = fi(f.day);
+    const h = value.to_number(arg_at(args, 0));
+    const mi = if (args.len > 1) value.to_number(args[1]) else fi(f.minutes);
+    const s = if (args.len > 2) value.to_number(args[2]) else fi(f.seconds);
+    const ms = if (args.len > 3) value.to_number(args[3]) else fi(f.millis);
+    return store_time(host, this, make_time_value(y, mo, d, h, mi, s, ms));
+}
+
+// setMinutes(min[, sec[, ms]]): replace the minutes (and optionally seconds/ms), keeping hours.
+fn date_set_minutes(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object)) return Value.undef;
+    const f = setter_fields(host, this, false) orelse return setter_invalid(host, this);
+    assert(f.hours >= 0 and f.hours <= 23);
+    assert(f.seconds >= 0 and f.seconds <= 59);
+    const y = fi(f.year);
+    const mo = fi(f.month);
+    const d = fi(f.day);
+    const h = fi(f.hours);
+    const mi = value.to_number(arg_at(args, 0));
+    const s = if (args.len > 1) value.to_number(args[1]) else fi(f.seconds);
+    const ms = if (args.len > 2) value.to_number(args[2]) else fi(f.millis);
+    return store_time(host, this, make_time_value(y, mo, d, h, mi, s, ms));
+}
+
+// setSeconds(sec[, ms]): replace the seconds (and optionally ms), keeping hours and minutes.
+fn date_set_seconds(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object)) return Value.undef;
+    const f = setter_fields(host, this, false) orelse return setter_invalid(host, this);
+    assert(f.hours >= 0 and f.hours <= 23);
+    assert(f.minutes >= 0 and f.minutes <= 59);
+    const y = fi(f.year);
+    const mo = fi(f.month);
+    const d = fi(f.day);
+    const h = fi(f.hours);
+    const mi = fi(f.minutes);
+    const s = value.to_number(arg_at(args, 0));
+    const ms = if (args.len > 1) value.to_number(args[1]) else fi(f.millis);
+    return store_time(host, this, make_time_value(y, mo, d, h, mi, s, ms));
+}
+
+// setMilliseconds(ms): replace the millisecond field, keeping every other field.
+fn date_set_millis(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object)) return Value.undef;
+    const f = setter_fields(host, this, false) orelse return setter_invalid(host, this);
+    assert(f.hours >= 0 and f.hours <= 23);
+    assert(f.seconds >= 0 and f.seconds <= 59);
+    const y = fi(f.year);
+    const mo = fi(f.month);
+    const d = fi(f.day);
+    const h = fi(f.hours);
+    const mi = fi(f.minutes);
+    const s = fi(f.seconds);
+    const ms = value.to_number(arg_at(args, 0));
+    return store_time(host, this, make_time_value(y, mo, d, h, mi, s, ms));
+}
+
+// getYear() (Annex B): YearFromTime - 1900 for the instance, NaN for an invalid Date. Distinct
+// from getFullYear, which returns the full year.
+fn date_get_year(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const t = instance_time(host, this) orelse return Value.num(std.math.nan(f64));
+    return Value.num(@floatFromInt(decompose(t).year - 1900));
+}
+
+// setYear(year) (Annex B): like setFullYear with one argument, but a year in 0..99 maps to
+// 1900+year. Revives an invalid Date from the epoch; a NaN year argument stores NaN.
+fn date_set_year(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object)) return Value.undef;
+    const f = setter_fields(host, this, true) orelse return setter_invalid(host, this);
+    assert(f.month >= 0 and f.month <= 11);
+    assert(f.day >= 1 and f.day <= 31);
+    const yn = value.to_number(arg_at(args, 0));
+    if (std.math.isNan(yn)) return store_time(host, this, std.math.nan(f64));
+    const yt = @trunc(yn);
+    const y = if (yt >= 0 and yt <= 99) 1900 + yt else yt;
+    const mo = fi(f.month);
+    const d = fi(f.day);
+    const h = fi(f.hours);
+    const mi = fi(f.minutes);
+    const s = fi(f.seconds);
+    const ms = fi(f.millis);
+    return store_time(host, this, make_time_value(y, mo, d, h, mi, s, ms));
+}
+
+// The 3-letter weekday abbreviation for a UTC weekday index (0 = Sunday), for the toString family.
+fn weekday_name(w: i64) []const u8 {
+    assert(w >= 0 and w <= 6);
+    const names = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    return names[@intCast(w)];
+}
+
+// The 3-letter month abbreviation for a 0-based month index, for the toString family.
+fn month_name(m: i64) []const u8 {
+    assert(m >= 0 and m <= 11);
+    const names = [_][]const u8{
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    };
+    return names[@intCast(m)];
+}
+
+// The signed year, zero-padded to at least 4 digits ("1970", "0001", "-0044", "275760"), the
+// DateString/toUTCString year form. The magnitude is cast unsigned so "{d:0>4}" omits the sign.
+fn format_year(arena: std.mem.Allocator, year: i64) std.mem.Allocator.Error![]const u8 {
+    assert(@abs(year) <= year_abs_max);
+    const sign: []const u8 = if (year < 0) "-" else "";
+    const mag: u64 = @intCast(if (year < 0) -year else year);
+    return std.fmt.allocPrint(arena, "{s}{d:0>4}", .{ sign, mag });
+}
+
+// "Www Mmm DD YYYY" (e.g. "Thu Jan 01 1970"), the DateString of the toString/toDateString family.
+fn format_date_part(arena: std.mem.Allocator, f: Fields) std.mem.Allocator.Error![]const u8 {
+    const yr = try format_year(arena, f.year);
+    return std.fmt.allocPrint(arena, "{s} {s} {d:0>2} {s}", .{
+        weekday_name(f.weekday), month_name(f.month), @as(u64, @intCast(f.day)), yr,
+    });
+}
+
+// "HH:mm:ss GMT", the TimeString of the toString/toTimeString family (UTC, so no offset here).
+fn format_time_part(arena: std.mem.Allocator, f: Fields) std.mem.Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{d:0>2}:{d:0>2}:{d:0>2} GMT", .{
+        @as(u64, @intCast(f.hours)), @as(u64, @intCast(f.minutes)), @as(u64, @intCast(f.seconds)),
+    });
+}
+
+// The engine has no local time zone, so the zone suffix is always UTC's.
+const tz_suffix = "+0000 (Coordinated Universal Time)";
+
+// Hand a freshly formatted string back as an owned Value (undefined on OOM).
+fn string_result(host: *Host, text: []const u8) Value {
+    assert(text.len > 0);
+    const s = value.new_string(host.heap, text) catch return Value.undef;
+    return Value.ref(s);
+}
+
+// toString(): "Www Mmm DD YYYY HH:mm:ss GMT+0000 (Coordinated Universal Time)", or "Invalid Date".
+fn date_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const t = instance_time(host, this) orelse {
+        if (date_time_raw(host, this) == null) return Value.undef; // not a Date
+        return string_result(host, "Invalid Date");
+    };
+    const f = decompose(t);
+    const date_part = format_date_part(host.arena, f) catch return Value.undef;
+    const time_part = format_time_part(host.arena, f) catch return Value.undef;
+    const text = std.fmt.allocPrint(
+        host.arena,
+        "{s} {s}{s}",
+        .{ date_part, time_part, tz_suffix },
+    ) catch return Value.undef;
+    return string_result(host, text);
+}
+
+// toDateString(): the DateString only ("Www Mmm DD YYYY"), or "Invalid Date".
+fn date_to_date_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const t = instance_time(host, this) orelse {
+        if (date_time_raw(host, this) == null) return Value.undef;
+        return string_result(host, "Invalid Date");
+    };
+    const text = format_date_part(host.arena, decompose(t)) catch return Value.undef;
+    return string_result(host, text);
+}
+
+// toTimeString(): the TimeString + zone ("HH:mm:ss GMT+0000 (...)"), or "Invalid Date".
+fn date_to_time_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const t = instance_time(host, this) orelse {
+        if (date_time_raw(host, this) == null) return Value.undef;
+        return string_result(host, "Invalid Date");
+    };
+    const time_part = format_time_part(host.arena, decompose(t)) catch return Value.undef;
+    const text = std.fmt.allocPrint(
+        host.arena,
+        "{s}{s}",
+        .{ time_part, tz_suffix },
+    ) catch return Value.undef;
+    return string_result(host, text);
+}
+
+// toUTCString(): "Www, DD Mmm YYYY HH:mm:ss GMT", or "Invalid Date".
+fn date_to_utc_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const t = instance_time(host, this) orelse {
+        if (date_time_raw(host, this) == null) return Value.undef;
+        return string_result(host, "Invalid Date");
+    };
+    const f = decompose(t);
+    const yr = format_year(host.arena, f.year) catch return Value.undef;
+    const time_part = format_time_part(host.arena, f) catch return Value.undef;
+    const text = std.fmt.allocPrint(host.arena, "{s}, {d:0>2} {s} {s} {s}", .{
+        weekday_name(f.weekday), @as(u64, @intCast(f.day)), month_name(f.month), yr, time_part,
+    }) catch return Value.undef;
+    return string_result(host, text);
+}
+
 // The ISO 8601 text for an instance time. The year is 4 zero-padded digits in 0..9999, else the
 // extended +-6-digit form. Each field is cast to an unsigned integer for zero-padding, since
 // Zig's "{d:0>N}" forces a sign on a signed value.
@@ -468,13 +794,22 @@ fn js_date_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(obj);
 }
 
-// `Date(...)` called as a function (no new): the spec ignores the arguments and returns a string
-// for the current time. This subset returns the ISO text of the host clock.
+// `Date(...)` called as a function (no new): the spec ignores the arguments and returns the
+// toString text for the current host clock (the "Www Mmm DD YYYY HH:mm:ss GMT..." form).
 fn js_date_call(ctx: *anyopaque, _: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const text = format_iso(host.arena, host.time_ms) catch return Value.undef;
-    const s = value.new_string(host.heap, text) catch return Value.undef;
-    return Value.ref(s);
+    const t = time_clip(@floatFromInt(host.time_ms));
+    if (!std.math.isFinite(t)) return string_result(host, "Invalid Date");
+    assert(@abs(t) <= time_value_max);
+    const f = decompose(@intFromFloat(t));
+    const date_part = format_date_part(host.arena, f) catch return Value.undef;
+    const time_part = format_time_part(host.arena, f) catch return Value.undef;
+    const text = std.fmt.allocPrint(
+        host.arena,
+        "{s} {s}{s}",
+        .{ date_part, time_part, tz_suffix },
+    ) catch return Value.undef;
+    return string_result(host, text);
 }
 
 pub fn build_date_proto(heap: *gc.Heap) gc.Error!*Object {
@@ -503,7 +838,34 @@ pub fn build_date_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "getUTCSeconds", Value.from_native(&date_get_seconds));
     try p.set_named(heap, "getMilliseconds", Value.from_native(&date_get_millis));
     try p.set_named(heap, "getUTCMilliseconds", Value.from_native(&date_get_millis));
-    assert(p.shape.prop_count == 22);
+    // The field SETTERS. No local time zone, so each local setter equals its UTC counterpart.
+    try p.set_named(heap, "setFullYear", Value.from_native(&date_set_full_year));
+    try p.set_named(heap, "setUTCFullYear", Value.from_native(&date_set_full_year));
+    try p.set_named(heap, "setMonth", Value.from_native(&date_set_month));
+    try p.set_named(heap, "setUTCMonth", Value.from_native(&date_set_month));
+    try p.set_named(heap, "setDate", Value.from_native(&date_set_date));
+    try p.set_named(heap, "setUTCDate", Value.from_native(&date_set_date));
+    try p.set_named(heap, "setHours", Value.from_native(&date_set_hours));
+    try p.set_named(heap, "setUTCHours", Value.from_native(&date_set_hours));
+    try p.set_named(heap, "setMinutes", Value.from_native(&date_set_minutes));
+    try p.set_named(heap, "setUTCMinutes", Value.from_native(&date_set_minutes));
+    try p.set_named(heap, "setSeconds", Value.from_native(&date_set_seconds));
+    try p.set_named(heap, "setUTCSeconds", Value.from_native(&date_set_seconds));
+    try p.set_named(heap, "setMilliseconds", Value.from_native(&date_set_millis));
+    try p.set_named(heap, "setUTCMilliseconds", Value.from_native(&date_set_millis));
+    // Annex B getYear/setYear (1900-relative year).
+    try p.set_named(heap, "getYear", Value.from_native(&date_get_year));
+    try p.set_named(heap, "setYear", Value.from_native(&date_set_year));
+    // The human-readable string forms (all UTC, the engine's only zone).
+    try p.set_named(heap, "toString", Value.from_native(&date_to_string));
+    try p.set_named(heap, "toDateString", Value.from_native(&date_to_date_string));
+    try p.set_named(heap, "toTimeString", Value.from_native(&date_to_time_string));
+    try p.set_named(heap, "toUTCString", Value.from_native(&date_to_utc_string));
+    try p.set_named(heap, "toGMTString", Value.from_native(&date_to_utc_string)); // Annex B alias
+    try p.set_named(heap, "toLocaleString", Value.from_native(&date_to_string));
+    try p.set_named(heap, "toLocaleDateString", Value.from_native(&date_to_date_string));
+    try p.set_named(heap, "toLocaleTimeString", Value.from_native(&date_to_time_string));
+    assert(p.shape.prop_count == 46);
     return p;
 }
 
@@ -548,7 +910,7 @@ test "build_date frees every partial allocation and leaks nothing under OOM" {
     // through the dropped builder refs) must be reclaimed by heap.deinit's collection - every case
     // is the leak oracle (heap.deinit asserts live_count == 0).
     var fail_index: usize = 0;
-    while (fail_index < 220) : (fail_index += 1) {
+    while (fail_index < 360) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(
             std.testing.allocator,
             .{ .fail_index = fail_index },
@@ -622,6 +984,79 @@ test "Date.prototype: instances + getters + toISOString match the oracle on both
         .{ "String(new Date(Number.NaN).getTime())", "NaN" },
         // setTime mutates the instance, observable through getTime.
         .{ "var d = new Date(0); d.setTime(1000); String(d.getTime())", "1000" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Date.prototype: the field SETTERS match the oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // Each setter mutates the instance and returns the new time value; a getter or toISOString
+    // then observes it. The receiver is a function-free frame local, so the heap returns to
+    // baseline. The UTC and local setter are one and the same here (no local time zone).
+    const cases = [_][2][]const u8{
+        // setFullYear with one/two/three args; the trailing fields keep their current values.
+        .{ "var d=new Date(0); d.setFullYear(2000); String(d.getUTCFullYear())", "2000" },
+        .{ "var d=new Date(0); d.setFullYear(2000,5); String(d.getUTCMonth())", "5" },
+        .{
+            "var d=new Date(0); d.setFullYear(2000,5,15); d.toISOString()",
+            "2000-06-15T00:00:00.000Z",
+        },
+        // setFullYear returns the new time value (the epoch ms).
+        .{ "String(new Date(0).setFullYear(1970))", "0" },
+        // a two-digit year is taken LITERALLY by setFullYear (no 1900 remap).
+        .{ "var d=new Date(0); d.setFullYear(99); String(d.getUTCFullYear())", "99" },
+        // setMonth rolls over into the next year; setDate past the month length rolls forward.
+        .{
+            "var d=new Date(946684800000); d.setMonth(13); d.toISOString()",
+            "2001-02-01T00:00:00.000Z",
+        },
+        .{ "var d=new Date(0); d.setDate(32); d.toISOString()", "1970-02-01T00:00:00.000Z" },
+        // setHours/Minutes/Seconds/Milliseconds, including the multi-arg setHours form.
+        .{ "var d=new Date(0); d.setHours(1,2,3,4); d.toISOString()", "1970-01-01T01:02:03.004Z" },
+        .{ "var d=new Date(0); d.setMinutes(30); String(d.getUTCMinutes())", "30" },
+        .{ "var d=new Date(0); d.setSeconds(45); String(d.getUTCSeconds())", "45" },
+        .{ "var d=new Date(0); d.setMilliseconds(123); String(d.getUTCMilliseconds())", "123" },
+        // the UTC variants resolve to the same native (no local zone).
+        .{ "var d=new Date(0); d.setUTCFullYear(2010); String(d.getUTCFullYear())", "2010" },
+        // setFullYear REVIVES an invalid Date from the epoch; setMonth on a NaN Date stays NaN.
+        .{
+            "var d=new Date(Number.NaN); d.setFullYear(1999); d.toISOString()",
+            "1999-01-01T00:00:00.000Z",
+        },
+        .{ "var d=new Date(Number.NaN); d.setMonth(5); String(d.getTime())", "NaN" },
+        // a NaN argument poisons the result.
+        .{ "var d=new Date(0); d.setHours(Number.NaN); String(d.getTime())", "NaN" },
+        // Annex B getYear/setYear (1900-relative; 0..99 remaps to 1900+year).
+        .{ "String(new Date(0).getYear())", "70" },
+        .{ "var d=new Date(0); d.setYear(99); String(d.getUTCFullYear())", "1999" },
+        .{ "var d=new Date(0); d.setYear(2025); String(d.getUTCFullYear())", "2025" },
+        // a non-Date receiver yields undefined (the spec TypeError this subset cannot throw).
+        .{ "String((5).setFullYear)", "undefined" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Date.prototype: the human-readable string forms match the oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // toString/toDateString/toTimeString/toUTCString in the engine's only (UTC) zone, plus the
+    // "Invalid Date" sentinel. Every case ends in a string; both backends must agree.
+    const cases = [_][2][]const u8{
+        .{
+            "new Date(0).toString()",
+            "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)",
+        },
+        .{ "new Date(0).toDateString()", "Thu Jan 01 1970" },
+        .{ "new Date(0).toTimeString()", "00:00:00 GMT+0000 (Coordinated Universal Time)" },
+        .{ "new Date(0).toUTCString()", "Thu, 01 Jan 1970 00:00:00 GMT" },
+        .{ "new Date(0).toGMTString()", "Thu, 01 Jan 1970 00:00:00 GMT" },
+        .{ "new Date(1700000000123).toUTCString()", "Tue, 14 Nov 2023 22:13:20 GMT" },
+        .{ "new Date(1700000000123).toDateString()", "Tue Nov 14 2023" },
+        .{ "new Date(Number.NaN).toString()", "Invalid Date" },
+        .{ "new Date(Number.NaN).toUTCString()", "Invalid Date" },
+        // toLocale* alias the plain forms (no Intl in subset).
+        .{ "new Date(0).toLocaleDateString()", "Thu Jan 01 1970" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
