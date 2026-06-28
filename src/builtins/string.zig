@@ -12,6 +12,7 @@ const common = @import("common.zig");
 
 const Value = value.Value;
 const Object = value.Object;
+const Array = value.Array;
 const Host = host_iface.Host;
 const Globals = host_iface.Globals;
 
@@ -587,6 +588,62 @@ fn string_split(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return strings_to_array(host, parts.items);
 }
 
+// ToLength of a raw `length`: a NaN or non-positive value is 0; otherwise floor, then bound to
+// the array length cap so an adversarial length cannot drive an unbounded segment loop.
+fn raw_length(n: f64) usize {
+    if (std.math.isNan(n) or n <= 0) return 0;
+    const capf: f64 = @floatFromInt(limits.array_len_max);
+    const out: usize = if (n >= capf) limits.array_len_max else @intFromFloat(@floor(n));
+    assert(out <= limits.array_len_max);
+    return out;
+}
+
+// The i-th raw segment, whether `raw` is an array (a direct element) or an ordinary object
+// (an indexed own property read; a missing index reads undefined, ToString'd to "undefined").
+fn raw_segment(atoms: *const @import("../atom.zig").AtomTable, raw: Value, i: usize) Value {
+    assert(raw.is(.array) or raw.is(.object));
+    if (raw.is(.array)) {
+        const items = raw.as(Array).items;
+        return if (i < items.len) items[i] else Value.undef;
+    }
+    var kb: [20]u8 = undefined;
+    const ks = std.fmt.bufPrint(&kb, "{d}", .{i}) catch return Value.undef;
+    return raw.as(Object).get_named(atoms, ks);
+}
+
+// String.raw(template, ...substitutions): the tag-function form of a template literal. Reads
+// template.raw, then concatenates each raw segment (ToString'd) interleaved with the
+// substitutions (ToString'd, "" past the last). A non-object template or a non-object
+// template.raw is a TypeError in the spec (a native cannot throw), so it yields "".
+fn string_raw(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const atoms = &host.heap.atoms;
+    const tmpl = arg_at(args, 0);
+    const raw = if (tmpl.is(.object)) tmpl.as(Object).get_named(atoms, "raw") else Value.undef;
+    const count: usize = if (raw.is(.array))
+        @min(raw.as(Array).items.len, limits.array_len_max)
+    else if (raw.is(.object))
+        raw_length(value.to_number(raw.as(Object).get_named(atoms, "length")))
+    else
+        0;
+    assert(count <= limits.array_len_max);
+    const num_subs = if (args.len > 0) args.len - 1 else 0;
+    var buf: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const seg = value.to_string(host.arena, raw_segment(atoms, raw, i)) catch return Value.undef;
+        buf.appendSlice(host.arena, seg) catch return Value.undef;
+        if (i + 1 == count) break;
+        if (i < num_subs) {
+            const sub = value.to_string(host.arena, args[i + 1]) catch return Value.undef;
+            buf.appendSlice(host.arena, sub) catch return Value.undef;
+        }
+    }
+    const s = value.new_string(host.heap, buf.items) catch return Value.undef;
+    return Value.ref(s);
+}
+
 pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
@@ -638,12 +695,13 @@ pub fn build_string(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     try o.set_named(heap, value.call_handler_key, Value.from_native(&js_string));
     try o.set_named(heap, "fromCharCode", Value.from_native(&string_from_char_code));
     try o.set_named(heap, "fromCodePoint", Value.from_native(&string_from_code_point));
+    try o.set_named(heap, "raw", Value.from_native(&string_raw));
     gc.dup(Value.ref(proto)); // the `prototype` slot owns its own ref
     o.set_named(heap, "prototype", Value.ref(proto)) catch |err| {
         gc.drop(heap, Value.ref(proto));
         return err;
     };
-    assert(o.shape.prop_count == 4);
+    assert(o.shape.prop_count == 5);
     return o;
 }
 
@@ -769,6 +827,11 @@ test "String.prototype: replace/replaceAll/split/normalize match the oracle on b
         .{ "String.fromCharCode(72, 105)", "Hi" }, // code units 0..255 round-trip
         .{ "String(String.fromCharCode().length)", "0" }, // no args -> ""
         .{ "String.fromCodePoint(72, 105)", "Hi" },
+        // String.raw: raw segments interleaved with substitutions; "" past the last sub.
+        .{ "String.raw({raw: [\"a\", \"b\", \"c\"]}, 1, 2)", "a1b2c" },
+        .{ "String.raw({raw: [\"a\", \"b\", \"c\"]}, 1)", "a1bc" }, // missing sub -> ""
+        .{ "String(String.raw({raw: []}).length)", "0" }, // empty raw -> ""
+        .{ "String.raw({raw: {length: 2, \"0\": \"x\", \"1\": \"y\"}}, \"-\")", "x-y" },
         // this coercion: a non-string receiver is ToString'd (RequireObjectCoercible). The
         // method is borrowed onto a number/boolean prototype, then called on the primitive.
         .{ "Number.prototype.cc = String.prototype.concat; (12).cc(\"y\")", "12y" },

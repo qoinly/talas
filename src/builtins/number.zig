@@ -437,6 +437,10 @@ pub fn register_number(globals: *Globals, heap: *gc.Heap) !void {
     try host_iface.define_native(globals, heap, "parseFloat", &js_parse_float);
     try host_iface.define_native(globals, heap, "isNaN", &global_is_nan);
     try host_iface.define_native(globals, heap, "isFinite", &global_is_finite);
+    // The numeric value-property globals (spec 19.1): bare `Infinity` and `NaN`. Both are
+    // immediates (no refcount), distinct from the Number.POSITIVE_INFINITY / Number.NaN slots.
+    try host_iface.define_global(globals, heap, "Infinity", Value.num(std.math.inf(f64)));
+    try host_iface.define_global(globals, heap, "NaN", Value.num(std.math.nan(f64)));
     host_iface.set_kind_proto(heap, .number, proto);
 }
 
@@ -507,6 +511,11 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "String(Number(true))", "1" },
         .{ "String(Number())", "0" },
         .{ "String(Number(\"  3.5  \"))", "3.5" }, // ToNumber trims and parses
+        // The bare numeric value-property globals (spec 19.1).
+        .{ "String(Infinity > 0)", "true" },
+        .{ "String(Infinity === Number.POSITIVE_INFINITY)", "true" },
+        .{ "String(NaN !== NaN)", "true" }, // NaN is the one value not equal to itself
+        .{ "String(isNaN(NaN))", "true" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
