@@ -125,6 +125,17 @@ pub const Host = struct {
     pub fn set_global(self: *Host, name: []const u8, v: Value) !void {
         return self.globals.set(self.persist, self.heap, name, v);
     }
+
+    /// Re-enter the active backend to invoke `callee` with `args` - the VM re-entry a
+    /// callback built-in (Array.prototype.map/forEach/...) drives. Routes to the register VM
+    /// when a register-backend run set vm_reg, else the stack VM (vm is set whenever a stack
+    /// run is live). `args` are BORROWED (call_value dups what it keeps); the returned Value
+    /// is OWNED by the caller. An error (a thrown callback, OOM, a non-callable callee)
+    /// propagates; the thrown value was already released at the call_value boundary.
+    pub fn call_value(self: *Host, callee: Value, args: []const Value) !Value {
+        if (self.vm_reg) |vr| return vr.call_value(callee, args);
+        return self.vm.call_value(callee, args);
+    }
 };
 
 // ---- the built-in registration surface ----

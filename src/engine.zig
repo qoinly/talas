@@ -2188,6 +2188,12 @@ pub fn register_object(engine: *Engine) !void {
     try object_b.register_object(&engine.globals, &engine.heap);
 }
 
+/// Registers the `Array` constructor global (the isArray static). Its `.prototype` IS the
+/// intrinsic Array.prototype, building it first if a host omitted it.
+pub fn register_array(engine: *Engine) !void {
+    try array_b.register_array(&engine.globals, &engine.heap);
+}
+
 /// Registers the `Number` global (predicates + constants + parsers), the bare numeric
 /// globals (parseInt/parseFloat/isNaN/isFinite), and Number.prototype (wired into kind_proto).
 pub fn register_number(engine: *Engine) !void {
@@ -2202,6 +2208,7 @@ pub fn register_std(engine: *Engine) !void {
     try register_math(engine);
     try register_prototypes(engine);
     try register_object(engine);
+    try register_array(engine);
     try register_string(engine);
     try register_json(engine);
     try register_number(engine);
@@ -2708,6 +2715,65 @@ test "register backend: the Object builtin matches the stack oracle and leaks no
         // Steady-state leak oracle: the run's transients are freed, so a second run
         // returns to the same live-object count - no per-run leak. (deinit's own assert
         // catches a teardown leak.)
+        const after_first = reg.gc_object_count();
+        try reg.run_register(src);
+        try std.testing.expectEqual(after_first, reg.gc_object_count());
+    }
+}
+
+test "register backend: the Array builtin matches the stack oracle and leaks nothing" {
+    const ta = std.testing.allocator;
+    // The Array methods include the CALLBACK iterators (map/filter/forEach/reduce/some/every),
+    // which re-enter the VM through host.call_value. Byte-identity is therefore NOT by
+    // construction: both backends must drive the callback closure identically. Each completion
+    // is reduced to a string/number/boolean (JSON.stringify for the array results) so
+    // expect_same_completion can compare it; each script is also run twice on the register
+    // backend to assert no per-run leak (the throwing-callback case must release its partial
+    // result array on both runs).
+    // A single-parameter arrow is written with parenthesized params - (x)=>... - since the
+    // subset's parser does not accept the bare-identifier arrow head.
+    const scripts = [_][]const u8{
+        "JSON.stringify([1,2,3].map((x)=>x*2))", // -> [2,4,6]
+        "JSON.stringify([1,2,3].filter((x)=>x>1))", // -> [2,3]
+        "var s=0; [1,2,3].forEach((x)=>{s=s+x;}); s", // forEach accumulating -> 6
+        "[1,2,3].reduce((a,b)=>a+b,0)", // -> 6
+        "[1,2,3].reduce((a,b)=>a+b)", // reduce with no initial value -> 6
+        "[1,2,3].indexOf(2)", // -> 1
+        "[1,2,3].includes(3)", // -> true
+        "[1,2,3].join(\"-\")", // -> "1-2-3"
+        "JSON.stringify([1,2,3].slice(1))", // -> [2,3]
+        "JSON.stringify([1,2,3].concat([4]))", // -> [1,2,3,4]
+        "Array.isArray([])", // -> true
+        "Array.isArray(1)", // -> false
+        "JSON.stringify([].map((x)=>x))", // empty-array map -> []
+        "JSON.stringify([].filter((x)=>x))", // empty-array filter -> []
+        "[1,2,3].some((x)=>x>2)", // -> true
+        "[1,2,3].every((x)=>x>0)", // -> true
+        "[1,2,3].find((x)=>x>1)", // -> 2
+        "[1,2,3].findIndex((x)=>x>1)", // -> 1
+        // A callback that THROWS: map catches the call_value error, releases the partial
+        // result array, and completes with undefined - identical on both backends, leak-clean.
+        "[1,2,3].map((x)=>{throw 7;})", // -> undefined
+        // A callback that FREES the found/kept element's last array slot mid-iteration:
+        // find/filter own a ref across the callback, so the returned element survives the
+        // drop instead of dangling (the use-after-free guard).
+        "[{tag:1}].find((x,i,a)=>{a.pop();return true;}).tag", // -> 1 (element outlives a.pop())
+        "[{tag:7},{tag:8}].filter((x,i,a)=>{if(i===0)a.pop();return true;}).length", // -> 2
+        "Array.prototype.constructor===Array", // -> true
+    };
+    for (scripts) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try register_std(&oracle);
+        try oracle.run_script(src);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try register_std(&reg);
+        try reg.run_register(src);
+        expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+            std.debug.print("register/oracle mismatch on script: {s}\n", .{src});
+            return err;
+        };
         const after_first = reg.gc_object_count();
         try reg.run_register(src);
         try std.testing.expectEqual(after_first, reg.gc_object_count());
