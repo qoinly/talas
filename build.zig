@@ -4,15 +4,16 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // The backend selector: false routes the engine through the stack VM (the always-green
-    // oracle), true through the register VM. The engine reads it via the `build_options`
-    // import and picks the compiler+VM with a COMPTIME branch, so the unused backend is
-    // dead-stripped (the register VM only links into a -Dregister_vm=true build).
+    // The backend selector, defaulting to the register VM: true routes the engine through the
+    // register VM (the default backend), false through the stack VM (kept as the always-green
+    // byte-identical oracle). The engine reads it via the `build_options` import and picks the
+    // compiler+VM with a COMPTIME branch, so the unused backend is dead-stripped (the stack VM
+    // only links into a -Dregister_vm=false build).
     const register_vm = b.option(
         bool,
         "register_vm",
-        "Route the engine through the register VM backend instead of the stack VM",
-    ) orelse false;
+        "Route the engine through the register VM (default) or, when false, the stack VM oracle",
+    ) orelse true;
     const build_options = b.addOptions();
     build_options.addOption(bool, "register_vm", register_vm);
     const build_options_mod = build_options.createModule();
