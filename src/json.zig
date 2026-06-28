@@ -6,6 +6,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("value.zig");
 const gc = @import("gc.zig");
+const atom = @import("atom.zig");
 const limits = @import("limits.zig");
 
 const Value = value.Value;
@@ -216,6 +217,131 @@ pub fn parse(heap: *gc.Heap, arena: std.mem.Allocator, source: []const u8) Error
     return v;
 }
 
+// The serializer touches the GC heap only for reads (borrowed values); the text it builds
+// lives in the caller's arena. Recursion is bounded by json_depth_max.
+pub const StringifyError = error{ NestingTooDeep, OutOfMemory };
+
+/// Serialize `v` to a JSON text in `arena` (arena bytes only - it retains no GC reference).
+/// The caller filters a top-level undefined/function to undefined; here those serialize to
+/// "null" (the value they take inside an array). Object keys read their names from `atoms`.
+pub fn stringify(
+    arena: std.mem.Allocator,
+    atoms: *const atom.AtomTable,
+    v: Value,
+) StringifyError![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try write_value(arena, atoms, &buf, v, 0);
+    return buf.items;
+}
+
+fn write_value(
+    arena: std.mem.Allocator,
+    atoms: *const atom.AtomTable,
+    buf: *std.ArrayList(u8),
+    v: Value,
+    depth: u32,
+) StringifyError!void {
+    if (depth >= limits.json_depth_max) return error.NestingTooDeep;
+    switch (v.kind()) {
+        .boolean => try buf.appendSlice(arena, if (v.as_bool()) "true" else "false"),
+        .number => {
+            const n = v.as_number();
+            // A non-finite number has no JSON form; the spec serializes it as null.
+            if (!std.math.isFinite(n)) {
+                try buf.appendSlice(arena, "null");
+            } else {
+                try buf.appendSlice(arena, try value.number_to_string(arena, n));
+            }
+        },
+        .string => try write_string(arena, buf, v.as(value.String).bytes),
+        .array => try write_array(arena, atoms, buf, v.as(value.Array).items, depth),
+        .object => try write_object(arena, atoms, buf, v.as(Object), depth),
+        // null, undefined, functions, and every other reference kind serialize to null (an
+        // undefined/function element takes this value; a top-level one the caller filtered).
+        else => try buf.appendSlice(arena, "null"),
+    }
+}
+
+fn write_array(
+    arena: std.mem.Allocator,
+    atoms: *const atom.AtomTable,
+    buf: *std.ArrayList(u8),
+    items: []const Value,
+    depth: u32,
+) StringifyError!void {
+    try buf.append(arena, '[');
+    for (items, 0..) |elem, i| {
+        if (i > 0) try buf.append(arena, ',');
+        // An undefined/function element serializes to null (write_value maps it).
+        try write_value(arena, atoms, buf, elem, depth + 1);
+    }
+    try buf.append(arena, ']');
+}
+
+fn write_object(
+    arena: std.mem.Allocator,
+    atoms: *const atom.AtomTable,
+    buf: *std.ArrayList(u8),
+    obj: *const Object,
+    depth: u32,
+) StringifyError!void {
+    try buf.append(arena, '{');
+    // Own keys in insertion order: slot_index IS the insertion order (add-only subset). Walk
+    // the shape chain (newest-first) into a slot-indexed scratch, then emit slots in order.
+    const n = obj.shape.prop_count;
+    assert(obj.slots.len >= n);
+    const keys = try arena.alloc(u32, n);
+    var cur: ?*const value.Shape = obj.shape;
+    while (cur) |s| : (cur = s.parent) {
+        if (s.parent == null) break; // a root (or proto-root) shape carries no key
+        assert(s.slot_index < n);
+        keys[s.slot_index] = s.key_atom;
+    }
+    var first = true;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        const val = obj.slots[i];
+        // An undefined or function-valued own property is omitted (spec behavior).
+        if (val.is(.undef) or val.is(.native) or val.is(.closure)) continue;
+        if (!first) try buf.append(arena, ',');
+        first = false;
+        try write_string(arena, buf, atoms.name(keys[i]));
+        try buf.append(arena, ':');
+        try write_value(arena, atoms, buf, val, depth + 1);
+    }
+    try buf.append(arena, '}');
+}
+
+// Emit a JSON string literal: wrap in quotes and escape the control set the parser reads
+// back (", \, the named C0 escapes, and \u00XX for any other control byte).
+fn write_string(
+    arena: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    s: []const u8,
+) StringifyError!void {
+    const hex = "0123456789abcdef";
+    try buf.append(arena, '"');
+    for (s) |c| switch (c) {
+        '"' => try buf.appendSlice(arena, "\\\""),
+        '\\' => try buf.appendSlice(arena, "\\\\"),
+        '\n' => try buf.appendSlice(arena, "\\n"),
+        '\t' => try buf.appendSlice(arena, "\\t"),
+        '\r' => try buf.appendSlice(arena, "\\r"),
+        0x08 => try buf.appendSlice(arena, "\\b"),
+        0x0c => try buf.appendSlice(arena, "\\f"),
+        else => {
+            if (c < 0x20) {
+                try buf.appendSlice(arena, "\\u00");
+                try buf.append(arena, hex[(c >> 4) & 0xf]);
+                try buf.append(arena, hex[c & 0xf]);
+            } else {
+                try buf.append(arena, c);
+            }
+        },
+    };
+    try buf.append(arena, '"');
+}
+
 test "json parses a nested object and array" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -267,6 +393,36 @@ test "json enforces a depth cap and leaks nothing" {
     while (i < depth) : (i += 1) try src.append(a, ']');
     try std.testing.expectError(error.NestingTooDeep, parse(&heap, a, src.items));
     try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "json stringifies primitives, arrays, and nested objects" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var heap = gc.Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    // Primitives via a borrowed value (the serializer retains nothing).
+    try std.testing.expectEqualStrings("42", try stringify(a, &heap.atoms, Value.num(42)));
+    const yes = try stringify(a, &heap.atoms, Value.from_bool(true));
+    try std.testing.expectEqualStrings("true", yes);
+    try std.testing.expectEqualStrings("null", try stringify(a, &heap.atoms, Value.nul));
+    // A non-finite number serializes to null.
+    try std.testing.expectEqualStrings(
+        "null",
+        try stringify(a, &heap.atoms, Value.num(std.math.inf(f64))),
+    );
+    // A round trip through parse: stringify(parse(src)) reproduces the canonical text.
+    const src = "{\"id\":1,\"tags\":[\"x\",\"y\"],\"ok\":true}";
+    const v = try parse(&heap, a, src);
+    defer gc.drop(&heap, v);
+    try std.testing.expectEqualStrings(src, try stringify(a, &heap.atoms, v));
+    // An object value that is undefined or a function is omitted.
+    const obj = try value.new_object(&heap);
+    defer gc.drop(&heap, Value.ref(obj));
+    try obj.set_named(&heap, "keep", Value.num(7));
+    try obj.set_named(&heap, "skip", Value.undef);
+    const kept = try stringify(a, &heap.atoms, Value.ref(obj));
+    try std.testing.expectEqualStrings("{\"keep\":7}", kept);
 }
 
 test "json frees a partial tree when a heap allocation fails mid-build" {

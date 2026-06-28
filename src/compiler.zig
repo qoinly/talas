@@ -24,8 +24,8 @@ pub const Error = error{
     IllegalBreak,
     // A `yield`/`await` inside a try region, which the handler model does not span.
     TryAcrossYield,
-    // A node the parser builds but the compiler has no codegen for
-    // (throw/try/switch/break/new/this/instanceof); compiling one is a clean error.
+    // A node the parser builds but the compiler has no codegen for (a try with a finally
+    // clause, or a try with no catch); compiling one is a clean error.
     Unimplemented,
     CodeTooLong,
     NestingTooDeep,
@@ -100,6 +100,11 @@ const Compiler = struct {
     // yield/await inside an open try region is rejected: the coroutine save/restore does not
     // carry the handler stack, so an fp-keyed handler cannot span a suspension.
     try_depth: u32 = 0,
+    // The break-target stack: each pending forward jump emitted by a `break`, to be patched
+    // to the end of the nearest enclosing switch. break_depth counts the enclosing breakable
+    // regions; a `break` outside one (break_depth == 0) is a syntax error.
+    break_sites: std.ArrayList(u32) = .empty,
+    break_depth: u32 = 0,
 
     fn emit(self: *Compiler, op: bc.Op, operand: u32) Error!void {
         if (self.code.items.len >= limits.code_len_max) return error.CodeTooLong;
@@ -282,9 +287,60 @@ const Compiler = struct {
                 try self.emit(.throw_, 0);
             },
             .try_ => |t| try self.compile_try(t, depth),
-            // These statements parse but have no codegen; a script using one stops cleanly here.
-            .switch_, .break_ => return error.Unimplemented,
+            .switch_ => |sw| try self.compile_switch(sw, depth),
+            .break_ => {
+                // A break outside any switch/loop is a syntax error; else emit a forward jump
+                // (target patched to the enclosing switch's end) and record it.
+                if (self.break_depth == 0) return error.IllegalBreak;
+                const j = try self.emit_jump(.jump);
+                try self.break_sites.append(self.arena, j);
+            },
         }
+    }
+
+    // A `switch`: the discriminant is compiled once and LEFT on the stack for the whole
+    // statement; a single trailing pop drops it on every normal/break/fall-through path. An
+    // early return/throw unwinds the value stack to frame.value_base, which drops that
+    // discriminant exactly once and skips the trailing pop - no double-drop, no leak. The
+    // dispatch chain compares the discriminant (dup'd) against each case test with === (eq)
+    // and jumps to the matching body; a non-match falls to the next test, then to the default
+    // body (or past every body). The bodies run in source order and fall through, so a missing
+    // break is a fall-through. Lowers to existing ops only, so the two backends stay
+    // byte-identical by construction.
+    fn compile_switch(self: *Compiler, sw: ast.Stmt.Switch, depth: u32) Error!void {
+        assert(sw.cases.len <= limits.switch_case_max);
+        try self.compile_expr(sw.disc, depth + 1);
+        // A case WITH a test gets a dispatch entry (its jump to the body is patched once the
+        // body ip is known); a default clause has none - the default_jump after the chain
+        // reaches it.
+        const body_targets = try self.arena.alloc(u32, sw.cases.len);
+        for (sw.cases, 0..) |case, i| {
+            if (case.test_) |t| {
+                try self.emit(.dup, 0);
+                try self.compile_expr(t, depth + 1);
+                try self.emit(.eq, 0);
+                const skip = try self.emit_jump(.jump_if_false); // no match: try the next test
+                body_targets[i] = try self.emit_jump(.jump); // match: jump to this body
+                self.patch_jump(skip);
+            }
+        }
+        // No test matched: jump to the default body, or past every body when there is none.
+        const default_jump = try self.emit_jump(.jump);
+        const break_base = self.break_sites.items.len;
+        self.break_depth += 1;
+        for (sw.cases, 0..) |case, i| {
+            if (case.test_ != null) self.patch_jump(body_targets[i]);
+            if (sw.default_index) |d| if (d == i) self.patch_jump(default_jump);
+            for (case.body) |s| try self.compile_stmt(s, depth + 1);
+        }
+        self.break_depth -= 1;
+        if (sw.default_index == null) self.patch_jump(default_jump);
+        // Patch every break emitted in this switch's bodies to here (the pop), then forget
+        // them - they belong to this switch only.
+        for (self.break_sites.items[break_base..]) |j| self.patch_jump(j);
+        self.break_sites.shrinkRetainingCapacity(break_base);
+        assert(self.break_sites.items.len == break_base); // this switch's breaks are all trimmed
+        try self.emit(.pop, 0); // drop the discriminant on the normal/break/fall path
     }
 
     // A try/catch (a try with a finally clause, or a try with no catch, returns Unimplemented).

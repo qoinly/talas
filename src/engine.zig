@@ -21,6 +21,8 @@ const build_math = @import("host.zig").build_math;
 const build_object_proto = @import("host.zig").build_object_proto;
 const build_array_proto = @import("host.zig").build_array_proto;
 const build_string_proto = @import("host.zig").build_string_proto;
+const build_json = @import("host.zig").build_json;
+const js_string = @import("host.zig").js_string;
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -2126,14 +2128,29 @@ pub fn register_prototypes(engine: *Engine) !void {
     try register_string_proto(engine);
 }
 
-/// The default host bundle (console + Math + the intrinsic prototypes) for hosts that
-/// want the standard set; a sandboxed host instead calls only the registrars it
+/// Registers the `String` global - a plain coercion function (String(x) -> a primitive
+/// string), like every host global: opt-in, dead-stripped when unused.
+pub fn register_string(engine: *Engine) !void {
+    try engine.define_native("String", &js_string);
+}
+
+/// Registers the `JSON` namespace global (JSON.stringify / JSON.parse) - a native namespace
+/// object like Math: opt-in, so a host pays for it only when it asks.
+pub fn register_json(engine: *Engine) !void {
+    const json_obj = try build_json(&engine.heap);
+    try engine.define_global("JSON", Value.ref(json_obj));
+}
+
+/// The default host bundle (console + Math + the intrinsic prototypes + String/JSON) for
+/// hosts that want the standard set; a sandboxed host instead calls only the registrars it
 /// chooses. A build that calls no registrar links none of their code (dead-code
 /// elimination), so the footprint is pay-for-what-you-use.
 pub fn register_std(engine: *Engine) !void {
     try register_console(engine);
     try register_math(engine);
     try register_prototypes(engine);
+    try register_string(engine);
+    try register_json(engine);
 }
 
 test "engine: promiseAll resolves with the array of values" {
@@ -2734,6 +2751,123 @@ test "register backend: fuel parity bounds an unbounded loop" {
     // stack VM, so an infinite loop terminates with FuelExhausted rather than hanging.
     const loop = "var i = 0; while (i < 1) { i = i; }";
     try std.testing.expectError(error.FuelExhausted, reg.run_register(loop));
+}
+
+test "register backend: switch and break match the stack oracle" {
+    const ta = std.testing.allocator;
+    // switch lowers to existing ops (dup/eq/jump_if_false/jump/pop on the stack; r_eq/r_jump on
+    // registers), so the two backends must agree bit-for-bit. Covers per-case break,
+    // fall-through accumulation (no break), default-only, break-exits-early, an empty switch, a
+    // `var` declared in a case (the register prescan edge - the slot must be pre-reserved or
+    // find_local_any panics), a switch over strings, a default clause in the middle reached by
+    // no match then falling through, a nested switch each with its own break, and a switch as a
+    // function body returning per case. Each runs the stack oracle (run_script) AND the register
+    // backend (run_register); the completion and the residual heap must match, and each deinit
+    // asserts the heap emptied (the leak gate).
+    const scripts = [_][]const u8{
+        "var r=0; switch(2){ case 1: r=10; break; case 2: r=20; break; } r", // -> 20
+        "var r=0; switch(2){ case 1: r=r+1; case 2: r=r+2; case 3: r=r+3; } r", // fall-through -> 5
+        "var r=0; switch(9){ default: r=7; } r", // default-only -> 7
+        "var r=0; switch(1){ case 1: r=1; break; case 2: r=2; } r", // break exits early -> 1
+        "var r=5; switch(1){} r", // an empty switch drops the discriminant and runs no body -> 5
+        "var r=0; switch(1){ case 1: var q=8; r=q; break; } r", // a var in a case body -> 8
+        // a switch over strings (=== on string discriminants) -> 2
+        "var r=0; switch(\"b\"){ case \"a\": r=1; break; case \"b\": r=2; break; } r",
+        // a default in the middle, reached by no match, falling through into a later case -> 102
+        "var r=0; switch(5){ case 1: r=1; break; default: r=r+100; case 2: r=r+2; } r",
+        // a nested switch with its own break; the outer then continues and breaks -> 11
+        "var r=0; switch(1){ case 1: switch(2){ case 2: r=r+10; break; } r=r+1; break; } r",
+        // a switch as a function body, returning per case (an early return skips the disc pop)
+        "function f(x){switch(x){case 1:return 10;case 2:return 20;}return -1;} f(2)", // -> 20
+    };
+    for (scripts) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try oracle.run_script(src);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try reg.run_register(src);
+        expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+            std.debug.print("register/oracle switch mismatch on: {s}\n", .{src});
+            return err;
+        };
+        try std.testing.expectEqual(oracle.gc_object_count(), reg.gc_object_count());
+    }
+}
+
+fn std_setup(engine: *Engine) anyerror!void {
+    try register_std(engine);
+}
+
+// Run `src` on both backends with `setup`, asserting the string completion equals `want` on
+// each and that the residual heaps match. String()/JSON are the SAME native on both backends,
+// so this proves both the native's correctness (vs `want`) and that the two call paths
+// (the native-call arm, arg borrow/drop) leak nothing.
+fn expect_completion_string(
+    ta: std.mem.Allocator,
+    setup: *const fn (*Engine) anyerror!void,
+    src: []const u8,
+    want: []const u8,
+) !void {
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try setup(&oracle);
+    try oracle.run_script(src);
+    try std.testing.expect(oracle.completion().is(.string));
+    try std.testing.expectEqualStrings(want, oracle.completion().as(value.String).bytes);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try setup(&reg);
+    try reg.run_register(src);
+    try std.testing.expect(reg.completion().is(.string));
+    try std.testing.expectEqualStrings(want, reg.completion().as(value.String).bytes);
+    try std.testing.expectEqual(oracle.gc_object_count(), reg.gc_object_count());
+}
+
+test "String() and JSON match the stack oracle and produce the right values" {
+    const ta = std.testing.allocator;
+    const cases = [_]struct { src: []const u8, want: []const u8 }{
+        .{ .src = "String(1)", .want = "1" },
+        .{ .src = "String(true)", .want = "true" },
+        .{ .src = "String(\"x\")", .want = "x" },
+        .{ .src = "String()", .want = "" },
+        .{ .src = "var o = {}; String(o)", .want = "[object Object]" },
+        .{ .src = "JSON.stringify(42)", .want = "42" },
+        .{ .src = "JSON.stringify(\"hi\")", .want = "\"hi\"" },
+        .{ .src = "JSON.stringify(true)", .want = "true" },
+        .{ .src = "JSON.stringify(null)", .want = "null" },
+        .{ .src = "JSON.stringify([1, 2, 3])", .want = "[1,2,3]" },
+        .{ .src = "JSON.stringify({a: 1, b: [2, 3]})", .want = "{\"a\":1,\"b\":[2,3]}" },
+    };
+    for (cases) |c| try expect_completion_string(ta, std_setup, c.src, c.want);
+    // A parse/stringify round trip recovers the values (a number completion on both backends).
+    const round = "var o = JSON.parse(JSON.stringify({a: 1, b: 2})); o.a + o.b";
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std_setup(&oracle);
+    try oracle.run_script(round);
+    try std.testing.expectEqual(@as(f64, 3), oracle.completion().as_number());
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std_setup(&reg);
+    try reg.run_register(round);
+    try std.testing.expectEqual(@as(f64, 3), reg.completion().as_number());
+    try std.testing.expectEqual(oracle.gc_object_count(), reg.gc_object_count());
+}
+
+test "break outside a switch or loop is a syntax error on both backends" {
+    const ta = std.testing.allocator;
+    // break_depth == 0 at compile time -> IllegalBreak, surfaced through the engine as the
+    // same error on both backends (a top-level break, and a break inside a function body).
+    const bad = [_][]const u8{ "break;", "function f(){ break; } f()" };
+    for (bad) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try std.testing.expectError(error.IllegalBreak, oracle.run_script(src));
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try std.testing.expectError(error.IllegalBreak, reg.run_register(src));
+    }
 }
 
 fn reg_gen_setup(engine: *Engine) anyerror!void {

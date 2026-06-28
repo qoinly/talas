@@ -46,8 +46,8 @@ pub const Error = error{
     IllegalBreak,
     // A `yield`/`await` inside a try region, which the handler model does not span.
     TryAcrossYield,
-    // A node the parser builds but the compiler has no codegen for
-    // (throw/try/switch/break/new/this/instanceof); compiling one is a clean error.
+    // A node the parser builds but the compiler has no codegen for (a try with a finally
+    // clause, or a try with no catch); compiling one is a clean error.
     Unimplemented,
     CodeTooLong,
     NestingTooDeep,
@@ -184,6 +184,11 @@ const RegCompiler = struct {
     // yield/await inside an open try region is rejected: the coroutine save/restore does not
     // carry the handler stack, so an fp-keyed handler cannot span a suspension.
     try_depth: u32 = 0,
+    // The break-target stack: each pending forward jump emitted by a `break`, to be patched to
+    // the end of the nearest enclosing switch. break_depth counts the enclosing breakable
+    // regions; a `break` outside one (break_depth == 0) is a syntax error.
+    break_sites: std.ArrayList(u32) = .empty,
+    break_depth: u32 = 0,
 
     // The watermark allocator state.
     free_reg: u32 = 0, // high-water cursor; a freed temp is reclaimed lazily, not dropped
@@ -1132,9 +1137,62 @@ const RegCompiler = struct {
                 self.shrink_after(t);
             },
             .try_ => |t| try self.compile_try(t, depth),
-            // These statements parse but have no codegen; a script using one stops cleanly here.
-            .switch_, .break_ => return error.Unimplemented,
+            .switch_ => |sw| try self.compile_switch(sw, depth),
+            .break_ => {
+                // A break outside any switch/loop is a syntax error; else emit a forward jump
+                // (target patched to the enclosing switch's end) and record it.
+                if (self.break_depth == 0) return error.IllegalBreak;
+                const j = try self.emit_jump_uncond();
+                try self.break_sites.append(self.arena, j);
+            },
         }
+    }
+
+    // A `switch`: compile_stmt's stmt_reset pinned free_reg to local_count. Reserve a temp `d`
+    // for the discriminant; it holds the value through the whole dispatch chain (each test
+    // frees its temps back to just above d). The dispatch chain compares d against each case
+    // test with === (r_eq) and, on a match, takes a conditional jump to that body; a non-match
+    // falls to the next test, then an unconditional default_jump reaches the default body (or
+    // past every body). Bodies run in source order and fall through (a missing break is a
+    // fall-through). `d` needs no explicit drop and is no UAF: the dispatch fully runs (one
+    // r_jump_if_true taken, or the r_jump to default) BEFORE any body executes, and once a body
+    // runs its stmt_reset reopens d's slot, so a body temp reuses it (write drops the old
+    // discriminant once) or unwind_all drops it (R5). Lowers to existing ops only, so the two
+    // backends stay byte-identical by construction. PATCH DISCIPLINE: a case-body jump is
+    // CONDITIONAL (patch field b via patch_jump_cond); the default and every break are
+    // UNCONDITIONAL (patch field a via patch_jump_uncond) - never cross them.
+    fn compile_switch(self: *RegCompiler, sw: ast.Stmt.Switch, depth: u32) Error!void {
+        assert(sw.cases.len <= limits.switch_case_max);
+        assert(self.free_reg == self.local_count()); // stmt_reset pinned the watermark
+        const d = try self.reserve_reg();
+        try self.compile_expr_to(sw.disc, d, depth + 1);
+        const save = self.free_reg; // each test's temps free back to here; d stays pinned below
+        const body_targets = try self.arena.alloc(u32, sw.cases.len);
+        for (sw.cases, 0..) |case, i| {
+            if (case.test_) |t| {
+                const tr = try self.operand_reg(t, null, depth + 1);
+                const cmp = try self.reserve_reg();
+                try self.emit(.r_eq, cmp, d, tr);
+                body_targets[i] = try self.emit_jump_cond(.r_jump_if_true, cmp); // match -> body
+                self.free_to(save);
+            }
+        }
+        // No test matched: jump to the default body, or past every body when there is none.
+        const default_jump = try self.emit_jump_uncond();
+        const break_base = self.break_sites.items.len;
+        self.break_depth += 1;
+        for (sw.cases, 0..) |case, i| {
+            if (case.test_ != null) self.patch_jump_cond(body_targets[i]); // cond -> field b
+            if (sw.default_index) |dd| if (dd == i) self.patch_jump_uncond(default_jump);
+            for (case.body) |s| try self.compile_stmt(s, depth + 1);
+        }
+        self.break_depth -= 1;
+        if (sw.default_index == null) self.patch_jump_uncond(default_jump);
+        // Patch every break in this switch's bodies to here (uncond -> field a), then forget
+        // them - they belong to this switch only.
+        for (self.break_sites.items[break_base..]) |j| self.patch_jump_uncond(j);
+        self.break_sites.shrinkRetainingCapacity(break_base);
+        assert(self.break_sites.items.len == break_base); // this switch's breaks are all trimmed
     }
 
     // A try/catch (a try with a finally clause, or a try with no catch, returns Unimplemented).

@@ -889,7 +889,7 @@ fn array_to_string(
 }
 
 // JS prints integral, in-range floats without a trailing ".0".
-fn number_to_string(arena: std.mem.Allocator, n: f64) std.mem.Allocator.Error![]const u8 {
+pub fn number_to_string(arena: std.mem.Allocator, n: f64) std.mem.Allocator.Error![]const u8 {
     // JS spells the non-finite values Infinity / -Infinity / NaN, not Zig's
     // inf / nan; match it so arithmetic results (x/0, 0/0) print as a script expects.
     if (std.math.isNan(n)) return "NaN";
