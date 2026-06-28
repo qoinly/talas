@@ -29,7 +29,8 @@ const file_read_max: usize = 4 * 1024 * 1024;
 // Hard ceiling on tests walked - a backstop against an unbounded tree, far above
 // the ~53k real corpus.
 const test_walk_max: u64 = 1 << 20;
-const default_root = "<test262-root>";
+// No hardcoded default root: a tracked source file must embed NO machine-specific
+// path. The test262 root is given as argv[1].
 
 // The classification of a single engine run, derived from the returned error (or
 // its absence). Drives both bucketing and the skip-reason split.
@@ -910,13 +911,18 @@ pub fn main(init: std.process.Init) !void {
     defer key_arena.deinit();
     const ka = key_arena.allocator();
 
-    // The test262 root is argv[1], else the default. argv[0] is the program name.
-    var root: []const u8 = default_root;
+    // The test262 root is given as argv[1]; there is NO hardcoded default (a tracked
+    // file must disclose no local path). argv[0] is the program name.
+    var root: []const u8 = "";
     {
         var it = init.minimal.args.iterateAllocator(gpa) catch return error.OutOfMemory;
         defer it.deinit();
         _ = it.next();
         if (it.next()) |a| root = try ka.dupe(u8, a);
+    }
+    if (root.len == 0) {
+        out(io, "test262: give the test262 repo root as argv[1] (e.g. .../test262)\n", .{});
+        std.process.exit(2);
     }
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
