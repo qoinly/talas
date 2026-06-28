@@ -773,6 +773,14 @@ pub const Vm = struct {
                 }
                 self.push(Value.undef);
             },
+            // A primitive symbol resolves methods through its kind prototype (Symbol.prototype),
+            // like a number; a missing property reads undefined.
+            .symbol => {
+                if (self.proto_lookup(.symbol, ic.atom)) |hit| {
+                    return self.push_dup(hit.holder.slots[hit.slot]);
+                }
+                self.push(Value.undef);
+            },
             // A function reads `prototype` (auto-vivified) or one of its own statics; an
             // absent static is undefined. The result is borrowed from the closure's props,
             // so push_dup gives the pushed copy its own ref.
@@ -997,6 +1005,21 @@ pub const Vm = struct {
                     return err;
                 };
             },
+            // A CALLABLE host object (the Symbol global) dispatches to its reserved native
+            // call handler, treated exactly like a plain native; a plain object is not callable.
+            .object => {
+                const obj = callee.as(value.Object);
+                const handler = value.object_call_handler(obj, &self.heap.atoms) orelse {
+                    self.drop_slice(args[0..argc]);
+                    gc.drop(self.heap, callee);
+                    return error.NotCallable;
+                };
+                const ctx: *anyopaque = @ptrCast(self.host);
+                const result = handler(ctx, Value.undef, args[0..argc]);
+                self.drop_slice(args[0..argc]);
+                gc.drop(self.heap, callee);
+                self.push(result);
+            },
             else => {
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, callee);
@@ -1188,6 +1211,14 @@ pub const Vm = struct {
                 assert(self.fp == base_fp);
                 assert(self.sp == base_sp + 1);
                 return self.pop();
+            },
+            // A callable host object (the Symbol global) dispatches to its reserved native.
+            .object => {
+                const obj = callee.as(value.Object);
+                const handler = value.object_call_handler(obj, &self.heap.atoms) orelse
+                    return error.NotCallable;
+                const ctx: *anyopaque = @ptrCast(self.host);
+                return handler(ctx, Value.undef, args);
             },
             else => return error.NotCallable,
         }

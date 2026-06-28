@@ -87,6 +87,14 @@ pub const TokenKind = enum {
     eof,
 };
 
+/// Whether `kind` is a reserved-word token (the contiguous kw_var..kw_break range). A
+/// reserved word is not an identifier, but it IS a valid property name after `.` (so
+/// `Symbol.for` / `o.default` parse), where the parser consults this.
+pub fn is_keyword(kind: TokenKind) bool {
+    return @intFromEnum(kind) >= @intFromEnum(TokenKind.kw_var) and
+        @intFromEnum(kind) <= @intFromEnum(TokenKind.kw_break);
+}
+
 pub const Token = struct {
     kind: TokenKind,
     text: []const u8 = "",

@@ -23,6 +23,7 @@ test {
     _ = @import("builtins/string.zig");
     _ = @import("builtins/number.zig");
     _ = @import("builtins/json.zig");
+    _ = @import("builtins/symbol.zig");
     _ = @import("engine.zig");
     _ = @import("root.zig");
     _ = @import("c_abi.zig");

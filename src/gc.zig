@@ -21,6 +21,7 @@ pub const ObjKind = enum(u6) {
     object,
     array,
     string,
+    symbol,
     closure,
     weak_ref,
     promise,
@@ -111,6 +112,11 @@ pub const Heap = struct {
     // rebuilding a String per execution. Keyed by the String's own bytes; freed at
     // deinit. Like shapes, these are internal/durable, so user_live_count excludes them.
     string_pool: std.StringHashMapUnmanaged(*value.String) = .{},
+    // The global symbol registry backing Symbol.for / Symbol.keyFor: a key string -> the one
+    // registered Symbol (the registry OWNS one ref each). Engine-durable like string_pool;
+    // keyed on each symbol's own description bytes, freed at deinit. Internal, so
+    // user_live_count excludes it.
+    symbol_registry: std.StringHashMapUnmanaged(*value.Symbol) = .{},
     // Object-model state (hung off the heap for the same reason as atoms). The
     // shape_hash is a NON-OWNING transition index (parent_id,key_atom,flags)->child,
     // pruned in free_cell's .shape arm; next_shape_id is monotonic and never reused
@@ -157,7 +163,7 @@ pub const Heap = struct {
     /// objects; a leaked internal cell is caught instead by the live_count == 0 assert
     /// at deinit.
     pub fn user_live_count(self: *const Heap) u32 {
-        const internal = self.shape_count + self.string_pool.count();
+        const internal = self.shape_count + self.string_pool.count() + self.symbol_registry.count();
         assert(self.live_count >= internal);
         return self.live_count - internal;
     }
@@ -201,6 +207,11 @@ pub const Heap = struct {
         // referenced by a global was already dropped at engine.deinit, so these reach 0.
         var sit = self.string_pool.valueIterator();
         while (sit.next()) |s| drop(self, Value.ref(s.*));
+        // Drop the registry's ref on each Symbol.for symbol (a leaf cell, like a pooled
+        // literal). Its key aliases the symbol's own description bytes, freed with the cell -
+        // not touched here; the map structure frees after the leak asserts.
+        var symit = self.symbol_registry.valueIterator();
+        while (symit.next()) |s| drop(self, Value.ref(s.*));
         // The engine-rooted empty shape is the heap's own cell: by here all user
         // objects (and thus their child shapes) are freed, so root is a leaf whose
         // drop reclaims exactly one cell. Drop it before the leak asserts.
@@ -220,6 +231,7 @@ pub const Heap = struct {
         // dropped above, and its keys alias those freed Strings' bytes - not freed here).
         self.shape_hash.deinit(self.gpa);
         self.string_pool.deinit(self.gpa);
+        self.symbol_registry.deinit(self.gpa);
         self.atoms.deinit(self.gpa);
     }
 
@@ -392,6 +404,16 @@ pub const Heap = struct {
                 assert(self.bytes_allocated >= @sizeOf(value.String) + payload);
                 self.bytes_allocated -= @sizeOf(value.String) + payload;
                 self.gpa.destroy(s);
+            },
+            .symbol => {
+                const sym: *value.Symbol = parent_of(value.Symbol, header);
+                // The optional description is owned bytes (charged in new_symbol); free it
+                // with the cell. A symbol holds no GC child, so there is nothing else to drop.
+                const payload = if (sym.desc) |d| d.len else 0;
+                if (sym.desc) |d| self.gpa.free(d);
+                assert(self.bytes_allocated >= @sizeOf(value.Symbol) + payload);
+                self.bytes_allocated -= @sizeOf(value.Symbol) + payload;
+                self.gpa.destroy(sym);
             },
             .shape => {
                 const shp: *value.Shape = parent_of(value.Shape, header);
@@ -629,6 +651,7 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
             for (reg.cells.items) |cell| decref_child(heap, cell.held, pending);
         },
         .string => {}, // a string is a leaf: no owned GC children to walk
+        .symbol => {}, // a symbol is a leaf: its description is owned bytes, not a GC child
         .shape => {
             const shp: *value.Shape = parent_of(value.Shape, header);
             if (shp.parent) |p| decref_child(heap, Value.ref(p), pending);
@@ -776,6 +799,7 @@ fn decref_internal(header: *GCHeader) void {
             for (reg.cells.items) |cell| decref_one(cell.held);
         },
         .string => {}, // a string is a leaf: no owned GC children to walk
+        .symbol => {}, // a symbol is a leaf: its description is owned bytes, not a GC child
         .shape => {
             const shp: *value.Shape = parent_of(value.Shape, header);
             if (shp.parent) |p| decref_one(Value.ref(p));
@@ -840,6 +864,7 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
             for (reg.cells.items) |cell| restore_one(cell.held, worklist, top, cap);
         },
         .string => {}, // a string is a leaf: no owned GC children to walk
+        .symbol => {}, // a symbol is a leaf: its description is owned bytes, not a GC child
         .shape => {
             const shp: *value.Shape = parent_of(value.Shape, header);
             if (shp.parent) |p| restore_one(Value.ref(p), worklist, top, cap);

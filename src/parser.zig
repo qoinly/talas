@@ -95,6 +95,16 @@ const Parser = struct {
         return self.advance();
     }
 
+    // A property name after `.`: an identifier or any reserved word (JS allows reserved words
+    // as member names, so `Symbol.for` / `o.default` parse). Returns the name text.
+    fn expect_member_name(self: *Parser) Error![]const u8 {
+        const tok = self.peek();
+        if (tok.kind != .ident and !lexer.is_keyword(tok.kind)) {
+            return if (tok.kind == .eof) error.UnexpectedEof else error.UnexpectedToken;
+        }
+        return self.advance().text;
+    }
+
     fn new_expr(self: *Parser, e: ast.Expr) Error!*ast.Expr {
         if (self.node_count >= limits.ast_node_max) return error.TooManyNodes;
         self.node_count += 1;
@@ -383,7 +393,7 @@ const Parser = struct {
             switch (self.peek().kind) {
                 .dot => {
                     _ = self.advance();
-                    const name = (try self.expect(.ident)).text;
+                    const name = try self.expect_member_name();
                     expr = try self.new_expr(.{ .member = .{ .object = expr, .name = name } });
                 },
                 .lparen => {
@@ -429,7 +439,7 @@ const Parser = struct {
             switch (self.peek().kind) {
                 .dot => {
                     _ = self.advance();
-                    const name = (try self.expect(.ident)).text;
+                    const name = try self.expect_member_name();
                     callee = try self.new_expr(.{ .member = .{ .object = callee, .name = name } });
                 },
                 .lbracket => {

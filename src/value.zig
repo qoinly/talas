@@ -35,6 +35,7 @@ pub const Kind = enum {
     object,
     array,
     string,
+    symbol,
     closure,
     weak_ref,
     promise,
@@ -50,10 +51,12 @@ comptime {
     // is_gc()/the gc-pointer range stays a range check while the GC kinds are the
     // last contiguous tags, and from_obj_kind stays a no-op cast while value.Kind's
     // GC block matches gc.ObjKind one-for-one (same names, same order).
-    assert(@intFromEnum(Kind.shape) + 1 == std.meta.fields(Kind).len);
+    assert(@as(usize, @intFromEnum(Kind.shape)) + 1 == std.meta.fields(Kind).len);
+    const object_base = @intFromEnum(Kind.object);
     for (std.meta.fields(gc.ObjKind)) |f| {
-        assert(@intFromEnum(@field(Kind, f.name)) ==
-            @intFromEnum(@as(gc.ObjKind, @enumFromInt(f.value))) + @intFromEnum(Kind.object));
+        const kind_index = @as(usize, @intFromEnum(@field(Kind, f.name)));
+        const obj_index = @as(usize, @intFromEnum(@as(gc.ObjKind, @enumFromInt(f.value))));
+        assert(kind_index == obj_index + object_base);
     }
 }
 
@@ -144,6 +147,7 @@ pub const Value = struct {
     fn ptr_kind(comptime P: type) Kind {
         return switch (P) {
             *String => .string,
+            *Symbol => .symbol,
             *Array => .array,
             *Object => .object,
             *Closure => .closure,
@@ -240,6 +244,7 @@ pub const Value = struct {
             .boolean => "boolean",
             .number => "number",
             .string => "string",
+            .symbol => "symbol",
             .array, .object, .weak_ref, .promise => "object",
             .coroutine, .combinator, .finalization_registry => "object",
             .native, .closure => "function",
@@ -262,6 +267,7 @@ pub const Value = struct {
                 return n != 0 and !std.math.isNan(n);
             },
             .string => self.as(String).bytes.len != 0,
+            .symbol => true, // every symbol is truthy
             .array, .object, .native, .closure => true,
             .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
             .shape => unreachable, // a shape is never a user-facing Value
@@ -297,6 +303,30 @@ pub const String = struct {
     header: gc.GCHeader align(header_align),
     bytes: []const u8 = &.{},
 };
+
+/// A heap-allocated, refcounted Symbol: a unique identity (the cell pointer) plus an
+/// optional description. `desc` is owned (gpa-allocated) bytes like String's, freed with the
+/// cell, so a Symbol holds no GC child and the collector treats it as a leaf. `desc == null`
+/// is an undefined description (Symbol() vs Symbol("x")); an empty slice is the empty string.
+pub const Symbol = struct {
+    header: gc.GCHeader align(header_align),
+    desc: ?[]const u8 = null,
+};
+
+/// The reserved own-key under which a CALLABLE host object stores its native call handler.
+/// The Symbol global is the one such object: `Symbol(d)` dispatches to this handler while
+/// `Symbol.for` / `Symbol.iterator` read as ordinary properties. A leading NUL keeps the key
+/// unreachable from any identifier the lexer accepts.
+pub const call_handler_key = "\x00call";
+
+/// The native call handler of a callable host object, or null for a plain object (or when the
+/// reserved key was never interned). Lets the VMs treat a callable object like a native in a
+/// call position with no per-object struct field.
+pub fn object_call_handler(o: *const Object, atoms: *const atom.AtomTable) ?NativeFn {
+    const key = atoms.lookup(call_handler_key) orelse return null;
+    const v = o.get(key);
+    return if (v.is(.native)) v.as_native() else null;
+}
 
 /// The transition-table key: the parent shape's stable id, the atom of the property
 /// being added, and its flags (always 0 in this subset). All integers, so AutoHashMap hashes the
@@ -584,6 +614,7 @@ pub const WeakRef = struct {
         const target = self.target orelse return Value.undef;
         return switch (target.kind()) {
             .string => Value.ref(gc.parent_of(String, target)),
+            .symbol => Value.ref(gc.parent_of(Symbol, target)),
             .object => Value.ref(gc.parent_of(Object, target)),
             .array => Value.ref(gc.parent_of(Array, target)),
             .closure => Value.ref(gc.parent_of(Closure, target)),
@@ -643,6 +674,42 @@ pub fn new_string(heap: *gc.Heap, bytes: []const u8) gc.Error!*String {
     heap.account_alloc(owned.len);
     assert(s.header.ref_count == 1);
     return s;
+}
+
+/// A fresh unique heap Symbol (refcount 1). `desc` null is an undefined description; any
+/// other slice is copied into gpa-owned bytes (the source may be freed afterwards). The
+/// identity is the cell pointer, so two new_symbol calls are never `===`.
+pub fn new_symbol(heap: *gc.Heap, desc: ?[]const u8) gc.Error!*Symbol {
+    const owned: ?[]const u8 = if (desc) |d| try heap.gpa.dupe(u8, d) else null;
+    errdefer if (owned) |o| heap.gpa.free(o);
+    const sym = try heap.create(Symbol, .symbol);
+    sym.desc = owned;
+    // create charged the cell; charge the owned description bytes too (freed symmetrically
+    // in free_cell) so the GC-heap high-water reflects the real symbol memory.
+    if (owned) |o| heap.account_alloc(o.len);
+    assert(sym.header.ref_count == 1);
+    return sym;
+}
+
+/// The global-registry Symbol for `key` (Symbol.for): the existing registered symbol, or a
+/// fresh one registered under `key`, so Symbol.for(k) === Symbol.for(k). Returns a NEW caller
+/// ref; the registry keeps its own (the create ref). The registry keys on the symbol's own
+/// description bytes (a registry symbol always has `desc == key`), like the string pool, so a
+/// freed symbol frees its key with it.
+pub fn intern_symbol(heap: *gc.Heap, key: []const u8) gc.Error!*Symbol {
+    if (heap.symbol_registry.get(key)) |s| {
+        assert(s.desc != null and std.mem.eql(u8, s.desc.?, key));
+        gc.dup(Value.ref(s));
+        return s;
+    }
+    const sym = try new_symbol(heap, key); // ref 1 = the registry's ref; desc == key
+    const owned_key = sym.desc.?; // new_symbol(non-null) always sets desc
+    heap.symbol_registry.put(heap.gpa, owned_key, sym) catch |e| {
+        gc.drop(heap, Value.ref(sym));
+        return e;
+    };
+    gc.dup(Value.ref(sym)); // the caller's ref (the registry holds the create ref)
+    return sym;
 }
 
 /// The pooled heap String for `bytes`, pooling a new one if absent; null if the pool is
@@ -915,6 +982,10 @@ pub fn new_finalization_registry(heap: *gc.Heap, cleanup: Value) gc.Error!*Final
 pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]const u8 {
     return switch (v.kind()) {
         .string => v.as(String).bytes,
+        // String(sym) yields "Symbol(desc)" so the explicit coercion works. The spec makes
+        // IMPLICIT string coercion (`"" + sym`) a TypeError, but a Value-returning coercion
+        // cannot throw in this subset, so implicit coercion also yields this text (a divergence).
+        .symbol => try symbol_to_string(arena, v.as(Symbol)),
         .array => try array_to_string(arena, v.as(Array).items),
         .number => try number_to_string(arena, v.as_number()),
         .boolean => if (v.as_bool()) "true" else "false",
@@ -928,6 +999,16 @@ pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]c
         .native, .closure => "function",
         .shape => unreachable, // a shape is never a user-facing Value
     };
+}
+
+// "Symbol(desc)" - the toString form. A null (undefined) description renders as "Symbol()",
+// as does an empty-string description.
+fn symbol_to_string(
+    arena: std.mem.Allocator,
+    sym: *const Symbol,
+) std.mem.Allocator.Error![]const u8 {
+    const desc = sym.desc orelse "";
+    return std.fmt.allocPrint(arena, "Symbol({s})", .{desc});
 }
 
 fn array_to_string(
@@ -963,6 +1044,9 @@ pub fn strict_equal(a: Value, b: Value) bool {
         .number => a.as_number() == b.as_number(),
         .string => std.mem.eql(u8, a.as(String).bytes, b.as(String).bytes),
         .native => a.as_native() == b.as_native(),
+        // Two symbols are === iff the SAME cell (unique identity); a symbol !== everything
+        // else (the kind check above already separated them).
+        .symbol => a.header() == b.header(),
         // The GC kinds compare by reference identity: the same header pointer.
         .array, .object, .closure, .weak_ref => a.header() == b.header(),
         .promise, .coroutine, .combinator, .finalization_registry => a.header() == b.header(),
@@ -991,6 +1075,9 @@ pub fn to_number(v: Value) f64 {
         .boolean => if (v.as_bool()) 1 else 0,
         .nul => 0,
         .string => string_to_number(v.as(String).bytes),
+        // ToNumber(symbol) is a TypeError in the spec; a Value-returning coercion cannot
+        // throw in this subset, so it yields NaN (a divergence, like the other references).
+        .symbol => std.math.nan(f64),
         .undef, .native, .array, .object, .closure => std.math.nan(f64),
         .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => std.math.nan(f64),
         .shape => unreachable, // a shape is never a user-facing Value

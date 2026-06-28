@@ -27,6 +27,7 @@ const number_b = @import("builtins/number.zig");
 const json_b = @import("builtins/json.zig");
 const reflect_b = @import("builtins/reflect.zig");
 const boolean_b = @import("builtins/boolean.zig");
+const symbol_b = @import("builtins/symbol.zig");
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -2214,6 +2215,13 @@ pub fn register_boolean(engine: *Engine) !void {
     try boolean_b.register_boolean(&engine.globals, &engine.heap);
 }
 
+/// Registers the `Symbol` global (the callable Symbol(desc) factory, Symbol.for / Symbol.keyFor,
+/// the well-known symbols) and Symbol.prototype, wired into kind_proto so a primitive symbol
+/// resolves its methods.
+pub fn register_symbol(engine: *Engine) !void {
+    try symbol_b.register_symbol(&engine.globals, &engine.heap);
+}
+
 /// The default host bundle (console + Math + the intrinsic prototypes + Object/String/JSON/
 /// Number/Reflect/Boolean) for hosts that want the standard set; a sandboxed host instead
 /// calls only the registrars it chooses.
@@ -2228,6 +2236,7 @@ pub fn register_std(engine: *Engine) !void {
     try register_number(engine);
     try register_reflect(engine);
     try register_boolean(engine);
+    try register_symbol(engine);
 }
 
 test "engine: promiseAll resolves with the array of values" {
@@ -2794,6 +2803,63 @@ test "register backend: the Array builtin matches the stack oracle and leaks not
         try reg.run_register(src);
         try std.testing.expectEqual(after_first, reg.gc_object_count());
     }
+}
+
+test "register backend: the Symbol builtin matches the stack oracle and leaks nothing" {
+    const ta = std.testing.allocator;
+    // The Symbol surface is a callable host object (Symbol(d) dispatches to a reserved native
+    // handler) plus the global registry and the well-known symbol values. typeof, ===,
+    // String() coercion, toString(), the registry round-trip, and well-known identity must be
+    // byte-identical on the stack oracle (run_script) and the register backend (run_register).
+    // Each completion reduces to a string/boolean expect_same_completion can compare.
+    const scripts = [_][]const u8{
+        "typeof Symbol(\"x\")", // -> "symbol"
+        "Symbol(\"a\")===Symbol(\"a\")", // distinct identities -> false
+        "var s=Symbol(\"a\"); s===s", // same cell -> true
+        "Symbol.for(\"k\")===Symbol.for(\"k\")", // the registry de-dups -> true
+        "Symbol.keyFor(Symbol.for(\"k\"))", // -> "k"
+        "Symbol.keyFor(Symbol(\"k\"))", // a non-registry symbol -> undefined
+        "Symbol(\"d\").toString()", // method via Symbol.prototype -> "Symbol(d)"
+        "String(Symbol(\"d\"))", // explicit string coercion -> "Symbol(d)"
+        "Symbol().toString()", // an undefined description -> "Symbol()"
+        "typeof Symbol.iterator", // a well-known symbol is a symbol value -> "symbol"
+        "Symbol.iterator===Symbol.iterator", // a stable identity -> true
+        "Symbol.iterator===Symbol.asyncIterator", // distinct well-known symbols -> false
+        "Symbol(\"d\").description()", // the description method -> "d"
+    };
+    for (scripts) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try register_std(&oracle);
+        try oracle.run_script(src);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try register_std(&reg);
+        try reg.run_register(src);
+        expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+            std.debug.print("register/oracle mismatch on script: {s}\n", .{src});
+            return err;
+        };
+        // Steady-state leak oracle: a second run returns to the same live-object count (the
+        // registry symbol is durable and excluded from the user count, so it does not drift).
+        const after_first = reg.gc_object_count();
+        try reg.run_register(src);
+        try std.testing.expectEqual(after_first, reg.gc_object_count());
+    }
+}
+
+test "register backend: new Symbol() is rejected identically on both backends" {
+    const ta = std.testing.allocator;
+    // Symbol is not a constructor: the callable Symbol object is not a closure, so the VM's
+    // new path rejects it with NotCallable - the same clean error on both backends.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try register_std(&oracle);
+    try std.testing.expectError(error.NotCallable, oracle.run_script("new Symbol()"));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_std(&reg);
+    try std.testing.expectError(error.NotCallable, reg.run_register("new Symbol()"));
 }
 
 test "register backend: nested forward references error identically (hoist-order limitation)" {

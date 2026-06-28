@@ -878,6 +878,18 @@ pub const VmReg = struct {
                     try self.enter_closure_reg(win, argc, callee, args, ret_reg, u, false);
                 }
             },
+            // A CALLABLE host object (the Symbol global) dispatches to its reserved native call
+            // handler, treated like a plain native; a plain object leaves the window for the
+            // unwind to drop and reports NotCallable.
+            .object => {
+                const obj = callee.as(value.Object);
+                const handler = value.object_call_handler(obj, &self.heap.atoms) orelse
+                    return error.NotCallable;
+                const ctx: *anyopaque = @ptrCast(self.host);
+                const result = handler(ctx, Value.undef, args);
+                self.reclaim_window(win, 1 + @as(u32, argc));
+                self.write(ret_reg, result);
+            },
             // Not callable: the window keeps callee+args, so the run's unwind drops them.
             else => return error.NotCallable,
         }
@@ -1323,6 +1335,14 @@ pub const VmReg = struct {
                 self.locals_top = sb;
                 return result;
             },
+            // A callable host object (the Symbol global) dispatches to its reserved native.
+            .object => {
+                const obj = callee.as(value.Object);
+                const handler = value.object_call_handler(obj, &self.heap.atoms) orelse
+                    return error.NotCallable;
+                const ctx: *anyopaque = @ptrCast(self.host);
+                return handler(ctx, Value.undef, args);
+            },
             else => return error.NotCallable,
         }
     }
@@ -1490,6 +1510,14 @@ pub const VmReg = struct {
             // A primitive boolean resolves methods through its kind prototype, like a number.
             .boolean => {
                 if (self.proto_lookup(.boolean, ic.atom)) |hit| {
+                    return dup_value(hit.holder.slots[hit.slot]);
+                }
+                return Value.undef;
+            },
+            // A primitive symbol resolves methods through its kind prototype (Symbol.prototype),
+            // like a number; a missing property reads undefined.
+            .symbol => {
+                if (self.proto_lookup(.symbol, ic.atom)) |hit| {
                     return dup_value(hit.holder.slots[hit.slot]);
                 }
                 return Value.undef;
