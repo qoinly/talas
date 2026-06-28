@@ -720,6 +720,29 @@ pub fn closure_prototype(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
     return p;
 }
 
+/// A fresh parentless shape distinguished only by its prototype link - the root every
+/// constructor instance and every re-prototyped object starts at. Returns ref 1; the
+/// shape owns its proto edge.
+fn proto_root(heap: *gc.Heap, proto: ?*Object) gc.Error!*Shape {
+    if (heap.shape_count >= limits.shape_count_max) return error.TooManyShapes;
+    const shape = try heap.create(Shape, .shape);
+    heap.shape_count += 1;
+    assert(heap.shape_count <= limits.shape_count_max);
+    shape.id = heap.next_shape_id;
+    shape.parent = null; // a root-like shape, distinguished only by its proto
+    shape.parent_id = 0;
+    shape.key_atom = 0;
+    shape.key_flags = 0;
+    shape.proto = proto;
+    shape.slot_index = 0;
+    shape.prop_count = 0;
+    shape.hashed = null;
+    heap.next_shape_id += 1;
+    if (proto) |p| gc.dup(Value.ref(p)); // the shape owns its proto edge
+    assert(shape.header.ref_count == 1); // create returns a fresh, solely-owned cell
+    return shape;
+}
+
 /// A fresh instance for `new f()` (ref 1, owned by the caller). Its starting shape is
 /// the closure's per-instance shape - an empty shape whose `.proto` is `f.prototype` -
 /// minted once and shared by every instance so they collapse onto one shape tree (the
@@ -727,21 +750,7 @@ pub fn closure_prototype(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
 pub fn construct_object(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
     if (clo.proto_shape == null) {
         const proto = try closure_prototype(heap, clo); // f.prototype, vivified
-        if (heap.shape_count >= limits.shape_count_max) return error.TooManyShapes;
-        const shape = try heap.create(Shape, .shape);
-        heap.shape_count += 1;
-        shape.id = heap.next_shape_id;
-        shape.parent = null; // a root-like shape, distinguished only by a non-null proto
-        shape.parent_id = 0;
-        shape.key_atom = 0;
-        shape.key_flags = 0;
-        shape.proto = proto;
-        shape.slot_index = 0;
-        shape.prop_count = 0;
-        shape.hashed = null;
-        heap.next_shape_id += 1;
-        gc.dup(Value.ref(proto)); // the shape owns its proto edge
-        clo.proto_shape = shape; // the closure owns the per-instance shape (ref 1)
+        clo.proto_shape = try proto_root(heap, proto); // the closure owns it (ref 1)
     }
     const shape = clo.proto_shape.?;
     const obj = try heap.create(Object, .object);
@@ -750,6 +759,52 @@ pub fn construct_object(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
     obj.slots = &.{};
     assert(obj.header.ref_count == 1);
     return obj;
+}
+
+/// Fill `out[0..prop_count]` with `obj`'s own property atoms in insertion (slot-index)
+/// order - the add-only subset's enumeration order. Returns the count. The walk is
+/// newest-first up the shape chain, placing each atom at its slot index. Single-sourced
+/// so the Object reflection natives enumerate exactly like the object literal built them.
+pub fn own_atoms(obj: *const Object, out: []u32) u32 {
+    const n = obj.shape.prop_count;
+    assert(out.len >= n);
+    var cur: ?*const Shape = obj.shape;
+    var depth: u32 = 0;
+    while (cur) |s| : (cur = s.parent) {
+        if (s.parent == null) break; // the root carries no key
+        assert(depth < limits.shape_depth_max);
+        depth += 1;
+        assert(s.slot_index < n);
+        out[s.slot_index] = s.key_atom;
+    }
+    return n;
+}
+
+/// Re-root `obj`'s shape chain onto `new_proto`, preserving its own keys in insertion
+/// order so the existing slots stay valid, then replace `obj.shape`. Sibling objects that
+/// share the old shape are untouched - a fresh chain is built rather than mutated in place.
+/// Only the prototype link changes; the slot layout is identical. For Object.setPrototypeOf
+/// and Object.create. On error `obj` is left exactly as it was.
+pub fn set_proto(heap: *gc.Heap, obj: *Object, new_proto: ?*Object) gc.Error!void {
+    const n = obj.shape.prop_count;
+    assert(obj.slots.len >= n);
+    var tip = try proto_root(heap, new_proto); // ref 1, owns its proto edge
+    errdefer gc.drop(heap, Value.ref(tip));
+    if (n > 0) {
+        const atoms = try heap.gpa.alloc(u32, n); // slot-order snapshot of the old chain
+        defer heap.gpa.free(atoms);
+        _ = own_atoms(obj, atoms);
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            const child = try get_or_create_child(heap, tip, atoms[i], 0);
+            gc.drop(heap, Value.ref(tip)); // the child owns tip as its parent now
+            tip = child;
+        }
+        assert(tip.prop_count == n);
+    }
+    gc.drop(heap, Value.ref(obj.shape)); // release the old (possibly shared) shape
+    obj.shape = tip; // transfers tip's ref to the object
+    assert(obj.slots.len >= obj.shape.prop_count);
 }
 
 /// Pure: does `x`'s prototype chain reach `proto`? Walks the `x.shape.proto` links,

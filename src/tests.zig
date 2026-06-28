@@ -15,6 +15,14 @@ test {
     _ = @import("vm_reg.zig");
     _ = @import("inspect.zig");
     _ = @import("host.zig");
+    _ = @import("builtins/common.zig");
+    _ = @import("builtins/console.zig");
+    _ = @import("builtins/math.zig");
+    _ = @import("builtins/object.zig");
+    _ = @import("builtins/array.zig");
+    _ = @import("builtins/string.zig");
+    _ = @import("builtins/number.zig");
+    _ = @import("builtins/json.zig");
     _ = @import("engine.zig");
     _ = @import("root.zig");
     _ = @import("c_abi.zig");

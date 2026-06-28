@@ -1,0 +1,294 @@
+//! The `Number` global (predicates + constants + parsing), the bare numeric globals
+//! (parseInt/parseFloat/isNaN/isFinite), and the intrinsic `Number.prototype`
+//! (toString/toFixed/valueOf), wired into heap.kind_proto. Opt-in, like Math.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const value = @import("../value.zig");
+const gc = @import("../gc.zig");
+const host_iface = @import("../host.zig");
+const common = @import("common.zig");
+
+const Value = value.Value;
+const Object = value.Object;
+const Host = host_iface.Host;
+const Globals = host_iface.Globals;
+
+const js_ws = common.js_ws;
+const arg_at = common.arg_at;
+const str_to_integer = common.str_to_integer;
+
+const number_max_safe: f64 = 9007199254740991; // 2^53 - 1
+
+// The Number.isX predicates do NOT coerce: a non-number argument is always false. (The
+// bare-global isNaN/isFinite below DO coerce through ToNumber - a separate contract.)
+fn number_is_finite(_: *anyopaque, _: Value, args: []const Value) Value {
+    const v = arg_at(args, 0);
+    return Value.from_bool(v.is(.number) and std.math.isFinite(v.as_number()));
+}
+
+fn number_is_nan(_: *anyopaque, _: Value, args: []const Value) Value {
+    const v = arg_at(args, 0);
+    return Value.from_bool(v.is(.number) and std.math.isNan(v.as_number()));
+}
+
+fn number_is_integer(_: *anyopaque, _: Value, args: []const Value) Value {
+    const v = arg_at(args, 0);
+    if (!v.is(.number)) return Value.from_bool(false);
+    const n = v.as_number();
+    return Value.from_bool(std.math.isFinite(n) and @floor(n) == n);
+}
+
+fn number_is_safe_integer(_: *anyopaque, _: Value, args: []const Value) Value {
+    const v = arg_at(args, 0);
+    if (!v.is(.number)) return Value.from_bool(false);
+    const n = v.as_number();
+    return Value.from_bool(std.math.isFinite(n) and @floor(n) == n and @abs(n) <= number_max_safe);
+}
+
+// The bare global isNaN / isFinite coerce their argument through ToNumber first.
+pub fn global_is_nan(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.from_bool(std.math.isNan(value.to_number(arg_at(args, 0))));
+}
+
+pub fn global_is_finite(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.from_bool(std.math.isFinite(value.to_number(arg_at(args, 0))));
+}
+
+fn digit_value(c: u8) u32 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'z' => c - 'a' + 10,
+        'A'...'Z' => c - 'A' + 10,
+        else => 99, // not a base-36 digit: >= any radix, so it ends the scan
+    };
+}
+
+// JS parseInt: leading whitespace, an optional sign, an optional 0x prefix, then the run of
+// digits valid in the radix; the first invalid character ends the scan. No valid digit is NaN.
+fn parse_int_impl(text: []const u8, radix_arg: f64) f64 {
+    var s = std.mem.trimStart(u8, text, js_ws);
+    var negative = false;
+    if (s.len > 0 and (s[0] == '+' or s[0] == '-')) {
+        negative = s[0] == '-';
+        s = s[1..];
+    }
+    var radix: u32 = 0;
+    if (radix_arg != 0) {
+        if (radix_arg < 2 or radix_arg > 36) return std.math.nan(f64);
+        radix = @intFromFloat(radix_arg);
+    }
+    const hex_prefix = (radix == 0 or radix == 16) and s.len >= 2 and s[0] == '0';
+    if (hex_prefix and (s[1] == 'x' or s[1] == 'X')) {
+        s = s[2..];
+        radix = 16;
+    }
+    if (radix == 0) radix = 10;
+    assert(radix >= 2);
+    assert(radix <= 36);
+    var any = false;
+    var acc: f64 = 0;
+    const radf: f64 = @floatFromInt(radix);
+    for (s) |c| {
+        if (digit_value(c) >= radix) break;
+        acc = acc * radf + @as(f64, @floatFromInt(digit_value(c)));
+        any = true;
+    }
+    if (!any) return std.math.nan(f64);
+    return if (negative) -acc else acc;
+}
+
+// The length of the longest leading decimal-literal prefix (sign, digits, fraction,
+// exponent) or an Infinity word; 0 if the start is not a number.
+fn scan_float_prefix(s: []const u8) usize {
+    var i: usize = 0;
+    if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+    if (std.mem.startsWith(u8, s[i..], "Infinity")) return i + "Infinity".len;
+    var saw_digit = false;
+    while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) saw_digit = true;
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) saw_digit = true;
+    }
+    if (!saw_digit) return 0;
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        var j = i + 1;
+        if (j < s.len and (s[j] == '+' or s[j] == '-')) j += 1;
+        var exp_digit = false;
+        while (j < s.len and s[j] >= '0' and s[j] <= '9') : (j += 1) exp_digit = true;
+        if (exp_digit) i = j; // an exponent counts only when it carries digits
+    }
+    return i;
+}
+
+fn parse_float_impl(text: []const u8) f64 {
+    const s = std.mem.trimStart(u8, text, js_ws);
+    const prefix = scan_float_prefix(s);
+    if (prefix == 0) return std.math.nan(f64);
+    assert(prefix <= s.len);
+    return std.fmt.parseFloat(f64, s[0..prefix]) catch std.math.nan(f64);
+}
+
+pub fn js_parse_int(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const text = value.to_string(host.arena, arg_at(args, 0)) catch
+        return Value.num(std.math.nan(f64));
+    return Value.num(parse_int_impl(text, str_to_integer(arg_at(args, 1))));
+}
+
+pub fn js_parse_float(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const text = value.to_string(host.arena, arg_at(args, 0)) catch
+        return Value.num(std.math.nan(f64));
+    return Value.num(parse_float_impl(text));
+}
+
+fn number_value_of(_: *anyopaque, this: Value, _: []const Value) Value {
+    if (!this.is(.number)) return Value.undef;
+    return this; // a primitive number is an immediate - no refcount to balance
+}
+
+const radix_digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+// Number.prototype.toString in a base other than 10. NaN / Infinity keep their words; the
+// integer part is built MSB-last in a fixed buffer, the fraction is a bounded expansion.
+fn number_to_radix(arena: std.mem.Allocator, n: f64, radix: u8) std.mem.Allocator.Error![]const u8 {
+    assert(radix >= 2);
+    assert(radix <= 36);
+    if (std.math.isNan(n)) return "NaN";
+    if (std.math.isInf(n)) return if (n < 0) "-Infinity" else "Infinity";
+    var buf: std.ArrayList(u8) = .empty;
+    var x = n;
+    if (x < 0) {
+        try buf.append(arena, '-');
+        x = -x;
+    }
+    const radf: f64 = @floatFromInt(radix);
+    var int_part = @floor(x);
+    var tmp: [1100]u8 = undefined; // bounds the integer digit count for any f64 / radix >= 2
+    var len: usize = 0;
+    if (int_part == 0) {
+        tmp[0] = '0';
+        len = 1;
+    }
+    while (int_part >= 1 and len < tmp.len) : (len += 1) {
+        const d: usize = @intFromFloat(@mod(int_part, radf));
+        assert(d < radix);
+        tmp[len] = radix_digits[d];
+        int_part = @floor(int_part / radf);
+    }
+    var k = len;
+    while (k > 0) : (k -= 1) try buf.append(arena, tmp[k - 1]);
+    var frac = x - @floor(x);
+    if (frac > 0) {
+        try buf.append(arena, '.');
+        var count: usize = 0;
+        while (frac > 0 and count < 52) : (count += 1) {
+            frac *= radf;
+            const d: usize = @intFromFloat(@floor(frac));
+            assert(d < radix);
+            try buf.append(arena, radix_digits[d]);
+            frac -= @floor(frac);
+        }
+    }
+    return buf.items;
+}
+
+fn number_to_string_method(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.number)) return Value.undef;
+    const n = this.as_number();
+    const radix_arg = arg_at(args, 0);
+    if (radix_arg.is(.undef)) {
+        const text = value.number_to_string(host.arena, n) catch return Value.undef;
+        const s = value.new_string(host.heap, text) catch return Value.undef;
+        return Value.ref(s);
+    }
+    const r = str_to_integer(radix_arg);
+    if (r < 2 or r > 36) return Value.undef; // a RangeError in the spec; natives cannot throw
+    assert(r >= 2);
+    assert(r <= 36);
+    const radix: u8 = @intFromFloat(r);
+    const text = if (radix == 10)
+        value.number_to_string(host.arena, n) catch return Value.undef
+    else
+        number_to_radix(host.arena, n, radix) catch return Value.undef;
+    const s = value.new_string(host.heap, text) catch return Value.undef;
+    return Value.ref(s);
+}
+
+// Number.prototype.toFixed(digits): fixed-point text with `digits` fractional places.
+// Magnitudes at or above 1e21 fall back to ToString, matching the spec.
+fn number_to_fixed(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.number)) return Value.undef;
+    const digits_f = str_to_integer(arg_at(args, 0));
+    if (digits_f < 0 or digits_f > 100) return Value.undef; // a RangeError; natives cannot throw
+    assert(digits_f >= 0);
+    assert(digits_f <= 100);
+    const digits: usize = @intFromFloat(digits_f);
+    const n = this.as_number();
+    const text = if (std.math.isNan(n) or @abs(n) >= 1e21)
+        value.number_to_string(host.arena, n) catch return Value.undef
+    else
+        std.fmt.allocPrint(host.arena, "{d:.[1]}", .{ n, digits }) catch return Value.undef;
+    const s = value.new_string(host.heap, text) catch return Value.undef;
+    return Value.ref(s);
+}
+
+pub fn build_number_proto(heap: *gc.Heap) gc.Error!*Object {
+    const p = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(p));
+    try p.set_named(heap, "toString", Value.from_native(&number_to_string_method));
+    try p.set_named(heap, "toFixed", Value.from_native(&number_to_fixed));
+    try p.set_named(heap, "valueOf", Value.from_native(&number_value_of));
+    assert(p.shape.prop_count == 3);
+    return p;
+}
+
+// Builds the `Number` namespace object: the static predicates/parsers, the numeric
+// constants, and a `prototype` link to `proto` (which it dups - the kind_proto table owns
+// the other ref). Structurally like Math, with number-valued properties added.
+pub fn build_number(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
+    const o = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(o));
+    try o.set_named(heap, "isFinite", Value.from_native(&number_is_finite));
+    try o.set_named(heap, "isNaN", Value.from_native(&number_is_nan));
+    try o.set_named(heap, "isInteger", Value.from_native(&number_is_integer));
+    try o.set_named(heap, "isSafeInteger", Value.from_native(&number_is_safe_integer));
+    try o.set_named(heap, "parseInt", Value.from_native(&js_parse_int));
+    try o.set_named(heap, "parseFloat", Value.from_native(&js_parse_float));
+    try o.set_named(heap, "MAX_SAFE_INTEGER", Value.num(number_max_safe));
+    try o.set_named(heap, "MIN_SAFE_INTEGER", Value.num(-number_max_safe));
+    try o.set_named(heap, "MAX_VALUE", Value.num(std.math.floatMax(f64)));
+    try o.set_named(heap, "MIN_VALUE", Value.num(std.math.floatTrueMin(f64)));
+    try o.set_named(heap, "EPSILON", Value.num(std.math.floatEps(f64)));
+    try o.set_named(heap, "POSITIVE_INFINITY", Value.num(std.math.inf(f64)));
+    try o.set_named(heap, "NEGATIVE_INFINITY", Value.num(-std.math.inf(f64)));
+    try o.set_named(heap, "NaN", Value.num(std.math.nan(f64)));
+    gc.dup(Value.ref(proto));
+    o.set_named(heap, "prototype", Value.ref(proto)) catch |err| {
+        gc.drop(heap, Value.ref(proto)); // set keeps the caller's ref on its error path
+        return err;
+    };
+    assert(o.shape.prop_count == 15);
+    return o;
+}
+
+/// Registers the `Number` global: the namespace object (the isX predicates, the parsers, the
+/// numeric constants) plus its `prototype` (toString/toFixed/valueOf), wired into kind_proto so
+/// a primitive number resolves its methods. It also installs the bare numeric globals, which
+/// the spec defines as the same functions (parseInt === Number.parseInt). Opt-in, like Math.
+pub fn register_number(globals: *Globals, heap: *gc.Heap) !void {
+    const proto = try build_number_proto(heap); // rc1; kind_proto takes this ref at the end
+    // Covers every fallible step below; on success set_kind_proto consumes the ref and no
+    // error follows, so it never fires. number_obj keeps its own dup of proto alive.
+    errdefer gc.drop(heap, Value.ref(proto));
+    const number_obj = try build_number(heap, proto);
+    try host_iface.define_global(globals, heap, "Number", Value.ref(number_obj));
+    try host_iface.define_native(globals, heap, "parseInt", &js_parse_int);
+    try host_iface.define_native(globals, heap, "parseFloat", &js_parse_float);
+    try host_iface.define_native(globals, heap, "isNaN", &global_is_nan);
+    try host_iface.define_native(globals, heap, "isFinite", &global_is_finite);
+    host_iface.set_kind_proto(heap, .number, proto);
+}

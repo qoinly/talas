@@ -16,13 +16,15 @@ const Vm = @import("vm.zig").Vm;
 const empty_chunk = @import("vm.zig").empty_chunk;
 const Host = @import("host.zig").Host;
 const Globals = @import("host.zig").Globals;
-const build_console = @import("host.zig").build_console;
-const build_math = @import("host.zig").build_math;
-const build_object_proto = @import("host.zig").build_object_proto;
-const build_array_proto = @import("host.zig").build_array_proto;
-const build_string_proto = @import("host.zig").build_string_proto;
-const build_json = @import("host.zig").build_json;
-const js_string = @import("host.zig").js_string;
+// The standard built-ins. Each module owns one built-in's natives + builders + narrow
+// registrar; engine.zig is the aggregator (register_std) and the *Engine-facing wrappers.
+const console_b = @import("builtins/console.zig");
+const math_b = @import("builtins/math.zig");
+const object_b = @import("builtins/object.zig");
+const array_b = @import("builtins/array.zig");
+const string_b = @import("builtins/string.zig");
+const number_b = @import("builtins/number.zig");
+const json_b = @import("builtins/json.zig");
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -1025,7 +1027,9 @@ test "engine surfaces reference and type errors" {
     var engine = try Engine.init(ta);
     defer engine.deinit();
     try std.testing.expectError(error.ReferenceError, engine.run("missing;"));
-    try std.testing.expectError(error.TypeError, engine.run("var x = 5; x.field;"));
+    // Member access on null/undefined is a TypeError (a primitive number instead reads
+    // undefined through its kind prototype, so it is not the type-error case here).
+    try std.testing.expectError(error.TypeError, engine.run("var x = null; x.field;"));
 }
 
 test "engine: array literal, indexing, length, and string length" {
@@ -1481,6 +1485,51 @@ test "engine: Math namespace functions" {
     // A missing argument is undefined -> NaN.
     try engine.run("Math.floor();");
     try std.testing.expect(std.math.isNan(engine.completion().as_number()));
+}
+
+test "engine: the Object constructor global - reflection, prototype, and cycle teardown" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit(); // asserts the Object <-> prototype constructor cycle is reclaimed
+    try register_std(&engine);
+    // keys/values/entries enumerate own enumerable props in insertion order.
+    try engine.run("JSON.stringify(Object.keys({a:1,b:2,c:3}));");
+    const keys = engine.completion().as(value.String).bytes;
+    try std.testing.expectEqualStrings("[\"a\",\"b\",\"c\"]", keys);
+    try engine.run("JSON.stringify(Object.values({a:1,b:2}));");
+    try std.testing.expectEqualStrings("[1,2]", engine.completion().as(value.String).bytes);
+    try engine.run("JSON.stringify(Object.entries({a:1,b:2}));");
+    const entries = engine.completion().as(value.String).bytes;
+    try std.testing.expectEqualStrings("[[\"a\",1],[\"b\",2]]", entries);
+    // assign copies own enumerable props left-to-right; later sources win.
+    try engine.run("JSON.stringify(Object.assign({}, {a:1}, {a:9, b:2}));");
+    const merged = engine.completion().as(value.String).bytes;
+    try std.testing.expectEqualStrings("{\"a\":9,\"b\":2}", merged);
+    // create sets the prototype; getPrototypeOf reads it back by identity.
+    try engine.run("var p = {tag: 7}; Object.getPrototypeOf(Object.create(p)) === p;");
+    try std.testing.expect(engine.completion().as_bool());
+    // a created object inherits through its prototype but reports only OWN keys.
+    try engine.run("var pp = {inh: 1}; var ch = Object.create(pp); ch.own = 2; ch.inh;");
+    try std.testing.expectEqual(@as(f64, 1), engine.completion().as_number());
+    try engine.run("JSON.stringify(Object.keys(ch));");
+    try std.testing.expectEqualStrings("[\"own\"]", engine.completion().as(value.String).bytes);
+    // defineProperty stores the data value; getOwnPropertyDescriptor reads it back.
+    try engine.run("var o = {}; Object.defineProperty(o, \"x\", {value: 42}); o.x;");
+    try std.testing.expectEqual(@as(f64, 42), engine.completion().as_number());
+    try engine.run("Object.getOwnPropertyDescriptor({a: 5}, \"a\").value;");
+    try std.testing.expectEqual(@as(f64, 5), engine.completion().as_number());
+    // a missing own property has no descriptor.
+    try engine.run("Object.getOwnPropertyDescriptor({a: 5}, \"z\");");
+    try std.testing.expect(engine.completion().is(.undef));
+    // Object.prototype.constructor === Object (the back-link identity).
+    try engine.run("Object.prototype.constructor === Object;");
+    try std.testing.expect(engine.completion().as_bool());
+    // setPrototypeOf re-roots but preserves the object's own slots.
+    try engine.run("var s = {k: 3}; Object.setPrototypeOf(s, {m: 4}); s.k + s.m;");
+    try std.testing.expectEqual(@as(f64, 7), engine.completion().as_number());
+    // empty enumeration is an empty array, not undefined.
+    try engine.run("JSON.stringify(Object.keys({}));");
+    try std.testing.expectEqualStrings("[]", engine.completion().as(value.String).bytes);
 }
 
 test "engine: object literals, property read, and property write" {
@@ -2084,27 +2133,20 @@ pub fn register_promise_natives(engine: *Engine) !void {
     try engine.define_native("promiseAny", &native_promise_any);
 }
 
-/// Registers the `Math` namespace (floor/ceil/round/abs/sqrt/pow/min/max) as a
-/// global - a native namespace object, like console: opt-in, so a host pays for it
-/// only when it asks (a bare engine builds no globals).
+// The built-in registrars take the narrow (globals, heap) pieces so a built-in file never
+// imports engine.zig (the cycle). These thin *Engine wrappers are the public host-facing
+// surface (root.zig re-exports them) and the rows register_std aggregates: each forwards to
+// its built-in module's register_<name>. A build that calls no registrar links none of the
+// built-in's code (dead-code elimination), so the footprint is pay-for-what-you-use.
+
+/// Registers the `Math` namespace (floor/ceil/round/abs/sqrt/pow/min/max) as a global.
 pub fn register_math(engine: *Engine) !void {
-    const math = try build_math(&engine.heap);
-    try engine.define_global("Math", Value.ref(math));
+    try math_b.register_math(&engine.globals, &engine.heap);
 }
 
-/// Registers the `console` global (console.log appends to the engine's capture
-/// buffer). Opt-in, like every host global.
+/// Registers the `console` global (console.log appends to the engine's capture buffer).
 pub fn register_console(engine: *Engine) !void {
-    const console = try build_console(&engine.heap);
-    try engine.define_global("console", Value.ref(console));
-}
-
-// Installs `p` as the kind's prototype, dropping any prior occupant (a re-register
-// replaces rather than leaks). The heap owns the stored ref.
-fn set_kind_proto(engine: *Engine, k: value.Kind, p: *value.Object) void {
-    const slot = &engine.heap.kind_proto[@intFromEnum(k)];
-    if (slot.*) |old| gc.drop(&engine.heap, Value.ref(old));
-    slot.* = p;
+    try console_b.register_console(&engine.globals, &engine.heap);
 }
 
 /// Installs an intrinsic prototype for a kind into heap.kind_proto, which OWNS the one
@@ -2112,13 +2154,13 @@ fn set_kind_proto(engine: *Engine, k: value.Kind, p: *value.Object) void {
 /// through it. Opt-in: a host that omits a registrar leaves the slot null, so `x.foo`
 /// is a clean undefined / TypeError and the unregistered methods are DCE'd.
 pub fn register_object_proto(engine: *Engine) !void {
-    set_kind_proto(engine, .object, try build_object_proto(&engine.heap));
+    try object_b.register_object_proto(&engine.heap);
 }
 pub fn register_array_proto(engine: *Engine) !void {
-    set_kind_proto(engine, .array, try build_array_proto(&engine.heap));
+    try array_b.register_array_proto(&engine.heap);
 }
 pub fn register_string_proto(engine: *Engine) !void {
-    set_kind_proto(engine, .string, try build_string_proto(&engine.heap));
+    try string_b.register_string_proto(&engine.heap);
 }
 
 /// The intrinsic prototype bundle (Object/Array/String).
@@ -2131,26 +2173,38 @@ pub fn register_prototypes(engine: *Engine) !void {
 /// Registers the `String` global - a plain coercion function (String(x) -> a primitive
 /// string), like every host global: opt-in, dead-stripped when unused.
 pub fn register_string(engine: *Engine) !void {
-    try engine.define_native("String", &js_string);
+    try string_b.register_string(&engine.globals, &engine.heap);
 }
 
 /// Registers the `JSON` namespace global (JSON.stringify / JSON.parse) - a native namespace
 /// object like Math: opt-in, so a host pays for it only when it asks.
 pub fn register_json(engine: *Engine) !void {
-    const json_obj = try build_json(&engine.heap);
-    try engine.define_global("JSON", Value.ref(json_obj));
+    try json_b.register_json(&engine.globals, &engine.heap);
 }
 
-/// The default host bundle (console + Math + the intrinsic prototypes + String/JSON) for
-/// hosts that want the standard set; a sandboxed host instead calls only the registrars it
-/// chooses. A build that calls no registrar links none of their code (dead-code
-/// elimination), so the footprint is pay-for-what-you-use.
+/// Registers the `Object` constructor global (keys/values/entries/assign/create/...). Its
+/// `.prototype` IS the intrinsic Object.prototype, building it first if a host omitted it.
+pub fn register_object(engine: *Engine) !void {
+    try object_b.register_object(&engine.globals, &engine.heap);
+}
+
+/// Registers the `Number` global (predicates + constants + parsers), the bare numeric
+/// globals (parseInt/parseFloat/isNaN/isFinite), and Number.prototype (wired into kind_proto).
+pub fn register_number(engine: *Engine) !void {
+    try number_b.register_number(&engine.globals, &engine.heap);
+}
+
+/// The default host bundle (console + Math + the intrinsic prototypes + Object/String/JSON/
+/// Number) for hosts that want the standard set; a sandboxed host instead calls only the
+/// registrars it chooses.
 pub fn register_std(engine: *Engine) !void {
     try register_console(engine);
     try register_math(engine);
     try register_prototypes(engine);
+    try register_object(engine);
     try register_string(engine);
     try register_json(engine);
+    try register_number(engine);
 }
 
 test "engine: promiseAll resolves with the array of values" {
@@ -2614,6 +2668,49 @@ test "register backend: function declarations and expressions match the stack or
             std.debug.print("register/oracle mismatch on script: {s}\n", .{src});
             return err;
         };
+    }
+}
+
+test "register backend: the Object builtin matches the stack oracle and leaks nothing" {
+    const ta = std.testing.allocator;
+    // The Object reflection methods are backend-agnostic natives, so the stack oracle
+    // (run_script) and the register backend (run_register) must produce byte-identical
+    // completions. Each completion is reduced to a string/number/boolean (JSON.stringify
+    // for the array/object results) so expect_same_completion can compare it.
+    const scripts = [_][]const u8{
+        "JSON.stringify(Object.keys({a:1,b:2}))", // -> ["a","b"]
+        "JSON.stringify(Object.values({a:1,b:2}))", // -> [1,2]
+        "JSON.stringify(Object.entries({a:1}))", // -> [["a",1]]
+        "var p={}; Object.getPrototypeOf(Object.create(p))===p", // -> true
+        "JSON.stringify(Object.assign({}, {a:1}, {b:2}))", // -> {"a":1,"b":2}
+        "var o={}; Object.defineProperty(o,\"x\",{value:5}); o.x", // -> 5
+        "Object.getOwnPropertyDescriptor({a:1},\"a\").value", // -> 1
+        "Object.prototype.constructor===Object", // -> true
+        "JSON.stringify(Object.keys({}))", // -> []
+        "JSON.stringify(Object.getOwnPropertyNames({x:1,y:2}))", // -> ["x","y"]
+        // an inherited prop is excluded - keys returns only OWN keys (-> ["own"])
+        "var b={i:1}; var c=Object.create(b); c.own=2; JSON.stringify(Object.keys(c))",
+        "Object.setPrototypeOf({k:1}, {m:2}).k", // re-prototype keeps own slots -> 1
+    };
+    for (scripts) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try register_std(&oracle);
+        try oracle.run_script(src);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try register_std(&reg);
+        try reg.run_register(src);
+        expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+            std.debug.print("register/oracle mismatch on script: {s}\n", .{src});
+            return err;
+        };
+        // Steady-state leak oracle: the run's transients are freed, so a second run
+        // returns to the same live-object count - no per-run leak. (deinit's own assert
+        // catches a teardown leak.)
+        const after_first = reg.gc_object_count();
+        try reg.run_register(src);
+        try std.testing.expectEqual(after_first, reg.gc_object_count());
     }
 }
 
@@ -3113,6 +3210,129 @@ test "register backend: an inherited prototype method reads through the proto ch
     try std.testing.expectEqual(baseline, reg.gc_object_count());
 }
 
+// Runs `src` on the stack oracle and the register backend with the default std bundle, asserts
+// the completion String equals `want` and the two backends agree byte-for-byte, then proves the
+// heap returns to the registered baseline (the leak oracle).
+fn expect_str_method(ta: std.mem.Allocator, src: []const u8, want: []const u8) !void {
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try register_std(&oracle);
+    try oracle.run_script(src);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_std(&reg);
+    const baseline = reg.gc_object_count();
+    try reg.run_register(src);
+    expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+        std.debug.print("register/oracle mismatch on script: {s}\n", .{src});
+        return err;
+    };
+    std.testing.expectEqualStrings(want, reg.completion().as(value.String).bytes) catch |err| {
+        std.debug.print("wrong result on script: {s}\n", .{src});
+        return err;
+    };
+    try reg.run_register("0"); // drop the completion String back to the registered baseline
+    try std.testing.expectEqual(baseline, reg.gc_object_count());
+}
+
+test "String.prototype: the expanded method battery matches the oracle on both backends" {
+    const ta = std.testing.allocator;
+    // Every case ends in a primitive string (numbers/bools are wrapped through String() so the
+    // completion is uniformly a string to compare). Each runs on BOTH backends with a byte-
+    // identical completion and returns the heap to baseline - native correctness + dual-backend
+    // identity + the leak oracle in one pass.
+    const cases = [_][2][]const u8{
+        .{ "\"Hello\".toUpperCase()", "HELLO" },
+        .{ "\"Hello\".toLowerCase()", "hello" },
+        .{ "\"abcdef\".slice(1, 3)", "bc" },
+        .{ "\"abcdef\".slice(-2)", "ef" },
+        .{ "\"abcdef\".substring(4, 1)", "bcd" }, // start > end swaps
+        .{ "\"abcdef\".substr(2, 2)", "cd" },
+        .{ "\"abcdef\".charAt(2)", "c" },
+        .{ "\"abcdef\".at(-1)", "f" },
+        .{ "String(\"abc\".charCodeAt(0))", "97" },
+        .{ "String(\"xyz\".codePointAt(1))", "121" },
+        .{ "String(\"abcabc\".indexOf(\"bc\"))", "1" },
+        .{ "String(\"abcabc\".lastIndexOf(\"bc\"))", "4" },
+        .{ "String(\"abc\".indexOf(\"zz\"))", "-1" },
+        .{ "String(\"abcabc\".includes(\"ca\"))", "true" },
+        .{ "String(\"abc\".startsWith(\"ab\"))", "true" },
+        .{ "String(\"abc\".endsWith(\"bc\"))", "true" },
+        .{ "String(\"abc\".endsWith(\"ab\"))", "false" },
+        .{ "\"  hi  \".trim()", "hi" },
+        .{ "\"  hi  \".trimStart()", "hi  " },
+        .{ "\"  hi  \".trimEnd()", "  hi" },
+        .{ "\"ab\".repeat(3)", "ababab" },
+        .{ "\"ab\".repeat(0)", "" },
+        // repeat's adversarial bounds: a huge finite count, a negative count, and a count
+        // whose product overflows the source cap all yield undefined, never a crash. The
+        // huge-count case is the @intFromFloat-out-of-range regression.
+        .{ "String(\"ab\".repeat(1000000000000000000000))", "undefined" },
+        .{ "String(\"\".repeat(1000000000000000000000))", "" },
+        .{ "String(\"ab\".repeat(-1))", "undefined" },
+        .{ "String(\"abcd\".repeat(20000))", "undefined" },
+        .{ "\"ab\".concat(\"cd\", \"ef\")", "abcdef" },
+        .{ "\"5\".padStart(3, \"0\")", "005" },
+        .{ "\"5\".padEnd(3, \"x\")", "5xx" },
+        .{ "\"abc\".padStart(2)", "abc" }, // target <= length is unchanged
+        .{ "\"abc\".toString()", "abc" },
+        .{ "\"abc\".valueOf()", "abc" },
+        .{ "String(\"abc\".length)", "3" }, // the exotic own length needs no prototype
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "Number: the static and prototype battery matches the oracle on both backends" {
+    const ta = std.testing.allocator;
+    // Predicates, constants (compared, not formatted, so the assertion is format-independent),
+    // the parsers (Number.* and the bare globals), and Number.prototype reached through the
+    // primitive-number get_prop dispatch. Every case ends in a string; both backends must agree
+    // and the heap must return to baseline.
+    const cases = [_][2][]const u8{
+        // Number.isX do not coerce.
+        .{ "String(Number.isInteger(5))", "true" },
+        .{ "String(Number.isInteger(5.5))", "false" },
+        .{ "String(Number.isInteger(\"5\"))", "false" },
+        .{ "String(Number.isNaN(Number.NaN))", "true" },
+        .{ "String(Number.isNaN(5))", "false" },
+        .{ "String(Number.isFinite(5))", "true" },
+        .{ "String(Number.isFinite(Number.POSITIVE_INFINITY))", "false" },
+        .{ "String(Number.isSafeInteger(100))", "true" },
+        .{ "String(Number.isSafeInteger(9007199254740992))", "false" },
+        // Constants by comparison (no float formatting in the assertion).
+        .{ "String(Number.MAX_SAFE_INTEGER === 9007199254740991)", "true" },
+        .{ "String(Number.MAX_VALUE > Number.MAX_SAFE_INTEGER)", "true" },
+        .{ "String(Number.EPSILON > 0)", "true" },
+        .{ "String(Number.MIN_VALUE > 0)", "true" },
+        .{ "String(Number.NEGATIVE_INFINITY < 0)", "true" },
+        .{ "String(Number.POSITIVE_INFINITY > Number.MAX_VALUE)", "true" },
+        // The bare global isNaN / isFinite DO coerce.
+        .{ "String(isNaN(\"abc\"))", "true" },
+        .{ "String(isFinite(\"10\"))", "true" },
+        // parseInt / parseFloat (Number.* and the bare globals share the same function).
+        .{ "String(Number.parseInt(\"42\"))", "42" },
+        .{ "String(Number.parseInt(\"0xff\"))", "255" },
+        .{ "String(Number.parseInt(\"101\", 2))", "5" },
+        .{ "String(Number.parseInt(\"  -17px\"))", "-17" },
+        .{ "String(Number.parseInt(\"xyz\"))", "NaN" },
+        .{ "String(parseInt(\"100\"))", "100" },
+        .{ "String(Number.parseFloat(\"3.14\"))", "3.14" },
+        .{ "String(Number.parseFloat(\"  1.5e3abc\"))", "1500" },
+        .{ "String(parseFloat(\".5\"))", "0.5" },
+        // Number.prototype via the primitive-number get_prop dispatch.
+        .{ "(255).toString(16)", "ff" },
+        .{ "(255).toString(2)", "11111111" },
+        .{ "(8).toString(8)", "10" },
+        .{ "(3.5).toString(2)", "11.1" },
+        .{ "(42).toString()", "42" },
+        .{ "(2).toFixed(2)", "2.00" },
+        .{ "(3.14159).toFixed(2)", "3.14" },
+        .{ "(0).toFixed(0)", "0" },
+        .{ "String((42).valueOf())", "42" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
 test "register backend: an object self-cycle is reclaimed by the collector" {
     const ta = std.testing.allocator;
     var reg = try Engine.init(ta);
@@ -3531,7 +3751,7 @@ test "exceptions: only a user throw is catchable; engine errors stay fatal (dete
     // catch that swallowed FuelExhausted would defeat the instruction budget. Identical on both
     // backends.
     const ref = "try { missingGlobal } catch (e) { 0 }"; // ReferenceError, not caught
-    const typ = "var x = 5; try { x.field } catch (e) { 0 }"; // TypeError, not caught
+    const typ = "var x = null; try { x.field } catch (e) { 0 }"; // TypeError, not caught
     const fuel = "try { while (1) {} } catch (e) { 0 }"; // FuelExhausted, not caught
     inline for (.{
         .{ ref, error.ReferenceError },

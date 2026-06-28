@@ -758,6 +758,14 @@ pub const Vm = struct {
                 }
                 self.push(Value.undef);
             },
+            // A primitive number resolves methods through its kind prototype (Number.prototype);
+            // a missing property reads undefined - only null/undefined receivers are a TypeError.
+            .number => {
+                if (self.proto_lookup(.number, ic.atom)) |hit| {
+                    return self.push_dup(hit.holder.slots[hit.slot]);
+                }
+                self.push(Value.undef);
+            },
             // A function reads `prototype` (auto-vivified) or one of its own statics; an
             // absent static is undefined. The result is borrowed from the closure's props,
             // so push_dup gives the pushed copy its own ref.

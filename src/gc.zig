@@ -192,6 +192,11 @@ pub const Heap = struct {
             slot.* = null;
             drop(self, Value.ref(p));
         };
+        // A constructor global and its prototype form a reference cycle (Object.prototype
+        // <-> prototype.constructor) rooted only through kind_proto; with those roots now
+        // released the cycle is unreachable, so a final collection reclaims it before the
+        // leak asserts. Acyclic prototypes already freed above, leaving this a no-op for them.
+        collect_cycles(self);
         // Drop the pool's ref on each interned literal (a leaf String); any still
         // referenced by a global was already dropped at engine.deinit, so these reach 0.
         var sit = self.string_pool.valueIterator();
