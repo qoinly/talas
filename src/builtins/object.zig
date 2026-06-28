@@ -173,6 +173,40 @@ fn object_unwind(heap: *gc.Heap, items: []Value, built: u32) Value {
     return Value.undef;
 }
 
+// The own enumerable INDEX count of an "indexed primitive" receiver: an array's element count,
+// or a string's byte length (ToObject of a primitive string exposes one index per char). Null
+// for any other value, which takes the plain-object shape path (or yields nothing). The
+// Object.keys/values/entries family shares this so an array, a string, and an object enumerate
+// from one code path.
+fn object_indexed_len(v: Value) ?usize {
+    return switch (v.kind()) {
+        .array => v.as(value.Array).items.len,
+        .string => v.as(value.String).bytes.len,
+        else => null,
+    };
+}
+
+// The i-th own enumerable value of an indexed receiver as a fresh owned reference: an array's
+// element (dup'd), or a string's i-th byte as a one-char heap string. Null only on OOM building
+// the char string. `i` must be in range (the caller bounds it by object_indexed_len).
+fn object_indexed_value(host: *Host, v: Value, i: usize) ?Value {
+    switch (v.kind()) {
+        .array => {
+            const items = v.as(value.Array).items;
+            assert(i < items.len);
+            gc.dup(items[i]); // the new array's slot owns its own ref
+            return items[i];
+        },
+        .string => {
+            const bytes = v.as(value.String).bytes;
+            assert(i < bytes.len);
+            const s = value.new_string(host.heap, bytes[i .. i + 1]) catch return null;
+            return Value.ref(s);
+        },
+        else => unreachable, // object_indexed_len already screened the kind
+    }
+}
+
 // If `name` is a canonical array index - a decimal string with no leading zeros for an integer
 // in [0, 2^32-1) - its numeric value, else null. The ordering predicate for OwnPropertyKeys
 // (an "array index" sorts ahead of a plain string key). Pure.
@@ -247,14 +281,45 @@ fn object_own_keys(host: *Host, arg: Value) Value {
     return object_array_of(host.heap, items);
 }
 
+// Object.keys / Object.getOwnPropertyNames over any receiver. A plain object enumerates its own
+// string keys in spec order. An array or string (ToObject of a primitive) enumerates "0".."n-1"
+// in order, plus a trailing "length" when `with_length` - getOwnPropertyNames reports the
+// non-enumerable length, keys does not. Any other value yields an empty array.
+fn object_string_keys(host: *Host, arg: Value, with_length: bool) Value {
+    if (arg.is(.object)) return object_own_keys(host, arg);
+    const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
+    if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
+    const n: u32 = @intCast(indexed);
+    const total: u32 = n + @intFromBool(with_length);
+    if (total == 0) return object_empty_array(host.heap);
+    const items = host.heap.gpa.alloc(Value, total) catch return Value.undef;
+    var built: u32 = 0;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        var buf: [16]u8 = undefined;
+        const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable; // <= 10 digits
+        const s = value.new_string(host.heap, name) catch
+            return object_unwind(host.heap, items, built);
+        items[i] = Value.ref(s);
+        built += 1;
+    }
+    if (with_length) {
+        const s = value.new_string(host.heap, "length") catch
+            return object_unwind(host.heap, items, built);
+        items[n] = Value.ref(s);
+        built += 1;
+    }
+    return object_array_of(host.heap, items);
+}
+
 fn object_keys(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    return object_own_keys(host, if (args.len > 0) args[0] else Value.undef);
+    return object_string_keys(host, common.arg_at(args, 0), false);
 }
 
 fn object_get_own_names(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    return object_own_keys(host, if (args.len > 0) args[0] else Value.undef);
+    return object_string_keys(host, common.arg_at(args, 0), true);
 }
 
 /// Object.values: own enumerable values in spec OwnPropertyKeys order (array indices ascending,
@@ -262,8 +327,23 @@ fn object_get_own_names(ctx: *anyopaque, _: Value, args: []const Value) Value {
 /// the new array.
 fn object_values(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1 or !args[0].is(.object)) return object_empty_array(host.heap);
-    const obj = args[0].as(Object);
+    const arg = common.arg_at(args, 0);
+    if (!arg.is(.object)) {
+        const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
+        if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
+        const n: u32 = @intCast(indexed);
+        if (n == 0) return object_empty_array(host.heap);
+        const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+        var built: u32 = 0;
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            items[i] = object_indexed_value(host, arg, i) orelse
+                return object_unwind(host.heap, items, built);
+            built += 1;
+        }
+        return object_array_of(host.heap, items);
+    }
+    const obj = arg.as(Object);
     const n = obj.shape.prop_count;
     if (n == 0) return object_empty_array(host.heap);
     assert(n <= limits.property_count_max);
@@ -302,12 +382,54 @@ fn object_entry_pair(host: *Host, key_name: []const u8, val: Value) ?Value {
     return Value.ref(arr);
 }
 
+// A fresh [decimal(i), value] pair array (ref 1) for the i-th element of an indexed receiver,
+// or null on OOM (the caller unwinds). The value's owned ref transfers into the pair.
+fn object_indexed_entry(host: *Host, v: Value, i: usize) ?Value {
+    var buf: [16]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable; // <= 10 digits
+    const val = object_indexed_value(host, v, i) orelse return null; // owned ref
+    const pair = host.heap.gpa.alloc(Value, 2) catch {
+        gc.drop(host.heap, val);
+        return null;
+    };
+    const k = value.new_string(host.heap, name) catch {
+        host.heap.gpa.free(pair);
+        gc.drop(host.heap, val);
+        return null;
+    };
+    pair[0] = Value.ref(k);
+    pair[1] = val; // transfer the owned ref into the pair
+    const arr = value.new_array(host.heap, pair) catch {
+        gc.drop(host.heap, Value.ref(k));
+        gc.drop(host.heap, val);
+        host.heap.gpa.free(pair);
+        return null;
+    };
+    return Value.ref(arr);
+}
+
 /// Object.entries: own enumerable [key, value] pairs in spec OwnPropertyKeys order (array
-/// indices ascending, then string keys in insertion order).
+/// indices ascending, then string keys in insertion order). An array or string receiver
+/// enumerates its indices in order.
 fn object_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1 or !args[0].is(.object)) return object_empty_array(host.heap);
-    const obj = args[0].as(Object);
+    const arg = common.arg_at(args, 0);
+    if (!arg.is(.object)) {
+        const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
+        if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
+        const n: u32 = @intCast(indexed);
+        if (n == 0) return object_empty_array(host.heap);
+        const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+        var built: u32 = 0;
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            items[i] = object_indexed_entry(host, arg, i) orelse
+                return object_unwind(host.heap, items, built);
+            built += 1;
+        }
+        return object_array_of(host.heap, items);
+    }
+    const obj = arg.as(Object);
     const n = obj.shape.prop_count;
     if (n == 0) return object_empty_array(host.heap);
     assert(n <= limits.property_count_max);
@@ -388,9 +510,31 @@ fn object_copy_into(host: *Host, target: *Object, src: *const Object) gc.Error!v
     }
 }
 
-/// Object.assign(target, ...sources): copy own enumerable props from each object source
-/// into target (later sources win), skipping null/undefined/primitive sources, and return
-/// target. Values are dup'd (target owns its copies).
+// Copy each own enumerable index of an indexed source (an array's elements, or a string's chars
+// keyed "0".."n-1") into `target`. The companion of object_copy_into for a non-object source
+// that ToObject still exposes index properties for. On OOM the partial copy stands.
+fn object_copy_indexed_into(host: *Host, target: *Object, src: Value) gc.Error!void {
+    const indexed = object_indexed_len(src) orelse return;
+    if (indexed > limits.property_count_max) return error.OutOfMemory; // bound the copy
+    const n: u32 = @intCast(indexed);
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        var buf: [16]u8 = undefined;
+        const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable; // <= 10 digits
+        const key = try host.heap.atoms.intern(host.heap.gpa, name);
+        const val = object_indexed_value(host, src, i) orelse return error.OutOfMemory;
+        target.set(host.heap, key, val) catch |e| {
+            gc.drop(host.heap, val); // set failed before moving val in: release our ref
+            return e;
+        };
+    }
+}
+
+/// Object.assign(target, ...sources): copy own enumerable props from each source into target
+/// (later sources win), skipping null/undefined, and return target. An object source copies its
+/// own keys; an array or string source copies its index properties (ToObject of the primitive);
+/// a number/boolean/symbol source has no own enumerable property and is skipped. Values are
+/// dup'd (target owns its copies).
 fn object_assign(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -398,8 +542,12 @@ fn object_assign(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const target = args[0].as(Object);
     var si: u32 = 1;
     while (si < args.len) : (si += 1) {
-        if (!args[si].is(.object)) continue;
-        object_copy_into(host, target, args[si].as(Object)) catch return Value.undef;
+        const src = args[si];
+        if (src.is(.object)) {
+            object_copy_into(host, target, src.as(Object)) catch return Value.undef;
+        } else if (object_indexed_len(src) != null) {
+            object_copy_indexed_into(host, target, src) catch return Value.undef;
+        }
     }
     return object_return_self(args);
 }
@@ -582,8 +730,10 @@ fn object_prevent_extensions(ctx: *anyopaque, _: Value, args: []const Value) Val
 /// matching the spec's ES2015+ behaviour for a primitive argument.
 fn object_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
-    if (args.len < 1 or !args[0].is(.object)) return Value.from_bool(false);
-    return Value.from_bool(args[0].as(Object).extensible);
+    const a = common.arg_at(args, 0);
+    if (a.is(.array)) return Value.from_bool(true); // arrays carry no extensible bit here
+    if (!a.is(.object)) return Value.from_bool(false);
+    return Value.from_bool(a.as(Object).extensible);
 }
 
 /// Object.getOwnPropertySymbols(o): the own symbol-keyed property names of `o`. Property keys
@@ -614,8 +764,10 @@ fn object_set_integrity(ctx: *anyopaque, _: Value, args: []const Value) Value {
 /// this subset does not model, so it conservatively reports false there.
 fn object_is_integrity(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
-    if (args.len < 1 or !args[0].is(.object)) return Value.from_bool(true);
-    const obj = args[0].as(Object);
+    const a = common.arg_at(args, 0);
+    if (a.is(.array)) return Value.from_bool(false); // an array stays extensible in this model
+    if (!a.is(.object)) return Value.from_bool(true);
+    const obj = a.as(Object);
     return Value.from_bool(!obj.extensible and obj.shape.prop_count == 0);
 }
 
@@ -851,4 +1003,70 @@ test "engine: the Object constructor global - reflection, prototype, and cycle t
     // empty enumeration is an empty array, not undefined.
     try engine.run("JSON.stringify(Object.keys({}));");
     try std.testing.expectEqualStrings("[]", engine.completion().as(value.String).bytes);
+}
+
+test "engine: Object prototype methods, key ordering, symbols, and integrity" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    var engine = try engine_mod.Engine.init(ta);
+    defer engine.deinit();
+    try engine_mod.register_std(&engine);
+    const S = struct {
+        fn str(e: *engine_mod.Engine) []const u8 {
+            return e.completion().as(value.String).bytes;
+        }
+    };
+    // toString/toLocaleString report the builtin tag for the receiver (a plain object here;
+    // the non-object tags need Function.prototype.call on a native, which this subset's native
+    // values do not yet inherit, so they are exercised by the unit logic only).
+    try engine.run("({}).toString();");
+    try std.testing.expectEqualStrings("[object Object]", S.str(&engine));
+    try engine.run("({}).toLocaleString();");
+    try std.testing.expectEqualStrings("[object Object]", S.str(&engine));
+    // isPrototypeOf walks the chain, including the intrinsic Object.prototype.
+    try engine.run("var p = {}; var c = Object.create(p); p.isPrototypeOf(c);");
+    try std.testing.expect(engine.completion().as_bool());
+    try engine.run("Object.prototype.isPrototypeOf({});");
+    try std.testing.expect(engine.completion().as_bool());
+    try engine.run("({}).isPrototypeOf({});");
+    try std.testing.expect(!engine.completion().as_bool());
+    // propertyIsEnumerable: own data properties are enumerable; absent keys are not.
+    try engine.run("({a: 1}).propertyIsEnumerable('a');");
+    try std.testing.expect(engine.completion().as_bool());
+    try engine.run("({a: 1}).propertyIsEnumerable('z');");
+    try std.testing.expect(!engine.completion().as_bool());
+    // getOwnPropertySymbols is always empty (property keys are string atoms).
+    try engine.run("Object.getOwnPropertySymbols({a: 1}).length;");
+    try std.testing.expectEqual(@as(f64, 0), engine.completion().as_number());
+    // Integrity on the extensibility model: empty + non-extensible reads sealed/frozen.
+    try engine.run("Object.isExtensible(Object.seal({}));");
+    try std.testing.expect(!engine.completion().as_bool());
+    try engine.run("Object.isFrozen(Object.freeze({}));");
+    try std.testing.expect(engine.completion().as_bool());
+    try engine.run("Object.isFrozen({});");
+    try std.testing.expect(!engine.completion().as_bool());
+    try engine.run("Object.isSealed(42);");
+    try std.testing.expect(engine.completion().as_bool());
+    try engine.run("Object.isExtensible([]);");
+    try std.testing.expect(engine.completion().as_bool());
+    try engine.run("Object.isFrozen([]);");
+    try std.testing.expect(!engine.completion().as_bool());
+    // Canonical key order: array-index keys ascending, then string keys in insertion order.
+    try engine.run(
+        "JSON.stringify(Object.keys(Object.fromEntries(" ++
+            "[['2','a'],['0','b'],['10','c'],['1','d'],['x','e']])));",
+    );
+    try std.testing.expectEqualStrings("[\"0\",\"1\",\"2\",\"10\",\"x\"]", S.str(&engine));
+    // Array and string receivers enumerate their indices.
+    try engine.run("JSON.stringify(Object.keys([10, 20]));");
+    try std.testing.expectEqualStrings("[\"0\",\"1\"]", S.str(&engine));
+    try engine.run("JSON.stringify(Object.getOwnPropertyNames([10, 20]));");
+    try std.testing.expectEqualStrings("[\"0\",\"1\",\"length\"]", S.str(&engine));
+    try engine.run("JSON.stringify(Object.values('abc'));");
+    try std.testing.expectEqualStrings("[\"a\",\"b\",\"c\"]", S.str(&engine));
+    try engine.run("JSON.stringify(Object.entries('ab'));");
+    try std.testing.expectEqualStrings("[[\"0\",\"a\"],[\"1\",\"b\"]]", S.str(&engine));
+    // assign copies a string source's chars by index.
+    try engine.run("JSON.stringify(Object.assign({}, 'xy'));");
+    try std.testing.expectEqualStrings("{\"0\":\"x\",\"1\":\"y\"}", S.str(&engine));
 }
