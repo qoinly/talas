@@ -39,6 +39,15 @@ fn get_in_chain(host: *Host, obj: *Object, name: []const u8) Value {
     return Value.undef;
 }
 
+// HasProperty(obj, name): does `obj` carry `name` as an own or inherited property? Distinct from
+// get_in_chain, which cannot tell a present-but-undefined property from an absent one - the
+// `cause` option must be honored even when its value is undefined (`{ cause: undefined }`).
+fn has_in_chain(host: *Host, obj: *Object, name: []const u8) bool {
+    const key = host.heap.atoms.lookup(name) orelse return false;
+    if (obj.shape.find_slot(key) != null) return true;
+    return value.object_proto_lookup(host.heap, obj, key) != null;
+}
+
 // Error.prototype.toString: "name", "message", or "name: message" (name defaults to "Error",
 // message to ""). name and message are read through the prototype chain.
 fn error_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
@@ -61,37 +70,62 @@ fn error_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.ref(s);
 }
 
+// Set an own `key` on `obj` to a fresh heap String of `text`, transferring the string's ref into
+// the slot. On any failure the string is dropped; `obj` is the caller's to unwind.
+fn set_own_string(host: *Host, obj: *Object, key: []const u8, text: []const u8) gc.Error!void {
+    const s = try value.new_string(host.heap, text);
+    obj.set_named(host.heap, key, Value.ref(s)) catch |e| {
+        gc.drop(host.heap, Value.ref(s));
+        return e;
+    };
+}
+
 // Build an error instance: a fresh object whose prototype is `<type_name>.prototype` (found via
-// the registered global; set_proto dups it), with an own `message` when the first argument is
-// defined. Shared by every type's call and construct handler.
-fn make_error(host: *Host, type_name: []const u8, args: []const Value) Value {
+// the registered global; set_proto dups it), an own `message` when the first argument is defined,
+// an own `cause` when the options argument (args[1]) carries one, and an own `stack` string. A
+// single errdefer unwinds the partial instance on any failure. Shared by every type's handler.
+fn build_instance(host: *Host, type_name: []const u8, args: []const Value) gc.Error!*Object {
     assert(args.len <= limits.call_args_max);
-    const obj = value.new_object(host.heap) catch return Value.undef;
+    const obj = try value.new_object(host.heap);
+    errdefer gc.drop(host.heap, Value.ref(obj));
     if (host.global(type_name)) |ctor| {
         if (ctor.is(.object)) {
             const proto_v = ctor.as(Object).get_named(&host.heap.atoms, "prototype");
-            if (proto_v.is(.object)) value.set_proto(host.heap, obj, proto_v.as(Object)) catch {
-                gc.drop(host.heap, Value.ref(obj));
-                return Value.undef;
-            };
+            if (proto_v.is(.object)) try value.set_proto(host.heap, obj, proto_v.as(Object));
         }
     }
     const a = arg_at(args, 0);
     if (!a.is(.undef)) {
-        const msg = value.to_string(host.arena, a) catch {
-            gc.drop(host.heap, Value.ref(obj));
-            return Value.undef;
-        };
-        const s = value.new_string(host.heap, msg) catch {
-            gc.drop(host.heap, Value.ref(obj));
-            return Value.undef;
-        };
-        obj.set_named(host.heap, "message", Value.ref(s)) catch {
-            gc.drop(host.heap, Value.ref(s));
-            gc.drop(host.heap, Value.ref(obj));
-            return Value.undef;
+        const msg = try value.to_string(host.arena, a);
+        try set_own_string(host, obj, "message", msg);
+    }
+    // The `cause` option (`new Error(msg, { cause })`): honored when args[1] is an object that
+    // HAS a `cause` property, even if its value is undefined. The value is moved into the slot.
+    const opts = arg_at(args, 1);
+    if (opts.is(.object) and has_in_chain(host, opts.as(Object), "cause")) {
+        const cause = get_in_chain(host, opts.as(Object), "cause");
+        gc.dup(cause); // the slot owns its own ref on the cause value
+        obj.set_named(host.heap, "cause", cause) catch |e| {
+            gc.drop(host.heap, cause);
+            return e;
         };
     }
+    // An own `stack` string (the spec leaves its content implementation-defined): the instance's
+    // header line, matching toString, so `typeof e.stack === "string"` and it leads with the name.
+    const name_v = get_in_chain(host, obj, "name");
+    const msg_v = get_in_chain(host, obj, "message");
+    const nm = if (name_v.is(.undef)) "Error" else try value.to_string(host.arena, name_v);
+    const ms = if (msg_v.is(.undef)) "" else try value.to_string(host.arena, msg_v);
+    const stack = if (ms.len == 0)
+        nm
+    else
+        try std.fmt.allocPrint(host.arena, "{s}: {s}", .{ nm, ms });
+    try set_own_string(host, obj, "stack", stack);
+    return obj;
+}
+
+fn make_error(host: *Host, type_name: []const u8, args: []const Value) Value {
+    const obj = build_instance(host, type_name, args) catch return Value.undef;
     assert(obj.header.ref_count == 1); // the fresh instance carries exactly the returned ref
     return Value.ref(obj);
 }
@@ -160,6 +194,8 @@ fn build_error_ctor(
         gc.drop(heap, Value.ref(name_s));
         return e;
     };
+    // Every Error constructor reports `length` 1 (it declares the single `message` parameter).
+    try obj.set_named(heap, "length", Value.num(1));
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on proto
     obj.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
         gc.drop(heap, Value.ref(proto));
@@ -170,22 +206,24 @@ fn build_error_ctor(
         gc.drop(heap, Value.ref(obj));
         return e;
     };
-    // call/construct handlers + name + prototype (constructor lives on proto, not here).
-    assert(obj.shape.prop_count == 4);
+    // call/construct handlers + name + length + prototype (constructor lives on proto, not here).
+    assert(obj.shape.prop_count == 5);
     return obj;
 }
 
 // Build the constructor for one error class (dup'ing `proto` for its prototype slot) and bind it
-// as a global (which consumes the constructor's ref).
+// as a global (which consumes the constructor's ref). Returns the constructor object, borrowed -
+// the global keeps the live reference - so a subclass can chain its [[Prototype]] to it.
 fn define_error_class(
     globals: *Globals,
     heap: *gc.Heap,
     name: []const u8,
     handler: value.NativeFn,
     proto: *Object,
-) !void {
+) !*Object {
     const obj = try build_error_ctor(heap, handler, proto, name);
     try host_iface.define_global(globals, heap, name, Value.ref(obj));
+    return obj;
 }
 
 const Subclass = struct { name: []const u8, handler: value.NativeFn };
@@ -205,14 +243,19 @@ pub fn register_error(globals: *Globals, heap: *gc.Heap) !void {
     // Covers every fallible step; the Error constructor's prototype slot holds an independent dup,
     // so dropping this builder ref once (below, or on error here) never double-frees.
     errdefer gc.drop(heap, Value.ref(error_proto));
-    try define_error_class(globals, heap, "Error", &error_ctor, error_proto);
+    // The Error constructor is alive via its global; a subclass constructor chains its
+    // [[Prototype]] to it so `Object.getPrototypeOf(TypeError) === Error`.
+    const error_ctor_obj = try define_error_class(globals, heap, "Error", &error_ctor, error_proto);
     inline for (subclasses) |sub| {
         // The subclass prototype chains to Error.prototype.
         const sub_proto = try build_error_proto(heap, sub.name, error_proto);
         // The class's prototype slot dups sub_proto, so its builder ref drops at iteration end on
         // both success and a define failure.
         defer gc.drop(heap, Value.ref(sub_proto));
-        try define_error_class(globals, heap, sub.name, sub.handler, sub_proto);
+        const sub_ctor = try define_error_class(globals, heap, sub.name, sub.handler, sub_proto);
+        // A constructor inherits the constructor it subclasses; best-effort (an OOM here just
+        // leaves the default [[Prototype]], never a leak - set_proto unwinds itself on failure).
+        value.set_proto(heap, sub_ctor, error_ctor_obj) catch {};
     }
     // Drop the Error.prototype builder ref; the Error constructor's prototype slot kept a dup.
     gc.drop(heap, Value.ref(error_proto));
@@ -305,6 +348,20 @@ test "Error: the constructor + subclass battery matches the oracle on both backe
         .{ "String(typeof new TypeError())", "object" },
         // the subclass prototype chains to Error.prototype.
         .{ "String(Object.getPrototypeOf(TypeError.prototype) === Error.prototype)", "true" },
+        // a subclass constructor inherits from the Error constructor.
+        .{ "String(Object.getPrototypeOf(TypeError) === Error)", "true" },
+        .{ "String(Object.getPrototypeOf(RangeError) === Error)", "true" },
+        .{ "String(Object.getPrototypeOf(URIError) === Error)", "true" },
+        // every constructor reports length 1 (the declared `message` parameter).
+        .{ "String(Error.length)", "1" },
+        .{ "String(SyntaxError.length)", "1" },
+        // the `cause` option installs an own `cause` property.
+        .{ "String(new Error(\"m\", {cause: 42}).cause)", "42" },
+        .{ "String(new TypeError(\"t\", {cause: \"why\"}).cause)", "why" },
+        // an own `stack` string, leading with the toString header line.
+        .{ "typeof new Error(\"boom\").stack", "string" },
+        .{ "new Error(\"boom\").stack", "Error: boom" },
+        .{ "new RangeError().stack", "RangeError" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

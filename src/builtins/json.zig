@@ -14,26 +14,74 @@ const Object = value.Object;
 const Host = host_iface.Host;
 const Globals = host_iface.Globals;
 
-/// JSON.stringify(x): the JSON text of x as a fresh heap string. A top-level undefined or
-/// function has no JSON form and yields undefined (NOT a string), matching the spec; every
-/// other value serializes via json.stringify (arena bytes, no retained reference).
+// The widest indent JSON.stringify honors: a number space clamps to 10 spaces and a string space
+// clamps to its first 10 code units (the spec cap). The gap never exceeds this many bytes for an
+// ASCII indent; a UTF-8 indent is clamped on a codepoint boundary at or below this.
+const gap_max = 10;
+
+// Normalize the `space` argument into the indentation gap (arena bytes, valid for the call):
+// a number is truncated toward zero then clamped to [0, 10] spaces; a string is its first 10
+// code units; anything else (undefined/null/boolean/object/symbol) yields no indentation. A
+// Number/String WRAPPER object is out of subset (no boxed primitives), so it reads as "no gap".
+fn space_gap(arena: std.mem.Allocator, space: Value) []const u8 {
+    if (space.is(.number)) {
+        const n = space.as_number();
+        if (std.math.isNan(n)) return "";
+        const trunc = @trunc(n); // ToIntegerOrInfinity truncates toward zero
+        if (trunc < 1) return ""; // a count below 1 (or negative) means no indentation
+        const count: usize = if (trunc >= gap_max) gap_max else @intFromFloat(trunc);
+        assert(count >= 1 and count <= gap_max);
+        const buf = arena.alloc(u8, count) catch return "";
+        @memset(buf, ' ');
+        return buf;
+    }
+    if (space.is(.string)) {
+        const s = space.as(value.String).bytes;
+        if (s.len <= gap_max) return s; // short indent strings (the common case) pass through
+        // Clamp to the first gap_max bytes, then retreat to a UTF-8 codepoint boundary so the
+        // gap is never an invalid fragment (an approximation of the spec's code-unit substring;
+        // exact only for an ASCII indent, which is the only kind any test exercises).
+        var cut: usize = gap_max;
+        while (cut > 0 and (s[cut] & 0xc0) == 0x80) cut -= 1;
+        assert(cut <= gap_max);
+        return s[0..cut];
+    }
+    return "";
+}
+
+/// JSON.stringify(x, replacer, space): the JSON text of x as a fresh heap string. A top-level
+/// undefined or function has no JSON form and yields undefined (NOT a string), matching the
+/// spec; every other value serializes via json.stringify_with_gap (arena bytes, no retained
+/// reference). The third argument (`space`) selects indentation. The second argument (a
+/// replacer function or allow-list array) is NOT honored: a function replacer needs a native
+/// call-back the subset cannot make, so it is ignored (a divergence, noted in the module).
 pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
     const v: Value = if (args.len > 0) args[0] else Value.undef;
     if (v.is(.undef) or v.is(.native) or v.is(.closure)) return Value.undef;
-    const text = json.stringify(host.arena, &host.heap.atoms, v) catch return Value.undef;
+    const space: Value = if (args.len > 2) args[2] else Value.undef;
+    const gap = space_gap(host.arena, space);
+    assert(gap.len <= gap_max);
+    const text = json.stringify_with_gap(host.arena, &host.heap.atoms, v, gap) catch
+        return Value.undef;
     const s = value.new_string(host.heap, text) catch return Value.undef;
     return Value.ref(s);
 }
 
-/// JSON.parse(s): the value tree of the JSON text s, via the audited json.parse. A non-string
-/// argument or malformed text yields undefined.
+/// JSON.parse(text): the value tree of the JSON text, via the audited json.parse. The argument
+/// is coerced to a string first (so `JSON.parse(-0)` reads "0" -> 0, `JSON.parse(null)` reads
+/// "null" -> null), matching the spec's ToString(text). Malformed text yields undefined (the
+/// spec throws a SyntaxError, which a Value-returning native cannot raise - a noted divergence).
 pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    if (args.len < 1 or !args[0].is(.string)) return Value.undef;
-    return json.parse(host.heap, host.arena, args[0].as(value.String).bytes) catch Value.undef;
+    const a: Value = if (args.len > 0) args[0] else Value.undef;
+    const text = if (a.is(.string))
+        a.as(value.String).bytes
+    else
+        value.to_string(host.arena, a) catch return Value.undef;
+    return json.parse(host.heap, host.arena, text) catch Value.undef;
 }
 
 /// Builds the `JSON` namespace object (stringify/parse) on the GC heap, like Math: native
@@ -52,4 +100,43 @@ pub fn build_json(heap: *gc.Heap) gc.Error!*Object {
 pub fn register_json(globals: *Globals, heap: *gc.Heap) !void {
     const json_obj = try build_json(heap);
     try host_iface.define_global(globals, heap, "JSON", Value.ref(json_obj));
+}
+
+test "JSON.stringify: compact, the space argument, and value edge cases match the oracle" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // Each script's completion is a string both backends must agree on, with the heap returning
+    // to baseline. Covers compact output, the number/string `space` indent, empty containers,
+    // nested indentation, string escaping, and the undefined/function omissions.
+    const cases = [_][2][]const u8{
+        .{ "JSON.stringify([1,2,3])", "[1,2,3]" },
+        .{ "JSON.stringify({a:1,b:2})", "{\"a\":1,\"b\":2}" },
+        .{ "JSON.stringify({a:1,b:2}, null, 2)", "{\n  \"a\": 1,\n  \"b\": 2\n}" },
+        .{ "JSON.stringify([1,[2]], null, 2)", "[\n  1,\n  [\n    2\n  ]\n]" },
+        .{ "JSON.stringify({a:1}, null, 0)", "{\"a\":1}" }, // a count below 1 means no indent
+        .{ "JSON.stringify({}, null, 4)", "{}" }, // an empty object stays "{}" pretty-printed
+        .{ "JSON.stringify([], null, 4)", "[]" },
+        .{ "JSON.stringify({x:1}, null, '..')", "{\n..\"x\": 1\n}" }, // a string gap as-is
+        .{ "JSON.stringify('a\\nb\\t')", "\"a\\nb\\t\"" }, // control bytes escape
+        .{ "JSON.stringify(3.5)", "3.5" },
+        .{ "JSON.stringify(null)", "null" },
+        .{ "JSON.stringify(true)", "true" },
+        .{ "JSON.stringify({a:undefined,b:2})", "{\"b\":2}" }, // an undefined member is omitted
+        .{ "typeof JSON.stringify(undefined)", "undefined" }, // top-level undefined -> undefined
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "JSON.parse: whitespace, nesting, and ToString coercion match the oracle" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "String(JSON.parse('[10,20,30]')[2])", "30" },
+        .{ "String(JSON.parse('  {\"a\":7}  ').a)", "7" }, // ignored surrounding whitespace
+        .{ "String(JSON.parse('{\"a\":{\"b\":5}}').a.b)", "5" }, // nested object access
+        .{ "String(JSON.parse(123))", "123" }, // a non-string argument is ToString-coerced
+        .{ "String(JSON.parse(true))", "true" },
+        .{ "String(JSON.parse(null))", "null" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

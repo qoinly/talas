@@ -24,11 +24,14 @@ const Globals = host_iface.Globals;
 const arg_at = common.arg_at;
 
 // The well-known symbols, each a distinct unique symbol value hung off the Symbol global. They
-// are values only; a string-atom key model cannot use a symbol as a property key.
+// are values only; a string-atom key model cannot use a symbol as a property key. The list is
+// the complete standard set (including `matchAll` and the resource-management `dispose`/
+// `asyncDispose`); nothing in the subset iterates or keys on them.
 const well_known = [_][]const u8{
-    "iterator",    "asyncIterator", "hasInstance",        "toPrimitive",
-    "toStringTag", "species",       "match",              "replace",
-    "search",      "split",         "isConcatSpreadable", "unscopables",
+    "iterator",    "asyncIterator", "hasInstance",  "toPrimitive",
+    "toStringTag", "species",       "match",        "matchAll",
+    "replace",     "search",        "split",        "isConcatSpreadable",
+    "unscopables", "dispose",       "asyncDispose",
 };
 
 // Symbol(desc): a fresh unique symbol. An undefined description yields a symbol with no
@@ -98,12 +101,25 @@ fn symbol_description(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.ref(s);
 }
 
+// Symbol.prototype.valueOf: the symbol primitive itself for a symbol receiver (the boxed-symbol
+// unwrap). A non-symbol receiver is undefined (a TypeError in the spec this native cannot raise).
+fn symbol_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    _ = ctx;
+    if (!this.is(.symbol)) return Value.undef;
+    assert(this.is(.symbol));
+    gc.dup(this); // the returned reference is owned by the caller (the VM drops it)
+    return this;
+}
+
 pub fn build_symbol_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
     try p.set_named(heap, "toString", Value.from_native(&symbol_to_string));
     try p.set_named(heap, "description", Value.from_native(&symbol_description));
-    assert(p.shape.prop_count == 2);
+    try p.set_named(heap, "valueOf", Value.from_native(&symbol_value_of));
+    // `constructor` is added later by build_symbol (it needs the Symbol object), forming the
+    // Symbol <-> Symbol.prototype cycle the collector reclaims.
+    assert(p.shape.prop_count == 3);
     return p;
 }
 
@@ -131,6 +147,13 @@ pub fn build_symbol(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
             return err;
         };
     }
+    // Symbol.prototype.constructor === Symbol: the back-link completes the constructor/prototype
+    // cycle (the collector reclaims it; both ends are rooted only via the globals + kind_proto).
+    gc.dup(Value.ref(o)); // the `constructor` slot owns its own ref on the Symbol object
+    proto.set_named(heap, "constructor", Value.ref(o)) catch |err| {
+        gc.drop(heap, Value.ref(o));
+        return err;
+    };
     assert(o.shape.prop_count == 4 + well_known.len);
     return o;
 }
@@ -146,4 +169,29 @@ pub fn register_symbol(globals: *Globals, heap: *gc.Heap) !void {
     const symbol_obj = try build_symbol(heap, proto);
     try host_iface.define_global(globals, heap, "Symbol", Value.ref(symbol_obj));
     host_iface.set_kind_proto(heap, .symbol, proto);
+}
+
+test "Symbol: well-known values and prototype methods match the oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // The well-known symbols read as distinct `symbol` values; the prototype carries toString,
+    // valueOf, the description method, and the Symbol back-link. Both backends must agree and the
+    // heap returns to baseline. (`description` is a METHOD approximation - the subset has no
+    // accessors, so it is called `sym.description()` rather than read as a property.)
+    const cases = [_][2][]const u8{
+        .{ "typeof Symbol.iterator", "symbol" },
+        .{ "typeof Symbol.matchAll", "symbol" },
+        .{ "typeof Symbol.dispose", "symbol" },
+        .{ "typeof Symbol.asyncDispose", "symbol" },
+        .{ "typeof Symbol.toPrimitive", "symbol" },
+        .{ "Symbol(\"d\").toString()", "Symbol(d)" },
+        .{ "String(Symbol(\"d\"))", "Symbol(d)" },
+        .{ "Symbol(\"d\").description()", "d" }, // the method approximation of the accessor
+        .{ "typeof Symbol.prototype.valueOf", "function" },
+        .{ "typeof Symbol(\"x\").valueOf()", "symbol" },
+        // valueOf returns the primitive itself; Symbol.for gives a stable identity to compare.
+        .{ "String(Symbol.for(\"k\").valueOf() === Symbol.for(\"k\"))", "true" },
+        .{ "String(Symbol.prototype.constructor === Symbol)", "true" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
