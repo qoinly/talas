@@ -437,6 +437,7 @@ pub fn build_number(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     // `new Number(x)` a Number wrapper object (the data slot boxes [[NumberData]]).
     try o.set_named(heap, value.call_handler_key, Value.from_native(&js_number));
     try o.set_named(heap, value.construct_handler_key, Value.from_native(&number_construct));
+    try o.set_named(heap, "length", Value.num(1)); // the constructor's arity
     try o.set_named(heap, "isFinite", Value.from_native(&number_is_finite));
     try o.set_named(heap, "isNaN", Value.from_native(&number_is_nan));
     try o.set_named(heap, "isInteger", Value.from_native(&number_is_integer));
@@ -456,7 +457,14 @@ pub fn build_number(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(proto)); // set keeps the caller's ref on its error path
         return err;
     };
-    assert(o.shape.prop_count == 17);
+    // The prototype.constructor back-link (a Number.prototype <-> Number reference cycle the
+    // collector reclaims). The slot owns its own ref on the constructor object.
+    gc.dup(Value.ref(o));
+    proto.set_named(heap, "constructor", Value.ref(o)) catch |err| {
+        gc.drop(heap, Value.ref(o));
+        return err;
+    };
+    assert(o.shape.prop_count == 18);
     return o;
 }
 
@@ -561,6 +569,9 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "String(typeof new Number(1))", "object" }, // a wrapper is an object
         .{ "Number.prototype.toString()", "0" }, // the proto boxes +0
         .{ "new Number(Number.NaN).toString()", "NaN" },
+        .{ "String(new Number(5).constructor === Number)", "true" }, // the back-link
+        .{ "String((42).constructor === Number)", "true" }, // resolved via the proto chain
+        .{ "String(Number.length)", "1" }, // the constructor's arity
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

@@ -698,6 +698,12 @@ fn string_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
         gc.drop(heap, Value.ref(obj));
         return Value.undef;
     };
+    // The own `length` of a String wrapper is the boxed string's byte length (a data property
+    // in this subset, not the spec's non-writable exotic, which is moot for a value read).
+    obj.set_named(heap, "length", Value.num(@floatFromInt(text.len))) catch {
+        gc.drop(heap, Value.ref(obj));
+        return Value.undef;
+    };
     return Value.ref(obj);
 }
 
@@ -761,12 +767,20 @@ pub fn build_string(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     try o.set_named(heap, "fromCharCode", Value.from_native(&string_from_char_code));
     try o.set_named(heap, "fromCodePoint", Value.from_native(&string_from_code_point));
     try o.set_named(heap, "raw", Value.from_native(&string_raw));
+    try o.set_named(heap, "length", Value.num(1)); // the constructor's arity
     gc.dup(Value.ref(proto)); // the `prototype` slot owns its own ref
     o.set_named(heap, "prototype", Value.ref(proto)) catch |err| {
         gc.drop(heap, Value.ref(proto));
         return err;
     };
-    assert(o.shape.prop_count == 6);
+    // The prototype.constructor back-link (a String.prototype <-> String reference cycle the
+    // collector reclaims). The slot owns its own ref on the constructor object.
+    gc.dup(Value.ref(o));
+    proto.set_named(heap, "constructor", Value.ref(o)) catch |err| {
+        gc.drop(heap, Value.ref(o));
+        return err;
+    };
+    assert(o.shape.prop_count == 7);
     return o;
 }
 
@@ -909,6 +923,11 @@ test "String.prototype: replace/replaceAll/split/normalize match the oracle on b
         .{ "new String(\"abc\").toString()", "abc" },
         .{ "String(typeof new String(\"x\"))", "object" }, // a wrapper is an object
         .{ "String(String.prototype.charAt(0).length)", "0" }, // the proto boxes ""
+        .{ "String(new String(\"abcdef\").length)", "6" }, // the wrapper's own length
+        .{ "String(new String().length)", "0" },
+        .{ "String(new String(\"x\").constructor === String)", "true" }, // the back-link
+        .{ "String(\"abc\".constructor === String)", "true" }, // resolved via the proto chain
+        .{ "String(String.length)", "1" }, // the constructor's arity
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
