@@ -396,6 +396,11 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .load_global_or_undef => {
+                self.exec_load_global_or_undef(frame.chunk, inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .store_global => {
                 try self.exec_store_global(frame.chunk, inst.operand);
                 inst = self.step(frame);
@@ -514,6 +519,16 @@ pub const Vm = struct {
             },
             .ne => {
                 self.exec_equal(true);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .abstract_eq => {
+                try self.exec_abstract_equal(false);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .abstract_ne => {
+                try self.exec_abstract_equal(true);
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -676,6 +691,24 @@ pub const Vm = struct {
                 self.err_message =
                     std.fmt.allocPrint(self.arena, "{s} is not defined", .{name}) catch null;
                 return error.ReferenceError;
+            };
+            chunk.global_ic[name_index] = slot;
+        }
+        const v = self.host.globals.at(slot);
+        gc.dup(v);
+        self.push(v);
+    }
+
+    // `typeof x` on an unresolved global: push the binding's value, or undefined when no
+    // global of that name exists - unlike exec_load_global, an unbound name never throws. A
+    // miss leaves the IC unresolved so a later definition still binds.
+    fn exec_load_global_or_undef(self: *Vm, chunk: *const bc.Chunk, name_index: u32) void {
+        var slot = chunk.global_ic[name_index];
+        if (slot == bc.global_ic_unresolved) {
+            const name = const_name(chunk, name_index);
+            slot = self.host.globals.slot(name) orelse {
+                self.push(Value.undef);
+                return;
             };
             chunk.global_ic[name_index] = slot;
         }
@@ -1560,6 +1593,17 @@ pub const Vm = struct {
         self.push(Value.from_bool(if (negate) !equal else equal));
         gc.drop(self.heap, a);
         gc.drop(self.heap, b);
+    }
+
+    // `==` / `!=`: abstract equality via the shared value helper (the object-vs-primitive
+    // case builds a scratch primitive in the arena, so this can fail on OOM).
+    fn exec_abstract_equal(self: *Vm, negate: bool) Error!void {
+        const b = self.pop();
+        const a = self.pop();
+        defer gc.drop(self.heap, a);
+        defer gc.drop(self.heap, b);
+        const equal = try value.abstract_equal(self.arena, a, b);
+        self.push(Value.from_bool(if (negate) !equal else equal));
     }
 
     inline fn exec_compare(self: *Vm, op: bc.Op) void {

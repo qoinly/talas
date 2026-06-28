@@ -2648,6 +2648,57 @@ test "register backend: numeric scripts match the stack oracle" {
     }
 }
 
+test "register backend: abstract equality, relational coercion, and typeof are byte-identical" {
+    const ta = std.testing.allocator;
+    // Each entry pairs a script with the boolean/string completion both backends must reach.
+    // `==`/`!=` are abstract equality (distinct from `===`/`!==`); `<` `>` `<=` `>=` coerce
+    // their operands; `typeof` of an unresolvable identifier is "undefined" (it does not throw).
+    const Case = struct { src: []const u8, want_bool: ?bool = null, want_str: ?[]const u8 = null };
+    const cases = [_]Case{
+        .{ .src = "null == undefined", .want_bool = true },
+        .{ .src = "undefined == null", .want_bool = true },
+        .{ .src = "null == 0", .want_bool = false },
+        .{ .src = "1 == \"1\"", .want_bool = true },
+        .{ .src = "\"1\" == 1", .want_bool = true },
+        .{ .src = "true == 1", .want_bool = true },
+        .{ .src = "false == 0", .want_bool = true },
+        .{ .src = "0 == \"\"", .want_bool = true },
+        .{ .src = "null == false", .want_bool = false },
+        .{ .src = "(0/0) == (0/0)", .want_bool = false }, // NaN == NaN
+        .{ .src = "1 === \"1\"", .want_bool = false }, // strict is unchanged
+        .{ .src = "1 !== \"1\"", .want_bool = true },
+        .{ .src = "null != undefined", .want_bool = false },
+        .{ .src = "1 < \"2\"", .want_bool = true },
+        .{ .src = "\"2\" > 1", .want_bool = true },
+        .{ .src = "\"10\" < \"9\"", .want_bool = true }, // string lexicographic
+        .{ .src = "10 < 9", .want_bool = false },
+        .{ .src = "(0/0) < 1", .want_bool = false }, // NaN < 1
+        .{ .src = "1 <= 1", .want_bool = true },
+        .{ .src = "(0/0) <= 1", .want_bool = false }, // NaN <= 1 (not !(NaN > 1))
+        .{ .src = "typeof undeclaredX", .want_str = "undefined" },
+        .{ .src = "typeof \"s\"", .want_str = "string" },
+        .{ .src = "var d = 1; typeof d", .want_str = "number" },
+    };
+    for (cases) |c| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try oracle.run_script(c.src);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try reg.run_register(c.src);
+        expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+            std.debug.print("register/oracle mismatch on: {s}\n", .{c.src});
+            return err;
+        };
+        if (c.want_bool) |w| {
+            try std.testing.expectEqual(w, oracle.completion().as_bool());
+        }
+        if (c.want_str) |w| {
+            try std.testing.expectEqualStrings(w, oracle.completion().as(value.String).bytes);
+        }
+    }
+}
+
 test "register backend: function declarations and expressions match the stack oracle" {
     const ta = std.testing.allocator;
     // PLAIN `function` forms (declarations + expressions): hoisting (callable before the
@@ -2958,7 +3009,6 @@ test "register backend: use-before-declaration errors identically (no var hoisti
     // body var), but keeps that slot INVISIBLE to name resolution until the declaration, so the
     // forward reference still misses it - identical to the stack oracle.
     const forward = [_][]const u8{
-        "typeof x; var x = 5;", // typeof a not-yet-declared var: x is not defined
         "y; var y = 1;", // a bare forward reference
         "var a = b; var b = 2;", // an initializer forward-references a later var
         "if (1) { c; } var c = 3;", // a forward reference from inside a block
@@ -2972,6 +3022,16 @@ test "register backend: use-before-declaration errors identically (no var hoisti
         defer reg.deinit();
         try std.testing.expectError(error.ReferenceError, reg.run_register(src));
     }
+    // `typeof x` on an unresolvable identifier does NOT throw - typeof of an unresolvable
+    // reference is "undefined" - so it diverges from a bare forward reference, on both backends.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try oracle.run_script("typeof undeclaredX;");
+    try std.testing.expectEqualStrings("undefined", oracle.completion().as(value.String).bytes);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try reg.run_register("typeof undeclaredX;");
+    try std.testing.expectEqualStrings("undefined", reg.completion().as(value.String).bytes);
 }
 
 test "register backend: var x = x resolves x to the outer/global (declare-after-compile)" {

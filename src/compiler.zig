@@ -44,8 +44,11 @@ fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
         .gt => .gt,
         .le => .le,
         .ge => .ge,
-        .eq => .eq,
-        .ne => .ne,
+        // `==`/`!=` are abstract equality; `===`/`!==` keep the fast strict op.
+        .eq => .abstract_eq,
+        .ne => .abstract_ne,
+        .strict_eq => .eq,
+        .strict_ne => .ne,
         .instanceof => .instance_of,
         // Short-circuit ops compile to jumps, handled before this map, so they never reach it.
         .or_, .and_ => unreachable,
@@ -577,6 +580,18 @@ const Compiler = struct {
             },
             .assign => |a| try self.compile_assign(a, depth, true),
             .unary => |u| {
+                // `typeof x` on a bare identifier that resolves to a (possibly missing)
+                // global must yield "undefined", not throw: load it without the throwing
+                // load_global. Every other operand (and typeof of a local/capture) compiles
+                // normally - those always resolve to a real binding.
+                if (u.op == .typeof_ and u.operand.* == .ident) {
+                    if (std.meta.activeTag(try self.resolve(u.operand.ident)) == .global) {
+                        const c = try self.add_constant(.{ .bytes = u.operand.ident });
+                        try self.emit(.load_global_or_undef, c);
+                        try self.emit(.type_of, 0);
+                        return;
+                    }
+                }
                 try self.compile_expr(u.operand, depth + 1);
                 switch (u.op) {
                     .not => try self.emit(.not, 0),
@@ -600,8 +615,23 @@ const Compiler = struct {
                     try self.compile_expr(b.right, depth + 1);
                     self.patch_jump(jump);
                 },
-                // instanceof evaluates left (x) then right (ctor), like the other binaries.
-                .add, .sub, .mul, .div, .mod, .lt, .gt, .le, .ge, .eq, .ne, .instanceof => {
+                // Every other binary (incl. instanceof: left=x, right=ctor) evaluates left
+                // then right, then applies the op; binary_op_code maps it to the bytecode.
+                .add,
+                .sub,
+                .mul,
+                .div,
+                .mod,
+                .lt,
+                .gt,
+                .le,
+                .ge,
+                .eq,
+                .ne,
+                .strict_eq,
+                .strict_ne,
+                .instanceof,
+                => {
                     try self.compile_expr(b.left, depth + 1);
                     try self.compile_expr(b.right, depth + 1);
                     try self.emit(binary_op_code(b.op), 0);

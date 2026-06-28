@@ -1074,14 +1074,78 @@ pub fn strict_equal(a: Value, b: Value) bool {
     };
 }
 
-/// Ordering for `<` `>` `<=` `>=`. Defined only for number/number and
-/// string/string; anything else returns null (callers treat null as false).
+/// JS `==` / `!=` (Abstract Equality), the single source both VMs call so the result
+/// is byte-identical. Same-type pairs defer to strict_equal; null and undefined are
+/// loosely equal to each other and to nothing else; a number/string pair compares as
+/// numbers (ToNumber the string); a boolean operand is ToNumber'd then re-compared; a
+/// symbol equals only the same symbol (via the same-type strict path); an object vs a
+/// primitive compares ToPrimitive(object) against the primitive, and object vs object
+/// stays reference identity. ToPrimitive is best-effort: it uses to_string WITHOUT
+/// invoking a user valueOf/toString (out of subset), so a plain object yields
+/// "[object Object]" and an array its joined elements. The scratch string lives in
+/// `arena` (reset per run), so this allocates only on the object-vs-primitive path.
+pub fn abstract_equal(arena: std.mem.Allocator, a: Value, b: Value) std.mem.Allocator.Error!bool {
+    const ka = a.kind();
+    const kb = b.kind();
+    if (ka == kb) return strict_equal(a, b);
+
+    const a_nullish = ka == .undef or ka == .nul;
+    const b_nullish = kb == .undef or kb == .nul;
+    // null/undefined are loosely equal to each other; a nullish operand equals nothing else.
+    if (a_nullish or b_nullish) return a_nullish and b_nullish;
+
+    // A number/string pair compares numerically: ToNumber the string operand.
+    if (ka == .number and kb == .string) return a.as_number() == to_number(b);
+    if (ka == .string and kb == .number) return to_number(a) == b.as_number();
+
+    // A boolean operand becomes its ToNumber (1/0), then the comparison re-runs.
+    if (ka == .boolean) return abstract_equal(arena, Value.num(to_number(a)), b);
+    if (kb == .boolean) return abstract_equal(arena, a, Value.num(to_number(b)));
+
+    // Exactly one side is object-like here (same-kind, nullish, number/string, and
+    // boolean pairs are all resolved): compare its best-effort primitive string against
+    // the other primitive (a number, string, or symbol).
+    if (is_object_like(ka) != is_object_like(kb)) {
+        const obj = if (is_object_like(ka)) a else b;
+        const prim = if (is_object_like(ka)) b else a;
+        const s = try to_string(arena, obj);
+        return switch (prim.kind()) {
+            .string => std.mem.eql(u8, s, prim.as(String).bytes),
+            .number => string_to_number(s) == prim.as_number(),
+            // A symbol never equals an object's string primitive.
+            .symbol => false,
+            else => unreachable, // boolean/nullish were resolved above
+        };
+    }
+
+    // Two distinct object kinds (or a symbol vs a number/string) are never loosely equal.
+    return false;
+}
+
+/// Whether `k` is an object-like (ToPrimitive-able) kind: every reference kind plus a
+/// native function. The primitives (undefined/null/boolean/number/string/symbol) are not.
+fn is_object_like(k: Kind) bool {
+    return switch (k) {
+        .undef, .nul, .boolean, .number, .string, .symbol => false,
+        .native, .object, .array, .closure => true,
+        .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
+        .shape => unreachable, // a shape is never a user-facing Value
+    };
+}
+
+/// Ordering for `<` `>` `<=` `>=` (Abstract Relational Comparison). If BOTH operands are
+/// strings they compare lexicographically by code unit; otherwise both are ToNumber'd and
+/// compared numerically. A NaN operand makes every comparison undefined, returned as null
+/// (callers read null as false), so `<= / >=` derive from the single three-way order with
+/// the same NaN rule rather than negating `>` / `<`.
 pub fn compare(a: Value, b: Value) ?std.math.Order {
-    if (a.is(.number) and b.is(.number)) return std.math.order(a.as_number(), b.as_number());
     if (a.is(.string) and b.is(.string)) {
         return std.mem.order(u8, a.as(String).bytes, b.as(String).bytes);
     }
-    return null;
+    const an = to_number(a);
+    const bn = to_number(b);
+    if (std.math.isNan(an) or std.math.isNan(bn)) return null;
+    return std.math.order(an, bn);
 }
 
 /// JS ToNumber, used by the numeric operators (`-` `*` `/` `%` and unary minus,
@@ -1138,6 +1202,44 @@ test "to_string formats integral and fractional numbers" {
     const frac = try to_string(ta, Value.num(3.5));
     defer ta.free(frac);
     try std.testing.expectEqualStrings("3.5", frac);
+}
+
+test "abstract_equal follows the JS == coercion rules" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var one = String{ .header = test_header(.string), .bytes = "1" };
+    var empty = String{ .header = test_header(.string), .bytes = "" };
+    const s1 = Value.ref(&one);
+    const es = Value.ref(&empty);
+    // null and undefined are loosely equal to each other and to nothing else.
+    try std.testing.expect(try abstract_equal(a, Value.nul, Value.undef));
+    try std.testing.expect(try abstract_equal(a, Value.undef, Value.nul));
+    try std.testing.expect(!try abstract_equal(a, Value.nul, Value.num(0)));
+    try std.testing.expect(!try abstract_equal(a, Value.nul, Value.from_bool(false)));
+    // number vs string compares as numbers; boolean operands become 1/0.
+    try std.testing.expect(try abstract_equal(a, Value.num(1), s1));
+    try std.testing.expect(try abstract_equal(a, s1, Value.num(1)));
+    try std.testing.expect(try abstract_equal(a, Value.from_bool(true), Value.num(1)));
+    try std.testing.expect(try abstract_equal(a, Value.from_bool(false), Value.num(0)));
+    try std.testing.expect(try abstract_equal(a, Value.num(0), es));
+    // NaN is never equal (same-type defers to strict_equal, where NaN != NaN).
+    const nan = Value.num(std.math.nan(f64));
+    try std.testing.expect(!try abstract_equal(a, nan, nan));
+}
+
+test "compare coerces relational operands like JS" {
+    var two = String{ .header = test_header(.string), .bytes = "2" };
+    var nine = String{ .header = test_header(.string), .bytes = "9" };
+    var ten = String{ .header = test_header(.string), .bytes = "10" };
+    // A number/string pair is compared numerically: 1 < "2".
+    try std.testing.expectEqual(std.math.Order.lt, compare(Value.num(1), Value.ref(&two)).?);
+    try std.testing.expectEqual(std.math.Order.gt, compare(Value.ref(&two), Value.num(1)).?);
+    // Two strings compare lexicographically by code unit: "10" < "9".
+    try std.testing.expectEqual(std.math.Order.lt, compare(Value.ref(&ten), Value.ref(&nine)).?);
+    try std.testing.expectEqual(std.math.Order.gt, compare(Value.num(10), Value.num(9)).?);
+    // A NaN operand makes the comparison undefined (null -> the caller reads false).
+    try std.testing.expect(compare(Value.num(std.math.nan(f64)), Value.num(1)) == null);
 }
 
 test "is_truthy follows JS truthiness" {

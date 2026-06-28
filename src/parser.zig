@@ -34,6 +34,8 @@ fn binop_info(kind: TokenKind) ?BinInfo {
         .and_and => .{ .prec = 2, .op = .and_ },
         .eq => .{ .prec = 3, .op = .eq },
         .ne => .{ .prec = 3, .op = .ne },
+        .strict_eq => .{ .prec = 3, .op = .strict_eq },
+        .strict_ne => .{ .prec = 3, .op = .strict_ne },
         .lt => .{ .prec = 4, .op = .lt },
         .gt => .{ .prec = 4, .op = .gt },
         .le => .{ .prec = 4, .op = .le },

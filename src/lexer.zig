@@ -69,8 +69,10 @@ pub const TokenKind = enum {
     gt,
     le,
     ge,
-    eq,
-    ne,
+    eq, // == (abstract equality)
+    ne, // != (abstract inequality)
+    strict_eq, // === (strict equality)
+    strict_ne, // !== (strict inequality)
     assign,
     arrow,
     dot,
@@ -207,10 +209,11 @@ const Lexer = struct {
             return .{ .kind = .arrow };
         }
         if (next1 == '=') {
-            // == and === both map to strict equality in this subset.
+            // `===` is strict equality; `==` is abstract equality (a distinct token/op).
             const next2 = if (self.pos + 2 < self.len) self.source[self.pos + 2] else 0;
-            self.pos += if (next2 == '=') 3 else 2;
-            return .{ .kind = .eq };
+            const strict = next2 == '=';
+            self.pos += if (strict) 3 else 2;
+            return .{ .kind = if (strict) .strict_eq else .eq };
         }
         self.pos += 1;
         return .{ .kind = .assign };
@@ -219,9 +222,11 @@ const Lexer = struct {
     fn read_bang(self: *Lexer) Token {
         assert(self.source[self.pos] == '!');
         if (self.pos + 1 < self.len and self.source[self.pos + 1] == '=') {
+            // `!==` is strict inequality; `!=` is abstract inequality (a distinct token/op).
             const next2 = if (self.pos + 2 < self.len) self.source[self.pos + 2] else 0;
-            self.pos += if (next2 == '=') 3 else 2;
-            return .{ .kind = .ne };
+            const strict = next2 == '=';
+            self.pos += if (strict) 3 else 2;
+            return .{ .kind = if (strict) .strict_ne else .ne };
         }
         self.pos += 1;
         return .{ .kind = .bang };

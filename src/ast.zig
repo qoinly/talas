@@ -54,8 +54,10 @@ pub const Expr = union(enum) {
         gt,
         le,
         ge,
-        eq,
-        ne,
+        eq, // == (abstract equality)
+        ne, // != (abstract inequality)
+        strict_eq, // === (strict equality)
+        strict_ne, // !== (strict inequality)
         instanceof,
     };
     // An arrow returns its expression body (`(x) => e`), or - for a block body

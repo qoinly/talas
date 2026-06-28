@@ -433,6 +433,14 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_load_global_or_undef => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // typeof's non-throwing load: a DUP'd binding (R4), or undefined if unbound.
+                self.write(base + i.dst, self.load_global_or_undef(frame.chunk, i.a));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_store_global => {
                 const i = code[ip];
                 const ch = frame.chunk;
@@ -723,6 +731,28 @@ pub const VmReg = struct {
                 const i = code[ip];
                 self.fuel -|= 1;
                 const eq = value.strict_equal(self.reg[base + i.a], self.reg[base + i.b]);
+                self.write(base + i.dst, Value.from_bool(!eq));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_abstract_eq => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // Abstract equality via the shared helper; the object-vs-primitive case
+                // builds a scratch primitive in the arena (R3: read both before the write).
+                const a = self.reg[base + i.a];
+                const b = self.reg[base + i.b];
+                const eq = try value.abstract_equal(self.arena, a, b);
+                self.write(base + i.dst, Value.from_bool(eq));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_abstract_ne => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const a = self.reg[base + i.a];
+                const b = self.reg[base + i.b];
+                const eq = try value.abstract_equal(self.arena, a, b);
                 self.write(base + i.dst, Value.from_bool(!eq));
                 ip += 1;
                 continue :dispatch code[ip].op;
@@ -1502,6 +1532,22 @@ pub const VmReg = struct {
         return v;
     }
 
+    // `typeof x` on an unresolved global: the binding's value (DUP'd, R4), or undefined when
+    // no global of that name exists - unlike load_global, an unbound name never throws. A miss
+    // leaves the IC unresolved so a later definition still binds.
+    fn load_global_or_undef(self: *VmReg, chunk: *const bc.Chunk, name_index: u16) Value {
+        assert(name_index < chunk.global_ic.len);
+        var slot = chunk.global_ic[name_index];
+        if (slot == bc.global_ic_unresolved) {
+            const name = self.const_name(chunk, name_index);
+            slot = self.globals.slot(name) orelse return Value.undef;
+            chunk.global_ic[name_index] = slot;
+        }
+        const v = self.globals.at(slot);
+        gc.dup(v); // R4: the registry keeps its ref; the register copy needs its own
+        return v;
+    }
+
     // Concatenate two values as strings, returning a fresh OWNED heap String. The result is
     // built in the scratch arena then copied onto the heap, so it outlives the arena reset (a
     // global or array may keep it). Mirrors the stack VM's exec_add_concat.
@@ -1700,8 +1746,9 @@ pub const VmReg = struct {
     }
 };
 
-// Ordering for `< > <= >=`. value.compare is number/number or string/string only; anything
-// else is null, which reads as false (matching the stack VM's exec_compare).
+// Ordering for `< > <= >=`. value.compare orders two strings lexicographically, else coerces
+// both via ToNumber and orders numerically; a NaN operand yields null, which reads as false
+// (matching the stack VM's exec_compare).
 const Cmp = enum { lt, gt, le, ge };
 inline fn order_op(va: Value, vb: Value, comptime op: Cmp) Value {
     const result = if (value.compare(va, vb)) |order| switch (op) {

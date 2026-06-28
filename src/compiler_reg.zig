@@ -78,8 +78,11 @@ fn rop_of(op: ast.Expr.BinaryOp) ROp {
         .gt => .r_gt,
         .le => .r_le,
         .ge => .r_ge,
-        .eq => .r_eq,
-        .ne => .r_ne,
+        // `==`/`!=` are abstract equality; `===`/`!==` keep the fast strict op.
+        .eq => .r_abstract_eq,
+        .ne => .r_abstract_ne,
+        .strict_eq => .r_eq,
+        .strict_ne => .r_ne,
         .instanceof => .r_instanceof,
         // Short-circuit ops compile to jumps, handled before this map, so they never reach it.
         .or_, .and_ => unreachable,
@@ -103,7 +106,8 @@ fn dst_is_reg(op: ROp) bool {
 // index (r_load_capture); otherwise it is a register.
 fn a_is_reg(op: ROp) bool {
     return switch (op) {
-        .r_const, .r_make_string, .r_load_global, .r_make_object, .r_jump => false,
+        .r_const, .r_make_string, .r_load_global, .r_load_global_or_undef => false,
+        .r_make_object, .r_jump => false,
         .r_make_closure, .r_load_capture => false,
         // r_push_handler's a is the catch_pc code target; r_throw's a stays the value register.
         .r_push_handler => false,
@@ -593,6 +597,21 @@ const RegCompiler = struct {
             },
             .binary => |b| try self.compile_binary_to(b, dst, depth),
             .unary => |u| {
+                // `typeof x` on a bare identifier that resolves to a (possibly missing)
+                // global must yield "undefined", not throw: load it without the throwing
+                // r_load_global. Every other operand (and typeof of a local/capture) reads
+                // its register normally - those always resolve to a real binding.
+                if (u.op == .typeof_ and u.operand.* == .ident and
+                    std.meta.activeTag(try self.resolve(u.operand.ident)) == .global)
+                {
+                    const save = self.free_reg;
+                    const a = try self.reserve_reg();
+                    const c = try self.add_constant(.{ .bytes = u.operand.ident });
+                    try self.emit(.r_load_global_or_undef, a, c, 0);
+                    try self.emit(.r_type_of, dst, a, 0);
+                    self.free_to(save);
+                    return;
+                }
                 const a = try self.operand_reg(u.operand, null, depth + 1);
                 const op: ROp = switch (u.op) {
                     .not => .r_not,
