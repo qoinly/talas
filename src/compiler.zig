@@ -20,6 +20,13 @@ pub const Error = error{
     ReturnOutsideFunction,
     YieldOutsideGenerator,
     AwaitOutsideAsync,
+    // A `break` with no enclosing loop or switch to exit.
+    IllegalBreak,
+    // A `yield`/`await` inside a try region, which the handler model does not span.
+    TryAcrossYield,
+    // A node the parser builds but the compiler has no codegen for
+    // (throw/try/switch/break/new/this/instanceof); compiling one is a clean error.
+    Unimplemented,
     CodeTooLong,
     NestingTooDeep,
     TooManyAtoms,
@@ -39,7 +46,9 @@ fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
         .ge => .ge,
         .eq => .eq,
         .ne => .ne,
-        .or_, .and_ => unreachable,
+        // Short-circuit ops compile to jumps; instanceof has no runtime op yet, so both are
+        // handled before this map and never reach it.
+        .or_, .and_, .instanceof => unreachable,
     };
 }
 
@@ -263,6 +272,8 @@ const Compiler = struct {
             },
             // Already bound by the scope's hoist pre-pass (callable before its line).
             .fn_decl => {},
+            // These statements parse but have no codegen; a script using one stops cleanly here.
+            .throw_, .try_, .switch_, .break_ => return error.Unimplemented,
         }
     }
 
@@ -500,6 +511,8 @@ const Compiler = struct {
                     try self.compile_expr(b.right, depth + 1);
                     try self.emit(binary_op_code(b.op), 0);
                 },
+                // instanceof has no runtime op; it parses but does not compile.
+                .instanceof => return error.Unimplemented,
             },
             .ternary => |t| {
                 // cond ? then : else - jump_if_false pops the condition; exactly one
@@ -513,6 +526,8 @@ const Compiler = struct {
                 self.patch_jump(end_jump);
             },
             .update => |u| try self.compile_update(u),
+            // These nodes parse but have no codegen; a script using one stops cleanly here.
+            .this_, .new_ => return error.Unimplemented,
         }
     }
 
@@ -616,9 +631,17 @@ const Compiler = struct {
                 try self.hoist_fn_stmt(i.then.*, depth + 1);
                 if (i.else_) |else_stmt| try self.hoist_fn_stmt(else_stmt.*, depth + 1);
             },
+            // A function declared inside a try/catch/finally or a switch case hoists to the
+            // enclosing scope too (the subset has no block scoping), so descend into each body.
+            .try_ => |t| {
+                try self.hoist_fn_decls(t.block, depth + 1);
+                if (t.catch_block) |cb| try self.hoist_fn_decls(cb, depth + 1);
+                if (t.finally_block) |fb| try self.hoist_fn_decls(fb, depth + 1);
+            },
+            .switch_ => |sw| for (sw.cases) |case| try self.hoist_fn_decls(case.body, depth + 1),
             // A var, an expression statement (incl. a nested function expression, its own
-            // scope), and a return declare no function in THIS scope.
-            .var_decl, .expr, .return_ => {},
+            // scope), a return, a throw, and a break declare no function in THIS scope.
+            .var_decl, .expr, .return_, .throw_, .break_ => {},
         }
     }
 

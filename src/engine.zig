@@ -34,9 +34,10 @@ pub const NativeFn = value.NativeFn;
 pub const RunError = error{ SourceTooLarge, PendingJobs } ||
     lexer.Error || parser.Error || compiler.Error || @import("vm.zig").Error || job.Error;
 
-/// The register backend's run errors. A superset of RunError with Unimplemented, returned for
-/// the constructs the register backend does not handle: a generator or async METHOD call, and
-/// call_value of a coroutine. Covers compiler_reg.Error and vm_reg.Error.
+/// The register backend's run errors. Unimplemented marks a construct neither backend runs
+/// yet (a parsed-but-uncompiled node, a generator or async METHOD call, or call_value of a
+/// coroutine); it already rides RunError through the compilers, so this restates the bound
+/// and covers compiler_reg.Error and vm_reg.Error.
 pub const RegRunError = RunError || error{Unimplemented};
 
 pub const Engine = struct {
@@ -149,10 +150,10 @@ pub const Engine = struct {
 
     // Dispatch the run through the backend the build selected: the register VM under
     // -Dregister_vm=true, the stack VM otherwise. A COMPTIME branch, so only the selected
-    // backend's compiler+VM links (the other dead-strips). The register path can raise
-    // Unimplemented for a residual edge (a generator/async method or a coroutine reached via
-    // call_value, neither present in the supported surface); it surfaces as NotCallable so the
-    // public RunError-typed API stays total and identical to the stack path's error set.
+    // backend's compiler+VM links (the other dead-strips). Either backend can raise
+    // Unimplemented for a not-yet-supported construct (a parsed-but-uncompiled node, a
+    // generator/async method, or a coroutine reached via call_value); it surfaces as
+    // NotCallable so the public RunError-typed API stays total and backend-independent.
     fn run_mode(self: *Engine, source: []const u8, script_mode: bool) RunError!void {
         if (build_options.register_vm) {
             self.run_reg(source, script_mode) catch |err| {
@@ -164,7 +165,13 @@ pub const Engine = struct {
             };
             return;
         }
-        return self.run_stack(source, script_mode);
+        self.run_stack(source, script_mode) catch |err| {
+            if (err == error.Unimplemented) {
+                self.err_message = error_what(error.NotCallable);
+                return error.NotCallable;
+            }
+            return err;
+        };
     }
 
     fn run_stack(self: *Engine, source: []const u8, script_mode: bool) RunError!void {
@@ -683,12 +690,17 @@ fn error_what(e: RunError) []const u8 {
         error.ReturnOutsideFunction => "return outside a function",
         error.YieldOutsideGenerator => "yield outside a generator function",
         error.AwaitOutsideAsync => "await outside an async function",
+        error.IllegalBreak => "break outside a loop or switch",
+        error.TryAcrossYield => "yield or await inside a try region is not supported",
+        error.Unimplemented => "construct is not supported yet",
         error.CodeTooLong => "function body is too long",
         error.SourceTooLarge => "source is too large",
         error.FuelExhausted => "instruction budget exhausted",
         error.CallDepthExceeded => "call stack is too deep",
         error.StackOverflow => "value stack overflow",
         error.NotCallable => "value is not callable",
+        error.Thrown => "uncaught exception",
+        error.HandlerOverflow => "too many active exception handlers",
         error.OutOfMemory => "out of memory",
         else => @errorName(e),
     };

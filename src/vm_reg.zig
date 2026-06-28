@@ -91,6 +91,10 @@ pub const Error = error{
     ReferenceError,
     TypeError,
     NotCallable,
+    // A user `throw` whose value escaped every active handler: an uncaught exception.
+    Thrown,
+    // More open try regions than handler_stack_max: a fatal, uncatchable resource error.
+    HandlerOverflow,
     // A generator that resumes itself (directly or transitively) while already running.
     CoroutineRunning,
     // A path this VM does not handle: a generator/async METHOD call, or a generator/async

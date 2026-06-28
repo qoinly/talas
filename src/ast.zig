@@ -27,7 +27,13 @@ pub const Expr = union(enum) {
     func: *const Func,
     yield_: *Expr,
     await_: *Expr,
+    // `this` inside a function body; a void tag like null_/undefined_.
+    this_,
+    // `new Callee(args)` / `new Callee`. The callee is the constructed function plus any
+    // member/index chain (but no call - the parens bind to `new`); args is empty for `new C`.
+    new_: New,
 
+    pub const New = struct { callee: *Expr, args: []const *Expr };
     pub const Member = struct { object: *Expr, name: []const u8 };
     // The key is borrowed source bytes (an identifier or string literal); the
     // compiler interns it to an atom, so nothing here owns the key.
@@ -36,7 +42,22 @@ pub const Expr = union(enum) {
     pub const Index = struct { object: *Expr, key: *Expr };
     pub const Call = struct { callee: *Expr, args: []const *Expr };
     pub const Binary = struct { op: BinaryOp, left: *Expr, right: *Expr };
-    pub const BinaryOp = enum { add, sub, mul, div, mod, or_, and_, lt, gt, le, ge, eq, ne };
+    pub const BinaryOp = enum {
+        add,
+        sub,
+        mul,
+        div,
+        mod,
+        or_,
+        and_,
+        lt,
+        gt,
+        le,
+        ge,
+        eq,
+        ne,
+        instanceof,
+    };
     // An arrow returns its expression body (`(x) => e`), or - for a block body
     // (`(x) => { ... }`) - via an explicit `return` or undefined off the end.
     pub const Arrow = struct { params: []const []const u8, body: Body };
@@ -75,6 +96,13 @@ pub const Stmt = union(enum) {
     // its name at the TOP of the enclosing function/script scope, callable before its
     // textual line (unlike a var, whose value is not hoisted). `func.name` is non-null.
     fn_decl: *const Expr.Func,
+    // `throw expr;` - raises its value to the nearest enclosing handler.
+    throw_: *Expr,
+    // `try { } catch (e) { } finally { }`. Boxed: several optional fields, wider than a pointer.
+    try_: *const Try,
+    switch_: Switch,
+    // `break;` - exits the nearest enclosing loop or switch; a void tag (no labels).
+    break_,
 
     // var / let / const all declare one binding kind here; only is_const is tracked,
     // to reject reassignment. Block scoping and TDZ are not modeled.
@@ -82,4 +110,18 @@ pub const Stmt = union(enum) {
     pub const While = struct { cond: *Expr, body: *Stmt };
     pub const For = struct { init: ?*Stmt, cond: ?*Expr, update: ?*Expr, body: *Stmt };
     pub const If = struct { cond: *Expr, then: *Stmt, else_: ?*Stmt };
+    // A try statement. catch_binding is the `catch (e)` name (null for a bare `catch {}` or a
+    // try/finally with no catch); catch_block is null for try/finally; finally_block is null for
+    // try/catch. The parser guarantees at least one of catch_block / finally_block is present.
+    pub const Try = struct {
+        block: []const Stmt,
+        catch_binding: ?[]const u8 = null,
+        catch_block: ?[]const Stmt = null,
+        finally_block: ?[]const Stmt = null,
+    };
+    // A switch statement. default_index is the index into `cases` of the `default` clause, or
+    // null when the switch has none; the parser rejects a second default.
+    pub const Switch = struct { disc: *Expr, cases: []const Case, default_index: ?u32 = null };
+    // One switch clause. test_ is the `case expr` value, or null for the `default` clause.
+    pub const Case = struct { test_: ?*Expr, body: []const Stmt };
 };

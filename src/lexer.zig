@@ -39,6 +39,17 @@ pub const TokenKind = enum {
     kw_let,
     kw_typeof,
     kw_return,
+    kw_this,
+    kw_new,
+    kw_instanceof,
+    kw_throw,
+    kw_try,
+    kw_catch,
+    kw_finally,
+    kw_switch,
+    kw_case,
+    kw_default,
+    kw_break,
     plus,
     minus,
     star,
@@ -276,12 +287,23 @@ const Lexer = struct {
                 .kw_for
             else if (eql(u8, text, "let"))
                 .kw_let
+            else if (eql(u8, text, "new"))
+                .kw_new
+            else if (eql(u8, text, "try"))
+                .kw_try
             else
                 .ident,
             4 => switch (text[0]) {
                 'e' => if (eql(u8, text, "else")) .kw_else else .ident,
-                't' => if (eql(u8, text, "true")) .kw_true else .ident,
+                // `true` and `this` share the first byte; both need a full compare.
+                't' => if (eql(u8, text, "true"))
+                    .kw_true
+                else if (eql(u8, text, "this"))
+                    .kw_this
+                else
+                    .ident,
                 'n' => if (eql(u8, text, "null")) .kw_null else .ident,
+                'c' => if (eql(u8, text, "case")) .kw_case else .ident,
                 else => .ident,
             },
             // Length-5 keywords; dispatch on the first byte so a non-keyword
@@ -290,22 +312,37 @@ const Lexer = struct {
                 'w' => if (eql(u8, text, "while")) .kw_while else .ident,
                 'y' => if (eql(u8, text, "yield")) .kw_yield else .ident,
                 'f' => if (eql(u8, text, "false")) .kw_false else .ident,
-                'c' => if (eql(u8, text, "const")) .kw_const else .ident,
+                // `const` and `catch` share the first byte; both need a full compare.
+                'c' => if (eql(u8, text, "const"))
+                    .kw_const
+                else if (eql(u8, text, "catch"))
+                    .kw_catch
+                else
+                    .ident,
                 'a' => if (eql(u8, text, "async"))
                     .kw_async
                 else if (eql(u8, text, "await"))
                     .kw_await
                 else
                     .ident,
+                'b' => if (eql(u8, text, "break")) .kw_break else .ident,
+                't' => if (eql(u8, text, "throw")) .kw_throw else .ident,
                 else => .ident,
             },
             6 => switch (text[0]) {
                 't' => if (eql(u8, text, "typeof")) .kw_typeof else .ident,
                 'r' => if (eql(u8, text, "return")) .kw_return else .ident,
+                's' => if (eql(u8, text, "switch")) .kw_switch else .ident,
+                else => .ident,
+            },
+            7 => switch (text[0]) {
+                'd' => if (eql(u8, text, "default")) .kw_default else .ident,
+                'f' => if (eql(u8, text, "finally")) .kw_finally else .ident,
                 else => .ident,
             },
             8 => if (eql(u8, text, "function")) .kw_function else .ident,
             9 => if (eql(u8, text, "undefined")) .kw_undefined else .ident,
+            10 => if (eql(u8, text, "instanceof")) .kw_instanceof else .ident,
             else => .ident,
         };
     }
@@ -446,6 +483,29 @@ test "tokenize maps punctuation and keywords" {
     };
     try std.testing.expectEqual(want.len, tokens.len);
     for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+}
+
+test "tokenize maps the exception/oop/switch keywords, and this vs true" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "this new instanceof throw try catch finally switch case default break";
+    const tokens = try tokenize(a, src);
+    const want = [_]TokenKind{
+        .kw_this,    .kw_new,    .kw_instanceof, .kw_throw,   .kw_try,   .kw_catch,
+        .kw_finally, .kw_switch, .kw_case,       .kw_default, .kw_break, .eof,
+    };
+    try std.testing.expectEqual(want.len, tokens.len);
+    for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+    // The first-byte collisions stay distinct: `this`/`true`, `catch`/`const`.
+    const pairs = try tokenize(a, "this true catch const newish thrower");
+    try std.testing.expectEqual(TokenKind.kw_this, pairs[0].kind);
+    try std.testing.expectEqual(TokenKind.kw_true, pairs[1].kind);
+    try std.testing.expectEqual(TokenKind.kw_catch, pairs[2].kind);
+    try std.testing.expectEqual(TokenKind.kw_const, pairs[3].kind);
+    // A longer identifier that merely starts with a keyword stays an identifier.
+    try std.testing.expectEqual(TokenKind.ident, pairs[4].kind);
+    try std.testing.expectEqual(TokenKind.ident, pairs[5].kind);
 }
 
 test "tokenize treats || as one token and rejects a lone |" {

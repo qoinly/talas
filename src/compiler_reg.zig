@@ -42,6 +42,13 @@ pub const Error = error{
     ReturnOutsideFunction,
     YieldOutsideGenerator,
     AwaitOutsideAsync,
+    // A `break` with no enclosing loop or switch to exit.
+    IllegalBreak,
+    // A `yield`/`await` inside a try region, which the handler model does not span.
+    TryAcrossYield,
+    // A node the parser builds but the compiler has no codegen for
+    // (throw/try/switch/break/new/this/instanceof); compiling one is a clean error.
+    Unimplemented,
     CodeTooLong,
     NestingTooDeep,
     OutOfMemory,
@@ -67,7 +74,9 @@ fn rop_of(op: ast.Expr.BinaryOp) ROp {
         .ge => .r_ge,
         .eq => .r_eq,
         .ne => .r_ne,
-        .or_, .and_ => unreachable,
+        // Short-circuit ops compile to jumps; instanceof has no runtime op yet, so both are
+        // handled before this map and never reach it.
+        .or_, .and_, .instanceof => unreachable,
     };
 }
 
@@ -393,9 +402,18 @@ const RegCompiler = struct {
                 try self.prescan_stmt(i.then.*, depth + 1);
                 if (i.else_) |else_stmt| try self.prescan_stmt(else_stmt.*, depth + 1);
             },
-            // An expression statement (including a nested function body, its own scope) and a
-            // return declare no slot in THIS scope.
-            .expr, .return_ => {},
+            // A `var` inside a try/catch/finally or a switch case hoists to the enclosing scope
+            // (the subset has no block scoping), so its slot must be pre-reserved too: descend
+            // into each body. (The catch binding itself is reserved when the catch compiles.)
+            .try_ => |t| {
+                try self.prescan_vars(t.block, depth + 1);
+                if (t.catch_block) |cb| try self.prescan_vars(cb, depth + 1);
+                if (t.finally_block) |fb| try self.prescan_vars(fb, depth + 1);
+            },
+            .switch_ => |sw| for (sw.cases) |case| try self.prescan_vars(case.body, depth + 1),
+            // An expression statement (including a nested function body, its own scope), a
+            // return, a throw, and a break declare no slot in THIS scope.
+            .expr, .return_, .throw_, .break_ => {},
         }
     }
 
@@ -560,6 +578,8 @@ const RegCompiler = struct {
                 if (!self.in_async) return error.AwaitOutsideAsync;
                 try self.compile_suspend(.r_await, operand, dst, depth);
             },
+            // These nodes parse but have no codegen; a script using one stops cleanly here.
+            .this_, .new_ => return error.Unimplemented,
         }
     }
 
@@ -607,6 +627,8 @@ const RegCompiler = struct {
                 try self.compile_expr_to(b.right, dst, depth + 1);
                 self.patch_jump_cond(j);
             },
+            // instanceof has no runtime op; it parses but does not compile.
+            .instanceof => return error.Unimplemented,
             else => {
                 const save = self.free_reg;
                 // Protect the left from a right-side store; the op then reads both
@@ -944,7 +966,15 @@ const RegCompiler = struct {
                 try self.hoist_fn_stmt(i.then.*, depth + 1);
                 if (i.else_) |else_stmt| try self.hoist_fn_stmt(else_stmt.*, depth + 1);
             },
-            .var_decl, .expr, .return_ => {},
+            // A function declared inside a try/catch/finally or a switch case hoists to the
+            // enclosing scope too (the subset has no block scoping), so descend into each body.
+            .try_ => |t| {
+                try self.hoist_fn_decls(t.block, depth + 1);
+                if (t.catch_block) |cb| try self.hoist_fn_decls(cb, depth + 1);
+                if (t.finally_block) |fb| try self.hoist_fn_decls(fb, depth + 1);
+            },
+            .switch_ => |sw| for (sw.cases) |case| try self.hoist_fn_decls(case.body, depth + 1),
+            .var_decl, .expr, .return_, .throw_, .break_ => {},
         }
     }
 
@@ -1023,6 +1053,8 @@ const RegCompiler = struct {
             },
             // Already bound by the scope's hoist pre-pass (callable before its line).
             .fn_decl => {},
+            // These statements parse but have no codegen; a script using one stops cleanly here.
+            .throw_, .try_, .switch_, .break_ => return error.Unimplemented,
         }
     }
 

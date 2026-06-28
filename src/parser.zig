@@ -38,6 +38,9 @@ fn binop_info(kind: TokenKind) ?BinInfo {
         .gt => .{ .prec = 4, .op = .gt },
         .le => .{ .prec = 4, .op = .le },
         .ge => .{ .prec = 4, .op = .ge },
+        // `instanceof` binds at the relational band: `a + b instanceof C` is
+        // `(a + b) instanceof C`, and `x instanceof A && y` is `(x instanceof A) && y`.
+        .kw_instanceof => .{ .prec = 4, .op = .instanceof },
         .plus => .{ .prec = 5, .op = .add },
         .minus => .{ .prec = 5, .op = .sub },
         .star => .{ .prec = 6, .op = .mul },
@@ -116,6 +119,10 @@ const Parser = struct {
             .kw_while => return self.parse_while(),
             .kw_for => return self.parse_for(),
             .kw_if => return self.parse_if(),
+            .kw_throw => return self.parse_throw(),
+            .kw_try => return self.parse_try(),
+            .kw_switch => return self.parse_switch(),
+            .kw_break => return self.parse_break(),
             .lbrace => return self.parse_block(),
             else => {
                 const expr = try self.parse_expr(0);
@@ -133,13 +140,33 @@ const Parser = struct {
 
     fn parse_var_decl(self: *Parser) Error!ast.Stmt {
         const is_const = self.advance().kind == .kw_const;
+        const first = try self.parse_one_binding(is_const);
+        // A single binding (the common case) returns a plain var_decl. A comma list
+        // (`var a, b = 1`) collects into a block of var_decls: the subset has no block scoping
+        // and `var` hoists to function scope, so a wrapping block is observationally identical.
+        if (self.peek().kind != .comma) {
+            _ = self.eat_semicolon();
+            return first;
+        }
+        var decls: std.ArrayList(ast.Stmt) = .empty;
+        try decls.append(self.arena, first);
+        while (self.peek().kind == .comma) {
+            _ = self.advance();
+            try decls.append(self.arena, try self.parse_one_binding(is_const));
+        }
+        _ = self.eat_semicolon();
+        return .{ .block = decls.items };
+    }
+
+    // One `name [= init]` binding of a var/let/const declaration; the initializer stops at a
+    // comma (the subset has no comma operator), so a comma list re-enters this per binding.
+    fn parse_one_binding(self: *Parser, is_const: bool) Error!ast.Stmt {
         const name = (try self.expect(.ident)).text;
         var value: ?*ast.Expr = null;
         if (self.peek().kind == .assign) {
             _ = self.advance();
             value = try self.parse_expr(0);
         }
-        _ = self.eat_semicolon();
         return .{ .var_decl = .{ .name = name, .value = value, .is_const = is_const } };
     }
 
@@ -293,6 +320,11 @@ const Parser = struct {
     fn parse_unary(self: *Parser, depth: u32) Error!*ast.Expr {
         // A `!` or `await` chain re-enters here; bound it against the nesting cap.
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        // `new` binds tighter than a call: the constructed value flows through the postfix
+        // tail so a trailing `.x` / `()` applies to it (`new C().m()`).
+        if (self.peek().kind == .kw_new) {
+            return self.parse_postfix_tail(try self.parse_new(depth), depth);
+        }
         if (self.peek().kind == .bang) {
             _ = self.advance();
             const operand = try self.parse_unary(depth + 1);
@@ -338,7 +370,15 @@ const Parser = struct {
     }
 
     fn parse_postfix(self: *Parser, depth: u32) Error!*ast.Expr {
-        var expr = try self.parse_primary(depth);
+        const expr = try self.parse_primary(depth);
+        return self.parse_postfix_tail(expr, depth);
+    }
+
+    // Apply the trailing `.x` / `[k]` / `(args)` chain to an already-parsed expression. Shared
+    // by parse_postfix (from a primary) and the `new` hook (from a new-expression), so
+    // `new C().m()` applies `.m` then the call to the constructed value.
+    fn parse_postfix_tail(self: *Parser, expr_in: *ast.Expr, depth: u32) Error!*ast.Expr {
+        var expr = expr_in;
         while (true) {
             switch (self.peek().kind) {
                 .dot => {
@@ -346,7 +386,10 @@ const Parser = struct {
                     const name = (try self.expect(.ident)).text;
                     expr = try self.new_expr(.{ .member = .{ .object = expr, .name = name } });
                 },
-                .lparen => expr = try self.parse_call(expr, depth),
+                .lparen => {
+                    const args = try self.parse_arg_list(depth);
+                    expr = try self.new_expr(.{ .call = .{ .callee = expr, .args = args } });
+                },
                 .lbracket => {
                     _ = self.advance();
                     const key = try self.parse_expr(depth + 1);
@@ -359,7 +402,9 @@ const Parser = struct {
         return expr;
     }
 
-    fn parse_call(self: *Parser, callee: *ast.Expr, depth: u32) Error!*ast.Expr {
+    // Parses a parenthesized argument list `( e, e, ... )` up to and including the closing `)`.
+    // Shared by a call's postfix `(args)` and `new`'s constructor arguments.
+    fn parse_arg_list(self: *Parser, depth: u32) Error![]const *ast.Expr {
         _ = try self.expect(.lparen);
         var args: std.ArrayList(*ast.Expr) = .empty;
         if (self.peek().kind != .rparen) {
@@ -371,7 +416,34 @@ const Parser = struct {
             }
         }
         _ = try self.expect(.rparen);
-        return self.new_expr(.{ .call = .{ .callee = callee, .args = args.items } });
+        return args.items;
+    }
+
+    // `new Callee(args)` / `new Callee`. The callee is a primary plus a member/index chain but
+    // NOT a call (the parens bind to `new` as constructor arguments). The result returns to
+    // parse_unary, which applies any further postfix chain (`new C().m()`).
+    fn parse_new(self: *Parser, depth: u32) Error!*ast.Expr {
+        _ = self.advance(); // new
+        var callee = try self.parse_primary(depth);
+        while (true) {
+            switch (self.peek().kind) {
+                .dot => {
+                    _ = self.advance();
+                    const name = (try self.expect(.ident)).text;
+                    callee = try self.new_expr(.{ .member = .{ .object = callee, .name = name } });
+                },
+                .lbracket => {
+                    _ = self.advance();
+                    const key = try self.parse_expr(depth + 1);
+                    _ = try self.expect(.rbracket);
+                    callee = try self.new_expr(.{ .index = .{ .object = callee, .key = key } });
+                },
+                else => break,
+            }
+        }
+        var args: []const *ast.Expr = &.{};
+        if (self.peek().kind == .lparen) args = try self.parse_arg_list(depth);
+        return self.new_expr(.{ .new_ = .{ .callee = callee, .args = args } });
     }
 
     fn parse_array(self: *Parser, depth: u32) Error!*ast.Expr {
@@ -468,6 +540,94 @@ const Parser = struct {
         return .{ .return_ = value };
     }
 
+    // `throw expr ;`. The subset tracks no newlines, so (unlike real JS, which forbids a
+    // newline after `throw`) an expression is always required - the prologue always supplies one.
+    fn parse_throw(self: *Parser) Error!ast.Stmt {
+        _ = self.advance(); // throw
+        const e = try self.parse_expr(0);
+        _ = self.eat_semicolon();
+        return .{ .throw_ = e };
+    }
+
+    // `try {block} [catch [(binding)] {block}] [finally {block}]`. At least one of catch /
+    // finally must be present.
+    fn parse_try(self: *Parser) Error!ast.Stmt {
+        _ = self.advance(); // try
+        const block = (try self.parse_block()).block;
+        var catch_binding: ?[]const u8 = null;
+        var catch_block: ?[]const ast.Stmt = null;
+        var finally_block: ?[]const ast.Stmt = null;
+        if (self.peek().kind == .kw_catch) {
+            _ = self.advance();
+            if (self.peek().kind == .lparen) {
+                _ = self.advance();
+                catch_binding = (try self.expect(.ident)).text;
+                _ = try self.expect(.rparen);
+            }
+            catch_block = (try self.parse_block()).block;
+        }
+        if (self.peek().kind == .kw_finally) {
+            _ = self.advance();
+            finally_block = (try self.parse_block()).block;
+        }
+        if (catch_block == null and finally_block == null) return error.UnexpectedToken;
+        const node = try self.arena.create(ast.Stmt.Try);
+        node.* = .{
+            .block = block,
+            .catch_binding = catch_binding,
+            .catch_block = catch_block,
+            .finally_block = finally_block,
+        };
+        return .{ .try_ = node };
+    }
+
+    // `switch (disc) { case e: stmts... default: stmts... }`. Each clause collects statements
+    // until the next case/default/`}`; a single default is allowed, a second is rejected.
+    fn parse_switch(self: *Parser) Error!ast.Stmt {
+        _ = self.advance(); // switch
+        _ = try self.expect(.lparen);
+        const disc = try self.parse_expr(0);
+        _ = try self.expect(.rparen);
+        _ = try self.expect(.lbrace);
+        var cases: std.ArrayList(ast.Stmt.Case) = .empty;
+        var default_index: ?u32 = null;
+        while (self.peek().kind != .rbrace and self.peek().kind != .eof) {
+            if (cases.items.len >= limits.switch_case_max) return error.TooManyNodes;
+            var test_: ?*ast.Expr = null;
+            if (self.peek().kind == .kw_case) {
+                _ = self.advance();
+                test_ = try self.parse_expr(0);
+            } else if (self.peek().kind == .kw_default) {
+                _ = self.advance();
+                if (default_index != null) return error.UnexpectedToken; // one default per switch
+                default_index = @intCast(cases.items.len);
+            } else {
+                return error.UnexpectedToken;
+            }
+            _ = try self.expect(.colon);
+            var body: std.ArrayList(ast.Stmt) = .empty;
+            while (true) {
+                const k = self.peek().kind;
+                if (k == .kw_case or k == .kw_default or k == .rbrace or k == .eof) break;
+                try body.append(self.arena, try self.parse_stmt());
+            }
+            try cases.append(self.arena, .{ .test_ = test_, .body = body.items });
+        }
+        _ = try self.expect(.rbrace);
+        return .{ .switch_ = .{
+            .disc = disc,
+            .cases = cases.items,
+            .default_index = default_index,
+        } };
+    }
+
+    // `break ;` - exits the nearest enclosing loop or switch (no label grammar).
+    fn parse_break(self: *Parser) Error!ast.Stmt {
+        _ = self.advance(); // break
+        _ = self.eat_semicolon();
+        return .break_;
+    }
+
     // Parses the tail of a `function` form once the `function` keyword is consumed and
     // `is_async` is known: an optional `*` (generator), an optional name, `(params)`, and
     // `{block}`. A named function expression's name binds only inside its own body (the
@@ -547,6 +707,7 @@ const Parser = struct {
             .kw_false => self.new_expr(.{ .boolean = false }),
             .kw_null => self.new_expr(.null_),
             .kw_undefined => self.new_expr(.undefined_),
+            .kw_this => self.new_expr(.this_),
             .ident => self.new_expr(.{ .ident = token.text }),
             .kw_function => self.parse_function_expr(),
             .kw_async => self.parse_async_function_expr(),
@@ -705,6 +866,115 @@ test "parse while, for, and if statements" {
     try std.testing.expect(for_program[0] == .for_);
     const if_program = try parse(a, try lexer.tokenize(a, "if (x) y = 1; else y = 2;"));
     try std.testing.expect(if_program[0] == .if_);
+}
+
+test "parse comma-separated var declarations as a block of var_decls" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A single binding stays a plain var_decl (the common path).
+    const one = (try parse(a, try lexer.tokenize(a, "var a = 1;")))[0];
+    try std.testing.expect(one == .var_decl);
+    // A comma list becomes a block whose statements are the individual var_decls; the
+    // initializer of each stops at the comma.
+    const many = (try parse(a, try lexer.tokenize(a, "var a, b = 2, c;")))[0];
+    try std.testing.expect(many == .block);
+    try std.testing.expectEqual(@as(usize, 3), many.block.len);
+    try std.testing.expect(many.block[0] == .var_decl);
+    try std.testing.expect(many.block[0].var_decl.value == null);
+    try std.testing.expect(many.block[1].var_decl.value != null);
+    try std.testing.expectEqualStrings("c", many.block[2].var_decl.name);
+}
+
+test "parse new, this, and the new-call postfix chain" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        const expr = (try parse(a, try lexer.tokenize(a, "new Test262Error(message)")))[0].expr;
+        try std.testing.expect(expr.* == .new_);
+        try std.testing.expect(expr.new_.callee.* == .ident);
+        try std.testing.expectEqual(@as(usize, 1), expr.new_.args.len);
+    }
+    {
+        // `new C` with no arguments is a new-expression with an empty argument slice.
+        const expr = (try parse(a, try lexer.tokenize(a, "new C")))[0].expr;
+        try std.testing.expect(expr.* == .new_);
+        try std.testing.expectEqual(@as(usize, 0), expr.new_.args.len);
+    }
+    {
+        // `new C().m()` is `((new C()).m)()`: a call whose callee is a member of the new value.
+        const expr = (try parse(a, try lexer.tokenize(a, "new C().m()")))[0].expr;
+        try std.testing.expect(expr.* == .call);
+        try std.testing.expect(expr.call.callee.* == .member);
+        try std.testing.expect(expr.call.callee.member.object.* == .new_);
+    }
+    {
+        const expr = (try parse(a, try lexer.tokenize(a, "this")))[0].expr;
+        try std.testing.expect(expr.* == .this_);
+    }
+}
+
+test "parse instanceof at the relational band" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Additive binds tighter than instanceof: `a + b instanceof C` is `(a + b) instanceof C`.
+    const expr = (try parse(a, try lexer.tokenize(a, "a + b instanceof C")))[0].expr;
+    try std.testing.expect(expr.* == .binary);
+    try std.testing.expectEqual(ast.Expr.BinaryOp.instanceof, expr.binary.op);
+    try std.testing.expect(expr.binary.left.* == .binary);
+    try std.testing.expectEqual(ast.Expr.BinaryOp.add, expr.binary.left.binary.op);
+}
+
+test "parse throw, try/catch/finally, switch, and break" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        const stmt = (try parse(a, try lexer.tokenize(a, "throw new E(m);")))[0];
+        try std.testing.expect(stmt == .throw_);
+        try std.testing.expect(stmt.throw_.* == .new_);
+    }
+    {
+        const stmt = (try parse(a, try lexer.tokenize(a, "try { x; } catch (e) { y; }")))[0];
+        try std.testing.expect(stmt == .try_);
+        try std.testing.expectEqualStrings("e", stmt.try_.catch_binding.?);
+        try std.testing.expect(stmt.try_.catch_block != null);
+        try std.testing.expect(stmt.try_.finally_block == null);
+    }
+    {
+        // try/finally with no catch, and a bare `catch {}` with no binding, both parse.
+        const tf = (try parse(a, try lexer.tokenize(a, "try { x; } finally { z; }")))[0];
+        try std.testing.expect(tf.try_.catch_block == null);
+        try std.testing.expect(tf.try_.finally_block != null);
+        const bare = (try parse(a, try lexer.tokenize(a, "try { x; } catch { y; }")))[0];
+        try std.testing.expect(bare.try_.catch_binding == null);
+        try std.testing.expect(bare.try_.catch_block != null);
+    }
+    {
+        const src = "switch (x) { case 1: a; break; case 2: default: b; }";
+        const stmt = (try parse(a, try lexer.tokenize(a, src)))[0];
+        try std.testing.expect(stmt == .switch_);
+        try std.testing.expectEqual(@as(usize, 3), stmt.switch_.cases.len);
+        try std.testing.expectEqual(@as(u32, 2), stmt.switch_.default_index.?);
+        try std.testing.expect(stmt.switch_.cases[2].test_ == null); // the default clause
+        try std.testing.expect(stmt.switch_.cases[1].test_ != null);
+    }
+    {
+        const stmt = (try parse(a, try lexer.tokenize(a, "break;")))[0];
+        try std.testing.expect(stmt == .break_);
+    }
+}
+
+test "parse requires catch or finally on a try, and rejects a second default" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const no_handler = try lexer.tokenize(a, "try { x; }");
+    try std.testing.expectError(error.UnexpectedToken, parse(a, no_handler));
+    const dup = "switch (x) { default: a; default: b; }";
+    try std.testing.expectError(error.UnexpectedToken, parse(a, try lexer.tokenize(a, dup)));
 }
 
 test "parse classifies incomplete input as UnexpectedEof, a bad token as UnexpectedToken" {

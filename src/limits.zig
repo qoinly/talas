@@ -13,6 +13,10 @@ pub const const_pool_max: u32 = 4 * 1024;
 pub const array_len_max: u32 = 256;
 pub const proto_max: u32 = 256;
 
+/// Fail-fast ceiling on case clauses (including default) in one switch. A switch past
+/// this many clauses is rejected at parse instead of emitting an unbounded dispatch chain.
+pub const switch_case_max: u32 = 1024;
+
 /// Fail-fast ceiling on interned property-key atoms. Atoms are engine-durable and
 /// never reused, so this bounds total distinct property keys over the engine's life -
 /// a flood of distinct keys (e.g. adversarial JSON) hits this instead of growing the
@@ -55,6 +59,10 @@ pub const value_stack_max: u32 = 1024;
 pub const call_args_max: u32 = 16;
 pub const call_depth_max: u32 = 64;
 pub const locals_total_max: u32 = 2048;
+
+/// Fail-fast ceiling on simultaneously active exception handlers (open try regions) per
+/// VM. A pathologically deep try nesting hits this instead of growing the handler stack.
+pub const handler_stack_max: u32 = 256;
 
 /// Fail-fast ceiling on live GC objects. A bound on the heap, not a target; a
 /// runaway allocation loop hits this instead of exhausting memory.

@@ -352,6 +352,8 @@ fn sgr_for(kind: talas.TokenKind) []const u8 {
         // keywords: magenta
         .kw_var, .kw_while, .kw_for, .kw_if, .kw_else => "\x1b[35m",
         .kw_function, .kw_yield, .kw_async, .kw_await => "\x1b[35m",
+        .kw_this, .kw_new, .kw_instanceof, .kw_throw, .kw_try => "\x1b[35m",
+        .kw_catch, .kw_finally, .kw_switch, .kw_case, .kw_default, .kw_break => "\x1b[35m",
         .string => "\x1b[32m", // strings: green
         .number => "\x1b[33m", // numbers: yellow
         // operators: cyan

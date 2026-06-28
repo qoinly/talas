@@ -43,6 +43,10 @@ pub const Error = error{
     ReferenceError,
     TypeError,
     NotCallable,
+    // A user `throw` whose value escaped every active handler: an uncaught exception.
+    Thrown,
+    // More open try regions than handler_stack_max: a fatal, uncatchable resource error.
+    HandlerOverflow,
     CoroutineRunning,
     TooManyObjects,
     TooManyAtoms,
