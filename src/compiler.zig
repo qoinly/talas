@@ -46,9 +46,9 @@ fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
         .ge => .ge,
         .eq => .eq,
         .ne => .ne,
-        // Short-circuit ops compile to jumps; instanceof has no runtime op yet, so both are
-        // handled before this map and never reach it.
-        .or_, .and_, .instanceof => unreachable,
+        .instanceof => .instance_of,
+        // Short-circuit ops compile to jumps, handled before this map, so they never reach it.
+        .or_, .and_ => unreachable,
     };
 }
 
@@ -544,13 +544,12 @@ const Compiler = struct {
                     try self.compile_expr(b.right, depth + 1);
                     self.patch_jump(jump);
                 },
-                .add, .sub, .mul, .div, .mod, .lt, .gt, .le, .ge, .eq, .ne => {
+                // instanceof evaluates left (x) then right (ctor), like the other binaries.
+                .add, .sub, .mul, .div, .mod, .lt, .gt, .le, .ge, .eq, .ne, .instanceof => {
                     try self.compile_expr(b.left, depth + 1);
                     try self.compile_expr(b.right, depth + 1);
                     try self.emit(binary_op_code(b.op), 0);
                 },
-                // instanceof has no runtime op; it parses but does not compile.
-                .instanceof => return error.Unimplemented,
             },
             .ternary => |t| {
                 // cond ? then : else - jump_if_false pops the condition; exactly one
@@ -564,8 +563,14 @@ const Compiler = struct {
                 self.patch_jump(end_jump);
             },
             .update => |u| try self.compile_update(u),
-            // These nodes parse but have no codegen; a script using one stops cleanly here.
-            .this_, .new_ => return error.Unimplemented,
+            .this_ => try self.emit(.load_this, 0),
+            // new evaluates the callee, then each arg, then constructs: callee before args.
+            .new_ => |n| {
+                assert(n.args.len <= limits.call_args_max);
+                try self.compile_expr(n.callee, depth + 1);
+                for (n.args) |arg| try self.compile_expr(arg, depth + 1);
+                try self.emit(.new_op, @intCast(n.args.len));
+            },
         }
     }
 

@@ -80,9 +80,9 @@ fn rop_of(op: ast.Expr.BinaryOp) ROp {
         .ge => .r_ge,
         .eq => .r_eq,
         .ne => .r_ne,
-        // Short-circuit ops compile to jumps; instanceof has no runtime op yet, so both are
-        // handled before this map and never reach it.
-        .or_, .and_, .instanceof => unreachable,
+        .instanceof => .r_instanceof,
+        // Short-circuit ops compile to jumps, handled before this map, so they never reach it.
+        .or_, .and_ => unreachable,
     };
 }
 
@@ -117,7 +117,7 @@ fn a_is_reg(op: ROp) bool {
 fn b_is_reg(op: ROp) bool {
     return switch (op) {
         .r_get_prop, .r_init_prop, .r_set_prop, .r_make_array => false,
-        .r_call, .r_call_method => false,
+        .r_call, .r_call_method, .r_new => false,
         .r_jump_if_false, .r_jump_if_true => false,
         .r_yield, .r_await => false,
         else => true,
@@ -630,8 +630,8 @@ const RegCompiler = struct {
                 if (self.try_depth > 0) return error.TryAcrossYield;
                 try self.compile_suspend(.r_await, operand, dst, depth);
             },
-            // These nodes parse but have no codegen; a script using one stops cleanly here.
-            .this_, .new_ => return error.Unimplemented,
+            .this_ => try self.emit(.r_load_this, dst, 0, 0),
+            .new_ => |n| try self.compile_new_to(n, dst, depth),
         }
     }
 
@@ -679,8 +679,7 @@ const RegCompiler = struct {
                 try self.compile_expr_to(b.right, dst, depth + 1);
                 self.patch_jump_cond(j);
             },
-            // instanceof has no runtime op; it parses but does not compile.
-            .instanceof => return error.Unimplemented,
+            // Every other binary (incl. instanceof: left=x, right=ctor) reads both operands.
             else => {
                 const save = self.free_reg;
                 // Protect the left from a right-side store; the op then reads both
@@ -910,6 +909,26 @@ const RegCompiler = struct {
             }
             try self.emit(.r_call, dst, base, @intCast(c.args.len));
         }
+        self.free_to(save); // the window is consumed by the frame; the result is already in dst
+    }
+
+    // `new Callee(args)`: lay the callee and args into a contiguous window at the watermark,
+    // then emit r_new whose result (the fresh instance, or the constructor's returned object)
+    // lands in reg[dst]. `new a.b()` evaluates a.b as the PLAIN callee, never a method receiver,
+    // so this clones compile_call_to's plain branch. dst is kept STRICTLY below the window so the
+    // result register survives the call window's reuse.
+    fn compile_new_to(self: *RegCompiler, n: ast.Expr.New, dst: u32, depth: u32) Error!void {
+        assert(n.args.len <= limits.call_args_max);
+        const save = self.free_reg;
+        if (dst == self.free_reg) _ = try self.reserve_reg(); // claim dst below the window
+        const base = self.free_reg;
+        const callee = try self.reserve_reg();
+        try self.compile_expr_to(n.callee, callee, depth + 1);
+        for (n.args) |arg| {
+            const r = try self.reserve_reg();
+            try self.compile_expr_to(arg, r, depth + 1);
+        }
+        try self.emit(.r_new, dst, base, @intCast(n.args.len));
         self.free_to(save); // the window is consumed by the frame; the result is already in dst
     }
 

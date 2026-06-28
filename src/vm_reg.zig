@@ -129,6 +129,11 @@ const RegFrame = struct {
     return_reg: u32,
     program: ?*bc.Program = null,
     coro: ?*value.Coroutine = null,
+    // The `this` binding, OWNED by the frame: undefined for a plain call, the receiver for a
+    // method call, the fresh instance for a `new`. Dropped once at pop_frame.
+    this_val: Value = Value.undef,
+    // Set for a `new` frame: a return of a non-object substitutes the instance.
+    is_construct: bool = false,
 };
 
 // One open try region: catch_pc is the catch entry, catch_reg the frame-relative slot the
@@ -185,6 +190,8 @@ pub const VmReg = struct {
         program: ?*bc.Program,
         prefill: u32,
         return_reg: u32,
+        this_val: Value,
+        is_construct: bool,
     ) Error!void {
         assert(prefill <= chunk.reg_count);
         assert(chunk.reg_count <= reg_window_max);
@@ -205,6 +212,8 @@ pub const VmReg = struct {
             .reg_base = base,
             .return_reg = return_reg,
             .program = program,
+            .this_val = this_val,
+            .is_construct = is_construct,
         };
         self.fp += 1;
     }
@@ -218,6 +227,8 @@ pub const VmReg = struct {
         var i: u32 = frame.reg_base;
         while (i < self.locals_top) : (i += 1) gc.drop(self.heap, self.reg[i]);
         if (frame.closure) |clo| gc.drop(self.heap, Value.ref(clo));
+        // The frame owns its `this` binding (the receiver / fresh instance); drop it once.
+        gc.drop(self.heap, frame.this_val);
         self.locals_top = frame.reg_base;
         self.fp -= 1;
         // Trim handlers that belonged to the leaving frame: a frame that exits via return/halt/
@@ -262,7 +273,16 @@ pub const VmReg = struct {
     pub fn run(self: *VmReg) Error!Value {
         assert(self.entry_chunk.reg_count <= reg_window_max);
         assert(self.entry_chunk.reg_code.len > 0);
-        try self.push_frame(self.entry_chunk, &.{}, null, self.program, 0, sentinel_return);
+        try self.push_frame(
+            self.entry_chunk,
+            &.{},
+            null,
+            self.program,
+            0,
+            sentinel_return,
+            Value.undef,
+            false,
+        );
         self.run_until(0) catch |err| {
             // An uncaught throw carries its value in pending_exception; render it into the
             // arena BEFORE unwind_all drops it (the engine reports this message).
@@ -385,6 +405,16 @@ pub const VmReg = struct {
                 // plain (non-coroutine) function body, where the frame owns a closure.
                 assert(frame.closure != null);
                 const v = Value.ref(frame.closure.?);
+                gc.dup(v);
+                self.write(base + i.dst, v);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            // The frame owns its `this` binding; each load dups it (the frame keeps owning).
+            .r_load_this => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const v = frame.this_val;
                 gc.dup(v);
                 self.write(base + i.dst, v);
                 ip += 1;
@@ -544,12 +574,33 @@ pub const VmReg = struct {
                 ip = frame.ip;
                 continue :dispatch code[ip].op;
             },
+            // r_new shares r_call's window layout; it enters a constructor frame whose `this`
+            // is a fresh instance, so it reloads the cached frame/base/code afterward.
+            .r_new => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                frame.ip = ip + 1;
+                try self.exec_new_reg(base + i.a, i.b, base + i.dst);
+                frame = &self.frames[self.fp - 1];
+                base = frame.reg_base;
+                code = frame.chunk.reg_code;
+                ip = frame.ip;
+                continue :dispatch code[ip].op;
+            },
             .r_return => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                const ret = self.reg[base + i.a];
+                var ret = self.reg[base + i.a];
                 self.reg[base + i.a] = Value.undef; // R8: move the result out before the drop
-                const rr = self.frames[self.fp - 1].return_reg;
+                // A constructor that returns a non-object yields the instance instead; move it
+                // out of the frame so pop_frame's this_val drop cannot double-free it.
+                if (frame.is_construct and !ret.is(.object)) {
+                    assert(frame.this_val.is(.object)); // the construct `this` is an object
+                    gc.drop(self.heap, ret);
+                    ret = frame.this_val;
+                    frame.this_val = Value.undef;
+                }
+                const rr = frame.return_reg;
                 self.pop_frame(); // drops the rest of the callee window once (R5)
                 if (self.fp <= boundary_fp) {
                     self.boundary_result = ret;
@@ -668,6 +719,16 @@ pub const VmReg = struct {
                 self.fuel -|= 1;
                 const eq = value.strict_equal(self.reg[base + i.a], self.reg[base + i.b]);
                 self.write(base + i.dst, Value.from_bool(!eq));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_instanceof => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // R3: x=reg[a], ctor=reg[b] are read (op_instanceof borrows them) before the
+                // boolean result write drops dst, so a dst aliasing either operand is safe.
+                const result = try self.op_instanceof(self.reg[base + i.a], self.reg[base + i.b]);
+                self.write(base + i.dst, result);
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -813,7 +874,8 @@ pub const VmReg = struct {
                     const coro = try self.create_coroutine_reg(win, argc, clo);
                     self.write(ret_reg, Value.ref(coro));
                 } else {
-                    try self.enter_closure_reg(win, argc, callee, args, ret_reg);
+                    const u = Value.undef;
+                    try self.enter_closure_reg(win, argc, callee, args, ret_reg, u, false);
                 }
             },
             // Not callable: the window keeps callee+args, so the run's unwind drops them.
@@ -844,14 +906,52 @@ pub const VmReg = struct {
                 // build one and rejects with a clean error instead of running a suspendable body
                 // with no coroutine. (A plain-call generator IS handled - it builds a coroutine.)
                 if (clo.proto.is_async or clo.proto.is_generator) return error.Unimplemented;
-                // No `this` binding: drop the receiver, then enter with the method as callee.
-                // Its source slot is nulled so the unwind cannot double-drop a dropped recv.
-                gc.drop(self.heap, recv);
+                // The receiver becomes `this` (transferred, not dropped). Null its slot before
+                // its ref becomes this_val so the unwind cannot double-drop it; on an enter error
+                // the frame took nothing, so we drop the receiver manually.
                 self.reg[win] = Value.undef;
-                try self.enter_closure_reg(win + 1, argc, method, args, ret_reg);
+                self.enter_closure_reg(win + 1, argc, method, args, ret_reg, recv, false) //
+                catch |err| {
+                    gc.drop(self.heap, recv);
+                    return err;
+                };
             },
             else => return error.NotCallable,
         }
+    }
+
+    // `new ctor(args)`: ctor=reg[win], args=reg[win+1..win+1+argc]. Build a fresh instance
+    // whose prototype chain starts at ctor.prototype, then enter the constructor with that
+    // instance as `this` (is_construct). Only a plain closure is constructable - a
+    // generator/async constructor and a non-closure are rejected (NotCallable), mirroring
+    // exec_call_reg's closure arm. On any error the window keeps ctor+args for the run's unwind;
+    // the instance, built but not yet owned by a frame, is dropped exactly once here.
+    fn exec_new_reg(self: *VmReg, win: u32, argc: u16, ret_reg: u32) Error!void {
+        assert(argc <= limits.call_args_max);
+        const callee = self.reg[win];
+        const args = self.reg[win + 1 ..][0..argc];
+        if (!callee.is(.closure)) return error.NotCallable;
+        const clo = callee.as(Closure);
+        if (clo.proto.is_async or clo.proto.is_generator) return error.NotCallable;
+        const obj = try value.construct_object(self.heap, clo);
+        // The instance (ref 1) transfers to the frame's `this`; on enter error drop it once.
+        self.enter_closure_reg(win, argc, callee, args, ret_reg, Value.ref(obj), true) catch |err| {
+            gc.drop(self.heap, Value.ref(obj));
+            return err;
+        };
+    }
+
+    // The instanceof relation: ctor must be callable (a closure), then x's prototype chain is
+    // walked to ctor.prototype - the SAME prototype object get_prop("prototype") resolves, so
+    // `f.prototype` and `x instanceof f` always agree on identity. Both operands are borrowed
+    // (they stay in their registers), so this never drops them.
+    fn op_instanceof(self: *VmReg, x: Value, ctor: Value) Error!Value {
+        if (!ctor.is(.closure)) {
+            self.err_message = "Right-hand side of 'instanceof' is not callable";
+            return error.TypeError;
+        }
+        const proto = try value.closure_prototype(self.heap, ctor.as(Closure));
+        return Value.from_bool(value.instance_of_chain(x, proto));
     }
 
     // Enters a closure frame: MOVE each arg into a param slot (extras dropped), then blank
@@ -865,13 +965,24 @@ pub const VmReg = struct {
         callee: Value,
         args: []const Value,
         return_reg: u32,
+        this_val: Value,
+        is_construct: bool,
     ) Error!void {
         assert(callee.is(.closure));
         const clo = callee.as(Closure);
         const pc = clo.proto.param_count;
         assert(pc <= clo.proto.chunk.reg_count);
         assert(args.len <= limits.call_args_max);
-        try self.push_frame(&clo.proto.chunk, clo.captures, clo, clo.program, pc, return_reg);
+        try self.push_frame(
+            &clo.proto.chunk,
+            clo.captures,
+            clo,
+            clo.program,
+            pc,
+            return_reg,
+            this_val,
+            is_construct,
+        );
         const cb = self.frames[self.fp - 1].reg_base;
         var i: u32 = 0;
         while (i < pc) : (i += 1) {
@@ -1191,6 +1302,8 @@ pub const VmReg = struct {
                     Value.ref(clo),
                     self.reg[sb + 1 ..][0..args.len],
                     sentinel_return,
+                    Value.undef,
+                    false,
                 ) catch |err| {
                     self.reclaim_window(sb, scratch); // enter blanked nothing on its error path
                     self.locals_top = sb;

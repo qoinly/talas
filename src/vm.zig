@@ -76,6 +76,11 @@ const Frame = struct {
     program: ?*bc.Program = null,
     // Non-null for a generator frame: yield suspends the frame back into it.
     coro: ?*value.Coroutine = null,
+    // The `this` binding, OWNED by the frame: undefined for a plain call, the receiver
+    // for a method call, the fresh instance for a `new`. Dropped once at pop_frame.
+    this_val: Value = Value.undef,
+    // Set for a `new` frame: a return of a non-object substitutes the instance.
+    is_construct: bool = false,
 };
 
 pub const Vm = struct {
@@ -127,6 +132,8 @@ pub const Vm = struct {
         closure: ?*Closure,
         program: ?*bc.Program,
         prefill: u32,
+        this_val: Value,
+        is_construct: bool,
     ) Error!void {
         if (self.fp >= limits.call_depth_max) return error.CallDepthExceeded;
         if (self.locals_top + chunk.local_count > limits.locals_total_max) {
@@ -148,6 +155,8 @@ pub const Vm = struct {
             .locals_base = base,
             .value_base = self.sp,
             .program = program,
+            .this_val = this_val,
+            .is_construct = is_construct,
         };
         self.fp += 1;
     }
@@ -160,6 +169,8 @@ pub const Vm = struct {
         var i: u32 = frame.locals_base;
         while (i < self.locals_top) : (i += 1) gc.drop(self.heap, self.locals[i]);
         if (frame.closure) |clo| gc.drop(self.heap, Value.ref(clo));
+        // The frame owns its `this` binding (the receiver / fresh instance); drop it once.
+        gc.drop(self.heap, frame.this_val);
         self.locals_top = frame.locals_base;
         self.fp -= 1;
         // Trim handlers that belonged to the leaving frame: a frame that exits via return/halt/
@@ -203,7 +214,7 @@ pub const Vm = struct {
 
     pub fn run(self: *Vm) Error!void {
         self.host.vm = self;
-        try self.push_frame(self.entry_chunk, &.{}, null, self.program, 0);
+        try self.push_frame(self.entry_chunk, &.{}, null, self.program, 0, Value.undef, false);
         self.run_until(0) catch |err| {
             // An uncaught throw carries its value in pending_exception; render it into the
             // arena BEFORE unwind_all drops it (the engine reports this message).
@@ -367,6 +378,14 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            // The frame owns its `this` binding; each load dups it (the frame keeps owning).
+            .load_this => {
+                const v = frame.this_val;
+                gc.dup(v);
+                self.push(v);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .load_global => {
                 try self.exec_load_global(frame.chunk, inst.operand);
                 inst = self.step(frame);
@@ -422,6 +441,13 @@ pub const Vm = struct {
             },
             .call_method => {
                 try self.exec_call_method(inst.operand);
+                frame = &self.frames[self.fp - 1];
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            // new enters a constructor frame whose `this` is a fresh instance.
+            .new_op => {
+                try self.exec_new(inst.operand);
                 frame = &self.frames[self.fp - 1];
                 inst = self.step(frame);
                 continue :dispatch inst.op;
@@ -486,6 +512,11 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .instance_of => {
+                try self.exec_instanceof();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .not => {
                 const a = self.pop();
                 self.push(Value.from_bool(!a.is_truthy()));
@@ -545,8 +576,16 @@ pub const Vm = struct {
             // return_ unwinds one frame and resumes the caller; if that was the
             // bottom frame for this run, we are done.
             .return_ => {
-                const ret = self.pop();
+                var ret = self.pop();
                 while (self.sp > frame.value_base) gc.drop(self.heap, self.pop());
+                // A constructor that returns a non-object yields the instance instead; move
+                // it out of the frame so pop_frame's this_val drop cannot double-free it.
+                if (frame.is_construct and !ret.is(.object)) {
+                    assert(frame.this_val.is(.object)); // the construct `this` is an object
+                    gc.drop(self.heap, ret);
+                    ret = frame.this_val;
+                    frame.this_val = Value.undef;
+                }
                 self.pop_frame();
                 self.push(ret);
                 if (self.fp <= min_fp) return;
@@ -937,7 +976,7 @@ pub const Vm = struct {
                         return err;
                     };
                     self.push(Value.ref(coro));
-                } else self.enter_closure(callee, args[0..argc]) catch |err| {
+                } else self.enter_closure(callee, args[0..argc], Value.undef, false) catch |err| {
                     self.drop_slice(args[0..argc]);
                     gc.drop(self.heap, callee);
                     return err;
@@ -974,11 +1013,12 @@ pub const Vm = struct {
                 self.push(result);
             },
             .closure => {
-                // No `this` binding in this subset, so the receiver is discarded.
-                gc.drop(self.heap, receiver);
-                self.enter_closure(method, args[0..argc]) catch |err| {
+                // The receiver becomes `this` (transferred, not dropped); on an enter error
+                // the frame took nothing, so we drop the receiver manually.
+                self.enter_closure(method, args[0..argc], receiver, false) catch |err| {
                     self.drop_slice(args[0..argc]);
                     gc.drop(self.heap, method);
+                    gc.drop(self.heap, receiver);
                     return err;
                 };
             },
@@ -991,14 +1031,85 @@ pub const Vm = struct {
         }
     }
 
+    // `new ctor(args)`: build a fresh instance whose prototype chain starts at ctor.prototype,
+    // then enter the constructor with that instance as `this` (is_construct). Only a plain
+    // closure is constructable - a generator/async constructor (NotCallable) and a non-closure
+    // (NotCallable) are rejected, mirroring exec_call's closure arm. On any error after the
+    // instance is built, its one ref is dropped exactly once.
+    fn exec_new(self: *Vm, argc: u32) Error!void {
+        assert(argc <= limits.call_args_max);
+        var args: [limits.call_args_max]Value = undefined;
+        var i: u32 = argc;
+        while (i > 0) {
+            i -= 1;
+            args[i] = self.pop();
+        }
+        const callee = self.pop();
+        if (!callee.is(.closure)) {
+            self.drop_slice(args[0..argc]);
+            gc.drop(self.heap, callee);
+            return error.NotCallable;
+        }
+        const clo = callee.as(Closure);
+        // A generator/async function is not a constructor (it would have to yield an iterator
+        // or a promise, not build an instance); reject it the same on both backends.
+        if (clo.proto.is_async or clo.proto.is_generator) {
+            self.drop_slice(args[0..argc]);
+            gc.drop(self.heap, callee);
+            return error.NotCallable;
+        }
+        const obj = value.construct_object(self.heap, clo) catch |err| {
+            self.drop_slice(args[0..argc]);
+            gc.drop(self.heap, callee);
+            return err;
+        };
+        // The instance (ref 1) transfers to the frame's `this`; on enter error drop it once.
+        self.enter_closure(callee, args[0..argc], Value.ref(obj), true) catch |err| {
+            self.drop_slice(args[0..argc]);
+            gc.drop(self.heap, callee);
+            gc.drop(self.heap, Value.ref(obj));
+            return err;
+        };
+    }
+
+    // `x instanceof ctor`: pop ctor (top) then x (matching the compile order left=x, right=ctor),
+    // test x's prototype chain, drop both operands.
+    fn exec_instanceof(self: *Vm) Error!void {
+        const ctor = self.pop();
+        const x = self.pop();
+        defer gc.drop(self.heap, x);
+        defer gc.drop(self.heap, ctor);
+        const result = try self.op_instanceof(x, ctor);
+        self.push(result);
+    }
+
+    // The instanceof relation: ctor must be callable (a closure), then x's prototype chain is
+    // walked to ctor.prototype - the SAME prototype object get_prop("prototype") resolves, so
+    // `f.prototype` and `x instanceof f` always agree on identity.
+    fn op_instanceof(self: *Vm, x: Value, ctor: Value) Error!Value {
+        if (!ctor.is(.closure)) {
+            self.err_message = "Right-hand side of 'instanceof' is not callable";
+            return error.TypeError;
+        }
+        const proto = try value.closure_prototype(self.heap, ctor.as(Closure));
+        return Value.from_bool(value.instance_of_chain(x, proto));
+    }
+
     fn drop_slice(self: *Vm, values: []const Value) void {
         for (values) |v| gc.drop(self.heap, v);
     }
 
-    // On success the frame takes ownership of `callee` and moves each arg into a
-    // param slot (extras are dropped). On failure it takes nothing and the caller
-    // still owns callee + args.
-    fn enter_closure(self: *Vm, callee: Value, args: []const Value) Error!void {
+    // On success the frame takes ownership of `callee`, `this_val`, and moves each arg
+    // into a param slot (extras are dropped). On failure it takes nothing and the caller
+    // still owns callee + args + this_val. `this_val` is the owned `this` binding
+    // (undefined for a plain call, the receiver for a method, the instance for a `new`).
+    fn enter_closure(
+        self: *Vm,
+        callee: Value,
+        args: []const Value,
+        this_val: Value,
+        is_construct: bool,
+    ) Error!void {
         assert(callee.is(.closure));
         const clo = callee.as(Closure);
         const param_count = clo.proto.param_count;
@@ -1006,7 +1117,15 @@ pub const Vm = struct {
         assert(args.len <= limits.call_args_max);
         // prefill = param_count: push_frame skips zeroing the param slots, and the loop
         // below fills every one of [0..param_count) (an arg or undef) before any read.
-        try self.push_frame(&clo.proto.chunk, clo.captures, clo, clo.program, param_count);
+        try self.push_frame(
+            &clo.proto.chunk,
+            clo.captures,
+            clo,
+            clo.program,
+            param_count,
+            this_val,
+            is_construct,
+        );
         const base = self.frames[self.fp - 1].locals_base;
         var i: u32 = 0;
         while (i < param_count) : (i += 1) {
@@ -1036,8 +1155,9 @@ pub const Vm = struct {
                     owned[i] = a;
                 }
                 gc.dup(Value.ref(clo));
-                self.enter_closure(Value.ref(clo), owned[0..args.len]) catch |err| {
-                    self.drop_slice(owned[0..args.len]);
+                const cv = owned[0..args.len];
+                self.enter_closure(Value.ref(clo), cv, Value.undef, false) catch |err| {
+                    self.drop_slice(cv);
                     gc.drop(self.heap, Value.ref(clo));
                     return err;
                 };

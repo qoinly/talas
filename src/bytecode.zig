@@ -31,6 +31,9 @@ pub const Op = enum(u8) {
     make_closure, // operand: proto index -> pop captures, push a closure
     call, // operand: argc -> pop argc args + callee, push result or enter a frame
     call_method, // operand: argc -> pop args + method + receiver, call the method
+    new_op, // operand: argc -> pop argc args + constructor, construct an instance, enter a frame
+    load_this, // push a dup of the current frame's `this` binding (undefined in a plain call)
+    instance_of, // pop ctor, pop x, push (x's prototype chain reaches ctor.prototype)
     add, // pop b, pop a, push a + b (number add, else string concat)
     sub, // pop b, pop a, push toNumber(a) - toNumber(b)
     mul, // pop b, pop a, push toNumber(a) * toNumber(b)
@@ -95,6 +98,8 @@ pub const ROp = enum(u8) {
     // Calls, returns, closures (the register-window calling convention).
     r_call, // callee=reg[a], args=reg[a+1..a+1+b]; result -> reg[dst] after the callee unwinds
     r_call_method, // recv=reg[a]=this, method=reg[a+1], args=reg[a+2..a+2+b]; result -> reg[dst]
+    r_new, // ctor=reg[a], args=reg[a+1..a+1+b]; the new instance is `this`; result -> reg[dst]
+    r_load_this, // reg[dst] = dup(the current frame's `this`); undefined in a plain call
     r_return, // MOVE reg[a] out, pop the frame, deliver it to the caller's result register
     r_make_closure, // reg[dst] = closure(protos[a]); MOVE reg[b..] into the captures (R8)
     // Arithmetic (numeric coercion via ToNumber, except r_add).
@@ -111,6 +116,7 @@ pub const ROp = enum(u8) {
     r_ge, // reg[dst] = reg[a] >= reg[b]
     r_eq, // reg[dst] = reg[a] === reg[b]
     r_ne, // reg[dst] = reg[a] !== reg[b]
+    r_instanceof, // reg[dst] = (reg[a]'s prototype chain reaches reg[b].prototype)
     r_not, // reg[dst] = !truthy(reg[a])
     r_type_of, // reg[dst] = new String of reg[a]'s typeof name
     // Control flow (fuel-checked at the back-edge, exactly as the stack VM).

@@ -3011,6 +3011,106 @@ test "register backend: closure properties and function prototypes match the ora
     for (scripts) |src| try expect_register_fn(ta, src);
 }
 
+test "this/new/instanceof: the OOP runtime battery matches the stack oracle on both backends" {
+    const ta = std.testing.allocator;
+    // The full this/new/instanceof battery. Each is function-bearing (it defines a
+    // constructor), so closures persist as globals and the per-engine deinit leak assert is the
+    // leak oracle (the instance, the receiver-transfer, and the construct-return are the
+    // refcount surface). Both backends must yield byte-identical completions.
+    const scripts = [_][]const u8{
+        "function C(){ this.x = 1; } new C().x", // construct sets `this`, instance returned -> 1
+        "function C(){ return {y: 2}; } new C().y", // a returned object supersedes the instance
+        "function C(){ this.x = 1; return 5; } new C().x", // a primitive return is ignored -> 1
+        // a proto method called on a fresh instance through the prototype chain -> 9
+        "function C(){} C.prototype.m = function(){ return 9; }; new C().m()",
+        "function C(){} new C() instanceof C", // an instance is an instanceof its constructor
+        "function C(){} ({}) instanceof C", // a plain object is not -> false
+        "function C(){} 1 instanceof C", // a primitive is not -> false
+        // a method call binds the receiver as `this`, read back through a property -> 7
+        "var o = { f: function(){ return this.v; }, v: 7 }; o.f()",
+        "function f(){ return typeof this; } f()", // a plain call's `this` is undefined
+        // a constructor's `this` is an instance of itself (the sta.js guard) -> true
+        "function C(){ this.ok = this instanceof C; } new C().ok",
+        // a deeper chain: an instance reaches a method two prototypes are irrelevant here, but the
+        // instanceof walk and the proto method both resolve through the one prototype -> 12
+        "function C(){ this.v = 5; } C.prototype.add = function(n){ return this.v + n; };" ++
+            " var c = new C(); c.add(7)",
+    };
+    for (scripts) |src| try expect_register_fn(ta, src);
+}
+
+test "new: a constructor that throws frees the half-built instance exactly once (both backends)" {
+    const ta = std.testing.allocator;
+    // A throw mid-`new` is the trickiest ownership edge: exec_new built the instance and
+    // transferred it to the frame's `this`, so the throw's pop_frame drops it exactly once - a
+    // double-drop trips ReleaseSafe, a missed drop trips the deinit leak oracle. The second case
+    // gives the instance a GC-valued property so its slot is dropped too.
+    const fns = [_][]const u8{
+        // the bare instance is freed when the constructor frame unwinds -> caught 7
+        "function C(){ throw 7; } var r = 0; try { new C(); } catch (e) { r = e; } r",
+        // an instance carrying a GC property, all freed on the unwind -> caught 7
+        "function C(){ this.box = {v: 1}; throw 7; } var r = 0;" ++
+            " try { new C(); } catch (e) { r = e; } r",
+    };
+    for (fns) |src| try expect_register_fn(ta, src);
+}
+
+test "new: constructing a non-constructor is NotCallable on both backends" {
+    const ta = std.testing.allocator;
+    // `new` accepts only a plain closure; a number and a generator/async function are rejected
+    // with NotCallable (uncatchable - it is an engine error, not a user throw), the same
+    // rejection set on both backends. The deinit leak assert covers the dropped args/callee.
+    const cases = [_][]const u8{
+        "var x = 5; new x()", // a primitive constructor
+        "function* g(){ yield 1; } new g()", // a generator is not constructable
+        "var f = async function(){}; new f()", // an async function is not constructable
+    };
+    for (cases) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try std.testing.expectError(error.NotCallable, oracle.run_script(src));
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try std.testing.expectError(error.NotCallable, reg.run_register(src));
+    }
+}
+
+test "this/new/instanceof: the sta.js Test262Error identity runs identically on both backends" {
+    const ta = std.testing.allocator;
+    // The sta.js Test262Error definition verbatim (incl. the no-`new` re-dispatch guard
+    // `if (!(this instanceof Test262Error)) return new Test262Error(message)`), exercising the
+    // whole this/new/instanceof surface in one program. Both a `new` call and a plain call must
+    // produce a Test262Error whose toString is "Test262Error: x". Run through the stack oracle
+    // and the register backend; the completion strings must be byte-identical.
+    const sta =
+        \\function Test262Error(message) {
+        \\  if (!(this instanceof Test262Error)) return new Test262Error(message);
+        \\  this.message = message || "";
+        \\}
+        \\Test262Error.prototype.toString = function () {
+        \\  return "Test262Error: " + this.message;
+        \\};
+        \\
+    ;
+    const cases = [_][]const u8{
+        sta ++ "new Test262Error(\"x\").toString()", // construct then toString -> "Test262Error: x"
+        sta ++ "Test262Error(\"x\").toString()", // a no-`new` call re-dispatches through `new`
+    };
+    for (cases) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try oracle.run_script(src);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try reg.run_register(src);
+        try std.testing.expectEqualStrings(
+            "Test262Error: x",
+            oracle.completion().as(value.String).bytes,
+        );
+        try expect_same_completion(oracle.completion(), reg.completion());
+    }
+}
+
 // Build an object with a hand-wired USER prototype: `parent` carries m=5, and `o` gets a
 // non-root shape whose proto is parent. Registered as the global `o` so a script can read
 // the inherited property through object_proto_lookup.
