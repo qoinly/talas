@@ -1,0 +1,422 @@
+//! The `Map` global: the constructable `new Map([entries])` and Map.prototype (set/get/has/
+//! delete/clear/size/forEach). A Map instance is a plain object whose keys and values live in two
+//! PARALLEL ordered Arrays under reserved leading-NUL keys the lexer cannot produce, with its
+//! prototype set to Map.prototype. Opt-in, like Math.
+//!
+//! Key identity is SameValueZero (NaN matches NaN, -0 is stored as +0), and insertion order is
+//! preserved. `size` is a METHOD (`map.size()`), not the spec accessor: this subset models no
+//! getters. `Map(...)` without `new` is rejected (NotCallable) since the constructor carries no
+//! call handler, and `m instanceof Map` is false (op_instanceof needs a closure right-hand side)
+//! - the same core gaps Date has.
+//!
+//! The constructor accepts an ARRAY of [key, value] ARRAY pairs as its iterable (the subset has no
+//! for-of / iterator protocol a host object could drive); any other argument builds an empty map.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const value = @import("../value.zig");
+const gc = @import("../gc.zig");
+const limits = @import("../limits.zig");
+const host_iface = @import("../host.zig");
+const common = @import("common.zig");
+
+const Value = value.Value;
+const Object = value.Object;
+const Array = value.Array;
+const Host = host_iface.Host;
+const Globals = host_iface.Globals;
+
+const arg_at = common.arg_at;
+
+// The keys and values Arrays live under these reserved keys (leading NULs the lexer cannot
+// produce). Kept strictly parallel: index i of the keys array pairs with index i of the values
+// array, so every mutation touches both.
+const map_keys_key = "\x00mapk";
+const map_vals_key = "\x00mapv";
+
+// SameValueZero: strict equality, except NaN matches NaN, so a stored NaN key is found again
+// (strict `===` would miss it). +0 and -0 already compare equal under strict_equal's number `==`.
+fn same_value_zero(a: Value, b: Value) bool {
+    if (value.strict_equal(a, b)) return true;
+    if (a.is(.number) and b.is(.number)) {
+        return std.math.isNan(a.as_number()) and std.math.isNan(b.as_number());
+    }
+    return false;
+}
+
+// The spec stores -0 as +0 (so a later get(+0) finds it and forEach yields +0). Any other value
+// passes through unchanged. The result is borrowed (an immediate or the caller's value).
+fn normalize_key(v: Value) Value {
+    if (v.is(.number) and v.as_number() == 0) return Value.num(0);
+    return v;
+}
+
+// The Array stored under `key` on a Map instance, or null when `this` is not a Map (no slot).
+fn data_array(host: *Host, this: Value, key: []const u8) ?*Array {
+    if (!this.is(.object)) return null;
+    const v = this.as(Object).get_named(&host.heap.atoms, key);
+    return if (v.is(.array)) v.as(Array) else null;
+}
+
+// The index of `key` in `arr` under SameValueZero, or null if absent. A bounded linear scan.
+fn index_of(arr: *const Array, key: Value) ?usize {
+    for (arr.items, 0..) |elem, i| {
+        assert(i < limits.array_len_max);
+        if (same_value_zero(elem, key)) return i;
+    }
+    return null;
+}
+
+// Append `v` (dup'd into its new slot) to `arr`, growing the gpa-owned backing store by one. The
+// items are not GC-charged (new_array bills only the cell), so the realloc must not account.
+fn arr_push(heap: *gc.Heap, arr: *Array, v: Value) gc.Error!void {
+    const old = arr.items.len;
+    if (old + 1 > limits.array_len_max) return error.OutOfMemory;
+    const grown = try heap.gpa.realloc(arr.items, old + 1);
+    arr.items = grown;
+    gc.dup(v); // the new slot owns its own ref
+    grown[old] = v;
+}
+
+// Remove index `i` from `arr`, dropping its occupant and shifting the tail down one, then shrink.
+// A std allocator never declines a shrink; on the impossible failure the duplicate tail slot is
+// blanked so no slot double-owns its value.
+fn arr_remove(heap: *gc.Heap, arr: *Array, i: usize) void {
+    const len = arr.items.len;
+    assert(i < len);
+    gc.drop(heap, arr.items[i]);
+    std.mem.copyForwards(Value, arr.items[i .. len - 1], arr.items[i + 1 .. len]);
+    if (heap.gpa.realloc(arr.items, len - 1)) |shrunk|
+        arr.items = shrunk
+    else |_|
+        arr.items[len - 1] = Value.undef;
+}
+
+// Drop every element and reset `arr` to empty (freeing the backing store). Allocator.free is a
+// no-op on the zero-length slice a fresh/cleared array carries, so this is always safe.
+fn arr_clear(heap: *gc.Heap, arr: *Array) void {
+    for (arr.items) |v| gc.drop(heap, v);
+    heap.gpa.free(arr.items);
+    arr.items = &.{};
+}
+
+// Insert or update the (key, val) entry, keeping the keys/values arrays parallel: an existing key
+// (SameValueZero) overwrites its value in place; a new key appends to both arrays. On an append
+// OOM the half-added key is rolled back so the two arrays never desynchronize. `key` and `val` are
+// borrowed (dup'd into their slots here).
+fn map_put(heap: *gc.Heap, ka: *Array, va: *Array, key: Value, val: Value) gc.Error!void {
+    assert(ka.items.len == va.items.len); // the parallel-array invariant
+    if (index_of(ka, key)) |i| {
+        assert(i < va.items.len);
+        gc.dup(val); // the slot owns its own ref on the new value
+        const old = va.items[i];
+        va.items[i] = val;
+        gc.drop(heap, old); // release the replaced value
+        return;
+    }
+    try arr_push(heap, ka, key);
+    arr_push(heap, va, val) catch |e| {
+        arr_remove(heap, ka, ka.items.len - 1); // undo the key push to stay parallel
+        return e;
+    };
+    assert(ka.items.len == va.items.len);
+}
+
+// Map.prototype.set(key, value): insert or update the entry and return the receiver. A non-Map
+// receiver is undefined (a spec TypeError this subset cannot throw).
+fn map_set(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ka = data_array(host, this, map_keys_key) orelse return Value.undef;
+    const va = data_array(host, this, map_vals_key) orelse return Value.undef;
+    const key = normalize_key(arg_at(args, 0));
+    map_put(host.heap, ka, va, key, arg_at(args, 1)) catch return Value.undef;
+    gc.dup(this); // the returned receiver is owned by the caller
+    return this;
+}
+
+// Map.prototype.get(key): the value for `key` (SameValueZero), or undefined if absent. The
+// returned value is dup'd (owned by the caller).
+fn map_get(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ka = data_array(host, this, map_keys_key) orelse return Value.undef;
+    const va = data_array(host, this, map_vals_key) orelse return Value.undef;
+    if (index_of(ka, arg_at(args, 0))) |i| {
+        assert(i < va.items.len);
+        gc.dup(va.items[i]);
+        return va.items[i];
+    }
+    return Value.undef;
+}
+
+// Map.prototype.has(key): whether an entry with `key` exists (SameValueZero).
+fn map_has(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ka = data_array(host, this, map_keys_key) orelse return Value.from_bool(false);
+    return Value.from_bool(index_of(ka, arg_at(args, 0)) != null);
+}
+
+// Map.prototype.delete(key): remove the entry if present, returning whether it was there. Both
+// parallel arrays drop their index-i slot, preserving the invariant.
+fn map_delete(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ka = data_array(host, this, map_keys_key) orelse return Value.from_bool(false);
+    const va = data_array(host, this, map_vals_key) orelse return Value.from_bool(false);
+    if (index_of(ka, arg_at(args, 0))) |i| {
+        assert(i < va.items.len);
+        arr_remove(host.heap, ka, i);
+        arr_remove(host.heap, va, i);
+        return Value.from_bool(true);
+    }
+    return Value.from_bool(false);
+}
+
+// Map.prototype.clear(): remove every entry. Returns undefined.
+fn map_clear(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ka = data_array(host, this, map_keys_key) orelse return Value.undef;
+    const va = data_array(host, this, map_vals_key) orelse return Value.undef;
+    arr_clear(host.heap, ka);
+    arr_clear(host.heap, va);
+    return Value.undef;
+}
+
+// Map.prototype.size(): the entry count. A METHOD in this subset (no getters), so it is called
+// `map.size()` rather than read `map.size`.
+fn map_size(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ka = data_array(host, this, map_keys_key) orelse return Value.undef;
+    assert(ka.items.len <= limits.array_len_max);
+    return Value.num(@floatFromInt(ka.items.len));
+}
+
+// Map.prototype.forEach(cb[, thisArg]): call cb(value, key, map) for each entry in insertion
+// order, re-entering the VM through call_with_this. The iterated index re-reads the (possibly
+// mutated) parallel arrays each step - the honest array semantics, identical on both backends. A
+// callback that THROWS stops iteration (the held key/value refs are released).
+fn map_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ka = data_array(host, this, map_keys_key) orelse return Value.undef;
+    const va = data_array(host, this, map_vals_key) orelse return Value.undef;
+    if (args.len < 1) return Value.undef;
+    const cb = args[0];
+    const this_arg = arg_at(args, 1);
+    var i: usize = 0;
+    while (i < ka.items.len) : (i += 1) {
+        assert(i < limits.array_len_max);
+        const k = ka.items[i];
+        const v = if (i < va.items.len) va.items[i] else Value.undef;
+        gc.dup(k); // own refs across the callback (it may delete this entry's slots)
+        gc.dup(v);
+        const r = host.call_with_this(cb, this_arg, &.{ v, k, this }) catch {
+            gc.drop(host.heap, v);
+            gc.drop(host.heap, k);
+            return Value.undef;
+        };
+        gc.drop(host.heap, r); // forEach ignores the callback's result
+        gc.drop(host.heap, v);
+        gc.drop(host.heap, k);
+    }
+    return Value.undef;
+}
+
+// Re-root `obj` onto Map.prototype, found via the registered global (set_proto dups it). A missing
+// Map global leaves the instance prototype-less; it still carries its data arrays.
+fn map_instance_proto(host: *Host, obj: *Object) gc.Error!void {
+    const ctor = host.global("Map") orelse return;
+    if (!ctor.is(.object)) return;
+    const proto_v = ctor.as(Object).get_named(&host.heap.atoms, "prototype");
+    if (proto_v.is(.object)) try value.set_proto(host.heap, obj, proto_v.as(Object));
+}
+
+// Attach a fresh empty Array under `key` on `obj` (its ref transferred into the slot). Returns the
+// Array for the caller to populate; on any failure obj is dropped and null returned.
+fn attach_array(host: *Host, obj: *Object, key: []const u8) ?*Array {
+    const arr = value.new_array(host.heap, &.{}) catch {
+        gc.drop(host.heap, Value.ref(obj));
+        return null;
+    };
+    obj.set_named(host.heap, key, Value.ref(arr)) catch {
+        gc.drop(host.heap, Value.ref(arr));
+        gc.drop(host.heap, Value.ref(obj));
+        return null;
+    };
+    return arr;
+}
+
+// `new Map([entries])`: a fresh instance carrying parallel key/value Arrays, prototype set to
+// Map.prototype. An ARRAY of [key, value] ARRAY pairs seeds the map (later duplicate keys win);
+// any other argument builds an empty map (the subset has no general iterator protocol).
+fn js_map_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const obj = value.new_object(host.heap) catch return Value.undef;
+    map_instance_proto(host, obj) catch {
+        gc.drop(host.heap, Value.ref(obj));
+        return Value.undef;
+    };
+    const ka = attach_array(host, obj, map_keys_key) orelse return Value.undef;
+    const va = attach_array(host, obj, map_vals_key) orelse return Value.undef;
+    if (args.len >= 1 and args[0].is(.array)) {
+        for (args[0].as(Array).items) |entry| {
+            if (!entry.is(.array)) continue; // a non-array entry is a spec TypeError; skip it
+            const pair = entry.as(Array);
+            const key = normalize_key(if (pair.items.len > 0) pair.items[0] else Value.undef);
+            const val = if (pair.items.len > 1) pair.items[1] else Value.undef;
+            map_put(host.heap, ka, va, key, val) catch {
+                gc.drop(host.heap, Value.ref(obj)); // drops both data arrays + their contents
+                return Value.undef;
+            };
+        }
+    }
+    return Value.ref(obj);
+}
+
+pub fn build_map_proto(heap: *gc.Heap) gc.Error!*Object {
+    const p = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(p));
+    try p.set_named(heap, "set", Value.from_native(&map_set));
+    try p.set_named(heap, "get", Value.from_native(&map_get));
+    try p.set_named(heap, "has", Value.from_native(&map_has));
+    try p.set_named(heap, "delete", Value.from_native(&map_delete));
+    try p.set_named(heap, "clear", Value.from_native(&map_clear));
+    try p.set_named(heap, "size", Value.from_native(&map_size));
+    try p.set_named(heap, "forEach", Value.from_native(&map_for_each));
+    assert(p.shape.prop_count == 7);
+    return p;
+}
+
+/// Builds the `Map` constructor object: the reserved construct handler (so `new Map(...)` builds
+/// an instance), a `prototype` property (Map.prototype), and the `prototype.constructor === Map`
+/// back-link (a cycle the collector reclaims). NOT callable: no call handler, so `Map()` without
+/// `new` is rejected (NotCallable), as the spec's TypeError approximation.
+pub fn build_map(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
+    const o = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(o));
+    try o.set_named(heap, value.construct_handler_key, Value.from_native(&js_map_construct));
+    gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on Map.prototype
+    o.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
+        gc.drop(heap, Value.ref(proto));
+        return e;
+    };
+    gc.dup(Value.ref(o)); // the back-link's `constructor` slot owns a ref on Map
+    proto.set_named(heap, "constructor", Value.ref(o)) catch |e| {
+        gc.drop(heap, Value.ref(o));
+        return e;
+    };
+    assert(o.shape.prop_count == 2);
+    return o;
+}
+
+/// Registers the `Map` global (the constructable surface and Map.prototype). Opt-in, like Math.
+pub fn register_map(globals: *Globals, heap: *gc.Heap) !void {
+    const proto = try build_map_proto(heap); // rc1; the Map object's prototype slot takes a dup
+    errdefer gc.drop(heap, Value.ref(proto));
+    const obj = try build_map(heap, proto);
+    try host_iface.define_global(globals, heap, "Map", Value.ref(obj));
+    gc.drop(heap, Value.ref(proto)); // the prototype slot holds its own dup; drop the builder ref
+}
+
+test "build_map frees every partial allocation and leaks nothing under OOM" {
+    // Sweep an injected allocation failure across the whole build. Each partial build must unwind
+    // to no live user object, and on success the Map <-> prototype.constructor cycle (rooted only
+    // through the dropped builder refs) must be reclaimed by heap.deinit's collection - every case
+    // is the leak oracle (heap.deinit asserts live_count == 0).
+    var fail_index: usize = 0;
+    while (fail_index < 90) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
+        var heap = gc.Heap.init(failing.allocator());
+        defer heap.deinit();
+        const proto = build_map_proto(&heap) catch {
+            failing.fail_index = std.math.maxInt(usize);
+            try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+            continue;
+        };
+        const built = build_map(&heap, proto);
+        failing.fail_index = std.math.maxInt(usize);
+        if (built) |obj| {
+            gc.drop(&heap, Value.ref(obj)); // drop the Map root; the cycle survives to deinit
+        } else |err| {
+            try std.testing.expect(err == error.OutOfMemory);
+        }
+        gc.drop(&heap, Value.ref(proto)); // release the proto builder ref either way
+    }
+}
+
+test "Map: the constructor + core methods match the oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // The function-free surface (no forEach): construction, set/get/has/delete/clear/size, the
+    // SameValueZero identity, value replacement, and entry-seeded construction. Each case ends in
+    // a string; both backends must agree and the heap returns to baseline.
+    const cases = [_][2][]const u8{
+        .{ "String(typeof new Map())", "object" },
+        .{ "var m=new Map(); String(m.size())", "0" },
+        .{ "var m=new Map(); m.set(1,2); String(m.get(1))", "2" },
+        .{ "var m=new Map(); m.set(1,2); m.set(3,4); String(m.size())", "2" },
+        .{ "var m=new Map(); String(m.get(9))", "undefined" }, // absent key
+        .{ "var m=new Map(); m.set(1,2); String(m.has(1))", "true" },
+        .{ "var m=new Map(); String(m.has(1))", "false" },
+        // set replaces the value for an existing key (no new entry).
+        .{ "var m=new Map(); m.set(1,2); m.set(1,9); String(m.get(1))", "9" },
+        .{ "var m=new Map(); m.set(1,2); m.set(1,9); String(m.size())", "1" },
+        .{ "var m=new Map(); m.set(1,2); String(m.delete(1))", "true" },
+        .{ "var m=new Map(); String(m.delete(1))", "false" },
+        .{ "var m=new Map(); m.set(1,2); m.delete(1); String(m.has(1))", "false" },
+        .{ "var m=new Map(); m.set(1,2); m.set(3,4); m.clear(); String(m.size())", "0" },
+        // set returns the receiver, so calls chain.
+        .{ "var m=new Map(); String(m.set(1,2)===m)", "true" },
+        // NaN matches NaN under SameValueZero; -0 and +0 are the same key.
+        .{ "var m=new Map(); m.set(Number.NaN,1); String(m.get(Number.NaN))", "1" },
+        .{ "var m=new Map(); m.set(-0,7); String(m.get(0))", "7" },
+        // object keys compare by identity.
+        .{ "var o={}; var m=new Map(); m.set(o,5); String(m.get(o))", "5" },
+        .{ "var m=new Map(); m.set({},5); String(m.get({}))", "undefined" },
+        // string vs number keys are distinct (===).
+        .{ "var m=new Map(); m.set(1,2); String(m.has(\"1\"))", "false" },
+        // an array of [k,v] pairs seeds the map; later duplicate keys win.
+        .{ "String(new Map([[1,10],[2,20]]).get(2))", "20" },
+        .{ "String(new Map([[1,10],[1,99]]).get(1))", "99" },
+        .{ "String(new Map([[1,10],[2,20]]).size())", "2" },
+        .{ "String(Map.prototype.constructor===Map)", "true" },
+        // a re-set after delete re-establishes the entry.
+        .{ "var m=new Map(); m.set(1,2); m.delete(1); m.set(1,9); String(m.get(1))", "9" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Map.prototype.forEach matches the stack oracle on both backends" {
+    const ta = std.testing.allocator;
+    const engine_mod = @import("../engine.zig");
+    // forEach re-enters the VM through call_with_this. Each script ends in a NUMBER so the public
+    // expect_fn_num drives both backends and compares the completions; the per-engine deinit's
+    // live_count assert is the leak oracle (a per-run ref leak would fail teardown).
+    const cases = [_]struct { src: []const u8, want: f64 }{
+        // sum the values in insertion order -> 60
+        .{
+            .src = "var m=new Map();m.set(1,10);m.set(2,20);m.set(3,30);" ++
+                "var t=0;m.forEach((v)=>{t=t+v;});t",
+            .want = 60,
+        },
+        // the callback receives (value, key, map): sum keys -> 6
+        .{
+            .src = "var m=new Map();m.set(1,10);m.set(2,20);m.set(3,30);" ++
+                "var t=0;m.forEach((v,k)=>{t=t+k;});t",
+            .want = 6,
+        },
+        // the third argument is the map itself -> 1
+        .{
+            .src = "var m=new Map();m.set(1,2);var ok=0;m.forEach((v,k,c)=>{ok=(c===m)?1:0;});ok",
+            .want = 1,
+        },
+        // thisArg binds into the callback -> 9
+        .{
+            .src = "var m=new Map();m.set(1,2);var r=0;m.forEach(function(v){r=this.n;},{n:9});r",
+            .want = 9,
+        },
+        // an empty map never calls back -> 0
+        .{ .src = "var m=new Map();var c=0;m.forEach((v)=>{c=c+1;});c", .want = 0 },
+    };
+    for (cases) |c| try engine_mod.expect_fn_num(ta, c.src, c.want);
+}
