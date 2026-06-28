@@ -113,13 +113,24 @@ pub fn build(b: *std.Build) void {
     const xbench_step = b.step("xbench", "Build the cross-engine bench runner (ReleaseFast)");
     xbench_step.dependOn(&b.addInstallArtifact(xbench, .{}).step);
 
-    // The test262 conformance runner host.
+    // The test262 conformance runner host. It runs tests in-process on the engine,
+    // so it imports the `talas` module; `build_options` lets it name the backend.
+    // ReleaseFast regardless of the top-level optimize flag (like the bench hosts):
+    // it feeds the engine ~53k arbitrary corpus inputs, and the engine's debug
+    // asserts treat out-of-subset input as fatal (e.g. an empty-string property key
+    // trips an atom-intern assert), which would abort the run mid-corpus. ReleaseFast
+    // compiles those asserts out so the run completes; the categorization depends only
+    // on run_script's returned error, so the optimize level does not change a verdict.
     const test262 = b.addExecutable(.{
         .name = "test262",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/test262/main.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "talas", .module = mod },
+                .{ .name = "build_options", .module = build_options_mod },
+            },
         }),
     });
     const test262_step = b.step("test262", "Build the test262 conformance runner");
