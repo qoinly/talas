@@ -3508,6 +3508,8 @@ test "String.prototype: replace/replaceAll/split/normalize match the oracle on b
         .{ "String(\"abc\".split().length)", "1" }, // undefined separator -> [whole]
         .{ "\"abc\".normalize()", "abc" }, // ASCII is unchanged
         .{ "\"abc\".toLocaleUpperCase()", "ABC" },
+        .{ "String(\"abc\".isWellFormed())", "true" }, // byte strings are always well-formed
+        .{ "\"abc\".toWellFormed()", "abc" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }

@@ -340,6 +340,21 @@ fn string_value_of(_: *anyopaque, this: Value, _: []const Value) Value {
     return this;
 }
 
+// String.prototype.isWellFormed: a well-formed string has no lone UTF-16 surrogate. The engine
+// stores strings as byte sequences with no surrogate code units, so every string is well-formed.
+fn string_is_well_formed(_: *anyopaque, this: Value, _: []const Value) Value {
+    return Value.from_bool(this.is(.string));
+}
+
+// String.prototype.toWellFormed: replace each lone surrogate with U+FFFD. There are none in the
+// byte model, so this returns a copy of the receiver unchanged.
+fn string_to_well_formed(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.string)) return Value.undef;
+    const s = value.new_string(host.heap, this.as(value.String).bytes) catch return Value.undef;
+    return Value.ref(s);
+}
+
 // String.prototype.normalize: the engine is ASCII/byte-oriented and ASCII is already in
 // canonical form under every NFC/NFD/NFKC/NFKD normalization, so this returns a copy of the
 // receiver unchanged. The form argument is accepted and ignored (an invalid form is a
@@ -548,9 +563,11 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     // toLocale{Upper,Lower}Case have no locale data here, so they are the plain ASCII casers.
     try p.set_named(heap, "toLocaleUpperCase", Value.from_native(&string_to_upper));
     try p.set_named(heap, "toLocaleLowerCase", Value.from_native(&string_to_lower));
+    try p.set_named(heap, "isWellFormed", Value.from_native(&string_is_well_formed));
+    try p.set_named(heap, "toWellFormed", Value.from_native(&string_to_well_formed));
     try p.set_named(heap, "toString", Value.from_native(&string_value_of));
     try p.set_named(heap, "valueOf", Value.from_native(&string_value_of));
-    assert(p.shape.prop_count == 29);
+    assert(p.shape.prop_count == 31);
     return p;
 }
 
