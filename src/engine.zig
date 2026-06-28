@@ -3633,6 +3633,35 @@ test "Date: the static UTC/parse battery matches the oracle on both backends" {
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
 
+test "Date.prototype: instances + getters + toISOString match the oracle on both backends" {
+    const ta = std.testing.allocator;
+    // new Date(...) builds an instance carrying its epoch ms; the getters decompose it and
+    // toISOString formats it. Every case ends in a string; both backends must agree and the heap
+    // returns to baseline.
+    const cases = [_][2][]const u8{
+        .{ "String(typeof new Date(0))", "object" },
+        .{ "String(new Date(0).getTime())", "0" },
+        .{ "String(new Date(946684800000).getUTCFullYear())", "2000" },
+        .{ "String(new Date(946684800000).getUTCMonth())", "0" },
+        .{ "String(new Date(946684800000).getUTCDate())", "1" },
+        .{ "String(new Date(0).getUTCDay())", "4" }, // the epoch was a Thursday
+        .{ "String(new Date(86400000).getUTCDate())", "2" },
+        .{ "String(new Date(3661123).getUTCHours())", "1" },
+        .{ "String(new Date(3661123).getUTCMinutes())", "1" },
+        .{ "String(new Date(3661123).getUTCSeconds())", "1" },
+        .{ "String(new Date(3661123).getUTCMilliseconds())", "123" },
+        .{ "new Date(0).toISOString()", "1970-01-01T00:00:00.000Z" },
+        .{ "new Date(1700000000123).toISOString()", "2023-11-14T22:13:20.123Z" },
+        .{ "String(new Date(\"2000-01-01T00:00:00.000Z\").getTime())", "946684800000" },
+        .{ "String(new Date(2000, 0, 1).getUTCFullYear())", "2000" }, // fields are UTC here
+        .{ "String(new Date(0).getTimezoneOffset())", "0" },
+        .{ "String(new Date(Number.NaN).getTime())", "NaN" },
+        // setTime mutates the instance, observable through getTime.
+        .{ "var d = new Date(0); d.setTime(1000); String(d.getTime())", "1000" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
 test "Date.now reports the host-injected time, never the OS clock" {
     const ta = std.testing.allocator;
     var e = try Engine.init(ta);
@@ -3647,6 +3676,11 @@ test "Date.now reports the host-injected time, never the OS clock" {
     try std.testing.expectEqual(@as(f64, 1700000000000), e.completion().as_number());
     try e.run_register("Date.now()");
     try std.testing.expectEqual(@as(f64, 1700000000000), e.completion().as_number());
+    // A far-future host time past the TimeClip range makes `new Date()` an invalid Date (NaN),
+    // not a crash: construct_time clips the host clock before storing it.
+    e.set_time(9000000000000000); // > 8.64e15
+    try e.run("new Date().getTime()");
+    try std.testing.expect(std.math.isNan(e.completion().as_number()));
 }
 
 test "register backend: an object self-cycle is reclaimed by the collector" {
