@@ -27,6 +27,7 @@ const number_b = @import("builtins/number.zig");
 const json_b = @import("builtins/json.zig");
 const reflect_b = @import("builtins/reflect.zig");
 const boolean_b = @import("builtins/boolean.zig");
+const date_b = @import("builtins/date.zig");
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -73,6 +74,10 @@ pub const Engine = struct {
     // that rejected with no handler, at the end of a microtask drain.
     on_unhandled_rejection: ?*const fn (ctx: *anyopaque, reason: Value) void = null,
     unhandled_ctx: *anyopaque = undefined,
+    // Host-injected wall-clock (ms since the Unix epoch) that Date.now reads. Default 0 keeps a
+    // run deterministic and sandboxed - the engine never reads the OS clock; a host opts into
+    // real time with set_time. Threaded into the Host on every run.
+    time_ms: i64 = 0,
 
     pub fn init(base: std.mem.Allocator) !Engine {
         const scratch = try base.alloc(u8, limits.arena_bytes);
@@ -139,7 +144,15 @@ pub const Engine = struct {
             .jobs = &self.jobs,
             .persist = self.base,
             .arena = arena,
+            .time_ms = self.time_ms,
         };
+    }
+
+    /// Injects the wall-clock (ms since the Unix epoch) that Date.now reports. The engine never
+    /// reads the OS clock itself (determinism + sandbox); a host that wants real time calls this
+    /// each tick. Unset, Date.now reports the epoch (0).
+    pub fn set_time(self: *Engine, ms: i64) void {
+        self.time_ms = ms;
     }
 
     /// Run `source` as a REPL line: top-level `var`s are globals that persist across
@@ -2214,8 +2227,14 @@ pub fn register_boolean(engine: *Engine) !void {
     try boolean_b.register_boolean(&engine.globals, &engine.heap);
 }
 
+/// Registers the `Date` global (the static functions now/parse/UTC). Date.now reads the
+/// engine's host-injected time (set_time), never the OS clock.
+pub fn register_date(engine: *Engine) !void {
+    try date_b.register_date(&engine.globals, &engine.heap);
+}
+
 /// The default host bundle (console + Math + the intrinsic prototypes + Object/String/JSON/
-/// Number/Reflect/Boolean) for hosts that want the standard set; a sandboxed host instead
+/// Number/Reflect/Boolean/Date) for hosts that want the standard set; a sandboxed host instead
 /// calls only the registrars it chooses.
 pub fn register_std(engine: *Engine) !void {
     try register_console(engine);
@@ -2228,6 +2247,7 @@ pub fn register_std(engine: *Engine) !void {
     try register_number(engine);
     try register_reflect(engine);
     try register_boolean(engine);
+    try register_date(engine);
 }
 
 test "engine: promiseAll resolves with the array of values" {
@@ -3486,6 +3506,46 @@ test "Boolean: the prototype battery matches the oracle on both backends" {
         .{ "String((true).nope)", "undefined" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "Date: the static UTC/parse battery matches the oracle on both backends" {
+    const ta = std.testing.allocator;
+    // The pure statics (no clock): Date.UTC field math (including the 2-digit-year and NaN
+    // cases) and the strict ISO 8601 Date.parse (Z, fractional seconds, offsets). Date.now is
+    // tested separately because it reads the host clock. Every case ends in a string.
+    const cases = [_][2][]const u8{
+        .{ "String(Date.UTC(1970, 0, 1))", "0" },
+        .{ "String(Date.UTC(1970, 0, 2))", "86400000" },
+        .{ "String(Date.UTC(2000, 0, 1))", "946684800000" },
+        .{ "String(Date.UTC(1969, 11, 31))", "-86400000" },
+        .{ "String(Date.UTC(-1, 0, 1))", "-62198755200000" }, // a negative year (the era floor)
+        .{ "String(Date.UTC(70, 0, 1))", "0" }, // a two-digit year maps to 1900+year
+        .{ "String(Date.UTC())", "NaN" }, // an absent year is NaN
+        .{ "String(Date.parse(\"1970-01-01\"))", "0" },
+        .{ "String(Date.parse(\"1970-01-02\"))", "86400000" },
+        .{ "String(Date.parse(\"2000-01-01T00:00:00Z\"))", "946684800000" },
+        .{ "String(Date.parse(\"1970-01-01T00:00:00.500Z\"))", "500" },
+        .{ "String(Date.parse(\"2000-01-01T01:00:00+01:00\"))", "946684800000" },
+        .{ "String(Date.parse(\"garbage\"))", "NaN" },
+        .{ "String(typeof Date.now())", "number" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "Date.now reports the host-injected time, never the OS clock" {
+    const ta = std.testing.allocator;
+    var e = try Engine.init(ta);
+    defer e.deinit();
+    try register_std(&e);
+    // Unset, the clock is the epoch (deterministic).
+    try e.run("Date.now()");
+    try std.testing.expectEqual(@as(f64, 0), e.completion().as_number());
+    // set_time injects the value Date.now reports, identically on both backends.
+    e.set_time(1700000000000);
+    try e.run("Date.now()");
+    try std.testing.expectEqual(@as(f64, 1700000000000), e.completion().as_number());
+    try e.run_register("Date.now()");
+    try std.testing.expectEqual(@as(f64, 1700000000000), e.completion().as_number());
 }
 
 test "register backend: an object self-cycle is reclaimed by the collector" {
