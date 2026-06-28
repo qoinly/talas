@@ -39,10 +39,20 @@ fn str_clamp_abs(n: f64, len: usize) usize {
     return out;
 }
 
+// The method receiver as a byte string: RequireObjectCoercible + ToString. A primitive string
+// borrows its own bytes (the common path); any other value is ToString'd into arena scratch, so
+// `String.prototype.slice.call(123)` sees "123". Returns null only on the OOM scratch path (the
+// caller yields its no-receiver default). LIMITATION: null/undefined are a TypeError in the spec
+// (a native cannot raise it) so they coerce to "null"/"undefined"; an object with a user toString
+// renders as "[object Object]" since value.to_string does not re-enter a user callback.
+fn this_string(host: *Host, this: Value) ?[]const u8 {
+    if (this.is(.string)) return this.as(value.String).bytes;
+    return value.to_string(host.arena, this) catch null;
+}
+
 fn string_to_upper(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const src = this.as(value.String).bytes;
+    const src = this_string(host, this) orelse return Value.undef;
     const buf = host.arena.alloc(u8, src.len) catch return Value.undef; // scratch
     for (src, 0..) |c, i| buf[i] = std.ascii.toUpper(c);
     const s = value.new_string(host.heap, buf) catch return Value.undef; // copies to the heap
@@ -51,8 +61,7 @@ fn string_to_upper(ctx: *anyopaque, this: Value, _: []const Value) Value {
 
 fn string_to_lower(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const src = this.as(value.String).bytes;
+    const src = this_string(host, this) orelse return Value.undef;
     const buf = host.arena.alloc(u8, src.len) catch return Value.undef; // scratch
     for (src, 0..) |c, i| buf[i] = std.ascii.toLower(c);
     const s = value.new_string(host.heap, buf) catch return Value.undef; // copies to the heap
@@ -61,8 +70,7 @@ fn string_to_lower(ctx: *anyopaque, this: Value, _: []const Value) Value {
 
 fn string_char_at(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const bytes = this.as(value.String).bytes;
+    const bytes = this_string(host, this) orelse return Value.undef;
     const idx = str_to_integer(arg_at(args, 0));
     const in_range = idx >= 0 and idx < @as(f64, @floatFromInt(bytes.len));
     const slice: []const u8 = if (in_range) bytes[@intFromFloat(idx)..][0..1] else "";
@@ -74,8 +82,7 @@ fn string_char_at(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // out-of-range index is undefined (not "").
 fn string_at(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const bytes = this.as(value.String).bytes;
+    const bytes = this_string(host, this) orelse return Value.undef;
     const rel = str_to_integer(arg_at(args, 0));
     const lenf: f64 = @floatFromInt(bytes.len);
     const k = if (rel < 0) lenf + rel else rel;
@@ -86,9 +93,9 @@ fn string_at(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return Value.ref(s);
 }
 
-fn string_char_code_at(_: *anyopaque, this: Value, args: []const Value) Value {
-    if (!this.is(.string)) return Value.num(std.math.nan(f64));
-    const bytes = this.as(value.String).bytes;
+fn string_char_code_at(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const bytes = this_string(host, this) orelse return Value.num(std.math.nan(f64));
     const pos = str_to_integer(arg_at(args, 0));
     if (pos < 0 or pos >= @as(f64, @floatFromInt(bytes.len))) return Value.num(std.math.nan(f64));
     const idx: usize = @intFromFloat(pos);
@@ -98,9 +105,9 @@ fn string_char_code_at(_: *anyopaque, this: Value, args: []const Value) Value {
 
 // String.prototype.codePointAt: like charCodeAt over the ASCII subset, but an
 // out-of-range index is undefined rather than NaN.
-fn string_code_point_at(_: *anyopaque, this: Value, args: []const Value) Value {
-    if (!this.is(.string)) return Value.undef;
-    const bytes = this.as(value.String).bytes;
+fn string_code_point_at(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const bytes = this_string(host, this) orelse return Value.undef;
     const pos = str_to_integer(arg_at(args, 0));
     if (pos < 0 or pos >= @as(f64, @floatFromInt(bytes.len))) return Value.undef;
     const idx: usize = @intFromFloat(pos);
@@ -110,8 +117,7 @@ fn string_code_point_at(_: *anyopaque, this: Value, args: []const Value) Value {
 
 fn string_slice(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const bytes = this.as(value.String).bytes;
+    const bytes = this_string(host, this) orelse return Value.undef;
     const from = str_clamp_rel(str_to_integer(arg_at(args, 0)), bytes.len);
     const end_arg = arg_at(args, 1);
     const to = if (end_arg.is(.undef))
@@ -127,8 +133,7 @@ fn string_slice(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn string_substring(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const bytes = this.as(value.String).bytes;
+    const bytes = this_string(host, this) orelse return Value.undef;
     const a = str_clamp_abs(str_to_integer(arg_at(args, 0)), bytes.len);
     const end_arg = arg_at(args, 1);
     const b = if (end_arg.is(.undef))
@@ -146,8 +151,7 @@ fn string_substring(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // String.prototype.substr (Annex B): start (negative counts from the end) plus a length.
 fn string_substr(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const bytes = this.as(value.String).bytes;
+    const bytes = this_string(host, this) orelse return Value.undef;
     const lenf: f64 = @floatFromInt(bytes.len);
     const start_i = str_to_integer(arg_at(args, 0));
     const from: usize = if (start_i < 0)
@@ -166,8 +170,7 @@ fn string_substr(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn string_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.num(-1);
-    const bytes = this.as(value.String).bytes;
+    const bytes = this_string(host, this) orelse return Value.num(-1);
     const search = value.to_string(host.arena, arg_at(args, 0)) catch return Value.num(-1);
     const pos = str_clamp_abs(str_to_integer(arg_at(args, 1)), bytes.len);
     const found = std.mem.indexOfPos(u8, bytes, pos, search);
@@ -176,8 +179,7 @@ fn string_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn string_last_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.num(-1);
-    const bytes = this.as(value.String).bytes;
+    const bytes = this_string(host, this) orelse return Value.num(-1);
     const search = value.to_string(host.arena, arg_at(args, 0)) catch return Value.num(-1);
     const found = std.mem.lastIndexOf(u8, bytes, search);
     return Value.num(if (found) |p| @floatFromInt(p) else -1);
@@ -185,8 +187,7 @@ fn string_last_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value
 
 fn string_includes(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.from_bool(false);
-    const bytes = this.as(value.String).bytes;
+    const bytes = this_string(host, this) orelse return Value.from_bool(false);
     const search = value.to_string(host.arena, arg_at(args, 0)) catch return Value.from_bool(false);
     const pos = str_clamp_abs(str_to_integer(arg_at(args, 1)), bytes.len);
     return Value.from_bool(std.mem.indexOfPos(u8, bytes, pos, search) != null);
@@ -194,8 +195,7 @@ fn string_includes(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn string_starts_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.from_bool(false);
-    const bytes = this.as(value.String).bytes;
+    const bytes = this_string(host, this) orelse return Value.from_bool(false);
     const search = value.to_string(host.arena, arg_at(args, 0)) catch return Value.from_bool(false);
     const pos = str_clamp_abs(str_to_integer(arg_at(args, 1)), bytes.len);
     const fits = bytes.len - pos >= search.len;
@@ -204,8 +204,7 @@ fn string_starts_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn string_ends_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.from_bool(false);
-    const bytes = this.as(value.String).bytes;
+    const bytes = this_string(host, this) orelse return Value.from_bool(false);
     const search = value.to_string(host.arena, arg_at(args, 0)) catch return Value.from_bool(false);
     const end_arg = arg_at(args, 1);
     const endp = if (end_arg.is(.undef))
@@ -218,24 +217,24 @@ fn string_ends_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn string_trim(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const trimmed = std.mem.trim(u8, this.as(value.String).bytes, js_ws);
+    const bytes = this_string(host, this) orelse return Value.undef;
+    const trimmed = std.mem.trim(u8, bytes, js_ws);
     const s = value.new_string(host.heap, trimmed) catch return Value.undef;
     return Value.ref(s);
 }
 
 fn string_trim_start(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const trimmed = std.mem.trimStart(u8, this.as(value.String).bytes, js_ws);
+    const bytes = this_string(host, this) orelse return Value.undef;
+    const trimmed = std.mem.trimStart(u8, bytes, js_ws);
     const s = value.new_string(host.heap, trimmed) catch return Value.undef;
     return Value.ref(s);
 }
 
 fn string_trim_end(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const trimmed = std.mem.trimEnd(u8, this.as(value.String).bytes, js_ws);
+    const bytes = this_string(host, this) orelse return Value.undef;
+    const trimmed = std.mem.trimEnd(u8, bytes, js_ws);
     const s = value.new_string(host.heap, trimmed) catch return Value.undef;
     return Value.ref(s);
 }
@@ -245,8 +244,7 @@ fn string_trim_end(ctx: *anyopaque, this: Value, _: []const Value) Value {
 // cap so a huge count cannot exhaust memory.
 fn string_repeat(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const bytes = this.as(value.String).bytes;
+    const bytes = this_string(host, this) orelse return Value.undef;
     const count_f = str_to_integer(arg_at(args, 0));
     if (count_f < 0 or std.math.isInf(count_f)) return Value.undef;
     // An empty receiver repeats to "" for any finite count, decided before the cast so a
@@ -276,9 +274,9 @@ fn string_repeat(ctx: *anyopaque, this: Value, args: []const Value) Value {
 fn string_concat(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    if (!this.is(.string)) return Value.undef;
+    const bytes = this_string(host, this) orelse return Value.undef;
     var buf: std.ArrayList(u8) = .empty;
-    buf.appendSlice(host.arena, this.as(value.String).bytes) catch return Value.undef;
+    buf.appendSlice(host.arena, bytes) catch return Value.undef;
     for (args) |a| {
         const text = value.to_string(host.arena, a) catch return Value.undef;
         buf.appendSlice(host.arena, text) catch return Value.undef;
@@ -322,14 +320,14 @@ fn string_pad(host: *Host, bytes: []const u8, args: []const Value, at_start: boo
 
 fn string_pad_start(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    return string_pad(host, this.as(value.String).bytes, args, true);
+    const bytes = this_string(host, this) orelse return Value.undef;
+    return string_pad(host, bytes, args, true);
 }
 
 fn string_pad_end(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    return string_pad(host, this.as(value.String).bytes, args, false);
+    const bytes = this_string(host, this) orelse return Value.undef;
+    return string_pad(host, bytes, args, false);
 }
 
 // String.prototype.toString / valueOf: a primitive string receiver returns itself. The
@@ -338,6 +336,66 @@ fn string_value_of(_: *anyopaque, this: Value, _: []const Value) Value {
     if (!this.is(.string)) return Value.undef;
     gc.dup(this);
     return this;
+}
+
+// String.prototype.localeCompare: this engine carries no locale data, so it orders by raw byte
+// value (a total order that is symmetric and transitive). Returns -1 / 0 / +1 - the sign is the
+// only part the generic tests assert; ToString coerces the comparand.
+fn string_locale_compare(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const a = this_string(host, this) orelse return Value.num(0);
+    const b = value.to_string(host.arena, arg_at(args, 0)) catch return Value.num(0);
+    const out: f64 = switch (std.mem.order(u8, a, b)) {
+        .lt => -1,
+        .eq => 0,
+        .gt => 1,
+    };
+    assert(out >= -1 and out <= 1);
+    return Value.num(out);
+}
+
+// ToUint16: the code-unit coercion String.fromCharCode applies to each argument. A non-finite
+// number is 0; otherwise truncate toward zero and reduce modulo 2^16 into [0, 65535].
+fn to_uint16(n: f64) u16 {
+    if (!std.math.isFinite(n)) return 0;
+    const m = @mod(@trunc(n), 65536.0);
+    assert(m >= 0);
+    assert(m < 65536.0);
+    return @intFromFloat(m);
+}
+
+// String.fromCharCode(...units): build a string from UTF-16 code units. The byte model stores
+// only units < 256 as a single byte; a larger unit keeps its low byte (the high half is
+// unrepresentable), so the ASCII/Latin-1 range round-trips through charCodeAt exactly.
+fn string_from_char_code(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const buf = host.arena.alloc(u8, args.len) catch return Value.undef;
+    for (args, 0..) |a, i| buf[i] = @truncate(to_uint16(value.to_number(a)));
+    assert(buf.len == args.len);
+    const s = value.new_string(host.heap, buf) catch return Value.undef;
+    return Value.ref(s);
+}
+
+// String.fromCodePoint(...points): build a string from Unicode code points, UTF-8 encoded. A
+// non-integer, negative, or > U+10FFFF point is a RangeError in the spec (returned as undefined
+// here). A code point that cannot be UTF-8 encoded (a lone surrogate) also yields undefined.
+fn string_from_code_point(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    var buf: std.ArrayList(u8) = .empty;
+    for (args) |a| {
+        const n = value.to_number(a);
+        if (!std.math.isFinite(n) or @trunc(n) != n or n < 0 or n > 0x10FFFF) return Value.undef;
+        const cp: u21 = @intFromFloat(n);
+        var tmp: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(cp, &tmp) catch return Value.undef;
+        assert(len >= 1 and len <= 4);
+        buf.appendSlice(host.arena, tmp[0..len]) catch return Value.undef;
+    }
+    const s = value.new_string(host.heap, buf.items) catch return Value.undef;
+    return Value.ref(s);
 }
 
 // String.prototype.isWellFormed: a well-formed string has no lone UTF-16 surrogate. The engine
@@ -350,8 +408,8 @@ fn string_is_well_formed(_: *anyopaque, this: Value, _: []const Value) Value {
 // byte model, so this returns a copy of the receiver unchanged.
 fn string_to_well_formed(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const s = value.new_string(host.heap, this.as(value.String).bytes) catch return Value.undef;
+    const bytes = this_string(host, this) orelse return Value.undef;
+    const s = value.new_string(host.heap, bytes) catch return Value.undef;
     return Value.ref(s);
 }
 
@@ -361,8 +419,8 @@ fn string_to_well_formed(ctx: *anyopaque, this: Value, _: []const Value) Value {
 // RangeError in the spec, which a native cannot throw).
 fn string_normalize(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const s = value.new_string(host.heap, this.as(value.String).bytes) catch return Value.undef;
+    const bytes = this_string(host, this) orelse return Value.undef;
+    const s = value.new_string(host.heap, bytes) catch return Value.undef;
     return Value.ref(s);
 }
 
@@ -404,8 +462,7 @@ fn append_replacement(
 // expansion. A function replacement is not supported - it is ToString'd, not invoked.
 fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const src = this.as(value.String).bytes;
+    const src = this_string(host, this) orelse return Value.undef;
     const search = value.to_string(host.arena, arg_at(args, 0)) catch return Value.undef;
     const repl = value.to_string(host.arena, arg_at(args, 1)) catch return Value.undef;
     const pos = std.mem.indexOf(u8, src, search) orelse {
@@ -426,8 +483,7 @@ fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // spec's empty-pattern splitter. The advance-by-match loop is bounded by the source length.
 fn string_replace_all(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const src = this.as(value.String).bytes;
+    const src = this_string(host, this) orelse return Value.undef;
     const search = value.to_string(host.arena, arg_at(args, 0)) catch return Value.undef;
     const repl = value.to_string(host.arena, arg_at(args, 1)) catch return Value.undef;
     var buf: std.ArrayList(u8) = .empty;
@@ -493,8 +549,7 @@ fn strings_to_array(host: *Host, parts: []const []const u8) Value {
 // part-collecting loops are bounded by the source length (each advances past its match).
 fn string_split(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.string)) return Value.undef;
-    const src = this.as(value.String).bytes;
+    const src = this_string(host, this) orelse return Value.undef;
     const limit_arg = arg_at(args, 1);
     const limit: usize = if (limit_arg.is(.undef)) limits.array_len_max else blk: {
         const l = str_to_integer(limit_arg);
@@ -565,10 +620,31 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "toLocaleLowerCase", Value.from_native(&string_to_lower));
     try p.set_named(heap, "isWellFormed", Value.from_native(&string_is_well_formed));
     try p.set_named(heap, "toWellFormed", Value.from_native(&string_to_well_formed));
+    try p.set_named(heap, "localeCompare", Value.from_native(&string_locale_compare));
     try p.set_named(heap, "toString", Value.from_native(&string_value_of));
     try p.set_named(heap, "valueOf", Value.from_native(&string_value_of));
-    assert(p.shape.prop_count == 31);
+    assert(p.shape.prop_count == 32);
     return p;
+}
+
+// Builds the `String` constructor object: a callable object (the reserved call handler makes
+// `String(x)` a ToString coercion), carrying the static factories and a `prototype` link to the
+// intrinsic string prototype (which it dups - heap.kind_proto owns the other ref). String is
+// not constructable here (a `new String(x)` wrapper needs an internal-slot box this subset does
+// not model), so no construct handler is installed.
+pub fn build_string(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
+    const o = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(o));
+    try o.set_named(heap, value.call_handler_key, Value.from_native(&js_string));
+    try o.set_named(heap, "fromCharCode", Value.from_native(&string_from_char_code));
+    try o.set_named(heap, "fromCodePoint", Value.from_native(&string_from_code_point));
+    gc.dup(Value.ref(proto)); // the `prototype` slot owns its own ref
+    o.set_named(heap, "prototype", Value.ref(proto)) catch |err| {
+        gc.drop(heap, Value.ref(proto));
+        return err;
+    };
+    assert(o.shape.prop_count == 4);
+    return o;
 }
 
 /// The `String` global called as a plain function (this is undefined): String(x) coerces x
@@ -598,10 +674,18 @@ pub fn register_string_proto(heap: *gc.Heap) !void {
     host_iface.set_kind_proto(heap, .string, try build_string_proto(heap));
 }
 
-/// Registers the `String` global - a plain coercion function (String(x) -> a primitive
-/// string), like every host global: opt-in, dead-stripped when unused.
+/// Registers the `String` global - a callable constructor object: `String(x)` coerces through
+/// the reserved call handler, `String.prototype` exposes the intrinsic prototype, and the
+/// static factories (fromCharCode/fromCodePoint) hang off it. The intrinsic prototype must
+/// already be wired (register_string_proto, ordered before this in the std bundle); without it
+/// the global is a bare callable carrying no `prototype` slot.
 pub fn register_string(globals: *Globals, heap: *gc.Heap) !void {
-    try host_iface.define_native(globals, heap, "String", &js_string);
+    const proto = heap.kind_proto[@intFromEnum(value.Kind.string)] orelse {
+        try host_iface.define_native(globals, heap, "String", &js_string);
+        return;
+    };
+    const obj = try build_string(heap, proto);
+    try host_iface.define_global(globals, heap, "String", Value.ref(obj));
 }
 
 test "String.prototype: the expanded method battery matches the oracle on both backends" {
@@ -675,6 +759,21 @@ test "String.prototype: replace/replaceAll/split/normalize match the oracle on b
         .{ "\"abc\".toLocaleUpperCase()", "ABC" },
         .{ "String(\"abc\".isWellFormed())", "true" }, // byte strings are always well-formed
         .{ "\"abc\".toWellFormed()", "abc" },
+        // localeCompare orders by byte value here (no locale data): -1 / 0 / +1.
+        .{ "String(\"a\".localeCompare(\"b\"))", "-1" },
+        .{ "String(\"b\".localeCompare(\"a\"))", "1" },
+        .{ "String(\"a\".localeCompare(\"a\"))", "0" },
+        // The String constructor object: prototype exposure plus the static factories.
+        .{ "String(typeof String.prototype)", "object" },
+        .{ "String(typeof String.prototype.slice)", "function" },
+        .{ "String.fromCharCode(72, 105)", "Hi" }, // code units 0..255 round-trip
+        .{ "String(String.fromCharCode().length)", "0" }, // no args -> ""
+        .{ "String.fromCodePoint(72, 105)", "Hi" },
+        // this coercion: a non-string receiver is ToString'd (RequireObjectCoercible). The
+        // method is borrowed onto a number/boolean prototype, then called on the primitive.
+        .{ "Number.prototype.cc = String.prototype.concat; (12).cc(\"y\")", "12y" },
+        .{ "Boolean.prototype.up = String.prototype.toUpperCase; (true).up()", "TRUE" },
+        .{ "Number.prototype.sub = String.prototype.substring; (98765).sub(1, 3)", "87" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

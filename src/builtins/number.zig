@@ -6,6 +6,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("../value.zig");
 const gc = @import("../gc.zig");
+const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
 
@@ -285,15 +286,106 @@ fn number_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value
     return Value.ref(s);
 }
 
+// Render finite `x` with exactly `p` significant digits, choosing exponential notation when
+// the decimal exponent e < -6 or e >= p and fixed notation otherwise (the spec's e/p split).
+// Zig's `{e:.[p-1]}` does the p-significant-digit rounding for us; its mantissa digits and
+// exponent ARE the spec's digit run and e, so the rest is pure placement of the decimal point.
+fn format_precision(arena: std.mem.Allocator, x_in: f64, p: usize) std.mem.Allocator.Error![]const u8 {
+    assert(p >= 1);
+    assert(p <= 100);
+    var buf: std.ArrayList(u8) = .empty;
+    var x = x_in;
+    if (x < 0) {
+        try buf.append(arena, '-');
+        x = -x;
+    }
+    const raw = try std.fmt.allocPrint(arena, "{e:.[1]}", .{ x, p - 1 });
+    const e_idx = std.mem.indexOfScalar(u8, raw, 'e') orelse raw.len;
+    assert(e_idx < raw.len);
+    const exp = std.fmt.parseInt(i32, raw[e_idx + 1 ..], 10) catch 0;
+    // The p significant digits are the mantissa with its '.' removed (one leading digit).
+    var digits: [101]u8 = undefined;
+    var nd: usize = 0;
+    for (raw[0..e_idx]) |c| if (c >= '0' and c <= '9') {
+        assert(nd < digits.len);
+        digits[nd] = c;
+        nd += 1;
+    };
+    assert(nd == p);
+    const e: i32 = exp;
+    const pi: i32 = @intCast(p);
+    if (e < -6 or e >= pi) {
+        try buf.append(arena, digits[0]);
+        if (p > 1) {
+            try buf.append(arena, '.');
+            try buf.appendSlice(arena, digits[1..p]);
+        }
+        try buf.append(arena, 'e');
+        try buf.append(arena, if (e >= 0) '+' else '-');
+        const mag: u32 = @intCast(if (e >= 0) e else -e);
+        const tail = try std.fmt.allocPrint(arena, "{d}", .{mag});
+        try buf.appendSlice(arena, tail);
+    } else if (e >= 0) {
+        const int_len: usize = @intCast(e + 1);
+        assert(int_len <= p);
+        try buf.appendSlice(arena, digits[0..int_len]);
+        if (int_len < p) {
+            try buf.append(arena, '.');
+            try buf.appendSlice(arena, digits[int_len..p]);
+        }
+    } else {
+        try buf.appendSlice(arena, "0.");
+        var zeros: i32 = -e - 1;
+        assert(zeros >= 0);
+        while (zeros > 0) : (zeros -= 1) try buf.append(arena, '0');
+        try buf.appendSlice(arena, digits[0..p]);
+    }
+    return buf.items;
+}
+
+// Number.prototype.toPrecision(precision): `precision` significant digits, in fixed or
+// exponential form. An absent precision is ToString; NaN/Infinity keep their words; a
+// precision outside [1,100] is a RangeError in the spec (returned as undefined here).
+fn number_to_precision(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.number)) return Value.undef;
+    const n = this.as_number();
+    const prec_arg = arg_at(args, 0);
+    if (prec_arg.is(.undef) or !std.math.isFinite(n)) {
+        const text = value.number_to_string(host.arena, n) catch return Value.undef;
+        const s = value.new_string(host.heap, text) catch return Value.undef;
+        return Value.ref(s);
+    }
+    const p_f = str_to_integer(prec_arg);
+    if (p_f < 1 or p_f > 100) return Value.undef; // a RangeError; natives cannot throw
+    assert(p_f >= 1);
+    assert(p_f <= 100);
+    const p: usize = @intFromFloat(p_f);
+    const text = format_precision(host.arena, n, p) catch return Value.undef;
+    const s = value.new_string(host.heap, text) catch return Value.undef;
+    return Value.ref(s);
+}
+
+// The `Number` global called as a plain function: Number(x) coerces x to a number through
+// ToNumber; with no argument it is +0. A number is an immediate, so nothing is refcounted.
+fn js_number(_: *anyopaque, _: Value, args: []const Value) Value {
+    assert(args.len <= limits.call_args_max);
+    if (args.len == 0) return Value.num(0);
+    const n = value.to_number(args[0]);
+    assert(args.len >= 1);
+    return Value.num(n);
+}
+
 pub fn build_number_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
     try p.set_named(heap, "toString", Value.from_native(&number_to_string_method));
     try p.set_named(heap, "toFixed", Value.from_native(&number_to_fixed));
+    try p.set_named(heap, "toPrecision", Value.from_native(&number_to_precision));
     try p.set_named(heap, "toExponential", Value.from_native(&number_to_exponential));
     try p.set_named(heap, "toLocaleString", Value.from_native(&number_to_locale_string));
     try p.set_named(heap, "valueOf", Value.from_native(&number_value_of));
-    assert(p.shape.prop_count == 5);
+    assert(p.shape.prop_count == 6);
     return p;
 }
 
@@ -303,6 +395,10 @@ pub fn build_number_proto(heap: *gc.Heap) gc.Error!*Object {
 pub fn build_number(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
+    // The reserved call handler makes `Number(x)` invocable (a ToNumber coercion). Number is
+    // not constructable here (a `new Number(x)` wrapper needs an internal-slot box this subset
+    // does not model), so no construct handler is installed.
+    try o.set_named(heap, value.call_handler_key, Value.from_native(&js_number));
     try o.set_named(heap, "isFinite", Value.from_native(&number_is_finite));
     try o.set_named(heap, "isNaN", Value.from_native(&number_is_nan));
     try o.set_named(heap, "isInteger", Value.from_native(&number_is_integer));
@@ -322,7 +418,7 @@ pub fn build_number(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(proto)); // set keeps the caller's ref on its error path
         return err;
     };
-    assert(o.shape.prop_count == 15);
+    assert(o.shape.prop_count == 16);
     return o;
 }
 
@@ -397,6 +493,20 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "(5).toExponential(0)", "5e+0" },
         .{ "(255).toLocaleString()", "255" }, // no locale data: plain base-10 text
         .{ "String((42).valueOf())", "42" },
+        // toPrecision: the e/p split picks exponential (e < -6 or e >= p) vs fixed notation.
+        .{ "(123.456).toPrecision(1)", "1e+2" }, // e(2) >= p(1) -> exponential
+        .{ "(123.456).toPrecision(2)", "1.2e+2" },
+        .{ "(123.456).toPrecision(5)", "123.46" }, // fixed, decimal after e+1 digits
+        .{ "(0.0123).toPrecision(2)", "0.012" }, // e < 0 -> "0." + zeros + digits
+        .{ "(0).toPrecision(3)", "0.00" },
+        .{ "(9.99).toPrecision(2)", "10" }, // rounding bumps e: 9.99 -> 1.0e1 -> "10"
+        .{ "(-12.34).toPrecision(3)", "-12.3" },
+        .{ "(5).toPrecision()", "5" }, // absent precision is ToString
+        // Number(x) as a plain function: ToNumber coercion; no argument is +0.
+        .{ "String(Number(\"42\"))", "42" },
+        .{ "String(Number(true))", "1" },
+        .{ "String(Number())", "0" },
+        .{ "String(Number(\"  3.5  \"))", "3.5" }, // ToNumber trims and parses
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
