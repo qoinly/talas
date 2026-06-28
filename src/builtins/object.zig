@@ -30,10 +30,93 @@ fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return Value.from_bool(this.as(Object).shape.find_slot(key) != null);
 }
 
-fn object_to_string(ctx: *anyopaque, _: Value, _: []const Value) Value {
+// The `[object Tag]` body of Object.prototype.toString for `this`. The builtin tag is read
+// from the value's kind: undefined/null have dedicated tags, an array is "Array", a callable
+// (closure/native, or a callable host object carrying a reserved call handler) is "Function",
+// and a boxed primitive reports its wrapper tag ("Number"/"Boolean"/"String"). A
+// Symbol.toStringTag override is NOT honored - property keys are string atoms, so an object
+// cannot carry the well-known symbol key, and the default tag stands.
+fn object_tag(host: *Host, this: Value) []const u8 {
+    return switch (this.kind()) {
+        .undef => "[object Undefined]",
+        .nul => "[object Null]",
+        .array => "[object Array]",
+        .number => "[object Number]",
+        .boolean => "[object Boolean]",
+        .string => "[object String]",
+        .closure, .native => "[object Function]",
+        .object => if (value.object_call_handler(this.as(Object), &host.heap.atoms) != null)
+            "[object Function]"
+        else
+            "[object Object]",
+        else => "[object Object]", // symbol/promise/... box to a plain object tag here
+    };
+}
+
+fn object_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const s = value.new_string(host.heap, "[object Object]") catch return Value.undef;
+    const s = value.new_string(host.heap, object_tag(host, this)) catch return Value.undef;
     return Value.ref(s);
+}
+
+/// Object.prototype.toLocaleString(): the spec default invokes this.toString(); with no
+/// locale machinery this yields the same builtin tag as toString for the receiver.
+fn object_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const s = value.new_string(host.heap, object_tag(host, this)) catch return Value.undef;
+    return Value.ref(s);
+}
+
+/// Object.prototype.valueOf(): ToObject(this). An object/array receiver passes through (a new
+/// owned ref); a primitive would box to its wrapper, which this subset cannot build, so a fresh
+/// empty object stands in.
+fn object_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (this.is(.object) or this.is(.array)) {
+        gc.dup(this); // the returned reference is owned by the caller
+        return this;
+    }
+    const obj = value.new_object(host.heap) catch return Value.undef;
+    return Value.ref(obj);
+}
+
+/// Object.prototype.isPrototypeOf(v): is `this` anywhere on v's prototype chain? Walks v's
+/// `shape.proto` links with the same intrinsic-Object.prototype fall-through as a normal
+/// property lookup (value.object_proto_lookup), bounded by proto_chain_max. A non-object `this`
+/// or `v` is false (no boxing, no chain).
+fn object_is_prototype_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object)) return Value.from_bool(false);
+    const target = this.as(Object);
+    const v = common.arg_at(args, 0);
+    if (!v.is(.object)) return Value.from_bool(false);
+    const intrinsic = host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    var holder = v.as(Object).shape.proto orelse intrinsic orelse return Value.from_bool(false);
+    var depth: u32 = 0;
+    while (true) {
+        assert(depth < limits.proto_chain_max);
+        depth += 1;
+        if (holder == target) return Value.from_bool(true);
+        if (holder.shape.proto) |next| {
+            holder = next;
+        } else if (intrinsic) |i| {
+            if (holder == i) return Value.from_bool(false); // chain ended at Object.prototype
+            holder = i; // end of the user chain -> consult Object.prototype once
+        } else return Value.from_bool(false);
+    }
+}
+
+/// Object.prototype.propertyIsEnumerable(key): is `key` an OWN enumerable property of `this`?
+/// Every own property is enumerable in this subset, so this reduces to an own-property test.
+/// The key is coerced to a string then looked up (not interned), so an adversarial computed
+/// key never grows the atom table. A non-object receiver is false.
+fn object_property_is_enumerable(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object)) return Value.from_bool(false);
+    const name = value.to_string(host.arena, common.arg_at(args, 0)) catch
+        return Value.from_bool(false);
+    const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
+    return Value.from_bool(this.as(Object).shape.find_slot(key) != null);
 }
 
 pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
@@ -41,7 +124,11 @@ pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
     errdefer gc.drop(heap, Value.ref(p));
     try p.set_named(heap, "hasOwnProperty", Value.from_native(&object_has_own));
     try p.set_named(heap, "toString", Value.from_native(&object_to_string));
-    assert(p.shape.prop_count == 2);
+    try p.set_named(heap, "toLocaleString", Value.from_native(&object_to_locale_string));
+    try p.set_named(heap, "valueOf", Value.from_native(&object_value_of));
+    try p.set_named(heap, "isPrototypeOf", Value.from_native(&object_is_prototype_of));
+    try p.set_named(heap, "propertyIsEnumerable", Value.from_native(&object_property_is_enumerable));
+    assert(p.shape.prop_count == 6);
     return p;
 }
 
@@ -86,9 +173,60 @@ fn object_unwind(heap: *gc.Heap, items: []Value, built: u32) Value {
     return Value.undef;
 }
 
-// Own enumerable string keys of `arg` as an array of fresh heap strings in insertion order
-// (the shared implementation of Object.keys and Object.getOwnPropertyNames - identical here
-// because no property is non-enumerable). A non-object yields an empty array.
+// If `name` is a canonical array index - a decimal string with no leading zeros for an integer
+// in [0, 2^32-1) - its numeric value, else null. The ordering predicate for OwnPropertyKeys
+// (an "array index" sorts ahead of a plain string key). Pure.
+fn canonical_index(name: []const u8) ?u32 {
+    if (name.len == 0 or name.len > 10) return null; // "4294967294" is the 10-digit max
+    if (name[0] == '0') return if (name.len == 1) 0 else null; // "0" only; "01"/"0x" are not
+    var v: u64 = 0;
+    for (name) |c| {
+        if (c < '0' or c > '9') return null;
+        v = v * 10 + (c - '0');
+    }
+    if (v >= 0xffff_ffff) return null; // a valid array index is strictly below 2^32-1
+    return @intCast(v);
+}
+
+// Reorder `atoms` (filled by own_atoms in insertion order) in place into spec OwnPropertyKeys
+// order: canonical array-index keys first in ascending numeric order, then the remaining string
+// keys in insertion order. Best-effort: if the scratch allocation fails the insertion order
+// stands (a benign divergence, never a leak). `n == atoms.len`.
+fn object_order_keys(host: *Host, atoms: []u32) void {
+    const n = atoms.len;
+    assert(n <= limits.property_count_max);
+    if (n < 2) return;
+    const IdxKey = struct { val: u32, atom: u32 };
+    const idx = host.arena.alloc(IdxKey, n) catch return;
+    const rest = host.arena.alloc(u32, n) catch return;
+    var n_idx: u32 = 0;
+    var n_rest: u32 = 0;
+    for (atoms) |a| {
+        if (canonical_index(host.heap.atoms.name(a))) |v| {
+            idx[n_idx] = .{ .val = v, .atom = a };
+            n_idx += 1;
+        } else {
+            rest[n_rest] = a;
+            n_rest += 1;
+        }
+    }
+    assert(n_idx + n_rest == n);
+    if (n_idx == 0) return; // no array indices: insertion order is already correct
+    const less = struct {
+        fn lt(_: void, x: IdxKey, y: IdxKey) bool {
+            return x.val < y.val;
+        }
+    }.lt;
+    std.mem.sort(IdxKey, idx[0..n_idx], {}, less);
+    var i: u32 = 0;
+    while (i < n_idx) : (i += 1) atoms[i] = idx[i].atom;
+    var j: u32 = 0;
+    while (j < n_rest) : (j += 1) atoms[n_idx + j] = rest[j];
+}
+
+// Own enumerable string keys of `arg` as an array of fresh heap strings in spec OwnPropertyKeys
+// order (the shared implementation of Object.keys and Object.getOwnPropertyNames - identical
+// here because no property is non-enumerable). A non-object yields an empty array.
 fn object_own_keys(host: *Host, arg: Value) Value {
     if (!arg.is(.object)) return object_empty_array(host.heap);
     const obj = arg.as(Object);
@@ -97,6 +235,7 @@ fn object_own_keys(host: *Host, arg: Value) Value {
     assert(n <= limits.property_count_max);
     const atoms = host.arena.alloc(u32, n) catch return Value.undef; // slot-order scratch
     _ = value.own_atoms(obj, atoms);
+    object_order_keys(host, atoms);
     const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
     var built: u32 = 0;
     for (atoms, 0..) |a, i| {
@@ -118,20 +257,25 @@ fn object_get_own_names(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return object_own_keys(host, if (args.len > 0) args[0] else Value.undef);
 }
 
-/// Object.values: own enumerable values in insertion order. slot_index IS insertion order
-/// (add-only subset), so slots[0..prop_count] is already the answer; each value is dup'd
-/// into the new array.
+/// Object.values: own enumerable values in spec OwnPropertyKeys order (array indices ascending,
+/// then string keys in insertion order). Each value is found by its key's slot and dup'd into
+/// the new array.
 fn object_values(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or !args[0].is(.object)) return object_empty_array(host.heap);
     const obj = args[0].as(Object);
     const n = obj.shape.prop_count;
     if (n == 0) return object_empty_array(host.heap);
+    assert(n <= limits.property_count_max);
     assert(obj.slots.len >= n);
+    const atoms = host.arena.alloc(u32, n) catch return Value.undef;
+    _ = value.own_atoms(obj, atoms);
+    object_order_keys(host, atoms);
     const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
-    var i: u32 = 0;
-    while (i < n) : (i += 1) {
-        const v = obj.slots[i];
+    for (atoms, 0..) |a, i| {
+        const slot = obj.shape.find_slot(a).?;
+        assert(slot < obj.slots.len);
+        const v = obj.slots[slot];
         gc.dup(v); // the new array's slot owns its own ref
         items[i] = v;
     }
@@ -158,7 +302,8 @@ fn object_entry_pair(host: *Host, key_name: []const u8, val: Value) ?Value {
     return Value.ref(arr);
 }
 
-/// Object.entries: own enumerable [key, value] pairs in insertion order.
+/// Object.entries: own enumerable [key, value] pairs in spec OwnPropertyKeys order (array
+/// indices ascending, then string keys in insertion order).
 fn object_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or !args[0].is(.object)) return object_empty_array(host.heap);
@@ -169,10 +314,12 @@ fn object_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
     assert(obj.slots.len >= n);
     const atoms = host.arena.alloc(u32, n) catch return Value.undef;
     _ = value.own_atoms(obj, atoms);
+    object_order_keys(host, atoms);
     const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
     var built: u32 = 0;
     for (atoms, 0..) |a, i| {
-        const pair = object_entry_pair(host, host.heap.atoms.name(a), obj.slots[i]) orelse
+        const slot = obj.shape.find_slot(a).?;
+        const pair = object_entry_pair(host, host.heap.atoms.name(a), obj.slots[slot]) orelse
             return object_unwind(host.heap, items, built);
         items[i] = pair;
         built += 1;
@@ -392,9 +539,11 @@ fn object_get_own_descriptors(ctx: *anyopaque, _: Value, args: []const Value) Va
         return Value.undef;
     };
     _ = value.own_atoms(obj, atoms);
-    for (atoms, 0..) |a, i| {
+    object_order_keys(host, atoms);
+    for (atoms) |a| {
+        const slot = obj.shape.find_slot(a).?;
         // A fresh descriptor (ref 1) whose ref transfers into `out`'s slot via set.
-        const desc = object_descriptor_of(host, obj.slots[i]) catch {
+        const desc = object_descriptor_of(host, obj.slots[slot]) catch {
             gc.drop(host.heap, Value.ref(out));
             return Value.undef;
         };
@@ -435,6 +584,39 @@ fn object_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
     if (args.len < 1 or !args[0].is(.object)) return Value.from_bool(false);
     return Value.from_bool(args[0].as(Object).extensible);
+}
+
+/// Object.getOwnPropertySymbols(o): the own symbol-keyed property names of `o`. Property keys
+/// are string atoms in this subset, so NO object ever carries a symbol key, and the answer is
+/// always a fresh empty array (spec-correct here, not a stub). A non-object yields an empty
+/// array too (the spec ToObject of a primitive likewise has no symbol keys).
+fn object_get_own_symbols(ctx: *anyopaque, _: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return object_empty_array(host.heap);
+}
+
+/// Object.seal(o) / Object.freeze(o): SetIntegrityLevel marks `o` non-extensible (rejecting new
+/// keys) and would additionally clear every own property's configurable (seal) plus writable
+/// (freeze) bit. Per-property attributes are not modelled here, so only the extensibility half
+/// is enforced; the integrity-level reporting follows the same approximation (see isSealed).
+/// Returns `o` unchanged for a non-object argument (the spec's pass-through since ES2015).
+fn object_set_integrity(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    _ = ctx;
+    if (args.len >= 1 and args[0].is(.object)) args[0].as(Object).extensible = false;
+    return object_return_self(args);
+}
+
+/// Object.isSealed(o) / Object.isFrozen(o): TestIntegrityLevel. A non-object is sealed and
+/// frozen (true) - a primitive has no own properties to reconfigure. For an object: an
+/// extensible object is never sealed/frozen; a non-extensible one is reported sealed/frozen iff
+/// it carries NO own property (an empty non-extensible object is vacuously both). A non-empty
+/// object cannot be reported reliably without per-property configurable/writable bits, which
+/// this subset does not model, so it conservatively reports false there.
+fn object_is_integrity(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    _ = ctx;
+    if (args.len < 1 or !args[0].is(.object)) return Value.from_bool(true);
+    const obj = args[0].as(Object);
+    return Value.from_bool(!obj.extensible and obj.shape.prop_count == 0);
 }
 
 // SameValue(a, b): like `===`, except NaN equals NaN and +0 does NOT equal -0. Pure.
@@ -552,6 +734,15 @@ pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     try obj.set_named(heap, "hasOwn", Value.from_native(&object_has_own_static));
     try obj.set_named(heap, "preventExtensions", Value.from_native(&object_prevent_extensions));
     try obj.set_named(heap, "isExtensible", Value.from_native(&object_is_extensible));
+    try obj.set_named(
+        heap,
+        "getOwnPropertySymbols",
+        Value.from_native(&object_get_own_symbols),
+    );
+    try obj.set_named(heap, "seal", Value.from_native(&object_set_integrity));
+    try obj.set_named(heap, "freeze", Value.from_native(&object_set_integrity));
+    try obj.set_named(heap, "isSealed", Value.from_native(&object_is_integrity));
+    try obj.set_named(heap, "isFrozen", Value.from_native(&object_is_integrity));
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on the intrinsic
     obj.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
         gc.drop(heap, Value.ref(proto)); // the orphaned dup; obj's errdefer drops obj
@@ -562,7 +753,7 @@ pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(obj));
         return e;
     };
-    assert(obj.shape.prop_count == 20);
+    assert(obj.shape.prop_count == 25);
     return obj;
 }
 
@@ -590,7 +781,7 @@ test "build_object frees every partial allocation and leaks nothing under OOM" {
     // cycle (rooted only through kind_proto) must be reclaimed by heap.deinit's collection -
     // every case is the leak oracle (heap.deinit asserts live_count == 0).
     var fail_index: usize = 0;
-    while (fail_index < 140) : (fail_index += 1) {
+    while (fail_index < 200) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(
             std.testing.allocator,
             .{ .fail_index = fail_index },
