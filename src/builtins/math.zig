@@ -39,6 +39,155 @@ fn math_pow(_: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(std.math.pow(f64, math_arg(args, 0), math_arg(args, 1)));
 }
 
+// The transcendental 1-ary natives. Each delegates to the LLVM intrinsic / std.math, which
+// already follow the IEEE-754 + ECMAScript edge cases (NaN -> NaN, +/-0 preserved, the +/-
+// Infinity and out-of-domain results), so no special-casing is needed here.
+fn math_sin(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@sin(math_arg(args, 0)));
+}
+fn math_cos(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@cos(math_arg(args, 0)));
+}
+fn math_tan(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.tan(math_arg(args, 0)));
+}
+fn math_asin(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.asin(math_arg(args, 0)));
+}
+fn math_acos(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.acos(math_arg(args, 0)));
+}
+fn math_atan(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.atan(math_arg(args, 0)));
+}
+fn math_atan2(_: *anyopaque, _: Value, args: []const Value) Value {
+    // JS order is atan2(y, x); std.math.atan2(y, x) matches.
+    return Value.num(std.math.atan2(math_arg(args, 0), math_arg(args, 1)));
+}
+fn math_sinh(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.sinh(math_arg(args, 0)));
+}
+fn math_cosh(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.cosh(math_arg(args, 0)));
+}
+fn math_tanh(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.tanh(math_arg(args, 0)));
+}
+fn math_asinh(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.asinh(math_arg(args, 0)));
+}
+fn math_acosh(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.acosh(math_arg(args, 0)));
+}
+fn math_atanh(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.atanh(math_arg(args, 0)));
+}
+fn math_exp(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@exp(math_arg(args, 0)));
+}
+fn math_expm1(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.expm1(math_arg(args, 0)));
+}
+fn math_log(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@log(math_arg(args, 0)));
+}
+fn math_log2(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@log2(math_arg(args, 0)));
+}
+fn math_log10(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@log10(math_arg(args, 0)));
+}
+fn math_log1p(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.log1p(math_arg(args, 0)));
+}
+fn math_cbrt(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.cbrt(math_arg(args, 0)));
+}
+fn math_trunc(_: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@trunc(math_arg(args, 0)));
+}
+
+// Math.fround: round to the nearest single-precision value, then widen back. @floatCast uses
+// round-to-nearest-even and propagates NaN, the signed zeros, and an out-of-f32-range magnitude
+// to +/-Infinity - exactly the spec result.
+fn math_fround(_: *anyopaque, _: Value, args: []const Value) Value {
+    const x = math_arg(args, 0);
+    const narrowed: f32 = @floatCast(x);
+    return Value.num(@as(f64, narrowed));
+}
+
+// Math.sign: +1 for a positive, -1 for a negative, and the input itself for NaN/+0/-0 so the
+// signed zero and NaN are preserved.
+fn math_sign(_: *anyopaque, _: Value, args: []const Value) Value {
+    const x = math_arg(args, 0);
+    if (std.math.isNan(x)) return Value.num(x);
+    if (x > 0) return Value.num(1);
+    if (x < 0) return Value.num(-1);
+    assert(x == 0); // only +0 / -0 remain; return x to keep the sign
+    return Value.num(x);
+}
+
+// ECMAScript ToUint32: NaN, +/-0, and +/-Infinity map to 0; otherwise truncate toward zero and
+// reduce modulo 2^32 into [0, 2^32). @mod's result carries the (positive) divisor's sign, which
+// is the spec's unsigned wrap.
+fn to_uint32(n: f64) u32 {
+    if (!std.math.isFinite(n) or n == 0) return 0;
+    const truncated = @trunc(n);
+    const wrapped = @mod(truncated, 4294967296.0);
+    assert(wrapped >= 0);
+    assert(wrapped < 4294967296.0);
+    return @intFromFloat(wrapped);
+}
+
+// Math.clz32: the count of leading zero bits in ToUint32(x); @clz(0) is 32.
+fn math_clz32(_: *anyopaque, _: Value, args: []const Value) Value {
+    const bits = to_uint32(math_arg(args, 0));
+    const leading: u32 = @clz(bits);
+    assert(leading <= 32);
+    assert(bits != 0 or leading == 32);
+    return Value.num(@floatFromInt(leading));
+}
+
+// Math.imul: the low 32 bits of the product of ToUint32 of each argument, reinterpreted as a
+// signed 32-bit integer.
+fn math_imul(_: *anyopaque, _: Value, args: []const Value) Value {
+    assert(args.len <= limits.call_args_max);
+    const a = to_uint32(math_arg(args, 0));
+    const b = to_uint32(math_arg(args, 1));
+    const product: u32 = a *% b; // wraps modulo 2^32
+    const signed: i32 = @bitCast(product);
+    return Value.num(@floatFromInt(signed));
+}
+
+// Math.hypot(...values): sqrt of the sum of squares. Per spec a +/-Infinity argument wins
+// (returns +Infinity even alongside a NaN), then a NaN yields NaN; all-zero yields +0. The sum
+// is scaled by the largest magnitude so a large or tiny set neither overflows nor underflows.
+fn math_hypot(_: *anyopaque, _: Value, args: []const Value) Value {
+    assert(args.len <= limits.call_args_max);
+    var coerced: [limits.call_args_max]f64 = undefined;
+    var any_inf = false;
+    var any_nan = false;
+    var max: f64 = 0;
+    for (args, 0..) |a, i| {
+        const x = value.to_number(a);
+        coerced[i] = x;
+        if (std.math.isInf(x)) any_inf = true;
+        if (std.math.isNan(x)) any_nan = true;
+        const magnitude = @abs(x);
+        if (magnitude > max) max = magnitude;
+    }
+    if (any_inf) return Value.num(std.math.inf(f64));
+    if (any_nan) return Value.num(std.math.nan(f64));
+    if (max == 0) return Value.num(0); // every argument was +/-0
+    var sum: f64 = 0;
+    for (coerced[0..args.len]) |x| {
+        const ratio = x / max;
+        sum += ratio * ratio;
+    }
+    assert(sum >= 0);
+    return Value.num(max * @sqrt(sum));
+}
+
 // Math.min()/max() are variadic; with no argument they are +/-Infinity, and any
 // NaN argument makes the result NaN.
 fn math_min(_: *anyopaque, _: Value, args: []const Value) Value {
@@ -76,7 +225,42 @@ pub fn build_math(heap: *gc.Heap) gc.Error!*Object {
     try math.set_named(heap, "pow", Value.from_native(&math_pow));
     try math.set_named(heap, "min", Value.from_native(&math_min));
     try math.set_named(heap, "max", Value.from_native(&math_max));
-    assert(math.shape.prop_count == 8);
+    try math.set_named(heap, "sin", Value.from_native(&math_sin));
+    try math.set_named(heap, "cos", Value.from_native(&math_cos));
+    try math.set_named(heap, "tan", Value.from_native(&math_tan));
+    try math.set_named(heap, "asin", Value.from_native(&math_asin));
+    try math.set_named(heap, "acos", Value.from_native(&math_acos));
+    try math.set_named(heap, "atan", Value.from_native(&math_atan));
+    try math.set_named(heap, "atan2", Value.from_native(&math_atan2));
+    try math.set_named(heap, "sinh", Value.from_native(&math_sinh));
+    try math.set_named(heap, "cosh", Value.from_native(&math_cosh));
+    try math.set_named(heap, "tanh", Value.from_native(&math_tanh));
+    try math.set_named(heap, "asinh", Value.from_native(&math_asinh));
+    try math.set_named(heap, "acosh", Value.from_native(&math_acosh));
+    try math.set_named(heap, "atanh", Value.from_native(&math_atanh));
+    try math.set_named(heap, "exp", Value.from_native(&math_exp));
+    try math.set_named(heap, "expm1", Value.from_native(&math_expm1));
+    try math.set_named(heap, "log", Value.from_native(&math_log));
+    try math.set_named(heap, "log2", Value.from_native(&math_log2));
+    try math.set_named(heap, "log10", Value.from_native(&math_log10));
+    try math.set_named(heap, "log1p", Value.from_native(&math_log1p));
+    try math.set_named(heap, "cbrt", Value.from_native(&math_cbrt));
+    try math.set_named(heap, "hypot", Value.from_native(&math_hypot));
+    try math.set_named(heap, "sign", Value.from_native(&math_sign));
+    try math.set_named(heap, "trunc", Value.from_native(&math_trunc));
+    try math.set_named(heap, "fround", Value.from_native(&math_fround));
+    try math.set_named(heap, "clz32", Value.from_native(&math_clz32));
+    try math.set_named(heap, "imul", Value.from_native(&math_imul));
+    // The numeric constants (spec 21.3.1): each is an immediate f64, no refcount.
+    try math.set_named(heap, "E", Value.num(std.math.e));
+    try math.set_named(heap, "PI", Value.num(std.math.pi));
+    try math.set_named(heap, "LN2", Value.num(std.math.ln2));
+    try math.set_named(heap, "LN10", Value.num(std.math.ln10));
+    try math.set_named(heap, "LOG2E", Value.num(std.math.log2e));
+    try math.set_named(heap, "LOG10E", Value.num(std.math.log10e));
+    try math.set_named(heap, "SQRT2", Value.num(std.math.sqrt2));
+    try math.set_named(heap, "SQRT1_2", Value.num(std.math.sqrt1_2));
+    assert(math.shape.prop_count == 42);
     return math;
 }
 
@@ -112,4 +296,92 @@ test "engine: Math namespace functions" {
     // A missing argument is undefined -> NaN.
     try engine.run("Math.floor();");
     try std.testing.expect(std.math.isNan(engine.completion().as_number()));
+}
+
+test "Math: the extended numeric battery matches the stack oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // expect_fn_num drives the register backend AND the stack oracle and asserts byte-identical
+    // completions; NaN is compared by predicate. Each case has an EXACT rational result so the
+    // assertion is precision-independent.
+    const Case = struct { src: []const u8, want: f64 };
+    const cases = [_]Case{
+        .{ .src = "Math.sin(0)", .want = 0 },
+        .{ .src = "Math.cos(0)", .want = 1 },
+        .{ .src = "Math.tan(0)", .want = 0 },
+        .{ .src = "Math.asin(0)", .want = 0 },
+        .{ .src = "Math.acos(1)", .want = 0 },
+        .{ .src = "Math.atan(0)", .want = 0 },
+        .{ .src = "Math.atan2(0, -1)", .want = std.math.pi },
+        .{ .src = "Math.sinh(0)", .want = 0 },
+        .{ .src = "Math.cosh(0)", .want = 1 },
+        .{ .src = "Math.tanh(0)", .want = 0 },
+        .{ .src = "Math.asinh(0)", .want = 0 },
+        .{ .src = "Math.acosh(1)", .want = 0 },
+        .{ .src = "Math.atanh(0)", .want = 0 },
+        .{ .src = "Math.exp(0)", .want = 1 },
+        .{ .src = "Math.expm1(0)", .want = 0 },
+        .{ .src = "Math.log(1)", .want = 0 },
+        .{ .src = "Math.log2(8)", .want = 3 },
+        .{ .src = "Math.log10(1000)", .want = 3 },
+        .{ .src = "Math.log1p(0)", .want = 0 },
+        .{ .src = "Math.cbrt(27)", .want = 3 },
+        .{ .src = "Math.cbrt(-8)", .want = -2 },
+        .{ .src = "Math.hypot(3, 4)", .want = 5 },
+        .{ .src = "Math.hypot(3, 4, 12)", .want = 13 },
+        .{ .src = "Math.hypot()", .want = 0 },
+        .{ .src = "Math.sign(5)", .want = 1 },
+        .{ .src = "Math.sign(-3)", .want = -1 },
+        .{ .src = "Math.sign(0)", .want = 0 },
+        .{ .src = "Math.trunc(4.7)", .want = 4 },
+        .{ .src = "Math.trunc(-4.7)", .want = -4 },
+        .{ .src = "Math.fround(1.5)", .want = 1.5 },
+        .{ .src = "Math.clz32(1)", .want = 31 },
+        .{ .src = "Math.clz32(0)", .want = 32 },
+        .{ .src = "Math.imul(3, 4)", .want = 12 },
+        .{ .src = "Math.imul(-1, 8)", .want = -8 },
+        // Out-of-domain and the +/-Infinity edges return NaN / +/-Infinity.
+        .{ .src = "Math.acos(2)", .want = std.math.nan(f64) },
+        .{ .src = "Math.asin(2)", .want = std.math.nan(f64) },
+        .{ .src = "Math.log(-1)", .want = std.math.nan(f64) },
+        .{ .src = "Math.atanh(2)", .want = std.math.nan(f64) },
+        .{ .src = "Math.log(0)", .want = -std.math.inf(f64) },
+        // Hypot with an Infinity wins over a NaN argument.
+        .{ .src = "Math.hypot(Infinity, NaN)", .want = std.math.inf(f64) },
+        // The constants.
+        .{ .src = "Math.E", .want = std.math.e },
+        .{ .src = "Math.PI", .want = std.math.pi },
+        .{ .src = "Math.LN2", .want = std.math.ln2 },
+        .{ .src = "Math.LN10", .want = std.math.ln10 },
+        .{ .src = "Math.LOG2E", .want = std.math.log2e },
+        .{ .src = "Math.LOG10E", .want = std.math.log10e },
+        .{ .src = "Math.SQRT2", .want = std.math.sqrt2 },
+        .{ .src = "Math.SQRT1_2", .want = std.math.sqrt1_2 },
+    };
+    for (cases) |c| try engine_mod.expect_fn_num(ta, c.src, c.want);
+}
+
+test "Math: the signed-zero, NaN, and Infinity edges render identically on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // String(...) is byte-compared across the two backends, so these pin the exact -0 / NaN /
+    // Infinity results the spec mandates (a -0 is observed through 1 / x -> -Infinity).
+    const cases = [_][2][]const u8{
+        .{ "String(Math.sign(-0))", "0" }, // -0 stringifies to "0"
+        .{ "String(1 / Math.sign(-0))", "-Infinity" }, // ...but it is truly -0
+        .{ "String(1 / Math.trunc(-0))", "-Infinity" },
+        .{ "String(1 / Math.cbrt(-0))", "-Infinity" },
+        .{ "String(1 / Math.sin(-0))", "-Infinity" },
+        .{ "String(1 / Math.atan(-0))", "-Infinity" },
+        .{ "String(Math.cos(0))", "1" },
+        .{ "String(Math.sqrt(-1))", "NaN" },
+        .{ "String(Math.acos(2))", "NaN" },
+        .{ "String(Math.log(0))", "-Infinity" },
+        .{ "String(Math.exp(-Infinity))", "0" },
+        .{ "String(Math.atanh(1))", "Infinity" },
+        .{ "String(Math.sign(Infinity))", "1" },
+        .{ "String(Math.fround(Number.MAX_VALUE))", "Infinity" },
+        .{ "String(Math.hypot(3, 4, 12))", "13" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

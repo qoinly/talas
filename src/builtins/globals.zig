@@ -1,0 +1,194 @@
+//! The bare global URI functions (spec 19.2.6): encodeURI / decodeURI and the *Component
+//! variants. These are byte-oriented: the engine stores strings as UTF-8 bytes, and the spec's
+//! Encode/Decode operations percent-encode the UTF-8 of each code point, so iterating bytes and
+//! escaping the non-unescaped ones reproduces the spec result for well-formed UTF-8 input.
+//!
+//! LIMITATION: a malformed escape (or a reserved byte the strict algorithm rejects) is a
+//! URIError in the spec; a Value-returning native cannot throw in this subset, so those inputs
+//! yield `undefined` instead. The happy path (and the encode/decode round-trip) is exact.
+//!
+//! parseFloat / isNaN / isFinite / parseInt already ship as bare globals from number.zig, so
+//! they are NOT re-registered here. globalThis needs the global object exposed as a Value, which
+//! the host surface does not reach without a core change, so it is deferred (see the report).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const value = @import("../value.zig");
+const gc = @import("../gc.zig");
+const host_iface = @import("../host.zig");
+const common = @import("common.zig");
+
+const Value = value.Value;
+const Host = host_iface.Host;
+const Globals = host_iface.Globals;
+const arg_at = common.arg_at;
+
+const upper_hex = "0123456789ABCDEF";
+
+// uriAlpha + DecimalDigit: the ASCII letters and digits, never escaped.
+fn is_alpha_num(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9');
+}
+
+// uriMark "-_.!~*'()": always-unescaped punctuation, shared by both encoders.
+fn is_uri_mark(c: u8) bool {
+    return switch (c) {
+        '-', '_', '.', '!', '~', '*', '\'', '(', ')' => true,
+        else => false,
+    };
+}
+
+// The unescaped set common to encodeURI and encodeURIComponent.
+fn is_always_unescaped(c: u8) bool {
+    return is_alpha_num(c) or is_uri_mark(c);
+}
+
+// uriReserved ";/?:@&=+$," plus "#": the extra bytes encodeURI leaves intact and decodeURI
+// keeps as escapes. Every member is a single ASCII byte, so a UTF-8 lead/continuation byte
+// (>= 0x80) can never collide with the set.
+fn is_uri_reserved(c: u8) bool {
+    return switch (c) {
+        ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '#' => true,
+        else => false,
+    };
+}
+
+// The hex digit's value, or -1 when `c` is not a hex digit. i16 holds the sentinel.
+fn hex_value(c: u8) i16 {
+    return switch (c) {
+        '0'...'9' => @as(i16, c - '0'),
+        'a'...'f' => @as(i16, c - 'a') + 10,
+        'A'...'F' => @as(i16, c - 'A') + 10,
+        else => -1,
+    };
+}
+
+// Encode `text` into `out`: keep a byte that is in the unescaped set (plus the reserved set
+// when `full_uri`), else emit "%XY" in uppercase. A byte >= 0x80 is always escaped, which
+// percent-encodes the UTF-8 of the original code point exactly as the spec requires.
+fn encode_into(
+    out: *std.ArrayList(u8),
+    arena: std.mem.Allocator,
+    text: []const u8,
+    full_uri: bool,
+) std.mem.Allocator.Error!void {
+    assert(out.items.len == 0);
+    for (text) |c| {
+        const keep = is_always_unescaped(c) or (full_uri and is_uri_reserved(c));
+        if (keep) {
+            try out.append(arena, c);
+        } else {
+            try out.append(arena, '%');
+            try out.append(arena, upper_hex[c >> 4]);
+            try out.append(arena, upper_hex[c & 0x0f]);
+        }
+    }
+    assert(out.items.len >= text.len);
+}
+
+// Shared encoder body: coerce arg 0 to a string, encode, mint a String. On OOM, undefined.
+fn do_encode(ctx: *anyopaque, args: []const Value, full_uri: bool) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const text = value.to_string(host.arena, arg_at(args, 0)) catch return Value.undef;
+    var out: std.ArrayList(u8) = .empty;
+    encode_into(&out, host.arena, text, full_uri) catch return Value.undef;
+    const s = value.new_string(host.heap, out.items) catch return Value.undef;
+    return Value.ref(s);
+}
+
+// Decode `text` into `out`: pass a literal byte through, and for "%XY" decode the byte. When
+// `keep_reserved`, a decoded byte in the reserved set is re-emitted as its original escape so
+// decodeURI does not split a reserved delimiter. A malformed escape returns false (the caller
+// maps that to undefined - the spec's URIError, which a native cannot throw here).
+fn decode_into(
+    out: *std.ArrayList(u8),
+    arena: std.mem.Allocator,
+    text: []const u8,
+    keep_reserved: bool,
+) std.mem.Allocator.Error!bool {
+    assert(out.items.len == 0);
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c != '%') {
+            try out.append(arena, c);
+            i += 1;
+            continue;
+        }
+        if (i + 3 > text.len) return false; // "%" without two trailing hex digits
+        const hi = hex_value(text[i + 1]);
+        const lo = hex_value(text[i + 2]);
+        if (hi < 0 or lo < 0) return false;
+        assert(hi >= 0 and hi <= 15);
+        assert(lo >= 0 and lo <= 15);
+        const b: u8 = @intCast(hi * 16 + lo);
+        if (keep_reserved and b < 0x80 and is_uri_reserved(b)) {
+            try out.appendSlice(arena, text[i .. i + 3]); // keep the escape verbatim
+        } else {
+            try out.append(arena, b);
+        }
+        i += 3;
+    }
+    return true;
+}
+
+// Shared decoder body: coerce arg 0 to a string, decode, mint a String. Malformed -> undefined.
+fn do_decode(ctx: *anyopaque, args: []const Value, keep_reserved: bool) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const text = value.to_string(host.arena, arg_at(args, 0)) catch return Value.undef;
+    var out: std.ArrayList(u8) = .empty;
+    const ok = decode_into(&out, host.arena, text, keep_reserved) catch return Value.undef;
+    if (!ok) return Value.undef; // a URIError in the spec; a native cannot throw here
+    const s = value.new_string(host.heap, out.items) catch return Value.undef;
+    return Value.ref(s);
+}
+
+fn js_encode_uri(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return do_encode(ctx, args, true);
+}
+fn js_encode_uri_component(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return do_encode(ctx, args, false);
+}
+fn js_decode_uri(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return do_decode(ctx, args, true);
+}
+fn js_decode_uri_component(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return do_decode(ctx, args, false);
+}
+
+/// Installs the four URI globals (encodeURI/decodeURI/encodeURIComponent/decodeURIComponent).
+/// Opt-in, like Math; a host that never registers it links none of this code.
+pub fn register_globals(globals: *Globals, heap: *gc.Heap) !void {
+    try host_iface.define_native(globals, heap, "encodeURI", &js_encode_uri);
+    try host_iface.define_native(globals, heap, "decodeURI", &js_decode_uri);
+    try host_iface.define_native(globals, heap, "encodeURIComponent", &js_encode_uri_component);
+    try host_iface.define_native(globals, heap, "decodeURIComponent", &js_decode_uri_component);
+}
+
+test "globals: the URI encode/decode battery matches the stack oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // String(...) results are byte-compared across the register backend and the stack oracle.
+    const cases = [_][2][]const u8{
+        // encodeURIComponent escapes the reserved delimiters; encodeURI keeps them.
+        .{ "encodeURIComponent(\"a b\")", "a%20b" },
+        .{ "encodeURIComponent(\"a/b?c=d\")", "a%2Fb%3Fc%3Dd" },
+        .{ "encodeURI(\"a/b?c=d\")", "a/b?c=d" },
+        .{ "encodeURI(\"a b\")", "a%20b" },
+        .{ "encodeURIComponent(\"-_.!~*'()\")", "-_.!~*'()" }, // uriMark is never escaped
+        .{ "encodeURIComponent(\"#\")", "%23" },
+        .{ "encodeURI(\"#frag\")", "#frag" },
+        // decode reverses the escapes; decodeURI keeps reserved escapes intact.
+        .{ "decodeURIComponent(\"a%20b\")", "a b" },
+        .{ "decodeURIComponent(\"a%2Fb\")", "a/b" },
+        .{ "decodeURI(\"a%2Fb\")", "a%2Fb" }, // "/" is reserved: kept as the escape
+        .{ "decodeURI(\"a%20b\")", "a b" }, // space is not reserved: decoded
+        // Round-trips through the component pair.
+        .{ "decodeURIComponent(encodeURIComponent(\"x y/z?#\"))", "x y/z?#" },
+        // A malformed escape yields undefined here (a URIError in the spec).
+        .{ "String(decodeURIComponent(\"%\"))", "undefined" },
+        .{ "String(decodeURIComponent(\"%zz\"))", "undefined" },
+        .{ "String(decodeURIComponent(\"%2\"))", "undefined" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}

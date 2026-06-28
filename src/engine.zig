@@ -33,6 +33,7 @@ const function_b = @import("builtins/function.zig");
 const error_b = @import("builtins/error.zig");
 const set_b = @import("builtins/set.zig");
 const map_b = @import("builtins/map.zig");
+const globals_b = @import("builtins/globals.zig");
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -2200,6 +2201,11 @@ pub fn register_map(engine: *Engine) !void {
     try map_b.register_map(&engine.globals, &engine.heap);
 }
 
+/// Registers the bare URI globals (encodeURI/decodeURI/encodeURIComponent/decodeURIComponent).
+pub fn register_globals(engine: *Engine) !void {
+    try globals_b.register_globals(&engine.globals, &engine.heap);
+}
+
 /// The standard bundle, in registration order. Adding a built-in to the default set is now a
 /// SINGLE list entry here (no separate edit to register_std), which removes the recurring
 /// merge conflict in the function body. `register_std` iterates this list. Order matters: the
@@ -2221,6 +2227,7 @@ const std_registrars = .{
     register_error,
     register_set,
     register_map,
+    register_globals,
 };
 
 /// The default host bundle (console + Math + the intrinsic prototypes + Object/String/JSON/
