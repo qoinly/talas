@@ -166,6 +166,11 @@ pub const VmReg = struct {
     // pop_frame remove them. hp is the active count.
     handlers: [limits.handler_stack_max]Handler = undefined,
     hp: u32 = 0,
+    // The native re-entry depth (call_value / call_with_this). A callable-object handler
+    // dispatches on the native stack WITHOUT a frame, so the fp bound cannot catch a chain
+    // of them (e.g. a bound function whose target is another bound function); this counter
+    // bounds that recursion so adversarial input fails with CallDepthExceeded, not a crash.
+    native_depth: u32 = 0,
     // The in-flight thrown value during an unwind that escapes this run segment: OWNED while
     // set, .undef otherwise. It survives the unwind to reach a catch (then becomes .undef) or
     // is dropped when an uncaught throw tears the run down.
@@ -886,7 +891,10 @@ pub const VmReg = struct {
                 const handler = value.object_call_handler(obj, &self.heap.atoms) orelse
                     return error.NotCallable;
                 const ctx: *anyopaque = @ptrCast(self.host);
-                const result = handler(ctx, Value.undef, args);
+                // The handler receives the callable object as `this` (borrowed; the window
+                // reclaim below drops it) so a bound function reads its slots; Symbol/Object
+                // ignore it.
+                const result = handler(ctx, callee, args);
                 self.reclaim_window(win, 1 + @as(u32, argc));
                 self.write(ret_reg, result);
             },
@@ -1297,6 +1305,9 @@ pub const VmReg = struct {
     // active frames, runs the closure to its return at this boundary, and hands back the
     // owned result. State unwinds on error.
     pub fn call_value(self: *VmReg, callee: Value, args: []const Value) Error!Value {
+        if (self.native_depth >= limits.call_depth_max) return error.CallDepthExceeded;
+        self.native_depth += 1;
+        defer self.native_depth -= 1;
         switch (callee.kind()) {
             .native => {
                 const ctx: *anyopaque = @ptrCast(self.host);
@@ -1354,7 +1365,82 @@ pub const VmReg = struct {
                 const handler = value.object_call_handler(obj, &self.heap.atoms) orelse
                     return error.NotCallable;
                 const ctx: *anyopaque = @ptrCast(self.host);
-                return handler(ctx, Value.undef, args);
+                // The callable object is its own `this` (borrowed) so a bound function reads its
+                // slots; the caller still owns callee on return.
+                return handler(ctx, callee, args);
+            },
+            else => return error.NotCallable,
+        }
+    }
+
+    /// Like call_value, but enters the callee with an EXPLICIT `this` (this_val) bound into the
+    /// frame's this slot - the Function.prototype.call/apply/bind re-entry. It borrows callee +
+    /// this_val + args and dups what it keeps, exactly as call_value does; the result is OWNED. A
+    /// callable object (a bound function) is invoked with the OBJECT as `this` (so it reads its
+    /// own slots), this_val ignored; a native receives this_val as its `this`.
+    pub fn call_with_this(
+        self: *VmReg,
+        callee: Value,
+        this_val: Value,
+        args: []const Value,
+    ) Error!Value {
+        if (self.native_depth >= limits.call_depth_max) return error.CallDepthExceeded;
+        self.native_depth += 1;
+        defer self.native_depth -= 1;
+        switch (callee.kind()) {
+            .native => {
+                const ctx: *anyopaque = @ptrCast(self.host);
+                return callee.as_native()(ctx, this_val, args);
+            },
+            .closure => {
+                const clo = callee.as(Closure);
+                // A generator/async callee cannot bind an explicit this through a direct frame
+                // entry (it would have to return an iterator/promise); reject it cleanly.
+                if (clo.proto.is_async or clo.proto.is_generator) return error.NotCallable;
+                assert(args.len <= limits.call_args_max);
+                const boundary = self.fp;
+                const sb = self.locals_top;
+                const scratch = 1 + @as(u32, @intCast(args.len));
+                if (sb + scratch > limits.locals_total_max) return error.LocalsOverflow;
+                gc.dup(Value.ref(clo));
+                self.reg[sb] = Value.ref(clo);
+                for (args, 0..) |a, k| {
+                    gc.dup(a);
+                    self.reg[sb + 1 + k] = a;
+                }
+                self.locals_top += scratch;
+                gc.dup(this_val); // the frame's this slot owns its own ref
+                self.enter_closure_reg(
+                    sb,
+                    @intCast(args.len),
+                    Value.ref(clo),
+                    self.reg[sb + 1 ..][0..args.len],
+                    sentinel_return,
+                    this_val,
+                    false,
+                ) catch |err| {
+                    self.reclaim_window(sb, scratch); // enter blanked nothing on its error path
+                    self.locals_top = sb;
+                    gc.drop(self.heap, this_val); // the frame never took it
+                    return err;
+                };
+                self.run_until(boundary) catch |err| {
+                    self.drop_pending_exception();
+                    while (self.fp > boundary) self.pop_frame();
+                    self.locals_top = sb; // the scratch window was blanked by enter_closure_reg
+                    return err;
+                };
+                const result = self.boundary_result;
+                self.boundary_result = Value.undef;
+                self.locals_top = sb;
+                return result;
+            },
+            .object => {
+                const obj = callee.as(value.Object);
+                const handler = value.object_call_handler(obj, &self.heap.atoms) orelse
+                    return error.NotCallable;
+                const ctx: *anyopaque = @ptrCast(self.host);
+                return handler(ctx, callee, args); // the object is its own this (reads its slots)
             },
             else => return error.NotCallable,
         }
@@ -1543,7 +1629,13 @@ pub const VmReg = struct {
                 if (self.is_named(ic.atom, "prototype")) {
                     return dup_value(Value.ref(try value.closure_prototype(self.heap, clo)));
                 }
-                if (clo.props) |props| return dup_value(props.get(ic.atom));
+                if (clo.props) |props| {
+                    if (props.shape.find_slot(ic.atom)) |slot| return dup_value(props.slots[slot]);
+                }
+                // An own-static miss falls through to Function.prototype (call/apply/bind).
+                if (self.proto_lookup(.closure, ic.atom)) |hit| {
+                    return dup_value(hit.holder.slots[hit.slot]);
+                }
                 return Value.undef;
             },
             else => {

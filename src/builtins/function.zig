@@ -1,0 +1,213 @@
+//! The intrinsic `Function.prototype` (call/apply/bind/toString), wired into heap.kind_proto
+//! so a closure resolves these methods through the function-prototype fall-through both VMs
+//! share, plus a minimal non-callable `Function` namespace object carrying that prototype.
+//!
+//! call/apply re-enter the active backend through host.call_with_this - the explicit-this
+//! re-entry sibling of host.call_value - threading the script-supplied thisArg into the
+//! callee's frame. bind returns a BOUND FUNCTION represented WITHOUT a new value-kind: a
+//! plain callable Object (the call_handler bridge makes any object invocable) carrying the
+//! {target, boundThis, boundArgs} in reserved own slots. Its slots are ordinary property
+//! values, so the GC object-children walk reclaims them with no new collector arm.
+//!
+//! A callback that THROWS surfaces as a call_with_this error; a Value-returning native cannot
+//! re-raise it in this subset (the thrown value was already released at the re-entry boundary),
+//! so call/apply/the bound dispatch return undefined - identical on both backends.
+//!
+//! A bound function is callable but not constructable (`new boundF()` does not route to the
+//! target's construct path), and it carries no own `length` or `name`: this subset models
+//! neither a non-enumerable own `length` nor a function `name`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const value = @import("../value.zig");
+const gc = @import("../gc.zig");
+const limits = @import("../limits.zig");
+const host_iface = @import("../host.zig");
+const common = @import("common.zig");
+
+const Value = value.Value;
+const Object = value.Object;
+const Array = value.Array;
+const Host = host_iface.Host;
+const Globals = host_iface.Globals;
+
+// Reserved own keys of a bound function (leading NUL, unreachable from any lexer identifier,
+// like call_handler_key) holding the bind internals. The object OWNS each as a slot value.
+const bound_target_key = "\x00bound_target";
+const bound_this_key = "\x00bound_this";
+const bound_args_key = "\x00bound_args";
+
+// Is `v` invocable: a native, a closure, or a callable host object (one carrying the reserved
+// call handler - the Symbol/Object globals and a bound function). Mirrors the call-site checks
+// the two VMs make before dispatching, so call/apply/bind reject exactly the non-callables.
+fn is_callable(host: *Host, v: Value) bool {
+    return switch (v.kind()) {
+        .native, .closure => true,
+        .object => value.object_call_handler(v.as(Object), &host.heap.atoms) != null,
+        else => false,
+    };
+}
+
+// Function.prototype.call(thisArg, ...args): invoke `this` (the function) with `thisArg` as
+// its `this` and the trailing arguments. A non-callable receiver yields undefined (the spec's
+// TypeError, which a Value-returning native cannot raise). A thrown callee yields undefined.
+fn function_call(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!is_callable(host, this)) return Value.undef;
+    const this_arg = common.arg_at(args, 0);
+    const rest = if (args.len > 1) args[1..] else &.{};
+    return host.call_with_this(this, this_arg, rest) catch Value.undef;
+}
+
+// Function.prototype.apply(thisArg, argsArray): invoke `this` with `thisArg` and the elements
+// of argsArray (an array; null/undefined/non-array means no arguments - the spec throws on a
+// non-array, which this subset cannot do). The element count is clamped to the call-path bound
+// (call_args_max), keeping the spread statically bounded.
+fn function_apply(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!is_callable(host, this)) return Value.undef;
+    const this_arg = common.arg_at(args, 0);
+    const arr = common.arg_at(args, 1);
+    if (arr.is(.array)) {
+        const items = arr.as(Array).items;
+        const n = @min(items.len, limits.call_args_max);
+        return host.call_with_this(this, this_arg, items[0..n]) catch Value.undef;
+    }
+    return host.call_with_this(this, this_arg, &.{}) catch Value.undef;
+}
+
+// The bound function's call handler: `this` is the bound-function object itself (the call
+// bridge passes the callable object as `this`), so it reads its own reserved slots and invokes
+// the target with the fixed boundThis and boundArgs ++ callArgs. The combined argument count is
+// clamped to call_args_max (the call path's bound), so the concat is statically bounded.
+fn bound_call(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(this.is(.object)); // a bound function is always invoked with its own object as this
+    const o = this.as(Object);
+    const atoms = &host.heap.atoms;
+    const target = o.get_named(atoms, bound_target_key);
+    const bound_this = o.get_named(atoms, bound_this_key);
+    const bound_args = o.get_named(atoms, bound_args_key);
+    var buf: [limits.call_args_max]Value = undefined;
+    var n: u32 = 0;
+    if (bound_args.is(.array)) {
+        for (bound_args.as(Array).items) |a| {
+            if (n >= limits.call_args_max) break;
+            buf[n] = a;
+            n += 1;
+        }
+    }
+    for (args) |a| {
+        if (n >= limits.call_args_max) break;
+        buf[n] = a;
+        n += 1;
+    }
+    return host.call_with_this(target, bound_this, buf[0..n]) catch Value.undef;
+}
+
+// Build the bound-function object (ref 1): a callable object whose reserved slots own `target`,
+// `bound_this`, and a fresh array of the partially-applied `bound` arguments. Its prototype is
+// Function.prototype so call/apply/bind/toString resolve on the bound function itself (e.g. a
+// nested bind). errdefer drops the half-built object, whose object-children walk releases every
+// slot already stored; the orphaned dup on a set failure is released before unwinding.
+fn make_bound(
+    host: *Host,
+    target: Value,
+    bound_this: Value,
+    bound: []const Value,
+) gc.Error!*Object {
+    const heap = host.heap;
+    assert(bound.len <= limits.call_args_max);
+    const obj = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(obj));
+    try obj.set_named(heap, value.call_handler_key, Value.from_native(&bound_call));
+    gc.dup(target); // the reserved slot owns a ref on the target function
+    obj.set_named(heap, bound_target_key, target) catch |e| {
+        gc.drop(heap, target);
+        return e;
+    };
+    gc.dup(bound_this); // and on the fixed `this`
+    obj.set_named(heap, bound_this_key, bound_this) catch |e| {
+        gc.drop(heap, bound_this);
+        return e;
+    };
+    const items = try heap.gpa.alloc(Value, bound.len);
+    for (bound, 0..) |a, i| {
+        gc.dup(a); // the array element owns its own ref
+        items[i] = a;
+    }
+    const arr = value.new_array(heap, items) catch |e| {
+        for (items) |it| gc.drop(heap, it);
+        heap.gpa.free(items);
+        return e;
+    };
+    obj.set_named(heap, bound_args_key, Value.ref(arr)) catch |e| {
+        gc.drop(heap, Value.ref(arr)); // drops the array and its elements
+        return e;
+    };
+    // Re-root onto Function.prototype so call/apply/bind/toString resolve on the bound object;
+    // the intrinsic is live (bind is only reachable through it), so the slot is non-null.
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, obj, fp);
+    return obj;
+}
+
+// Function.prototype.bind(thisArg, ...boundArgs): a bound function fixing `this`'s receiver to
+// thisArg and prepending boundArgs. A non-callable receiver yields undefined (the spec's
+// TypeError). The bound-arg count is clamped to call_args_max so the partial application is
+// statically bounded.
+fn function_bind(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!is_callable(host, this)) return Value.undef;
+    const this_arg = common.arg_at(args, 0);
+    const bound = if (args.len > 1) args[1..] else &.{};
+    const n = @min(bound.len, limits.call_args_max);
+    const obj = make_bound(host, this, this_arg, bound[0..n]) catch return Value.undef;
+    return Value.ref(obj);
+}
+
+// Function.prototype.toString: the native-function rendering (no source is retained for a
+// script function in this subset, so every function reports the [native code] form).
+fn function_to_string(ctx: *anyopaque, _: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const s = value.new_string(host.heap, "function () { [native code] }") catch return Value.undef;
+    return Value.ref(s);
+}
+
+pub fn build_function_proto(heap: *gc.Heap) gc.Error!*Object {
+    const p = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(p));
+    try p.set_named(heap, "call", Value.from_native(&function_call));
+    try p.set_named(heap, "apply", Value.from_native(&function_apply));
+    try p.set_named(heap, "bind", Value.from_native(&function_bind));
+    try p.set_named(heap, "toString", Value.from_native(&function_to_string));
+    assert(p.shape.prop_count == 4);
+    return p;
+}
+
+// The `Function` namespace object: it carries only `prototype` (the `new Function(src)`
+// dynamic-code constructor is out of subset), dup'ing proto for its slot - kind_proto owns the
+// other ref. Not callable, like the Boolean namespace object.
+pub fn build_function(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
+    const o = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(o));
+    gc.dup(Value.ref(proto)); // the `prototype` slot owns its own ref
+    o.set_named(heap, "prototype", Value.ref(proto)) catch |err| {
+        gc.drop(heap, Value.ref(proto));
+        return err;
+    };
+    assert(o.shape.prop_count == 1);
+    return o;
+}
+
+/// Registers the `Function` global plus Function.prototype (wired into kind_proto[.closure] so a
+/// closure resolves its methods). The prototype is built first and handed to both the namespace
+/// object's `prototype` slot and the kind table.
+pub fn register_function(globals: *Globals, heap: *gc.Heap) !void {
+    const proto = try build_function_proto(heap); // rc1; kind_proto takes this ref last
+    // Covers every fallible step below; set_kind_proto consumes the ref last and infallibly,
+    // so this never fires on success. function_obj keeps its own dup of proto alive.
+    errdefer gc.drop(heap, Value.ref(proto));
+    const function_obj = try build_function(heap, proto);
+    try host_iface.define_global(globals, heap, "Function", Value.ref(function_obj));
+    host_iface.set_kind_proto(heap, .closure, proto);
+}

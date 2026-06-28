@@ -102,6 +102,11 @@ pub const Vm = struct {
     // remove them. hp is the active count.
     handlers: [limits.handler_stack_max]Handler = undefined,
     hp: u32 = 0,
+    // The native re-entry depth (call_value / call_with_this). A callable-object handler
+    // dispatches on the native stack WITHOUT a frame, so the fp bound cannot catch a chain
+    // of them (e.g. a bound function whose target is another bound function); this counter
+    // bounds that recursion so adversarial input fails with CallDepthExceeded, not a crash.
+    native_depth: u32 = 0,
     // The in-flight thrown value during an unwind that escapes this run segment: OWNED while
     // set, .undef otherwise. It survives the unwind to reach a catch (then becomes .undef) or
     // is dropped when an uncaught throw tears the run down.
@@ -789,7 +794,15 @@ pub const Vm = struct {
                 if (self.is_named(ic.atom, "prototype")) {
                     return self.push_dup(Value.ref(try value.closure_prototype(self.heap, clo)));
                 }
-                if (clo.props) |props| return self.push_dup(props.get(ic.atom));
+                if (clo.props) |props| {
+                    if (props.shape.find_slot(ic.atom)) |slot| {
+                        return self.push_dup(props.slots[slot]);
+                    }
+                }
+                // An own-static miss falls through to Function.prototype (call/apply/bind).
+                if (self.proto_lookup(.closure, ic.atom)) |hit| {
+                    return self.push_dup(hit.holder.slots[hit.slot]);
+                }
                 self.push(Value.undef);
             },
             else => {
@@ -1015,7 +1028,9 @@ pub const Vm = struct {
                     return error.NotCallable;
                 };
                 const ctx: *anyopaque = @ptrCast(self.host);
-                const result = handler(ctx, Value.undef, args[0..argc]);
+                // The handler receives the callable object itself as `this` (borrowed, dropped
+                // below) so a bound function reads its own slots; Symbol/Object ignore it.
+                const result = handler(ctx, callee, args[0..argc]);
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, callee);
                 self.push(result);
@@ -1191,6 +1206,9 @@ pub const Vm = struct {
     // takes a script callback). It borrows callee + args, so it dups them for the
     // frame; the returned value is owned by the caller. State unwinds on error.
     pub fn call_value(self: *Vm, callee: Value, args: []const Value) Error!Value {
+        if (self.native_depth >= limits.call_depth_max) return error.CallDepthExceeded;
+        self.native_depth += 1;
+        defer self.native_depth -= 1;
         switch (callee.kind()) {
             .native => {
                 const ctx: *anyopaque = @ptrCast(self.host);
@@ -1232,7 +1250,71 @@ pub const Vm = struct {
                 const handler = value.object_call_handler(obj, &self.heap.atoms) orelse
                     return error.NotCallable;
                 const ctx: *anyopaque = @ptrCast(self.host);
-                return handler(ctx, Value.undef, args);
+                // The callable object is its own `this` (borrowed) so a bound function reads its
+                // slots; the caller still owns callee on return.
+                return handler(ctx, callee, args);
+            },
+            else => return error.NotCallable,
+        }
+    }
+
+    /// Like call_value, but enters the callee with an EXPLICIT `this` (this_val) bound into the
+    /// frame's this slot - the Function.prototype.call/apply/bind re-entry. It borrows callee +
+    /// this_val + args and dups what it keeps, exactly as call_value does; the result is OWNED.
+    /// A callable object (a bound function) is invoked with the OBJECT as `this` (so it reads its
+    /// own slots), this_val ignored; a native receives this_val as its `this`.
+    pub fn call_with_this(
+        self: *Vm,
+        callee: Value,
+        this_val: Value,
+        args: []const Value,
+    ) Error!Value {
+        if (self.native_depth >= limits.call_depth_max) return error.CallDepthExceeded;
+        self.native_depth += 1;
+        defer self.native_depth -= 1;
+        switch (callee.kind()) {
+            .native => {
+                const ctx: *anyopaque = @ptrCast(self.host);
+                return callee.as_native()(ctx, this_val, args);
+            },
+            .closure => {
+                const clo = callee.as(Closure);
+                // A generator/async callee cannot bind an explicit this through a direct frame
+                // entry (it would have to return an iterator/promise); reject it cleanly.
+                if (clo.proto.is_async or clo.proto.is_generator) return error.NotCallable;
+                assert(args.len <= limits.call_args_max);
+                const base_fp = self.fp;
+                const base_sp = self.sp;
+                var owned: [limits.call_args_max]Value = undefined;
+                for (args, 0..) |a, i| {
+                    gc.dup(a);
+                    owned[i] = a;
+                }
+                gc.dup(Value.ref(clo));
+                gc.dup(this_val); // the frame's this slot owns its own ref
+                const cv = owned[0..args.len];
+                self.enter_closure(Value.ref(clo), cv, this_val, false) catch |err| {
+                    self.drop_slice(cv);
+                    gc.drop(self.heap, Value.ref(clo));
+                    gc.drop(self.heap, this_val);
+                    return err;
+                };
+                self.run_until(base_fp) catch |err| {
+                    self.drop_pending_exception();
+                    while (self.sp > base_sp) gc.drop(self.heap, self.pop());
+                    while (self.fp > base_fp) self.pop_frame();
+                    return err;
+                };
+                assert(self.fp == base_fp);
+                assert(self.sp == base_sp + 1);
+                return self.pop();
+            },
+            .object => {
+                const obj = callee.as(value.Object);
+                const handler = value.object_call_handler(obj, &self.heap.atoms) orelse
+                    return error.NotCallable;
+                const ctx: *anyopaque = @ptrCast(self.host);
+                return handler(ctx, callee, args); // the object is its own this (reads its slots)
             },
             else => return error.NotCallable,
         }

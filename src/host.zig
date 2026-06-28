@@ -140,6 +140,15 @@ pub const Host = struct {
         if (self.vm_reg) |vr| return vr.call_value(callee, args);
         return self.vm.call_value(callee, args);
     }
+
+    /// Like call_value, but binds an EXPLICIT `this` into the callee's frame (the
+    /// Function.prototype.call/apply/bind re-entry) instead of undefined. `this_val` and `args`
+    /// are BORROWED (call_with_this dups what it keeps, exactly as call_value does); the returned
+    /// Value is OWNED by the caller. A thrown callee / OOM / non-callable callee propagates.
+    pub fn call_with_this(self: *Host, callee: Value, this_val: Value, args: []const Value) !Value {
+        if (self.vm_reg) |vr| return vr.call_with_this(callee, this_val, args);
+        return self.vm.call_with_this(callee, this_val, args);
+    }
 };
 
 // ---- the built-in registration surface ----

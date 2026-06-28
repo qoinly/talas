@@ -29,6 +29,7 @@ const reflect_b = @import("builtins/reflect.zig");
 const boolean_b = @import("builtins/boolean.zig");
 const symbol_b = @import("builtins/symbol.zig");
 const date_b = @import("builtins/date.zig");
+const function_b = @import("builtins/function.zig");
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -2241,6 +2242,12 @@ pub fn register_date(engine: *Engine) !void {
     try date_b.register_date(&engine.globals, &engine.heap);
 }
 
+/// Installs the `Function` global plus the intrinsic Function.prototype (call/apply/bind/
+/// toString), wired into kind_proto[.closure] so a closure resolves these methods.
+pub fn register_function(engine: *Engine) !void {
+    try function_b.register_function(&engine.globals, &engine.heap);
+}
+
 /// The default host bundle (console + Math + the intrinsic prototypes + Object/String/JSON/
 /// Number/Reflect/Boolean/Date) for hosts that want the standard set; a sandboxed host instead
 /// calls only the registrars it chooses.
@@ -2257,6 +2264,7 @@ pub fn register_std(engine: *Engine) !void {
     try register_boolean(engine);
     try register_symbol(engine);
     try register_date(engine);
+    try register_function(engine);
 }
 
 test "engine: promiseAll resolves with the array of values" {
@@ -2603,6 +2611,63 @@ fn expect_same_completion(oracle: Value, reg: Value) !void {
         .undef, .nul => {},
         else => return error.UnexpectedCompletionKind,
     }
+}
+
+// Run `src` on the stack oracle and the register backend with the std bundle, asserting the
+// completion is the number `want` and the two backends agree. Function-bearing scripts keep
+// closures in globals, so the leak oracle is the deinit assert (it drops the globals, releases
+// their programs, and reclaims any clo<->prototype cycle).
+fn expect_fn_num(ta: std.mem.Allocator, src: []const u8, want: f64) !void {
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try register_std(&oracle);
+    try oracle.run_script(src);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_std(&reg);
+    try reg.run_register(src);
+    expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+        std.debug.print("call/apply/bind mismatch on script: {s}\n", .{src});
+        return err;
+    };
+    const got = reg.completion().as_number();
+    const ok = if (std.math.isNan(want)) std.math.isNan(got) else want == got;
+    std.testing.expect(ok) catch |err| {
+        std.debug.print("wrong result on script: {s}\n", .{src});
+        return err;
+    };
+}
+
+test "Function.prototype call/apply/bind match the oracle on both backends" {
+    const ta = std.testing.allocator;
+    // The explicit-this re-entry (call/apply), partial application (bind), the no-thisArg
+    // (this=undefined) and primitive-thisArg paths, a throwing bound target (swallowed to
+    // undefined, identical on both backends), and nested bind. Every case reduces to a number so
+    // the completion compares format-independently; each runs on BOTH backends byte-identically,
+    // and the deinit leak oracle proves the re-entry + bound slots free cleanly.
+    const f = "function f(a){return this.v+a} var o={v:10}; ";
+    const add2 = "function add2(a,b){return this.v+a+b} var o={v:10}; ";
+    const cases = [_]struct { src: []const u8, want: f64 }{
+        .{ .src = f ++ "f.call(o,5)", .want = 15 }, // call: explicit this + one arg
+        .{ .src = f ++ "f.apply(o,[7])", .want = 17 }, // apply: this + array args
+        // apply with no argsArray -> no arguments.
+        .{ .src = "function fv(){return this.v} var o={v:10}; fv.apply(o)", .want = 10 },
+        .{ .src = f ++ "var g=f.bind(o,3); g()", .want = 13 }, // bind: this + partial arg
+        .{ .src = f ++ "var g2=f.bind(o); g2(8)", .want = 18 }, // bind: this only, call arg
+        .{ .src = add2 ++ "var h=add2.bind(o,3); h(4)", .want = 17 }, // bind partial ++ call concat
+        .{ .src = "function h(){return this===undefined?1:0} h.call()", .want = 1 }, // no thisArg
+        .{ .src = "function h(){return this===undefined?1:0} h.apply()", .want = 1 }, // apply none
+        .{ .src = "function p(){return this} p.call(5)", .want = 5 }, // primitive thisArg
+        // A throwing bound target: the re-entry error is swallowed (a Value-returning native
+        // cannot re-raise it in this subset), so the call yields undefined on both backends.
+        .{ .src = "function bad(){throw 1} var b=bad.bind({});" ++
+            " typeof b()===\"undefined\"?1:0", .want = 1 },
+        // Nested bind: b1 fixes this=o and arg 1; b2 binds b1 (its thisArg ignored) adding arg 2,
+        // so the call reaches f as f.call(o, 1) (f takes one param) -> 11.
+        .{ .src = "function f(a){return this.v+a} var o={v:10};" ++
+            " var b1=f.bind(o,1); var b2=b1.bind({v:99},2); b2()", .want = 11 },
+    };
+    for (cases) |c| try expect_fn_num(ta, c.src, c.want);
 }
 
 test "register backend: numeric scripts match the stack oracle" {
