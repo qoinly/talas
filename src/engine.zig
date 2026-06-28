@@ -2817,6 +2817,23 @@ test "register backend: the Object builtin matches the stack oracle and leaks no
         "JSON.stringify(new Object())", // new Object() -> a fresh {} -> "{}"
         // defineProperties applies each data descriptor's value -> 11
         "var o={}; Object.defineProperties(o,{x:{value:5},y:{value:6}}); o.x+o.y",
+        // getOwnPropertyDescriptors maps each own key to its data descriptor -> 1
+        "Object.getOwnPropertyDescriptors({a:1}).a.value",
+        // its descriptor flags are hard-coded true (attributes unmodelled) -> true
+        "Object.getOwnPropertyDescriptors({a:1}).a.writable",
+        "JSON.stringify(Object.getOwnPropertyDescriptors({}))", // -> {}
+        "Object.hasOwn({a:1},\"a\")", // own key -> true
+        "Object.hasOwn({a:1},\"b\")", // absent key -> false
+        // a fresh object is extensible; preventExtensions flips the bit
+        "Object.isExtensible({})", // -> true
+        "var o={}; Object.preventExtensions(o); Object.isExtensible(o)", // -> false
+        // adding a NEW key to a non-extensible object is silently rejected -> "undefined"
+        "var o={}; Object.preventExtensions(o); o.x=5; typeof o.x",
+        // a pre-existing key still UPDATES on a non-extensible object -> 9
+        "var o={a:1}; Object.preventExtensions(o); o.a=9; o.a",
+        // preventExtensions returns the object (so the chained read works) -> 7
+        "var o={k:7}; Object.preventExtensions(o).k",
+        "Object.isExtensible(5)", // a primitive is not extensible -> false
     };
     for (scripts) |src| {
         var oracle = try Engine.init(ta);

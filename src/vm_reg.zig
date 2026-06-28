@@ -1687,6 +1687,10 @@ pub const VmReg = struct {
                 return;
             }
         }
+        // A non-extensible object rejects a NEW key: the add is a silent no-op (sloppy-mode
+        // semantics); v stays owned by its register as the assignment's result. An existing
+        // key (own_slot above, or find_slot here) still overwrites via o.set's in-place path.
+        if (!o.extensible and o.shape.find_slot(ic.atom) == null) return;
         gc.dup(v); // dup before set takes the ref; drop it back on the error path
         o.set(self.heap, ic.atom, v) catch |e| {
             gc.drop(self.heap, v);

@@ -910,6 +910,10 @@ pub const Vm = struct {
                 return self.push(v);
             }
         }
+        // A non-extensible object rejects a NEW key: the add is a silent no-op (sloppy-mode
+        // semantics) and the popped value is left as the assignment's result. An existing key
+        // (own_slot above, or find_slot here) still overwrites via o.set's in-place path.
+        if (!o.extensible and o.shape.find_slot(ic.atom) == null) return self.push(v);
         // Miss: a new key transitions the shape, an existing key overwrites (o.set fails
         // before moving v, so v is still owned on the error path); then warm the result.
         o.set(self.heap, ic.atom, v) catch |e| {

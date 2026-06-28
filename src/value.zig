@@ -388,6 +388,10 @@ pub const Object = struct {
     // gone.
     shape: *Shape,
     slots: []Value = &.{},
+    // Per-object extensibility (Object.preventExtensions / Object.isExtensible). True for
+    // a fresh object; set false to reject NEW property adds (existing keys still update).
+    // A plain bool, no refcount. The new-key guard lives on each VM's set_prop add path.
+    extensible: bool = true,
 
     pub fn get(self: *const Object, key: u32) Value {
         const slot = self.shape.find_slot(key) orelse return Value.undef;
@@ -651,6 +655,7 @@ pub fn new_object(heap: *gc.Heap) gc.Error!*Object {
     obj.shape = root;
     gc.dup(Value.ref(root)); // the object owns a ref on its (initially empty) shape
     obj.slots = &.{};
+    obj.extensible = true; // create() inits only the header; a fresh object is extensible
     assert(obj.header.ref_count == 1);
     return obj;
 }
@@ -838,6 +843,7 @@ pub fn construct_object(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
     obj.shape = shape;
     gc.dup(Value.ref(shape)); // the instance owns a ref on its starting shape
     obj.slots = &.{};
+    obj.extensible = true; // create() inits only the header; a fresh instance is extensible
     assert(obj.header.ref_count == 1);
     return obj;
 }

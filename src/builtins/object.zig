@@ -49,15 +49,16 @@ pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
 //
 // PROPERTY ATTRIBUTES ARE NOT MODELLED (PropKey.flags / Shape.key_flags are always 0), so
 // every own property is treated as enumerable, writable, and configurable. Consequences,
-// stated honestly: getOwnPropertyNames equals keys; getOwnPropertyDescriptor always reports
+// stated honestly: getOwnPropertyNames equals keys; getOwnPropertyDescriptor(s) always report
 // writable/enumerable/configurable true; defineProperty/defineProperties store desc.value and
-// ignore the attribute flags and any get/set accessor. freeze/seal/isFrozen/isSealed and
-// preventExtensions/isExtensible are NOT provided: enforcement needs a per-property
-// non-configurable/non-writable flag plus a per-object extensible bit threaded through the
-// Object.set hot path both VMs share, which is a deeper change than this reflection surface -
-// providing them without enforcement would be a fake the discipline forbids, so they are
-// deferred. The methods below pass tests that do not ASSERT attribute enforcement, and never
-// pretend to enforce one.
+// ignore the attribute flags and any get/set accessor.
+//
+// EXTENSIBILITY is modelled: each Object carries a plain `extensible` bool (default true), and
+// each VM's set_prop add path rejects a NEW key on a non-extensible object (existing keys still
+// update). So preventExtensions/isExtensible are REAL. freeze/seal/isFrozen/isSealed are not
+// provided: they additionally need per-property non-writable/non-configurable enforcement (a
+// per-property flag threaded through the shape transitions, get/set/delete, the property IC,
+// and every enumerator on both VMs), which this subset does not model.
 
 /// A fresh empty array (ref 1, owned by the caller), or undefined on OOM.
 fn object_empty_array(heap: *gc.Heap) Value {
@@ -367,6 +368,75 @@ fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Val
     return object_descriptor_of(host, obj.slots[slot]) catch Value.undef;
 }
 
+/// Object.getOwnPropertyDescriptors(o): a fresh object mapping each own key to its data
+/// descriptor {value, writable, enumerable, configurable} (the three flags hard-coded true -
+/// not modelled), mirroring the single getOwnPropertyDescriptor per key. A non-object yields a
+/// fresh empty object.
+fn object_get_own_descriptors(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (args.len < 1 or !args[0].is(.object)) {
+        const empty = value.new_object(host.heap) catch return Value.undef;
+        return Value.ref(empty);
+    }
+    const obj = args[0].as(Object);
+    const out = value.new_object(host.heap) catch return Value.undef;
+    const n = obj.shape.prop_count;
+    if (n == 0) {
+        assert(out.header.ref_count == 1);
+        return Value.ref(out);
+    }
+    assert(n <= limits.property_count_max);
+    assert(obj.slots.len >= n);
+    const atoms = host.arena.alloc(u32, n) catch {
+        gc.drop(host.heap, Value.ref(out));
+        return Value.undef;
+    };
+    _ = value.own_atoms(obj, atoms);
+    for (atoms, 0..) |a, i| {
+        // A fresh descriptor (ref 1) whose ref transfers into `out`'s slot via set.
+        const desc = object_descriptor_of(host, obj.slots[i]) catch {
+            gc.drop(host.heap, Value.ref(out));
+            return Value.undef;
+        };
+        out.set(host.heap, a, desc) catch {
+            gc.drop(host.heap, desc);
+            gc.drop(host.heap, Value.ref(out));
+            return Value.undef;
+        };
+    }
+    assert(out.header.ref_count == 1);
+    return Value.ref(out);
+}
+
+/// Object.hasOwn(o, key): true iff `o` has `key` as an OWN property (the static form of
+/// Object.prototype.hasOwnProperty). A non-object receiver or non-string key is false; the key
+/// is looked up (not interned), since a never-seen key is a property of no object and an
+/// adversarial computed key must not grow the atom table.
+fn object_has_own_static(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (args.len < 2 or !args[0].is(.object) or !args[1].is(.string))
+        return Value.from_bool(false);
+    const key = host.heap.atoms.lookup(args[1].as(value.String).bytes) orelse
+        return Value.from_bool(false);
+    return Value.from_bool(args[0].as(Object).shape.find_slot(key) != null);
+}
+
+/// Object.preventExtensions(o): mark `o` non-extensible so its set_prop add path rejects every
+/// NEW key (existing keys still update), then return o. A non-object passes through unchanged.
+fn object_prevent_extensions(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    _ = ctx;
+    if (args.len >= 1 and args[0].is(.object)) args[0].as(Object).extensible = false;
+    return object_return_self(args);
+}
+
+/// Object.isExtensible(o): the object's extensible bit. A non-object is not extensible (false),
+/// matching the spec's ES2015+ behaviour for a primitive argument.
+fn object_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    _ = ctx;
+    if (args.len < 1 or !args[0].is(.object)) return Value.from_bool(false);
+    return Value.from_bool(args[0].as(Object).extensible);
+}
+
 // SameValue(a, b): like `===`, except NaN equals NaN and +0 does NOT equal -0. Pure.
 fn same_value(a: Value, b: Value) bool {
     if (a.is(.number) and b.is(.number)) {
@@ -474,6 +544,14 @@ pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         "getOwnPropertyDescriptor",
         Value.from_native(&object_get_own_descriptor),
     );
+    try obj.set_named(
+        heap,
+        "getOwnPropertyDescriptors",
+        Value.from_native(&object_get_own_descriptors),
+    );
+    try obj.set_named(heap, "hasOwn", Value.from_native(&object_has_own_static));
+    try obj.set_named(heap, "preventExtensions", Value.from_native(&object_prevent_extensions));
+    try obj.set_named(heap, "isExtensible", Value.from_native(&object_is_extensible));
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on the intrinsic
     obj.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
         gc.drop(heap, Value.ref(proto)); // the orphaned dup; obj's errdefer drops obj
@@ -484,7 +562,7 @@ pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(obj));
         return e;
     };
-    assert(obj.shape.prop_count == 16);
+    assert(obj.shape.prop_count == 20);
     return obj;
 }
 
@@ -512,7 +590,7 @@ test "build_object frees every partial allocation and leaks nothing under OOM" {
     // cycle (rooted only through kind_proto) must be reclaimed by heap.deinit's collection -
     // every case is the leak oracle (heap.deinit asserts live_count == 0).
     var fail_index: usize = 0;
-    while (fail_index < 96) : (fail_index += 1) {
+    while (fail_index < 140) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(
             std.testing.allocator,
             .{ .fail_index = fail_index },
