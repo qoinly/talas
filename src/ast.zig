@@ -22,8 +22,9 @@ pub const Expr = union(enum) {
     binary: Binary,
     ternary: Ternary,
     update: Update,
-    // Boxed: GenFn is two slices; inlining it would widen every Expr node.
-    gen_fn: *const GenFn,
+    // Boxed (a function node is several fields, wider than a pointer): any `function`
+    // form - a plain function, a generator, or an async function.
+    func: *const Func,
     yield_: *Expr,
     await_: *Expr,
 
@@ -40,11 +41,17 @@ pub const Expr = union(enum) {
     // (`(x) => { ... }`) - via an explicit `return` or undefined off the end.
     pub const Arrow = struct { params: []const []const u8, body: Body };
     pub const Body = union(enum) { expr: *Expr, block: []const Stmt };
-    // A generator (is_async false) or async (true) function expression; both are
-    // coroutines and fall off the end returning undefined.
-    pub const GenFn = struct {
+    // Any `function` form. A PLAIN function (neither flag) is a named or anonymous
+    // block-body arrow: same closure/capture machinery, plus an optional self-name and
+    // (at statement position) hoisting. A generator (is_generator) or async function
+    // (is_async) is a coroutine. `name` is the self-recursion binding of a named function
+    // expression, or the declared name of a function declaration; null when anonymous. All
+    // forms fall off the end returning undefined.
+    pub const Func = struct {
         params: []const []const u8,
         body: []const Stmt,
+        name: ?[]const u8 = null,
+        is_generator: bool = false,
         is_async: bool = false,
     };
     pub const Assign = struct { name: []const u8, value: *Expr };
@@ -64,6 +71,10 @@ pub const Stmt = union(enum) {
     if_: If,
     // `return [expr];` - only valid inside a function (the compiler enforces it).
     return_: ?*Expr,
+    // A hoisted function declaration (`function f(){}` at statement position): bound to
+    // its name at the TOP of the enclosing function/script scope, callable before its
+    // textual line (unlike a var, whose value is not hoisted). `func.name` is non-null.
+    fn_decl: *const Expr.Func,
 
     // var / let / const all declare one binding kind here; only is_const is tracked,
     // to reject reassignment. Block scoping and TDZ are not modeled.

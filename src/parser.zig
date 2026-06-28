@@ -105,6 +105,11 @@ const Parser = struct {
         if (self.block_depth >= limits.parse_depth_max) return error.NestingTooDeep;
         self.block_depth += 1;
         defer self.block_depth -= 1;
+        // A statement-leading NAMED `function`/`function*`/`async function` is a hoisted
+        // declaration; an anonymous one falls through as an expression statement.
+        if (self.function_decl_ahead()) {
+            return self.parse_fn_decl(self.peek().kind == .kw_async);
+        }
         switch (self.peek().kind) {
             .kw_var, .kw_let, .kw_const => return self.parse_var_decl(),
             .kw_return => return self.parse_return(),
@@ -463,29 +468,74 @@ const Parser = struct {
         return .{ .return_ = value };
     }
 
-    // `function* (params) { body }` - a generator; the `*` is required (plain
-    // non-generator functions use arrows).
-    fn parse_gen_fn(self: *Parser) Error!*ast.Expr {
-        self.has_functions = true;
-        _ = try self.expect(.star);
+    // Parses the tail of a `function` form once the `function` keyword is consumed and
+    // `is_async` is known: an optional `*` (generator), an optional name, `(params)`, and
+    // `{block}`. A named function expression's name binds only inside its own body (the
+    // compiler's self-recursion binding); a declaration's name is hoisted by the caller.
+    fn parse_func_tail(self: *Parser, is_async: bool) Error!*ast.Expr.Func {
+        const is_generator = self.peek().kind == .star;
+        if (is_generator) _ = self.advance();
+        var name: ?[]const u8 = null;
+        if (self.peek().kind == .ident) name = self.advance().text;
         _ = try self.expect(.lparen);
         const params = try self.parse_params();
         const block = try self.parse_block();
-        const gen = try self.arena.create(ast.Expr.GenFn);
-        gen.* = .{ .params = params, .body = block.block };
-        return self.new_expr(.{ .gen_fn = gen });
+        const func = try self.arena.create(ast.Expr.Func);
+        func.* = .{
+            .params = params,
+            .body = block.block,
+            .name = name,
+            .is_generator = is_generator,
+            .is_async = is_async,
+        };
+        return func;
     }
 
-    // `async function (params) { body }` - an async function (no `*`).
-    fn parse_async_fn(self: *Parser) Error!*ast.Expr {
+    // A `function` expression: `function [*] [name] (params) { body }`. The `function`
+    // keyword was already consumed by parse_primary.
+    fn parse_function_expr(self: *Parser) Error!*ast.Expr {
+        self.has_functions = true;
+        const func = try self.parse_func_tail(false);
+        return self.new_expr(.{ .func = func });
+    }
+
+    // An `async function` expression. The `async` keyword was already consumed by
+    // parse_primary; `function` follows.
+    fn parse_async_function_expr(self: *Parser) Error!*ast.Expr {
         self.has_functions = true;
         _ = try self.expect(.kw_function);
-        _ = try self.expect(.lparen);
-        const params = try self.parse_params();
-        const block = try self.parse_block();
-        const gen = try self.arena.create(ast.Expr.GenFn);
-        gen.* = .{ .params = params, .body = block.block, .is_async = true };
-        return self.new_expr(.{ .gen_fn = gen });
+        const func = try self.parse_func_tail(true);
+        return self.new_expr(.{ .func = func });
+    }
+
+    // A function DECLARATION statement: `[async] function [*] name (params) { body }`.
+    // Nothing is consumed yet. Always named (function_decl_ahead checked), and hoisted by
+    // the compiler to the enclosing scope.
+    fn parse_fn_decl(self: *Parser, is_async: bool) Error!ast.Stmt {
+        self.has_functions = true;
+        if (is_async) _ = try self.expect(.kw_async);
+        _ = try self.expect(.kw_function);
+        const func = try self.parse_func_tail(is_async);
+        assert(func.name != null); // function_decl_ahead guaranteed a name follows
+        return .{ .fn_decl = func };
+    }
+
+    // At statement position, is this a NAMED function declaration? `function [*] name`
+    // or `async function [*] name`. An anonymous `function`/`function*` (no name) is an
+    // expression statement, not a declaration. The token stream is eof-terminated and each
+    // matched token is non-eof, so the lookahead never indexes past the end.
+    fn function_decl_ahead(self: *const Parser) bool {
+        assert(self.pos < self.tokens.len);
+        assert(self.tokens[self.tokens.len - 1].kind == .eof); // the terminator the walk stops on
+        var p = self.pos;
+        if (self.tokens[p].kind == .kw_async) {
+            p += 1; // safe: kw_async is non-eof, so at least the eof terminator follows
+            if (self.tokens[p].kind != .kw_function) return false;
+        }
+        if (self.tokens[p].kind != .kw_function) return false;
+        p += 1; // safe: kw_function is non-eof
+        if (self.tokens[p].kind == .star) p += 1; // safe: star is non-eof
+        return self.tokens[p].kind == .ident;
     }
 
     fn parse_primary(self: *Parser, depth: u32) Error!*ast.Expr {
@@ -498,8 +548,8 @@ const Parser = struct {
             .kw_null => self.new_expr(.null_),
             .kw_undefined => self.new_expr(.undefined_),
             .ident => self.new_expr(.{ .ident = token.text }),
-            .kw_function => self.parse_gen_fn(),
-            .kw_async => self.parse_async_fn(),
+            .kw_function => self.parse_function_expr(),
+            .kw_async => self.parse_async_function_expr(),
             .lbracket => self.parse_array(depth),
             .lbrace => self.parse_object(depth),
             .lparen => blk: {

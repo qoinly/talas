@@ -307,6 +307,19 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_load_self => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // A named function expression's self-name: the running closure. The frame
+                // keeps its ref, so the register copy needs its own dup. Only emitted inside a
+                // plain (non-coroutine) function body, where the frame owns a closure.
+                assert(frame.closure != null);
+                const v = Value.ref(frame.closure.?);
+                gc.dup(v);
+                self.write(base + i.dst, v);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_load_global => {
                 const i = code[ip];
                 self.fuel -|= 1;

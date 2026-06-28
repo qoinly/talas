@@ -43,7 +43,10 @@ fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
     };
 }
 
-const Resolution = union(enum) { local: u32, capture: u32, global };
+// A name resolves to a frame local, a capture of an enclosing-function local, the
+// running closure (a named function expression's own name, loaded via load_self), or a
+// global.
+const Resolution = union(enum) { local: u32, capture: u32, self, global };
 
 const Compiler = struct {
     arena: std.mem.Allocator,
@@ -79,6 +82,11 @@ const Compiler = struct {
     // rejects each elsewhere.
     in_generator: bool = false,
     in_async: bool = false,
+    // The name a named PLAIN function expression binds inside its own body for self-
+    // recursion (resolved via load_self, so it needs no capture). Null for an anonymous
+    // function, a function declaration (its name is a real scope binding), and a coroutine
+    // (a generator/async frame carries no closure, so load_self is unavailable there).
+    self_name: ?[]const u8 = null,
 
     fn emit(self: *Compiler, op: bc.Op, operand: u32) Error!void {
         if (self.code.items.len >= limits.code_len_max) return error.CodeTooLong;
@@ -169,6 +177,9 @@ const Compiler = struct {
     // its value when the closure is created.
     fn resolve(self: *Compiler, name: []const u8) Error!Resolution {
         if (self.resolve_local(name)) |slot| return .{ .local = slot };
+        // A named function expression's own name binds AFTER its params/body locals (which
+        // shadow it) but before any enclosing scope, and loads the running closure.
+        if (self.self_name) |sn| if (std.mem.eql(u8, sn, name)) return .self;
         if (self.enclosing) |enc| {
             if (enc.resolve_local(name)) |enc_slot| {
                 return .{ .capture = try self.add_capture(enc_slot) };
@@ -250,6 +261,8 @@ const Compiler = struct {
                 if (val) |v| try self.compile_expr(v, depth + 1) else try self.emit(.push_undef, 0);
                 try self.emit(.return_, 0);
             },
+            // Already bound by the scope's hoist pre-pass (callable before its line).
+            .fn_decl => {},
         }
     }
 
@@ -341,7 +354,8 @@ const Compiler = struct {
                 if (u.prefix) try self.emit(.dup, 0);
                 try self.emit(.store_global, try self.add_constant(.{ .bytes = u.target }));
             },
-            .capture => return error.AssignToNonLocal,
+            // A captured local or the function's own name is not an assignable target here.
+            .capture, .self => return error.AssignToNonLocal,
         }
     }
 
@@ -363,7 +377,8 @@ const Compiler = struct {
                 if (keep) try self.emit(.dup, 0);
                 try self.emit(.store_global, try self.add_constant(.{ .bytes = a.name }));
             },
-            .capture => return error.AssignToNonLocal,
+            // A captured local or the function's own name is not an assignable target here.
+            .capture, .self => return error.AssignToNonLocal,
         }
     }
 
@@ -391,6 +406,7 @@ const Compiler = struct {
             .ident => |name| switch (try self.resolve(name)) {
                 .local => |slot| try self.emit(.load_local, slot),
                 .capture => |index| try self.emit(.load_capture, index),
+                .self => try self.emit(.load_self, 0),
                 .global => try self.emit(.load_global, try self.add_constant(.{ .bytes = name })),
             },
             .array => |elems| {
@@ -422,7 +438,7 @@ const Compiler = struct {
                 try self.emit(.set_prop, try self.add_prop_site(sp.name));
             },
             .arrow => |arrow| try self.compile_arrow(arrow.*, depth),
-            .gen_fn => |gen| try self.compile_gen_fn(gen.*, depth),
+            .func => |func| try self.compile_func(func.*, depth),
             .yield_ => |operand| {
                 if (!self.in_generator) return error.YieldOutsideGenerator;
                 // The yield op pops the value to the resumer; the resume pushes
@@ -514,6 +530,7 @@ const Compiler = struct {
         switch (arrow.body) {
             .expr => |e| try sub.compile_expr(e, depth + 1),
             .block => |stmts| {
+                try sub.hoist_fn_decls(stmts, depth + 1); // bind hoisted declarations first
                 for (stmts) |stmt| try sub.compile_stmt(stmt, depth + 1);
                 try sub.emit(.push_undef, 0); // falling off the end returns undefined
             },
@@ -531,35 +548,91 @@ const Compiler = struct {
         try self.emit(.make_closure, proto_index);
     }
 
-    // Generators and async functions are both coroutines; is_async picks which.
-    fn compile_gen_fn(self: *Compiler, gen: ast.Expr.GenFn, depth: u32) Error!void {
-        assert(gen.params.len <= limits.call_args_max);
+    // Compile any `function` form (a function expression, or a hoisted declaration's
+    // closure). A PLAIN function is a block-body arrow plus an optional self-name; a
+    // generator/async is a coroutine. The closure pushes onto the stack (the caller binds
+    // or discards it). Async takes precedence over the generator flag.
+    fn compile_func(self: *Compiler, func: ast.Expr.Func, depth: u32) Error!void {
+        assert(func.params.len <= limits.call_args_max);
+        const is_gen = func.is_generator and !func.is_async;
         var sub = Compiler{
             .arena = self.arena,
             .atoms = self.atoms,
             .persist = self.persist,
             .enclosing = self,
             .durable_names = self.durable_names,
-            .in_generator = !gen.is_async,
-            .in_async = gen.is_async,
+            .in_generator = is_gen,
+            .in_async = func.is_async,
+        };
+        // A named PLAIN function binds its own name inside the body (self-recursion via
+        // load_self). A coroutine frame carries no closure, so generators/async skip it.
+        if (func.name) |n| if (!is_gen and !func.is_async) {
+            sub.self_name = n;
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
-        for (gen.params) |param| _ = try sub.declare_local(param, false);
-        for (gen.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
+        for (func.params) |param| _ = try sub.declare_local(param, false);
+        try sub.hoist_fn_decls(func.body, depth + 1); // bind hoisted declarations first
+        for (func.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
         // Falling off the end returns undefined.
         try sub.emit(.push_undef, 0);
         try sub.emit(.return_, 0);
         const proto = bc.FnProto{
             .chunk = try sub.finish(),
-            .param_count = @intCast(gen.params.len),
+            .param_count = @intCast(func.params.len),
             .capture_count = @intCast(sub.captures.items.len),
-            .is_generator = !gen.is_async,
-            .is_async = gen.is_async,
+            .is_generator = is_gen,
+            .is_async = func.is_async,
         };
         const proto_index = try self.add_proto(proto);
         for (sub.captures.items) |enclosing_slot| try self.emit(.load_local, enclosing_slot);
         try self.emit(.make_closure, proto_index);
+    }
+
+    // The hoist pre-pass: before a scope body's statements run, bind every function
+    // declaration in it to its name (a global at top level, else a frame local) and store
+    // its closure, so the function is callable BEFORE its textual line. Walks blocks /
+    // loops / if-bodies (the subset has no block scoping, so a block-nested declaration
+    // hoists to the enclosing function/script scope too), but never crosses into a nested
+    // function body. A later same-name declaration's slot wins, matching last-declaration
+    // resolution. A still-undefined enclosing var a hoisted function captures snapshots
+    // undefined (captures are by-value at make_closure time) - a rare divergence.
+    fn hoist_fn_decls(self: *Compiler, stmts: []const ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |stmt| try self.hoist_fn_stmt(stmt, depth);
+    }
+
+    fn hoist_fn_stmt(self: *Compiler, stmt: ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (stmt) {
+            .fn_decl => |func| try self.emit_fn_decl(func.*, depth),
+            .block => |stmts| try self.hoist_fn_decls(stmts, depth + 1),
+            .while_ => |w| try self.hoist_fn_stmt(w.body.*, depth + 1),
+            .for_ => |f| {
+                if (f.init) |init_stmt| try self.hoist_fn_stmt(init_stmt.*, depth + 1);
+                try self.hoist_fn_stmt(f.body.*, depth + 1);
+            },
+            .if_ => |i| {
+                try self.hoist_fn_stmt(i.then.*, depth + 1);
+                if (i.else_) |else_stmt| try self.hoist_fn_stmt(else_stmt.*, depth + 1);
+            },
+            // A var, an expression statement (incl. a nested function expression, its own
+            // scope), and a return declare no function in THIS scope.
+            .var_decl, .expr, .return_ => {},
+        }
+    }
+
+    fn emit_fn_decl(self: *Compiler, func: ast.Expr.Func, depth: u32) Error!void {
+        const name = func.name.?;
+        try self.compile_func(func, depth + 1); // the closure is now on the stack
+        // A top-level declaration is a global (so it persists across REPL lines and is the
+        // common path the function-bearing run takes); inside a function it is a frame local.
+        if (self.enclosing == null and !self.top_level_locals) {
+            try self.emit(.store_global, try self.add_constant(.{ .bytes = name }));
+        } else {
+            const slot = try self.declare_local(name, false);
+            try self.emit(.store_local, slot);
+        }
     }
 };
 
@@ -592,6 +665,9 @@ pub fn compile(
     if (program.len == 0) {
         try compiler.emit(.push_undef, 0);
     } else {
+        // Hoist top-level function declarations to globals before the body runs, so a call
+        // before the declaration's line resolves (the prologue defines its helpers this way).
+        try compiler.hoist_fn_decls(program, 0);
         for (program[0 .. program.len - 1]) |stmt| try compiler.compile_stmt(stmt, 0);
         try compiler.emit_completion(program[program.len - 1]);
     }

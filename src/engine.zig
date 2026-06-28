@@ -2534,6 +2534,101 @@ test "register backend: numeric scripts match the stack oracle" {
     }
 }
 
+test "register backend: function declarations and expressions match the stack oracle" {
+    const ta = std.testing.allocator;
+    // PLAIN `function` forms (declarations + expressions): hoisting (callable before the
+    // textual line), self-recursing named expressions (via load_self), nested and block-
+    // scoped declarations, and a declaration interacting with a same-name var. Each runs the
+    // stack oracle (run_script) AND the register backend (run_register); the completion values
+    // must match. A function-bearing run takes the durable Program path, so closures persist as
+    // globals - each engine's deinit asserts the heap emptied (the leak gate).
+    const scripts = [_][]const u8{
+        "var r = f(); function f(){ return 7; } r", // hoisted decl called before its line -> 7
+        "function add(a, b){ return a + b; } add(3, 4)", // a simple declaration -> 7
+        // a named function expression self-recursing (factorial) via load_self -> 120
+        "var h = function fact(n){ return n < 2 ? 1 : n * fact(n - 1); }; h(5)",
+        "var g = function(a){ return a * 2; }; g(21)", // an anonymous function expression -> 42
+        "(function(){ return 99; })()", // an immediately-invoked function expression -> 99
+        "function fac(n){ return n < 2 ? 1 : n * fac(n-1); } fac(6)", // top-level recursion -> 720
+        "function x(){} var x = 5; x", // a declaration then a same-name var: the var wins -> 5
+        "var n = 1; function getN(){ return n; } n = 9; getN()", // a closure reads the global -> 9
+        // nested function declarations: the inner is hoisted in the outer's scope -> 6
+        "function outer(){ function inner(){ return 3; } return inner() + inner(); } outer()",
+        // a nested declaration captures the outer's parameter by value -> 42
+        "function outer(p){ function inner(){ return p; } return inner(); } outer(42)",
+        "{ function b(){ return 8; } } b()", // a declaration inside a block, called after -> 8
+        // a declaration inside a loop body, hoisted to the function scope -> 6
+        "function pick(){ var s = 0; var i = 0;" ++
+            " while (i < 3) { function step(){ return 2; } s = s + step(); i = i + 1; }" ++
+            " return s; } pick()",
+        "var f = function(){ return 1; }; typeof f", // a function value's typeof -> "function"
+        // back-referencing nested declarations: b's closure captures the already-built a -> 5
+        "function run(){ function a(){ return 5; } function b(){ return a(); } return b(); } run()",
+        // top-level mutual recursion: both names are globals, resolved at call time -> true
+        "function ev(n){ return n == 0 ? true : od(n-1); }" ++
+            " function od(n){ return n == 0 ? false : ev(n-1); } ev(6)",
+        // a FORWARD reference to a nested sibling resolves PAST the not-yet-built local to the
+        // global of that name (the oracle's sequential hoist order, mirrored by the register
+        // backend's invisible-until-built slot) -> the global `log` (1), not the inner one (2)
+        "function log(){ return 1; }" ++
+            " function run(){ function call(){ return log(); } function log(){ return 2; }" ++
+            " return call(); } run()",
+    };
+    for (scripts) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try oracle.run_script(src);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try reg.run_register(src);
+        expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+            std.debug.print("register/oracle mismatch on script: {s}\n", .{src});
+            return err;
+        };
+    }
+}
+
+test "register backend: nested forward references error identically (hoist-order limitation)" {
+    const ta = std.testing.allocator;
+    // A nested function declaration resolves a FORWARD sibling reference to a global (the
+    // closure is built before the sibling's, so the still-invisible sibling is passed over);
+    // with no such global the call raises ReferenceError on BOTH backends - a known divergence
+    // from spec (real JS hoists both), but identical across the stack oracle and the register
+    // backend, which is the byte-identical guarantee.
+    const forward = [_][]const u8{
+        // a calls a not-yet-built sibling b (a nested local, no global b) -> ReferenceError
+        "function run(){ function a(){ return b(); } function b(){ return 7; } return a(); } run()",
+        // nested mutual recursion: ev forward-references od (a nested local, no global)
+        "function run(){ function ev(n){ return n == 0 ? 1 : od(n-1); }" ++
+            " function od(n){ return n == 0 ? 0 : ev(n-1); } return ev(4); } run()",
+    };
+    for (forward) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try std.testing.expectError(error.ReferenceError, oracle.run_script(src));
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try std.testing.expectError(error.ReferenceError, reg.run_register(src));
+    }
+}
+
+test "register backend: a named generator and an async function declaration match the oracle" {
+    const ta = std.testing.allocator;
+    // A named generator declaration resumed via next(): the name parses and the coroutine
+    // yields a sequence. A named async function declaration falls off the end resolving its
+    // promise; the awaited value flows in as a microtask. Both are hoisted to a global and
+    // drive on the register backend, matching the stack oracle's console output line-for-line.
+    try expect_register_drain_matches(ta, reg_gen_setup,
+        \\function* g() { yield 1; yield 2; }
+        \\var it = g();
+        \\console.log(next(it).value); console.log(next(it).value); console.log(next(it).done);
+    );
+    try expect_register_drain_matches(ta, reg_async_setup,
+        \\async function f() { var x = await promiseResolve(41); console.log(x + 1); }
+        \\f();
+    );
+}
+
 test "register backend: use-before-declaration errors identically (no var hoisting)" {
     const ta = std.testing.allocator;
     // The subset declares a var at its point in the source - it does NOT hoist. A use BEFORE

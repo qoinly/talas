@@ -284,6 +284,17 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .load_self => {
+                // A named function expression's self-name: the running closure. The frame
+                // keeps its closure ref, so the stack copy needs its own dup. Only emitted
+                // inside a plain (non-coroutine) function body, where the frame owns a closure.
+                assert(frame.closure != null);
+                const v = Value.ref(frame.closure.?);
+                gc.dup(v);
+                self.push(v);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .load_global => {
                 try self.exec_load_global(frame.chunk, inst.operand);
                 inst = self.step(frame);

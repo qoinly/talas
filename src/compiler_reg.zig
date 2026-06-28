@@ -48,8 +48,9 @@ pub const Error = error{
 };
 
 // A name resolves to a frame local, a capture of an enclosing-function local (one level
-// out), or a global. Mirrors compiler.zig's Resolution.
-const Resolution = union(enum) { local: u32, capture: u32, global };
+// out), the running closure (a named function expression's own name, loaded via
+// r_load_self), or a global. Mirrors compiler.zig's Resolution.
+const Resolution = union(enum) { local: u32, capture: u32, self, global };
 
 // The numeric/comparison op map. Short-circuit `&&`/`||` are folded into jumps, so they are
 // unreachable here, exactly as the stack compiler's binary_op_code.
@@ -150,6 +151,11 @@ const RegCompiler = struct {
     // each elsewhere.
     in_generator: bool = false,
     in_async: bool = false,
+    // The name a named PLAIN function expression binds inside its own body for self-
+    // recursion (loaded via r_load_self, so it needs no capture). Null for an anonymous
+    // function, a function declaration (its name is a real scope binding), and a coroutine
+    // (a generator/async frame carries no closure, so r_load_self is unavailable there).
+    self_name: ?[]const u8 = null,
     // The function's parameter count: the register index where non-param registers begin
     // (params are pinned to reg [0, param_count)). The coroutine split save keys on it - the
     // params ride saved_locals, every other live register (body vars and temps) saved_stack -
@@ -373,6 +379,10 @@ const RegCompiler = struct {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
             .var_decl => |decl| try self.prereserve_var(decl.name),
+            // A hoisted function declaration pins a slot (invisible until hoist_fn_decls builds
+            // its closure and flips it visible). Skipped at the top level of a function-bearing
+            // run, where the declaration is a global (no slot, no prescan).
+            .fn_decl => |func| try self.prereserve_fn(func.name.?),
             .block => |stmts| try self.prescan_vars(stmts, depth + 1),
             .while_ => |w| try self.prescan_stmt(w.body.*, depth + 1),
             .for_ => |f| {
@@ -383,8 +393,8 @@ const RegCompiler = struct {
                 try self.prescan_stmt(i.then.*, depth + 1);
                 if (i.else_) |else_stmt| try self.prescan_stmt(else_stmt.*, depth + 1);
             },
-            // An expression statement (including a nested arrow/generator body, its own scope)
-            // and a return declare no var in THIS scope.
+            // An expression statement (including a nested function body, its own scope) and a
+            // return declare no slot in THIS scope.
             .expr, .return_ => {},
         }
     }
@@ -398,11 +408,28 @@ const RegCompiler = struct {
         assert(r == slot); // a pinned local's declare index IS its register
     }
 
+    // Pre-reserve a frame slot for a hoisted function declaration, INVISIBLE until the hoist
+    // builds its closure. The watermark needs every slot reserved up front, but visibility must
+    // follow the oracle's SEQUENTIAL hoist: when one declaration's closure references a sibling,
+    // the sibling resolves to a local only if its closure is ALREADY built (a back reference),
+    // else to a global (a forward reference) - so emit_fn_decl flips the slot visible only AFTER
+    // compile_func. A name already reserved (an earlier var/param) keeps its one slot.
+    fn prereserve_fn(self: *RegCompiler, name: []const u8) Error!void {
+        assert(name.len > 0);
+        if (self.find_local_any(name) != null) return;
+        const slot = try self.declare_local(name, false, false); // reserved INVISIBLE
+        const r = try self.reserve_reg();
+        assert(r == slot); // a pinned local's declare index IS its register
+    }
+
     // Resolves to a frame local (its slot == its register), a capture of an enclosing-
     // function local (one level out, recording the enclosing slot so the outer function dups
     // its value at closure creation), or a global. Mirrors compiler.zig's resolve.
     fn resolve(self: *RegCompiler, name: []const u8) Error!Resolution {
         if (self.resolve_local(name)) |slot| return .{ .local = slot };
+        // A named function expression's own name binds AFTER its params/body locals (which
+        // shadow it) but before any enclosing scope, and loads the running closure.
+        if (self.self_name) |sn| if (std.mem.eql(u8, sn, name)) return .self;
         if (self.enclosing) |enc| {
             if (enc.resolve_local(name)) |enc_slot| {
                 return .{ .capture = try self.add_capture(enc_slot) };
@@ -485,6 +512,7 @@ const RegCompiler = struct {
                 // A self-mov (dst == slot) is a no-op DUP, so it is skipped.
                 .local => |slot| if (slot != dst) try self.emit(.r_mov, dst, slot, 0),
                 .capture => |idx| try self.emit(.r_load_capture, dst, idx, 0),
+                .self => try self.emit(.r_load_self, dst, 0, 0),
                 .global => {
                     const c = try self.add_constant(.{ .bytes = name });
                     try self.emit(.r_load_global, dst, c, 0);
@@ -523,7 +551,7 @@ const RegCompiler = struct {
             .update => |u| try self.compile_update(u, dst, depth),
             .call => |c| try self.compile_call_to(c, dst, depth),
             .arrow => |arrow| try self.compile_arrow(arrow.*, dst, depth),
-            .gen_fn => |gen| try self.compile_gen_fn(gen.*, dst, depth),
+            .func => |func| try self.compile_func(func.*, dst, depth),
             .yield_ => |operand| {
                 if (!self.in_generator) return error.YieldOutsideGenerator;
                 try self.compile_suspend(.r_yield, operand, dst, depth);
@@ -722,7 +750,8 @@ const RegCompiler = struct {
                 try self.emit(.r_store_global, try self.add_constant(.{ .bytes = a.name }), t, 0);
                 if (dst == null) self.shrink_after(t);
             },
-            .capture => return error.AssignToNonLocal,
+            // A captured local or the function's own name is not an assignable target here.
+            .capture, .self => return error.AssignToNonLocal,
         }
     }
 
@@ -771,7 +800,8 @@ const RegCompiler = struct {
                 try self.emit(.r_store_global, name_c, cur, 0);
                 self.free_to(save);
             },
-            .capture => return error.AssignToNonLocal,
+            // A captured local or the function's own name is not an assignable target here.
+            .capture, .self => return error.AssignToNonLocal,
         }
     }
 
@@ -832,7 +862,8 @@ const RegCompiler = struct {
                 try sub.emit(.r_return, 0, t, 0);
             },
             .block => |stmts| {
-                try sub.prescan_vars(stmts, depth + 1); // pin every body var above the temps
+                try sub.prescan_vars(stmts, depth + 1); // pin every body var + fn slot above temps
+                try sub.hoist_fn_decls(stmts, depth + 1); // build hoisted closures into their slots
                 for (stmts) |stmt| try sub.compile_stmt(stmt, depth + 1);
                 // Falling off the end returns undefined.
                 sub.stmt_reset();
@@ -844,36 +875,97 @@ const RegCompiler = struct {
         try self.make_closure_for(&sub, @intCast(arrow.params.len), false, false, dst);
     }
 
-    // Generators and async functions are both coroutines; is_async picks which. The closure
-    // VALUE is built here (make_closure works); its CALL path is the coroutine backend's.
-    fn compile_gen_fn(self: *RegCompiler, gen: ast.Expr.GenFn, dst: u32, depth: u32) Error!void {
-        assert(gen.params.len <= limits.call_args_max);
+    // Compile any `function` form into reg[dst] (a function expression, or a hoisted
+    // declaration's closure). A PLAIN function is a block-body arrow plus an optional self-
+    // name; a generator/async is a coroutine (its CALL path is the coroutine backend's;
+    // make_closure builds the value here). Async takes precedence over the generator flag.
+    fn compile_func(self: *RegCompiler, func: ast.Expr.Func, dst: u32, depth: u32) Error!void {
+        assert(func.params.len <= limits.call_args_max);
+        const is_gen = func.is_generator and !func.is_async;
         var sub = RegCompiler{
             .arena = self.arena,
             .atoms = self.atoms,
             .persist = self.persist,
             .enclosing = self,
             .durable_names = self.durable_names,
-            .in_generator = !gen.is_async,
-            .in_async = gen.is_async,
+            .in_generator = is_gen,
+            .in_async = func.is_async,
             // The coroutine split base: params occupy reg [0, param_count), the saved_locals
             // window; every other live register rides saved_stack.
-            .param_count = @intCast(gen.params.len),
+            .param_count = @intCast(func.params.len),
+        };
+        // A named PLAIN function binds its own name inside the body (self-recursion via
+        // r_load_self). A coroutine frame carries no closure, so generators/async skip it.
+        if (func.name) |n| if (!is_gen and !func.is_async) {
+            sub.self_name = n;
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
-        for (gen.params) |param| {
+        for (func.params) |param| {
             _ = try sub.declare_local(param, false, true);
             _ = try sub.reserve_reg();
         }
-        try sub.prescan_vars(gen.body, depth + 1); // pin every body var above the temps
-        for (gen.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
+        try sub.prescan_vars(func.body, depth + 1); // pin every body var + fn slot above temps
+        try sub.hoist_fn_decls(func.body, depth + 1); // build hoisted closures into their slots
+        for (func.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
         // Falling off the end returns undefined.
         sub.stmt_reset();
         const t = try sub.reserve_reg();
         try sub.emit(.r_undef, t, 0, 0);
         try sub.emit(.r_return, 0, t, 0);
-        try self.make_closure_for(&sub, @intCast(gen.params.len), !gen.is_async, gen.is_async, dst);
+        try self.make_closure_for(&sub, @intCast(func.params.len), is_gen, func.is_async, dst);
+    }
+
+    // The hoist pre-pass: AFTER the scope's slots are pre-reserved (prescan_vars, each fn slot
+    // still invisible) and BEFORE the body statements, build each function declaration's closure
+    // into its binding (a global at top level, else its pinned slot) and flip the slot visible,
+    // so the function is callable before its textual line. Walks blocks / loops / if-bodies (the
+    // subset has no block scoping, so a block-nested declaration hoists to the enclosing
+    // function/script scope too), but never crosses into a nested function body. A later same-
+    // name declaration overwrites the slot, matching last-declaration resolution. A still-
+    // undefined enclosing var a hoisted function captures snapshots undefined (captures are
+    // by-value at make_closure time) - a rare divergence, identical on both backends.
+    fn hoist_fn_decls(self: *RegCompiler, stmts: []const ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |stmt| try self.hoist_fn_stmt(stmt, depth);
+    }
+
+    fn hoist_fn_stmt(self: *RegCompiler, stmt: ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (stmt) {
+            .fn_decl => |func| try self.emit_fn_decl(func.*, depth),
+            .block => |stmts| try self.hoist_fn_decls(stmts, depth + 1),
+            .while_ => |w| try self.hoist_fn_stmt(w.body.*, depth + 1),
+            .for_ => |f| {
+                if (f.init) |init_stmt| try self.hoist_fn_stmt(init_stmt.*, depth + 1);
+                try self.hoist_fn_stmt(f.body.*, depth + 1);
+            },
+            .if_ => |i| {
+                try self.hoist_fn_stmt(i.then.*, depth + 1);
+                if (i.else_) |else_stmt| try self.hoist_fn_stmt(else_stmt.*, depth + 1);
+            },
+            .var_decl, .expr, .return_ => {},
+        }
+    }
+
+    fn emit_fn_decl(self: *RegCompiler, func: ast.Expr.Func, depth: u32) Error!void {
+        const name = func.name.?;
+        // A top-level declaration is a global (the common path the function-bearing run takes);
+        // inside a function it is the pre-reserved (visible) frame slot.
+        if (self.enclosing == null and !self.top_level_locals) {
+            const t = try self.reserve_reg();
+            try self.compile_func(func, t, depth + 1);
+            try self.emit(.r_store_global, try self.add_constant(.{ .bytes = name }), t, 0);
+            self.shrink_after(t);
+        } else {
+            const slot = self.find_local_any(name).?; // pre-reserved (invisible) by prescan
+            assert(slot < self.local_count());
+            // Build the closure while the name is still INVISIBLE, so a forward reference to a
+            // not-yet-built sibling resolves to a global (the oracle's sequential hoist order),
+            // THEN flip the slot visible (the hoisted function is callable in the body).
+            try self.compile_func(func, slot, depth + 1);
+            self.local_visible.items[slot] = true;
+        }
     }
 
     // Finalizes a sub-compiler into a proto, then emits the capture gather (one r_mov per
@@ -929,6 +1021,8 @@ const RegCompiler = struct {
                 }
                 try self.emit(.r_return, 0, t, 0);
             },
+            // Already bound by the scope's hoist pre-pass (callable before its line).
+            .fn_decl => {},
         }
     }
 
@@ -1141,6 +1235,10 @@ pub fn compile(
         // var. A function-bearing run (top_level_locals false) keeps top-level vars as globals -
         // no slot, no pre-scan.
         if (top_level_locals) try compiler.prescan_vars(program, 0);
+        // Hoist function declarations before the body runs: top-level ones become globals (a
+        // function-bearing run keeps top_level_locals false), so a call before the
+        // declaration's line resolves (the prologue defines its helpers this way).
+        try compiler.hoist_fn_decls(program, 0);
         for (program[0 .. program.len - 1]) |stmt| try compiler.compile_stmt(stmt, 0);
         const completion = try compiler.emit_completion(program[program.len - 1]);
         try compiler.emit(.r_halt, 0, completion, 0);

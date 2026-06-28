@@ -19,6 +19,7 @@ pub const Op = enum(u8) {
     load_local, // operand: slot -> push locals[base + operand]
     store_local, // operand: slot -> locals[base + operand] = pop
     load_capture, // operand: capture index -> push captures[operand]
+    load_self, // push a dup of the currently-executing closure (a named function's self-name)
     load_global, // operand: constant index of name -> push global(name)
     store_global, // operand: constant index of name -> set global(name) = pop
     get_prop, // operand: property atom -> obj = pop, push obj[atom]
@@ -77,6 +78,7 @@ pub const ROp = enum(u8) {
     // Data movement.
     r_mov, // reg[dst] = dup(reg[a])          (dups a live source: R4)
     r_load_capture, // reg[dst] = dup(captures[a])     (dups a live capture: R4)
+    r_load_self, // reg[dst] = dup(the currently-executing closure)   (a named function's self-name)
     // Globals (via the chunk's global_ic, keyed on the name-constant index).
     r_load_global, // reg[dst] = dup(global via global_ic[a])           (R4)
     r_store_global, // global(constants[dst].bytes) = dup(reg[a])   (register keeps its ref)
