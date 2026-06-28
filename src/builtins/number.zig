@@ -238,7 +238,8 @@ fn number_to_string_method(ctx: *anyopaque, this: Value, args: []const Value) Va
 // Magnitudes at or above 1e21 fall back to ToString, matching the spec.
 fn number_to_fixed(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const n = this_number(host, this) orelse return Value.undef;
+    const raw_n = this_number(host, this) orelse return Value.undef;
+    const n = if (raw_n == 0) @as(f64, 0) else raw_n; // -0 prints without a sign (x < 0 is false)
     const digits_f = str_to_integer(arg_at(args, 0));
     if (digits_f < 0 or digits_f > 100) return Value.undef; // a RangeError; natives cannot throw
     assert(digits_f >= 0);
@@ -268,7 +269,8 @@ fn fix_exponent_sign(arena: std.mem.Allocator, s: []const u8) std.mem.Allocator.
 // or as many as needed when the argument is absent. NaN / Infinity keep their words.
 fn number_to_exponential(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const n = this_number(host, this) orelse return Value.undef;
+    const raw_n = this_number(host, this) orelse return Value.undef;
+    const n = if (raw_n == 0) @as(f64, 0) else raw_n; // -0 prints without a sign (x < 0 is false)
     if (!std.math.isFinite(n)) {
         const text = value.number_to_string(host.arena, n) catch return Value.undef;
         const s = value.new_string(host.heap, text) catch return Value.undef;
