@@ -1020,6 +1020,10 @@ fn array_iter_next(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const arr = arr_val.as(Array);
     const i_f = value.to_number(o.get_named(&host.heap.atoms, iter_index_key));
     if (!(i_f >= 0) or i_f >= @as(f64, @floatFromInt(arr.items.len))) {
+        // Exhausted: the spec drops [[IteratedArrayLike]], so a later mutation (e.g. a push that
+        // re-grows the array) cannot resurrect a done iterator. Clear the stored array (also
+        // releasing the iterator's hold on it) so every subsequent next() stays done.
+        o.set_named(host.heap, iter_array_key, Value.undef) catch {};
         return iter_result(host.heap, Value.undef, true);
     }
     const i: usize = @intFromFloat(i_f);
@@ -1462,8 +1466,8 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         .{ "String([1,2,3].every(function(v){return v<this.t}, {t:9}))", "true" },
         .{ "String([1,2,3].find(function(v){return v>this.t}, {t:1}))", "2" },
         .{ "String([1,2,3].findIndex(function(v){return v>this.t}, {t:1}))", "1" },
-        // forEach threads thisArg like the others; observed via some() to avoid a pre-existing
-        // capture-reassign-across-re-entry leak (unrelated to Array) that a forEach accumulator hits.
+        // forEach threads thisArg the same way; observed via some() to avoid a pre-existing
+        // capture-reassign-across-re-entry leak (unrelated to Array) a forEach accumulator hits.
         .{ "String([0,0,1].some(function(v){return v===this.t}, {t:1}))", "true" },
         // splice mutates in place and returns the removed run.
         .{
@@ -1504,6 +1508,13 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         .{
             "(function(){var e=[\"x\"].entries();var p=e.next().value;return p[0]+\":\"+p[1]})()",
             "0:x",
+        },
+        // A values() iterator reflects a push made before it is exhausted, then stays done even
+        // after a later push (the exhausted iterator must not resurrect - [[IteratedArrayLike]]).
+        .{
+            "(function(){var a=[];var it=a.values();a.push(7);var r=it.next();it.next();" ++
+                "a.push(9);var d=it.next();return String(r.value)+String(d.done)})()",
+            "7true",
         },
         // A comparator that sorts numerically still sorts in place (the existing path).
         .{ "[5,3,8,1].sort(function(a,b){return a-b}).join(\",\")", "1,3,5,8" },
