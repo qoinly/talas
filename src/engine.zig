@@ -3364,6 +3364,30 @@ test "String.prototype: the expanded method battery matches the oracle on both b
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
 
+test "String.prototype: replace/replaceAll/split/normalize match the oracle on both backends" {
+    const ta = std.testing.allocator;
+    // The methods added this round. split returns an array (compared via its comma toString and
+    // length); the rest return strings. Every case runs on both backends with a byte-identical
+    // completion and returns the heap to the registered baseline.
+    const cases = [_][2][]const u8{
+        .{ "\"abcabc\".replace(\"bc\", \"X\")", "aXabc" }, // first occurrence only
+        .{ "\"abc\".replace(\"z\", \"X\")", "abc" }, // no match -> unchanged
+        .{ "\"a-b\".replace(\"-\", \"[$&]\")", "a[-]b" }, // $& is the match
+        .{ "\"a.b.c\".replace(\".\", \"$$\")", "a$b.c" }, // $$ is a literal dollar
+        .{ "\"abcabc\".replaceAll(\"bc\", \"X\")", "aXaX" }, // every occurrence
+        .{ "\"abc\".replaceAll(\"\", \"-\")", "-a-b-c-" }, // empty search splits every gap
+        .{ "String(\"a,b,c\".split(\",\"))", "a,b,c" }, // array joins with comma
+        .{ "String(\"a,b,c\".split(\",\").length)", "3" },
+        .{ "String(\"abc\".split(\"\").length)", "3" }, // split into chars
+        .{ "String(\"a,b,c\".split(\",\", 2).length)", "2" }, // limit
+        .{ "String(\"abc\".split(\"x\").length)", "1" }, // no separator found -> whole string
+        .{ "String(\"abc\".split().length)", "1" }, // undefined separator -> [whole]
+        .{ "\"abc\".normalize()", "abc" }, // ASCII is unchanged
+        .{ "\"abc\".toLocaleUpperCase()", "ABC" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
 test "Number: the static and prototype battery matches the oracle on both backends" {
     const ta = std.testing.allocator;
     // Predicates, constants (compared, not formatted, so the assertion is format-independent),
