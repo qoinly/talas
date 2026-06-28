@@ -221,17 +221,50 @@ pub fn parse(heap: *gc.Heap, arena: std.mem.Allocator, source: []const u8) Error
 // lives in the caller's arena. Recursion is bounded by json_depth_max.
 pub const StringifyError = error{ NestingTooDeep, OutOfMemory };
 
-/// Serialize `v` to a JSON text in `arena` (arena bytes only - it retains no GC reference).
-/// The caller filters a top-level undefined/function to undefined; here those serialize to
-/// "null" (the value they take inside an array). Object keys read their names from `atoms`.
+/// Serialize `v` to a compact JSON text in `arena` (no whitespace). A thin wrapper over the
+/// indented form with an empty gap. Object keys read their names from `atoms`.
 pub fn stringify(
     arena: std.mem.Allocator,
     atoms: *const atom.AtomTable,
     v: Value,
 ) StringifyError![]const u8 {
+    return stringify_with_gap(arena, atoms, v, "");
+}
+
+/// Serialize `v` to a JSON text in `arena` (arena bytes only - it retains no GC reference),
+/// indenting each nesting level by `gap`. An empty `gap` yields the compact form (no newline,
+/// no space after a key's colon); a non-empty `gap` is the JSON.stringify `space` argument
+/// already normalized (a number's count of spaces, or a clamped indent string). The caller
+/// filters a top-level undefined/function to undefined; here those serialize to "null" (the
+/// value they take inside an array).
+pub fn stringify_with_gap(
+    arena: std.mem.Allocator,
+    atoms: *const atom.AtomTable,
+    v: Value,
+    gap: []const u8,
+) StringifyError![]const u8 {
+    assert(gap.len <= json_gap_max);
     var buf: std.ArrayList(u8) = .empty;
-    try write_value(arena, atoms, &buf, v, 0);
+    try write_value(arena, atoms, &buf, v, 0, gap);
     return buf.items;
+}
+
+// The widest gap the space argument can produce: a 10-character indent string, the spec cap.
+const json_gap_max = 10;
+
+// Write a newline then `gap` repeated `level` times - the indentation that precedes a member at
+// nesting depth `level`. Only called when `gap` is non-empty (pretty-printing).
+fn write_indent(
+    arena: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    gap: []const u8,
+    level: u32,
+) StringifyError!void {
+    assert(gap.len > 0);
+    assert(level <= limits.json_depth_max);
+    try buf.append(arena, '\n');
+    var i: u32 = 0;
+    while (i < level) : (i += 1) try buf.appendSlice(arena, gap);
 }
 
 fn write_value(
@@ -240,6 +273,7 @@ fn write_value(
     buf: *std.ArrayList(u8),
     v: Value,
     depth: u32,
+    gap: []const u8,
 ) StringifyError!void {
     if (depth >= limits.json_depth_max) return error.NestingTooDeep;
     switch (v.kind()) {
@@ -254,8 +288,8 @@ fn write_value(
             }
         },
         .string => try write_string(arena, buf, v.as(value.String).bytes),
-        .array => try write_array(arena, atoms, buf, v.as(value.Array).items, depth),
-        .object => try write_object(arena, atoms, buf, v.as(Object), depth),
+        .array => try write_array(arena, atoms, buf, v.as(value.Array).items, depth, gap),
+        .object => try write_object(arena, atoms, buf, v.as(Object), depth, gap),
         // null, undefined, functions, and every other reference kind serialize to null (an
         // undefined/function element takes this value; a top-level one the caller filtered).
         else => try buf.appendSlice(arena, "null"),
@@ -268,13 +302,18 @@ fn write_array(
     buf: *std.ArrayList(u8),
     items: []const Value,
     depth: u32,
+    gap: []const u8,
 ) StringifyError!void {
     try buf.append(arena, '[');
     for (items, 0..) |elem, i| {
         if (i > 0) try buf.append(arena, ',');
+        if (gap.len > 0) try write_indent(arena, buf, gap, depth + 1);
         // An undefined/function element serializes to null (write_value maps it).
-        try write_value(arena, atoms, buf, elem, depth + 1);
+        try write_value(arena, atoms, buf, elem, depth + 1, gap);
     }
+    // A non-empty pretty array closes its bracket on a fresh line at the parent's indent; an
+    // empty array stays "[]" (no inner whitespace).
+    if (gap.len > 0 and items.len > 0) try write_indent(arena, buf, gap, depth);
     try buf.append(arena, ']');
 }
 
@@ -284,6 +323,7 @@ fn write_object(
     buf: *std.ArrayList(u8),
     obj: *const Object,
     depth: u32,
+    gap: []const u8,
 ) StringifyError!void {
     try buf.append(arena, '{');
     // Own keys in insertion order: slot_index IS the insertion order (add-only subset). Walk
@@ -297,18 +337,23 @@ fn write_object(
         assert(s.slot_index < n);
         keys[s.slot_index] = s.key_atom;
     }
-    var first = true;
+    var emitted: u32 = 0;
     var i: u32 = 0;
     while (i < n) : (i += 1) {
         const val = obj.slots[i];
         // An undefined or function-valued own property is omitted (spec behavior).
         if (val.is(.undef) or val.is(.native) or val.is(.closure)) continue;
-        if (!first) try buf.append(arena, ',');
-        first = false;
+        if (emitted > 0) try buf.append(arena, ',');
+        if (gap.len > 0) try write_indent(arena, buf, gap, depth + 1);
         try write_string(arena, buf, atoms.name(keys[i]));
         try buf.append(arena, ':');
-        try write_value(arena, atoms, buf, val, depth + 1);
+        // A pretty member separates the key from its value with a single space after the colon.
+        if (gap.len > 0) try buf.append(arena, ' ');
+        try write_value(arena, atoms, buf, val, depth + 1, gap);
+        emitted += 1;
     }
+    // Close on a fresh line at the parent indent only when at least one member was emitted.
+    if (gap.len > 0 and emitted > 0) try write_indent(arena, buf, gap, depth);
     try buf.append(arena, '}');
 }
 
@@ -423,6 +468,59 @@ test "json stringifies primitives, arrays, and nested objects" {
     try obj.set_named(&heap, "skip", Value.undef);
     const kept = try stringify(a, &heap.atoms, Value.ref(obj));
     try std.testing.expectEqualStrings("{\"keep\":7}", kept);
+}
+
+test "json stringify indents nested arrays and objects by the gap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var heap = gc.Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    // A two-space gap pretty-prints with a newline per member, the parent indent on the closing
+    // bracket, and a single space after each key's colon. Round-trips a compact source so the
+    // expected text is unambiguous.
+    const src = "{\"a\":1,\"b\":[2,3]}";
+    const v = try parse(&heap, a, src);
+    defer gc.drop(&heap, v);
+    const pretty = try stringify_with_gap(a, &heap.atoms, v, "  ");
+    const want =
+        "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}";
+    try std.testing.expectEqualStrings(want, pretty);
+    // An empty gap is byte-identical to the compact form.
+    try std.testing.expectEqualStrings(src, try stringify_with_gap(a, &heap.atoms, v, ""));
+    // An empty array/object keeps its brackets together even when pretty-printing.
+    const empties = try parse(&heap, a, "{\"x\":[],\"y\":{}}");
+    defer gc.drop(&heap, empties);
+    try std.testing.expectEqualStrings(
+        "{\n  \"x\": [],\n  \"y\": {}\n}",
+        try stringify_with_gap(a, &heap.atoms, empties, "  "),
+    );
+    // A tab gap indents with tabs, one level deep here.
+    const flat = try parse(&heap, a, "{\"k\":1}");
+    defer gc.drop(&heap, flat);
+    try std.testing.expectEqualStrings(
+        "{\n\t\"k\": 1\n}",
+        try stringify_with_gap(a, &heap.atoms, flat, "\t"),
+    );
+}
+
+test "json parses whitespace, escapes, and deeply nested input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var heap = gc.Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    // Leading/trailing/interior whitespace around tokens is ignored.
+    const v = try parse(&heap, a, "  {  \"a\" : [ 1 , 2 ] , \"b\" : null }  ");
+    defer gc.drop(&heap, v);
+    try std.testing.expect(v.is(.object));
+    const arr = v.as(Object).get_named(&heap.atoms, "a");
+    try std.testing.expectEqual(@as(usize, 2), arr.as(value.Array).items.len);
+    try std.testing.expect(v.as(Object).get_named(&heap.atoms, "b").is(.nul));
+    // String escapes decode: \n \t \" \\ and a \u escape.
+    const s = try parse(&heap, a, "\"a\\nb\\t\\\"\\\\\\u0041\"");
+    defer gc.drop(&heap, s);
+    try std.testing.expectEqualStrings("a\nb\t\"\\A", s.as(value.String).bytes);
 }
 
 test "json frees a partial tree when a heap allocation fails mid-build" {
