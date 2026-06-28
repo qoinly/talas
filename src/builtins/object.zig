@@ -9,6 +9,7 @@ const value = @import("../value.zig");
 const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
+const common = @import("common.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -49,10 +50,14 @@ pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
 // PROPERTY ATTRIBUTES ARE NOT MODELLED (PropKey.flags / Shape.key_flags are always 0), so
 // every own property is treated as enumerable, writable, and configurable. Consequences,
 // stated honestly: getOwnPropertyNames equals keys; getOwnPropertyDescriptor always reports
-// writable/enumerable/configurable true; defineProperty stores desc.value and ignores the
-// attribute flags and any get/set accessor; freeze/seal/preventExtensions are not provided
-// (real descriptor enforcement is not implemented). The methods below pass tests that do
-// not ASSERT attribute enforcement, and never pretend to enforce one.
+// writable/enumerable/configurable true; defineProperty/defineProperties store desc.value and
+// ignore the attribute flags and any get/set accessor. freeze/seal/isFrozen/isSealed and
+// preventExtensions/isExtensible are NOT provided: enforcement needs a per-property
+// non-configurable/non-writable flag plus a per-object extensible bit threaded through the
+// Object.set hot path both VMs share, which is a deeper change than this reflection surface -
+// providing them without enforcement would be a fake the discipline forbids, so they are
+// deferred. The methods below pass tests that do not ASSERT attribute enforcement, and never
+// pretend to enforce one.
 
 /// A fresh empty array (ref 1, owned by the caller), or undefined on OOM.
 fn object_empty_array(heap: *gc.Heap) Value {
@@ -362,6 +367,84 @@ fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Val
     return object_descriptor_of(host, obj.slots[slot]) catch Value.undef;
 }
 
+// SameValue(a, b): like `===`, except NaN equals NaN and +0 does NOT equal -0. Pure.
+fn same_value(a: Value, b: Value) bool {
+    if (a.is(.number) and b.is(.number)) {
+        const x = a.as_number();
+        const y = b.as_number();
+        if (std.math.isNan(x) and std.math.isNan(y)) return true;
+        // Distinguish +0 from -0 by sign bit (x == y is true for them, so guard on it).
+        if (x == 0 and y == 0) return std.math.signbit(x) == std.math.signbit(y);
+        return x == y;
+    }
+    return value.strict_equal(a, b);
+}
+
+/// Object.is(a, b): the SameValue comparison (=== plus NaN===NaN and +0!==-0).
+fn object_is(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    _ = ctx;
+    return Value.from_bool(same_value(common.arg_at(args, 0), common.arg_at(args, 1)));
+}
+
+/// Object.fromEntries(entries): an object built from an array of [key, value] pairs. Each pair
+/// is itself an array; its first element is coerced to a string key, its second is dup'd in as
+/// the value (a missing element reads undefined). A non-array argument or non-array pair yields
+/// undefined / is skipped (the spec iterates any iterable and throws on a non-object entry,
+/// neither of which a Value-returning native can do in this subset).
+fn object_from_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (args.len < 1 or !args[0].is(.array)) return Value.undef;
+    const entries = args[0].as(value.Array);
+    const obj = value.new_object(host.heap) catch return Value.undef;
+    for (entries.items) |pair| {
+        if (!pair.is(.array)) continue; // a non-pair entry is skipped (spec: a TypeError)
+        const p = pair.as(value.Array);
+        const keyv = if (p.items.len >= 1) p.items[0] else Value.undef;
+        const valv = if (p.items.len >= 2) p.items[1] else Value.undef;
+        const name = value.to_string(host.arena, keyv) catch {
+            gc.drop(host.heap, Value.ref(obj));
+            return Value.undef;
+        };
+        const key = host.heap.atoms.intern(host.heap.gpa, name) catch {
+            gc.drop(host.heap, Value.ref(obj));
+            return Value.undef;
+        };
+        gc.dup(valv); // the object's slot owns its own ref; set transfers it in
+        obj.set(host.heap, key, valv) catch {
+            gc.drop(host.heap, valv);
+            gc.drop(host.heap, Value.ref(obj));
+            return Value.undef;
+        };
+    }
+    assert(obj.header.ref_count == 1);
+    return Value.ref(obj);
+}
+
+/// Object.defineProperties(o, descs): apply each own property of `descs` to `o` as a data
+/// descriptor (only the `value` is honored - attributes are not modelled), then return o.
+fn object_define_properties(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (args.len < 2 or !args[0].is(.object)) return object_return_self(args);
+    if (args[1].is(.object)) {
+        object_define_from(host, args[0].as(Object), args[1].as(Object)) catch return Value.undef;
+    }
+    return object_return_self(args);
+}
+
+/// The callable `Object(x)` handler (ToObject): an object/array argument passes through (a new
+/// owned ref), and everything else - undefined, null, or a primitive this subset cannot box -
+/// yields a fresh empty object. Shared by `Object(x)` and `new Object(x)`.
+fn js_object(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const a = common.arg_at(args, 0);
+    if (a.is(.object) or a.is(.array)) {
+        gc.dup(a); // the returned reference is owned by the caller
+        return a;
+    }
+    const obj = value.new_object(host.heap) catch return Value.undef;
+    return Value.ref(obj);
+}
+
 /// Builds the `Object` constructor object on the GC heap: the static reflection methods as
 /// natives, plus a `prototype` property that IS the intrinsic Object.prototype (`proto`) and
 /// the matching `prototype.constructor === Object` back-link. That back-link forms an
@@ -369,6 +452,14 @@ fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Val
 pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const obj = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(obj));
+    // The reserved call/construct handlers make `Object(x)` and `new Object(x)` invocable
+    // (both dispatch to ToObject); they read as no ordinary property since the lexer cannot
+    // produce a leading-NUL key.
+    try obj.set_named(heap, value.call_handler_key, Value.from_native(&js_object));
+    try obj.set_named(heap, value.construct_handler_key, Value.from_native(&js_object));
+    try obj.set_named(heap, "is", Value.from_native(&object_is));
+    try obj.set_named(heap, "fromEntries", Value.from_native(&object_from_entries));
+    try obj.set_named(heap, "defineProperties", Value.from_native(&object_define_properties));
     try obj.set_named(heap, "keys", Value.from_native(&object_keys));
     try obj.set_named(heap, "values", Value.from_native(&object_values));
     try obj.set_named(heap, "entries", Value.from_native(&object_entries));
@@ -393,7 +484,7 @@ pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(obj));
         return e;
     };
-    assert(obj.shape.prop_count == 11);
+    assert(obj.shape.prop_count == 16);
     return obj;
 }
 

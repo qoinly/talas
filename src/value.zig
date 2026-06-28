@@ -328,6 +328,20 @@ pub fn object_call_handler(o: *const Object, atoms: *const atom.AtomTable) ?Nati
     return if (v.is(.native)) v.as_native() else null;
 }
 
+/// The reserved own-key under which a CONSTRUCTABLE host object stores its native construct
+/// handler. Distinct from call_handler_key so a callable object (Symbol) is NOT constructable
+/// while a constructable one (Array, Object) routes `new X(...)` to this handler. A leading NUL
+/// keeps the key unreachable from any identifier the lexer accepts.
+pub const construct_handler_key = "\x00construct";
+
+/// The native construct handler of a constructable host object, or null for one that is not
+/// constructable. Lets the VMs route `new X(...)` to a host native that builds the instance.
+pub fn object_construct_handler(o: *const Object, atoms: *const atom.AtomTable) ?NativeFn {
+    const key = atoms.lookup(construct_handler_key) orelse return null;
+    const v = o.get(key);
+    return if (v.is(.native)) v.as_native() else null;
+}
+
 /// The transition-table key: the parent shape's stable id, the atom of the property
 /// being added, and its flags (always 0 in this subset). All integers, so AutoHashMap hashes the
 /// fields directly. parent_id (not a *Shape) keeps the key computable at free time

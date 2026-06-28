@@ -942,6 +942,19 @@ pub const VmReg = struct {
         assert(argc <= limits.call_args_max);
         const callee = self.reg[win];
         const args = self.reg[win + 1 ..][0..argc];
+        // A CONSTRUCTABLE host object (Array, Object) routes `new X(...)` to its reserved native
+        // construct handler, which returns the instance directly; a callable-but-not-
+        // constructable object (Symbol) has no such handler and is rejected with NotCallable.
+        if (callee.is(.object)) {
+            const cobj = callee.as(value.Object);
+            if (value.object_construct_handler(cobj, &self.heap.atoms)) |handler| {
+                const ctx: *anyopaque = @ptrCast(self.host);
+                const result = handler(ctx, Value.undef, args);
+                self.reclaim_window(win, 1 + @as(u32, argc));
+                self.write(ret_reg, result);
+                return;
+            }
+        }
         if (!callee.is(.closure)) return error.NotCallable;
         const clo = callee.as(Closure);
         if (clo.proto.is_async or clo.proto.is_generator) return error.NotCallable;

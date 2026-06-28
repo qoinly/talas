@@ -1083,6 +1083,20 @@ pub const Vm = struct {
             args[i] = self.pop();
         }
         const callee = self.pop();
+        // A CONSTRUCTABLE host object (Array, Object) routes `new X(...)` to its reserved
+        // native construct handler, which returns the instance directly (no constructor frame);
+        // a callable-but-not-constructable object (Symbol) has no such handler and is rejected.
+        if (callee.is(.object)) {
+            const cobj = callee.as(value.Object);
+            if (value.object_construct_handler(cobj, &self.heap.atoms)) |handler| {
+                const ctx: *anyopaque = @ptrCast(self.host);
+                const result = handler(ctx, Value.undef, args[0..argc]);
+                self.drop_slice(args[0..argc]);
+                gc.drop(self.heap, callee);
+                self.push(result);
+                return;
+            }
+        }
         if (!callee.is(.closure)) {
             self.drop_slice(args[0..argc]);
             gc.drop(self.heap, callee);

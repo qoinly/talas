@@ -582,11 +582,314 @@ fn array_find_index(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return Value.num(-1);
 }
 
+// flatMap(cb): map each element through cb then flatten the result one level - an array result
+// is spread (each of its elements dup'd into the output), any other result is appended as one
+// element. Like map, the callback's RESULT (owned) is what is kept, so no element ref is held
+// across the callback; the spread dups each sub-element and drops the mapped array after.
+fn array_flat_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.array) or args.len < 1) return Value.undef;
+    const arr = this.as(Array);
+    const len = arr.items.len;
+    var out: std.ArrayList(Value) = .empty;
+    var i: usize = 0;
+    while (i < len) : (i += 1) {
+        assert(i < limits.array_len_max);
+        const elem = elem_at(arr, i);
+        const r = host.call_value(args[0], &.{ elem, Value.num(@floatFromInt(i)), this }) catch {
+            for (out.items) |v| gc.drop(host.heap, v);
+            out.deinit(host.heap.gpa);
+            return Value.undef;
+        };
+        if (r.is(.array)) {
+            for (r.as(Array).items) |v| {
+                gc.dup(v); // the output slot owns its own ref on each spread sub-element
+                out.append(host.heap.gpa, v) catch {
+                    gc.drop(host.heap, v);
+                    gc.drop(host.heap, r);
+                    for (out.items) |w| gc.drop(host.heap, w);
+                    out.deinit(host.heap.gpa);
+                    return Value.undef;
+                };
+            }
+            gc.drop(host.heap, r); // the mapped array is consumed; release it
+        } else {
+            out.append(host.heap.gpa, r) catch { // the owned result transfers into the output
+                gc.drop(host.heap, r);
+                for (out.items) |w| gc.drop(host.heap, w);
+                out.deinit(host.heap.gpa);
+                return Value.undef;
+            };
+        }
+    }
+    const slice = out.toOwnedSlice(host.heap.gpa) catch {
+        for (out.items) |v| gc.drop(host.heap, v);
+        out.deinit(host.heap.gpa);
+        return Value.undef;
+    };
+    return array_of(host.heap, slice);
+}
+
+// findLast(cb): the last element (scanning from the end) for which cb is truthy, else undefined.
+// Like find, an owned ref on the candidate is held across the callback, so a callback that drops
+// the element's last array slot cannot leave the returned element dangling.
+fn array_find_last(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.array) or args.len < 1) return Value.undef;
+    const arr = this.as(Array);
+    var i: usize = arr.items.len;
+    while (i > 0) {
+        i -= 1;
+        assert(i < limits.array_len_max);
+        const elem = elem_at(arr, i);
+        gc.dup(elem); // own a ref across the callback (it may drop this element's last slot)
+        const r = host.call_value(args[0], &.{ elem, Value.num(@floatFromInt(i)), this }) catch {
+            gc.drop(host.heap, elem);
+            return Value.undef;
+        };
+        const truthy = r.is_truthy();
+        gc.drop(host.heap, r);
+        if (truthy) return elem; // transfer the held owned ref out to the caller
+        gc.drop(host.heap, elem); // no match: release the held ref
+    }
+    return Value.undef;
+}
+
+// findLastIndex(cb): the index of the last element (scanning from the end) for which cb is
+// truthy, else -1. The index is returned, not the element, so no element ref is held.
+fn array_find_last_index(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.array) or args.len < 1) return Value.num(-1);
+    const arr = this.as(Array);
+    var i: usize = arr.items.len;
+    while (i > 0) {
+        i -= 1;
+        assert(i < limits.array_len_max);
+        const elem = elem_at(arr, i);
+        const r = host.call_value(args[0], &.{ elem, Value.num(@floatFromInt(i)), this }) catch
+            return Value.undef;
+        const truthy = r.is_truthy();
+        gc.drop(host.heap, r);
+        if (truthy) return Value.num(@floatFromInt(i));
+    }
+    return Value.num(-1);
+}
+
+// reduceRight(cb[, init]): fold from the right. With no initial value the accumulator seeds from
+// the last element; an empty array with no initial value yields undefined (a spec TypeError this
+// subset cannot throw). Mirrors reduce's owned-accumulator discipline.
+fn array_reduce_right(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.array) or args.len < 1) return Value.undef;
+    const arr = this.as(Array);
+    const len = arr.items.len;
+    var acc: Value = undefined;
+    var i: isize = undefined;
+    if (args.len >= 2) {
+        acc = args[1];
+        gc.dup(acc); // we own the accumulator
+        i = @as(isize, @intCast(len)) - 1;
+    } else {
+        if (len == 0) return Value.undef;
+        acc = arr.items[len - 1];
+        gc.dup(acc);
+        i = @as(isize, @intCast(len)) - 2;
+    }
+    while (i >= 0) : (i -= 1) {
+        assert(i < @as(isize, @intCast(limits.array_len_max)));
+        const idx: usize = @intCast(i);
+        const elem = elem_at(arr, idx);
+        const r = host.call_value(
+            args[0],
+            &.{ acc, elem, Value.num(@floatFromInt(idx)), this },
+        ) catch {
+            gc.drop(host.heap, acc); // release the in-flight accumulator on a throw
+            return Value.undef;
+        };
+        gc.drop(host.heap, acc); // the prior accumulator is replaced
+        acc = r; // the owned result becomes the new accumulator
+    }
+    return acc; // transfers out to the caller
+}
+
+// copyWithin(target, start?, end?): copy the block [start, end) onto position target IN PLACE,
+// length unchanged, with negative-index normalization. The source and destination overlap, so
+// the source block is first snapshotted into an owned scratch buffer (each value dup'd), then
+// written into the destination (dropping each old occupant) - overlap-safe with no dup/drop
+// ordering hazard. Returns the receiver.
+fn array_copy_within(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.array)) return Value.undef;
+    const arr = this.as(Array);
+    const len = arr.items.len;
+    const to = clamp_index(common.str_to_integer(common.arg_at(args, 0)), len);
+    const from = if (args.len >= 2) clamp_index(common.str_to_integer(args[1]), len) else 0;
+    const final = if (args.len >= 3 and !args[2].is(.undef))
+        clamp_index(common.str_to_integer(args[2]), len)
+    else
+        len;
+    const span = if (final > from) final - from else 0;
+    const count = @min(span, len - to);
+    if (count == 0) {
+        gc.dup(this);
+        return this;
+    }
+    const tmp = host.arena.alloc(Value, count) catch return Value.undef; // scratch snapshot
+    var j: usize = 0;
+    while (j < count) : (j += 1) {
+        assert(from + j < limits.array_len_max);
+        const v = arr.items[from + j];
+        gc.dup(v); // the scratch owns a ref so the source survives the destination drops
+        tmp[j] = v;
+    }
+    j = 0;
+    while (j < count) : (j += 1) {
+        assert(to + j < limits.array_len_max);
+        gc.drop(host.heap, arr.items[to + j]); // release the destination's prior occupant
+        arr.items[to + j] = tmp[j]; // transfer the snapshot's owned ref into the slot
+    }
+    gc.dup(this);
+    return this;
+}
+
+// ---- sort (stable; the comparator re-enters the VM) ----
+
+// Should `x` sort before `y`? With a comparator, x precedes y iff cmp(x, y) < 0 (a NaN result
+// is treated as 0 - equal). With no comparator, the default is ToString ascending (byte order).
+// The comparator can MUTATE or FREE array elements, but x and y are held by the sort's private
+// snapshot buffer (one owned ref each), so they cannot dangle here; only the comparator's owned
+// result is dropped.
+fn sort_before(host: *Host, cmp: ?Value, x: Value, y: Value) anyerror!bool {
+    if (cmp) |c| {
+        const r = try host.call_value(c, &.{ x, y }); // x, y borrowed; call_value dups them
+        const n = value.to_number(r);
+        gc.drop(host.heap, r);
+        return n < 0;
+    }
+    const sx = try value.to_string(host.arena, x);
+    const sy = try value.to_string(host.arena, y);
+    return std.mem.order(u8, sx, sy) == .lt;
+}
+
+// One bottom-up merge pass over `buf` at the given run width, merging adjacent runs into
+// `scratch`, then copying the merged result back into `buf`. Values are only rearranged (plain
+// moves), never dup'd/dropped, since the snapshot owns them throughout. Stable: on a tie the
+// left run's element is taken first.
+fn sort_pass(
+    host: *Host,
+    cmp: ?Value,
+    buf: []Value,
+    scratch: []Value,
+    width: usize,
+) anyerror!void {
+    const n = buf.len;
+    var lo: usize = 0;
+    while (lo < n) : (lo += 2 * width) {
+        const mid = @min(lo + width, n);
+        const hi = @min(lo + 2 * width, n);
+        var i = lo;
+        var j = mid;
+        var k = lo;
+        while (i < mid and j < hi) : (k += 1) {
+            assert(k < limits.array_len_max);
+            // Take the right run's head only when it strictly precedes the left's (stability).
+            if (try sort_before(host, cmp, buf[j], buf[i])) {
+                scratch[k] = buf[j];
+                j += 1;
+            } else {
+                scratch[k] = buf[i];
+                i += 1;
+            }
+        }
+        while (i < mid) : ({
+            i += 1;
+            k += 1;
+        }) scratch[k] = buf[i];
+        while (j < hi) : ({
+            j += 1;
+            k += 1;
+        }) scratch[k] = buf[j];
+        @memcpy(buf[lo..hi], scratch[lo..hi]);
+    }
+}
+
+// sort([cmp]): a STABLE sort, in place, returning the receiver. The elements are snapshotted
+// into an owned buffer first (each dup'd), so a comparator that mutates or frees array elements
+// mid-sort cannot cause a use-after-free - the buffer holds an independent ref on every element.
+// After sorting, the (possibly mutated) array's current contents are dropped and replaced by the
+// sorted snapshot, so the result is deterministic and identical on both backends.
+fn array_sort(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.array)) return Value.undef;
+    const arr = this.as(Array);
+    const len = arr.items.len;
+    if (len <= 1) {
+        gc.dup(this);
+        return this;
+    }
+    const cmp: ?Value = if (args.len >= 1 and !args[0].is(.undef)) args[0] else null;
+    const buf = host.heap.gpa.alloc(Value, len) catch return Value.undef;
+    for (arr.items, 0..) |v, idx| {
+        gc.dup(v); // the snapshot owns its own ref on every element
+        buf[idx] = v;
+    }
+    const scratch = host.heap.gpa.alloc(Value, len) catch {
+        for (buf) |v| gc.drop(host.heap, v);
+        host.heap.gpa.free(buf);
+        return Value.undef;
+    };
+    var width: usize = 1;
+    while (width < len) : (width *= 2) {
+        sort_pass(host, cmp, buf, scratch, width) catch {
+            // A throwing comparator (or OOM) aborts: buf is still a permutation of the `len`
+            // owned snapshot refs, so drop them all and leave the array untouched.
+            for (buf) |v| gc.drop(host.heap, v);
+            host.heap.gpa.free(buf);
+            host.heap.gpa.free(scratch);
+            return Value.undef;
+        };
+    }
+    host.heap.gpa.free(scratch);
+    // Replace the array's (possibly mutated) contents with the sorted snapshot. Re-read items:
+    // the comparator may have reallocated the backing store.
+    const cur = arr.items;
+    for (cur) |v| gc.drop(host.heap, v);
+    host.heap.gpa.free(cur);
+    arr.items = buf; // the snapshot's owned refs transfer into the array
+    gc.dup(this);
+    return this;
+}
+
 // ---- the Array constructor global ----
 
 fn array_is_array(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
     return Value.from_bool(common.arg_at(args, 0).is(.array));
+}
+
+// The callable `Array(...)` / `new Array(...)` handler. A single numeric argument is a length:
+// a fresh array of that many undefined holes (an out-of-range or non-integer length yields
+// undefined, the spec's RangeError this subset cannot throw). Any other argument list becomes
+// the element list, each element dup'd in. `new Array(n)` and `Array(n)` behave identically.
+fn js_array(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (args.len == 1 and args[0].is(.number)) {
+        const n = args[0].as_number();
+        const fmax: f64 = @floatFromInt(limits.array_len_max);
+        if (n < 0 or @floor(n) != n or n > fmax) return Value.undef; // spec: a RangeError
+        const count: usize = @intFromFloat(n);
+        if (count == 0) return empty_array(host.heap);
+        const items = host.heap.gpa.alloc(Value, count) catch return Value.undef;
+        @memset(items, Value.undef); // the holes read as undefined (a no-GC immediate)
+        return array_of(host.heap, items);
+    }
+    if (args.len == 0) return empty_array(host.heap);
+    const items = host.heap.gpa.alloc(Value, args.len) catch return Value.undef;
+    for (args, 0..) |a, i| {
+        gc.dup(a); // the new array's slot owns its own ref
+        items[i] = a;
+    }
+    return array_of(host.heap, items);
 }
 
 pub fn build_array_proto(heap: *gc.Heap) gc.Error!*Object {
@@ -614,21 +917,30 @@ pub fn build_array_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "every", Value.from_native(&array_every));
     try p.set_named(heap, "find", Value.from_native(&array_find));
     try p.set_named(heap, "findIndex", Value.from_native(&array_find_index));
-    assert(p.shape.prop_count == 22);
+    try p.set_named(heap, "findLast", Value.from_native(&array_find_last));
+    try p.set_named(heap, "findLastIndex", Value.from_native(&array_find_last_index));
+    try p.set_named(heap, "flatMap", Value.from_native(&array_flat_map));
+    try p.set_named(heap, "reduceRight", Value.from_native(&array_reduce_right));
+    try p.set_named(heap, "copyWithin", Value.from_native(&array_copy_within));
+    try p.set_named(heap, "sort", Value.from_native(&array_sort));
+    assert(p.shape.prop_count == 28);
     return p;
 }
 
 /// Builds the `Array` constructor object: the `isArray` static, plus a `prototype` property
 /// that IS the intrinsic Array.prototype (`proto`) and the matching
 /// `prototype.constructor === Array` back-link. That back-link forms an Array <-> prototype
-/// reference cycle the cycle collector reclaims at teardown. Calling/constructing the object
-/// (`Array(n)` / `new Array(n)`) is not provided - the VM constructs only closures and calls
-/// only closures/natives, and this subset has no callable-object with own properties, so the
-/// Array <-> isArray statics representation cannot also be a constructor (the Object built-in
-/// hit the same limit).
+/// reference cycle the cycle collector reclaims at teardown. The object is also CALLABLE and
+/// CONSTRUCTABLE via reserved call/construct handlers, so `Array(n)` and `new Array(n)` build
+/// arrays while `Array.isArray` / `Array.prototype` read as ordinary properties.
 pub fn build_array(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const obj = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(obj));
+    // The reserved call/construct handlers make `Array(...)` and `new Array(...)` invocable
+    // (both build an array); they read as no ordinary property since the lexer cannot produce a
+    // leading-NUL key.
+    try obj.set_named(heap, value.call_handler_key, Value.from_native(&js_array));
+    try obj.set_named(heap, value.construct_handler_key, Value.from_native(&js_array));
     try obj.set_named(heap, "isArray", Value.from_native(&array_is_array));
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on the intrinsic
     obj.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
@@ -640,7 +952,7 @@ pub fn build_array(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(obj));
         return e;
     };
-    assert(obj.shape.prop_count == 2);
+    assert(obj.shape.prop_count == 4);
     return obj;
 }
 

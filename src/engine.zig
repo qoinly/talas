@@ -2723,6 +2723,15 @@ test "register backend: the Object builtin matches the stack oracle and leaks no
         // an inherited prop is excluded - keys returns only OWN keys (-> ["own"])
         "var b={i:1}; var c=Object.create(b); c.own=2; JSON.stringify(Object.keys(c))",
         "Object.setPrototypeOf({k:1}, {m:2}).k", // re-prototype keeps own slots -> 1
+        "Object.is(0/0, 0/0)", // SameValue: NaN equals NaN -> true
+        "Object.is(0, -0)", // SameValue: +0 is not -0 -> false
+        "Object.is(1, 1)", // -> true
+        "JSON.stringify(Object.fromEntries([[\"a\",1],[\"b\",2]]))", // -> {"a":1,"b":2}
+        "JSON.stringify(Object())", // ToObject of no argument -> a fresh {} -> "{}"
+        "var o={a:1}; Object(o)===o", // ToObject of an object passes it through -> true
+        "JSON.stringify(new Object())", // new Object() -> a fresh {} -> "{}"
+        // defineProperties applies each data descriptor's value -> 11
+        "var o={}; Object.defineProperties(o,{x:{value:5},y:{value:6}}); o.x+o.y",
     };
     for (scripts) |src| {
         var oracle = try Engine.init(ta);
@@ -2785,6 +2794,27 @@ test "register backend: the Array builtin matches the stack oracle and leaks not
         "[{tag:1}].find((x,i,a)=>{a.pop();return true;}).tag", // -> 1 (element outlives a.pop())
         "[{tag:7},{tag:8}].filter((x,i,a)=>{if(i===0)a.pop();return true;}).length", // -> 2
         "Array.prototype.constructor===Array", // -> true
+        "JSON.stringify([3,1,2].sort())", // default ToString-ascending sort -> [1,2,3]
+        "JSON.stringify([3,1,2].sort((a,b)=>b-a))", // a descending comparator -> [3,2,1]
+        "JSON.stringify([10,9,1,100].sort())", // ToString order, not numeric -> [1,10,100,9]
+        // a STABLE sort keeps equal keys in original order: pair.id ties stay 1,2,3 -> [1,2,3]
+        "JSON.stringify([{k:1,id:1},{k:1,id:2},{k:1,id:3}].sort((a,b)=>a.k-b.k).map((o)=>o.id))",
+        // a comparator that FREES an array element mid-sort: the snapshot owns each element, so
+        // reading a popped element's field does not dangle, and the result has the original
+        // length -> 3 (the UAF/leak guard, identical on both backends).
+        "var a=[{v:3},{v:1},{v:2}]; a.sort((x,y)=>{a.pop();return x.v-y.v;}); a.length",
+        "JSON.stringify([[1],[2,3]].flatMap((x)=>x))", // map then flatten depth 1 -> [1,2,3]
+        "JSON.stringify([1,2,3].flatMap((x)=>[x,x]))", // each element doubled -> [1,1,2,2,3,3]
+        "[1,2,3].findLast((x)=>x<3)", // the last match scanning from the end -> 2
+        "[1,2,3].findLastIndex((x)=>x<3)", // its index -> 1
+        // findLast holds the candidate across the callback, so a.pop() cannot dangle it -> 1
+        "[{tag:1}].findLast((x,i,a)=>{a.pop();return true;}).tag",
+        "[1,2,3].reduceRight((a,b)=>a+\"\"+b)", // fold from the right -> "321"
+        "JSON.stringify([1,2,3,4,5].copyWithin(0,3))", // copy [3,5) onto 0 -> [4,5,3,4,5]
+        "new Array(3).length", // a single numeric arg is a length -> 3
+        "Array(3).length", // identical without new -> 3
+        "JSON.stringify(new Array(1,2,3))", // multiple args are the elements -> [1,2,3]
+        "JSON.stringify(Array(\"a\",\"b\"))", // -> ["a","b"]
     };
     for (scripts) |src| {
         var oracle = try Engine.init(ta);
