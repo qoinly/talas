@@ -1479,77 +1479,6 @@ test "engine: undefined literal, arrow block bodies, and return" {
     try std.testing.expectError(error.ReturnOutsideFunction, engine.run("return 5;"));
 }
 
-test "engine: Math namespace functions" {
-    const ta = std.testing.allocator;
-    var engine = try Engine.init(ta);
-    defer engine.deinit();
-    try register_math(&engine);
-    const Case = struct { src: []const u8, want: f64 };
-    const cases = [_]Case{
-        .{ .src = "Math.floor(2.7);", .want = 2 },
-        .{ .src = "Math.ceil(2.1);", .want = 3 },
-        .{ .src = "Math.round(2.5);", .want = 3 }, // half rounds toward +Infinity
-        .{ .src = "Math.round(-2.5);", .want = -2 },
-        .{ .src = "Math.abs(-4);", .want = 4 },
-        .{ .src = "Math.sqrt(9);", .want = 3 },
-        .{ .src = "Math.pow(2, 10);", .want = 1024 },
-        .{ .src = "Math.min(3, 1, 2);", .want = 1 },
-        .{ .src = "Math.max(3, 1, 2);", .want = 3 },
-    };
-    for (cases) |c| {
-        try engine.run(c.src);
-        try std.testing.expectEqual(c.want, engine.completion().as_number());
-    }
-    // A missing argument is undefined -> NaN.
-    try engine.run("Math.floor();");
-    try std.testing.expect(std.math.isNan(engine.completion().as_number()));
-}
-
-test "engine: the Object constructor global - reflection, prototype, and cycle teardown" {
-    const ta = std.testing.allocator;
-    var engine = try Engine.init(ta);
-    defer engine.deinit(); // asserts the Object <-> prototype constructor cycle is reclaimed
-    try register_std(&engine);
-    // keys/values/entries enumerate own enumerable props in insertion order.
-    try engine.run("JSON.stringify(Object.keys({a:1,b:2,c:3}));");
-    const keys = engine.completion().as(value.String).bytes;
-    try std.testing.expectEqualStrings("[\"a\",\"b\",\"c\"]", keys);
-    try engine.run("JSON.stringify(Object.values({a:1,b:2}));");
-    try std.testing.expectEqualStrings("[1,2]", engine.completion().as(value.String).bytes);
-    try engine.run("JSON.stringify(Object.entries({a:1,b:2}));");
-    const entries = engine.completion().as(value.String).bytes;
-    try std.testing.expectEqualStrings("[[\"a\",1],[\"b\",2]]", entries);
-    // assign copies own enumerable props left-to-right; later sources win.
-    try engine.run("JSON.stringify(Object.assign({}, {a:1}, {a:9, b:2}));");
-    const merged = engine.completion().as(value.String).bytes;
-    try std.testing.expectEqualStrings("{\"a\":9,\"b\":2}", merged);
-    // create sets the prototype; getPrototypeOf reads it back by identity.
-    try engine.run("var p = {tag: 7}; Object.getPrototypeOf(Object.create(p)) === p;");
-    try std.testing.expect(engine.completion().as_bool());
-    // a created object inherits through its prototype but reports only OWN keys.
-    try engine.run("var pp = {inh: 1}; var ch = Object.create(pp); ch.own = 2; ch.inh;");
-    try std.testing.expectEqual(@as(f64, 1), engine.completion().as_number());
-    try engine.run("JSON.stringify(Object.keys(ch));");
-    try std.testing.expectEqualStrings("[\"own\"]", engine.completion().as(value.String).bytes);
-    // defineProperty stores the data value; getOwnPropertyDescriptor reads it back.
-    try engine.run("var o = {}; Object.defineProperty(o, \"x\", {value: 42}); o.x;");
-    try std.testing.expectEqual(@as(f64, 42), engine.completion().as_number());
-    try engine.run("Object.getOwnPropertyDescriptor({a: 5}, \"a\").value;");
-    try std.testing.expectEqual(@as(f64, 5), engine.completion().as_number());
-    // a missing own property has no descriptor.
-    try engine.run("Object.getOwnPropertyDescriptor({a: 5}, \"z\");");
-    try std.testing.expect(engine.completion().is(.undef));
-    // Object.prototype.constructor === Object (the back-link identity).
-    try engine.run("Object.prototype.constructor === Object;");
-    try std.testing.expect(engine.completion().as_bool());
-    // setPrototypeOf re-roots but preserves the object's own slots.
-    try engine.run("var s = {k: 3}; Object.setPrototypeOf(s, {m: 4}); s.k + s.m;");
-    try std.testing.expectEqual(@as(f64, 7), engine.completion().as_number());
-    // empty enumeration is an empty array, not undefined.
-    try engine.run("JSON.stringify(Object.keys({}));");
-    try std.testing.expectEqualStrings("[]", engine.completion().as(value.String).bytes);
-}
-
 test "engine: object literals, property read, and property write" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
@@ -2255,24 +2184,33 @@ pub fn register_error(engine: *Engine) !void {
     try error_b.register_error(&engine.globals, &engine.heap);
 }
 
+/// The standard bundle, in registration order. Adding a built-in to the default set is now a
+/// SINGLE list entry here (no separate edit to register_std), which removes the recurring
+/// merge conflict in the function body. `register_std` iterates this list. Order matters: the
+/// intrinsic prototypes are installed before the constructors that adopt them.
+const std_registrars = .{
+    register_console,
+    register_math,
+    register_prototypes,
+    register_object,
+    register_array,
+    register_string,
+    register_json,
+    register_number,
+    register_reflect,
+    register_boolean,
+    register_symbol,
+    register_date,
+    register_function,
+    register_error,
+};
+
 /// The default host bundle (console + Math + the intrinsic prototypes + Object/String/JSON/
 /// Number/Reflect/Boolean/Date/Error) for hosts that want the standard set; a sandboxed host
-/// instead calls only the registrars it chooses.
+/// instead calls only the registrars it chooses. Iterates `std_registrars` in order; the
+/// `inline for` keeps register_std's error set the exact union of the registrars' (unchanged).
 pub fn register_std(engine: *Engine) !void {
-    try register_console(engine);
-    try register_math(engine);
-    try register_prototypes(engine);
-    try register_object(engine);
-    try register_array(engine);
-    try register_string(engine);
-    try register_json(engine);
-    try register_number(engine);
-    try register_reflect(engine);
-    try register_boolean(engine);
-    try register_symbol(engine);
-    try register_date(engine);
-    try register_function(engine);
-    try register_error(engine);
+    inline for (std_registrars) |register| try register(engine);
 }
 
 test "engine: promiseAll resolves with the array of values" {
@@ -2625,7 +2563,7 @@ fn expect_same_completion(oracle: Value, reg: Value) !void {
 // completion is the number `want` and the two backends agree. Function-bearing scripts keep
 // closures in globals, so the leak oracle is the deinit assert (it drops the globals, releases
 // their programs, and reclaims any clo<->prototype cycle).
-fn expect_fn_num(ta: std.mem.Allocator, src: []const u8, want: f64) !void {
+pub fn expect_fn_num(ta: std.mem.Allocator, src: []const u8, want: f64) !void {
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
     try register_std(&oracle);
@@ -2644,38 +2582,6 @@ fn expect_fn_num(ta: std.mem.Allocator, src: []const u8, want: f64) !void {
         std.debug.print("wrong result on script: {s}\n", .{src});
         return err;
     };
-}
-
-test "Function.prototype call/apply/bind match the oracle on both backends" {
-    const ta = std.testing.allocator;
-    // The explicit-this re-entry (call/apply), partial application (bind), the no-thisArg
-    // (this=undefined) and primitive-thisArg paths, a throwing bound target (swallowed to
-    // undefined, identical on both backends), and nested bind. Every case reduces to a number so
-    // the completion compares format-independently; each runs on BOTH backends byte-identically,
-    // and the deinit leak oracle proves the re-entry + bound slots free cleanly.
-    const f = "function f(a){return this.v+a} var o={v:10}; ";
-    const add2 = "function add2(a,b){return this.v+a+b} var o={v:10}; ";
-    const cases = [_]struct { src: []const u8, want: f64 }{
-        .{ .src = f ++ "f.call(o,5)", .want = 15 }, // call: explicit this + one arg
-        .{ .src = f ++ "f.apply(o,[7])", .want = 17 }, // apply: this + array args
-        // apply with no argsArray -> no arguments.
-        .{ .src = "function fv(){return this.v} var o={v:10}; fv.apply(o)", .want = 10 },
-        .{ .src = f ++ "var g=f.bind(o,3); g()", .want = 13 }, // bind: this + partial arg
-        .{ .src = f ++ "var g2=f.bind(o); g2(8)", .want = 18 }, // bind: this only, call arg
-        .{ .src = add2 ++ "var h=add2.bind(o,3); h(4)", .want = 17 }, // bind partial ++ call concat
-        .{ .src = "function h(){return this===undefined?1:0} h.call()", .want = 1 }, // no thisArg
-        .{ .src = "function h(){return this===undefined?1:0} h.apply()", .want = 1 }, // apply none
-        .{ .src = "function p(){return this} p.call(5)", .want = 5 }, // primitive thisArg
-        // A throwing bound target: the re-entry error is swallowed (a Value-returning native
-        // cannot re-raise it in this subset), so the call yields undefined on both backends.
-        .{ .src = "function bad(){throw 1} var b=bad.bind({});" ++
-            " typeof b()===\"undefined\"?1:0", .want = 1 },
-        // Nested bind: b1 fixes this=o and arg 1; b2 binds b1 (its thisArg ignored) adding arg 2,
-        // so the call reaches f as f.call(o, 1) (f takes one param) -> 11.
-        .{ .src = "function f(a){return this.v+a} var o={v:10};" ++
-            " var b1=f.bind(o,1); var b2=b1.bind({v:99},2); b2()", .want = 11 },
-    };
-    for (cases) |c| try expect_fn_num(ta, c.src, c.want);
 }
 
 test "register backend: numeric scripts match the stack oracle" {
@@ -3501,7 +3407,7 @@ test "register backend: an inherited prototype method reads through the proto ch
 // Runs `src` on the stack oracle and the register backend with the default std bundle, asserts
 // the completion String equals `want` and the two backends agree byte-for-byte, then proves the
 // heap returns to the registered baseline (the leak oracle).
-fn expect_str_method(ta: std.mem.Allocator, src: []const u8, want: []const u8) !void {
+pub fn expect_str_method(ta: std.mem.Allocator, src: []const u8, want: []const u8) !void {
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
     try register_std(&oracle);
@@ -3521,286 +3427,6 @@ fn expect_str_method(ta: std.mem.Allocator, src: []const u8, want: []const u8) !
     };
     try reg.run_register("0"); // drop the completion String back to the registered baseline
     try std.testing.expectEqual(baseline, reg.gc_object_count());
-}
-
-test "String.prototype: the expanded method battery matches the oracle on both backends" {
-    const ta = std.testing.allocator;
-    // Every case ends in a primitive string (numbers/bools are wrapped through String() so the
-    // completion is uniformly a string to compare). Each runs on BOTH backends with a byte-
-    // identical completion and returns the heap to baseline - native correctness + dual-backend
-    // identity + the leak oracle in one pass.
-    const cases = [_][2][]const u8{
-        .{ "\"Hello\".toUpperCase()", "HELLO" },
-        .{ "\"Hello\".toLowerCase()", "hello" },
-        .{ "\"abcdef\".slice(1, 3)", "bc" },
-        .{ "\"abcdef\".slice(-2)", "ef" },
-        .{ "\"abcdef\".substring(4, 1)", "bcd" }, // start > end swaps
-        .{ "\"abcdef\".substr(2, 2)", "cd" },
-        .{ "\"abcdef\".charAt(2)", "c" },
-        .{ "\"abcdef\".at(-1)", "f" },
-        .{ "String(\"abc\".charCodeAt(0))", "97" },
-        .{ "String(\"xyz\".codePointAt(1))", "121" },
-        .{ "String(\"abcabc\".indexOf(\"bc\"))", "1" },
-        .{ "String(\"abcabc\".lastIndexOf(\"bc\"))", "4" },
-        .{ "String(\"abc\".indexOf(\"zz\"))", "-1" },
-        .{ "String(\"abcabc\".includes(\"ca\"))", "true" },
-        .{ "String(\"abc\".startsWith(\"ab\"))", "true" },
-        .{ "String(\"abc\".endsWith(\"bc\"))", "true" },
-        .{ "String(\"abc\".endsWith(\"ab\"))", "false" },
-        .{ "\"  hi  \".trim()", "hi" },
-        .{ "\"  hi  \".trimStart()", "hi  " },
-        .{ "\"  hi  \".trimEnd()", "  hi" },
-        .{ "\"ab\".repeat(3)", "ababab" },
-        .{ "\"ab\".repeat(0)", "" },
-        // repeat's adversarial bounds: a huge finite count, a negative count, and a count
-        // whose product overflows the source cap all yield undefined, never a crash. The
-        // huge-count case is the @intFromFloat-out-of-range regression.
-        .{ "String(\"ab\".repeat(1000000000000000000000))", "undefined" },
-        .{ "String(\"\".repeat(1000000000000000000000))", "" },
-        .{ "String(\"ab\".repeat(-1))", "undefined" },
-        .{ "String(\"abcd\".repeat(20000))", "undefined" },
-        .{ "\"ab\".concat(\"cd\", \"ef\")", "abcdef" },
-        .{ "\"5\".padStart(3, \"0\")", "005" },
-        .{ "\"5\".padEnd(3, \"x\")", "5xx" },
-        .{ "\"abc\".padStart(2)", "abc" }, // target <= length is unchanged
-        .{ "\"abc\".toString()", "abc" },
-        .{ "\"abc\".valueOf()", "abc" },
-        .{ "String(\"abc\".length)", "3" }, // the exotic own length needs no prototype
-    };
-    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
-}
-
-test "String.prototype: replace/replaceAll/split/normalize match the oracle on both backends" {
-    const ta = std.testing.allocator;
-    // The methods added this round. split returns an array (compared via its comma toString and
-    // length); the rest return strings. Every case runs on both backends with a byte-identical
-    // completion and returns the heap to the registered baseline.
-    const cases = [_][2][]const u8{
-        .{ "\"abcabc\".replace(\"bc\", \"X\")", "aXabc" }, // first occurrence only
-        .{ "\"abc\".replace(\"z\", \"X\")", "abc" }, // no match -> unchanged
-        .{ "\"a-b\".replace(\"-\", \"[$&]\")", "a[-]b" }, // $& is the match
-        .{ "\"a.b.c\".replace(\".\", \"$$\")", "a$b.c" }, // $$ is a literal dollar
-        .{ "\"abcabc\".replaceAll(\"bc\", \"X\")", "aXaX" }, // every occurrence
-        .{ "\"abc\".replaceAll(\"\", \"-\")", "-a-b-c-" }, // empty search splits every gap
-        .{ "String(\"a,b,c\".split(\",\"))", "a,b,c" }, // array joins with comma
-        .{ "String(\"a,b,c\".split(\",\").length)", "3" },
-        .{ "String(\"abc\".split(\"\").length)", "3" }, // split into chars
-        .{ "String(\"a,b,c\".split(\",\", 2).length)", "2" }, // limit
-        .{ "String(\"abc\".split(\"x\").length)", "1" }, // no separator found -> whole string
-        .{ "String(\"abc\".split().length)", "1" }, // undefined separator -> [whole]
-        .{ "\"abc\".normalize()", "abc" }, // ASCII is unchanged
-        .{ "\"abc\".toLocaleUpperCase()", "ABC" },
-        .{ "String(\"abc\".isWellFormed())", "true" }, // byte strings are always well-formed
-        .{ "\"abc\".toWellFormed()", "abc" },
-    };
-    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
-}
-
-test "Number: the static and prototype battery matches the oracle on both backends" {
-    const ta = std.testing.allocator;
-    // Predicates, constants (compared, not formatted, so the assertion is format-independent),
-    // the parsers (Number.* and the bare globals), and Number.prototype reached through the
-    // primitive-number get_prop dispatch. Every case ends in a string; both backends must agree
-    // and the heap must return to baseline.
-    const cases = [_][2][]const u8{
-        // Number.isX do not coerce.
-        .{ "String(Number.isInteger(5))", "true" },
-        .{ "String(Number.isInteger(5.5))", "false" },
-        .{ "String(Number.isInteger(\"5\"))", "false" },
-        .{ "String(Number.isNaN(Number.NaN))", "true" },
-        .{ "String(Number.isNaN(5))", "false" },
-        .{ "String(Number.isFinite(5))", "true" },
-        .{ "String(Number.isFinite(Number.POSITIVE_INFINITY))", "false" },
-        .{ "String(Number.isSafeInteger(100))", "true" },
-        .{ "String(Number.isSafeInteger(9007199254740992))", "false" },
-        // Constants by comparison (no float formatting in the assertion).
-        .{ "String(Number.MAX_SAFE_INTEGER === 9007199254740991)", "true" },
-        .{ "String(Number.MAX_VALUE > Number.MAX_SAFE_INTEGER)", "true" },
-        .{ "String(Number.EPSILON > 0)", "true" },
-        .{ "String(Number.MIN_VALUE > 0)", "true" },
-        .{ "String(Number.NEGATIVE_INFINITY < 0)", "true" },
-        .{ "String(Number.POSITIVE_INFINITY > Number.MAX_VALUE)", "true" },
-        // The bare global isNaN / isFinite DO coerce.
-        .{ "String(isNaN(\"abc\"))", "true" },
-        .{ "String(isFinite(\"10\"))", "true" },
-        // parseInt / parseFloat (Number.* and the bare globals share the same function).
-        .{ "String(Number.parseInt(\"42\"))", "42" },
-        .{ "String(Number.parseInt(\"0xff\"))", "255" },
-        .{ "String(Number.parseInt(\"101\", 2))", "5" },
-        .{ "String(Number.parseInt(\"  -17px\"))", "-17" },
-        .{ "String(Number.parseInt(\"xyz\"))", "NaN" },
-        .{ "String(parseInt(\"100\"))", "100" },
-        .{ "String(Number.parseFloat(\"3.14\"))", "3.14" },
-        .{ "String(Number.parseFloat(\"  1.5e3abc\"))", "1500" },
-        .{ "String(parseFloat(\".5\"))", "0.5" },
-        // Number.prototype via the primitive-number get_prop dispatch.
-        .{ "(255).toString(16)", "ff" },
-        .{ "(255).toString(2)", "11111111" },
-        .{ "(8).toString(8)", "10" },
-        .{ "(3.5).toString(2)", "11.1" },
-        .{ "(42).toString()", "42" },
-        .{ "(2).toFixed(2)", "2.00" },
-        .{ "(3.14159).toFixed(2)", "3.14" },
-        .{ "(0).toFixed(0)", "0" },
-        .{ "(123.456).toExponential(2)", "1.23e+2" }, // a non-negative exponent keeps its '+'
-        .{ "(123.456).toExponential()", "1.23456e+2" },
-        .{ "(0.001).toExponential(2)", "1.00e-3" },
-        .{ "(5).toExponential(0)", "5e+0" },
-        .{ "(255).toLocaleString()", "255" }, // no locale data: plain base-10 text
-        .{ "String((42).valueOf())", "42" },
-    };
-    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
-}
-
-test "Reflect: the reflection battery matches the oracle on both backends" {
-    const ta = std.testing.allocator;
-    // get/set/has/ownKeys/getPrototypeOf/setPrototypeOf/defineProperty over the object model.
-    // Every case ends in a string (booleans/arrays wrapped through String()) so both backends'
-    // completions compare byte-for-byte and the heap returns to the registered baseline.
-    const cases = [_][2][]const u8{
-        .{ "String(Reflect.has({a: 1}, \"a\"))", "true" },
-        .{ "String(Reflect.has({a: 1}, \"b\"))", "false" },
-        .{ "String(Reflect.has({}, \"toString\"))", "true" }, // inherited from Object.prototype
-        .{ "String(Reflect.get({a: 5}, \"a\"))", "5" },
-        .{ "String(Reflect.get({a: 5}, \"b\"))", "undefined" },
-        .{ "String(Reflect.get({}, \"toString\") === Object.prototype.toString)", "true" },
-        .{ "var o = {}; String(Reflect.set(o, \"x\", 9)) + \":\" + String(o.x)", "true:9" },
-        .{ "String(Reflect.set(5, \"x\", 9))", "false" }, // a non-object target fails
-        .{ "String(Reflect.ownKeys({a: 1, b: 2}))", "a,b" },
-        .{ "String(Reflect.ownKeys({a: 1, b: 2}).length)", "2" },
-        .{ "String(Reflect.ownKeys({}).length)", "0" },
-        .{ "String(Reflect.getPrototypeOf({}) === Object.prototype)", "true" },
-        // setPrototypeOf re-roots onto a real object, observable through identity + inherited get.
-        .{ "var p = {t: 1}; var o = {}; Reflect.setPrototypeOf(o, p);" ++
-            " String(Reflect.getPrototypeOf(o) === p)", "true" },
-        .{ "var p = {t: 1}; var o = {}; Reflect.setPrototypeOf(o, p);" ++
-            " String(Reflect.get(o, \"t\"))", "1" },
-        .{ "String(Reflect.setPrototypeOf({}, null))", "true" },
-        .{ "var o = {}; String(Reflect.defineProperty(o, \"k\", {value: 7}))" ++
-            " + \":\" + String(o.k)", "true:7" },
-        .{ "String(Reflect.defineProperty(5, \"k\", {value: 7}))", "false" },
-    };
-    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
-}
-
-test "Boolean: the prototype battery matches the oracle on both backends" {
-    const ta = std.testing.allocator;
-    // Boolean.prototype.toString/valueOf reached through the primitive-boolean get_prop dispatch,
-    // plus the Boolean namespace object. Every case ends in a string; both backends must agree
-    // byte-for-byte and the heap returns to the registered baseline.
-    const cases = [_][2][]const u8{
-        .{ "(true).toString()", "true" },
-        .{ "(false).toString()", "false" },
-        .{ "String((true).valueOf())", "true" },
-        .{ "String((false).valueOf())", "false" },
-        .{ "String(typeof Boolean.prototype)", "object" },
-        .{ "String(typeof Boolean.prototype.toString)", "function" },
-        // a missing property on a primitive boolean reads undefined (not a TypeError).
-        .{ "String((true).nope)", "undefined" },
-    };
-    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
-}
-
-test "Date: the static UTC/parse battery matches the oracle on both backends" {
-    const ta = std.testing.allocator;
-    // The pure statics (no clock): Date.UTC field math (including the 2-digit-year and NaN
-    // cases) and the strict ISO 8601 Date.parse (Z, fractional seconds, offsets). Date.now is
-    // tested separately because it reads the host clock. Every case ends in a string.
-    const cases = [_][2][]const u8{
-        .{ "String(Date.UTC(1970, 0, 1))", "0" },
-        .{ "String(Date.UTC(1970, 0, 2))", "86400000" },
-        .{ "String(Date.UTC(2000, 0, 1))", "946684800000" },
-        .{ "String(Date.UTC(1969, 11, 31))", "-86400000" },
-        .{ "String(Date.UTC(-1, 0, 1))", "-62198755200000" }, // a negative year (the era floor)
-        .{ "String(Date.UTC(70, 0, 1))", "0" }, // a two-digit year maps to 1900+year
-        .{ "String(Date.UTC())", "NaN" }, // an absent year is NaN
-        .{ "String(Date.parse(\"1970-01-01\"))", "0" },
-        .{ "String(Date.parse(\"1970-01-02\"))", "86400000" },
-        .{ "String(Date.parse(\"2000-01-01T00:00:00Z\"))", "946684800000" },
-        .{ "String(Date.parse(\"1970-01-01T00:00:00.500Z\"))", "500" },
-        .{ "String(Date.parse(\"2000-01-01T01:00:00+01:00\"))", "946684800000" },
-        .{ "String(Date.parse(\"garbage\"))", "NaN" },
-        .{ "String(typeof Date.now())", "number" },
-    };
-    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
-}
-
-test "Date.prototype: instances + getters + toISOString match the oracle on both backends" {
-    const ta = std.testing.allocator;
-    // new Date(...) builds an instance carrying its epoch ms; the getters decompose it and
-    // toISOString formats it. Every case ends in a string; both backends must agree and the heap
-    // returns to baseline.
-    const cases = [_][2][]const u8{
-        .{ "String(typeof new Date(0))", "object" },
-        .{ "String(new Date(0).getTime())", "0" },
-        .{ "String(new Date(946684800000).getUTCFullYear())", "2000" },
-        .{ "String(new Date(946684800000).getUTCMonth())", "0" },
-        .{ "String(new Date(946684800000).getUTCDate())", "1" },
-        .{ "String(new Date(0).getUTCDay())", "4" }, // the epoch was a Thursday
-        .{ "String(new Date(86400000).getUTCDate())", "2" },
-        .{ "String(new Date(3661123).getUTCHours())", "1" },
-        .{ "String(new Date(3661123).getUTCMinutes())", "1" },
-        .{ "String(new Date(3661123).getUTCSeconds())", "1" },
-        .{ "String(new Date(3661123).getUTCMilliseconds())", "123" },
-        .{ "new Date(0).toISOString()", "1970-01-01T00:00:00.000Z" },
-        .{ "new Date(1700000000123).toISOString()", "2023-11-14T22:13:20.123Z" },
-        .{ "String(new Date(\"2000-01-01T00:00:00.000Z\").getTime())", "946684800000" },
-        .{ "String(new Date(2000, 0, 1).getUTCFullYear())", "2000" }, // fields are UTC here
-        .{ "String(new Date(0).getTimezoneOffset())", "0" },
-        .{ "String(new Date(Number.NaN).getTime())", "NaN" },
-        // setTime mutates the instance, observable through getTime.
-        .{ "var d = new Date(0); d.setTime(1000); String(d.getTime())", "1000" },
-    };
-    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
-}
-
-test "Date.now reports the host-injected time, never the OS clock" {
-    const ta = std.testing.allocator;
-    var e = try Engine.init(ta);
-    defer e.deinit();
-    try register_std(&e);
-    // Unset, the clock is the epoch (deterministic).
-    try e.run("Date.now()");
-    try std.testing.expectEqual(@as(f64, 0), e.completion().as_number());
-    // set_time injects the value Date.now reports, identically on both backends.
-    e.set_time(1700000000000);
-    try e.run("Date.now()");
-    try std.testing.expectEqual(@as(f64, 1700000000000), e.completion().as_number());
-    try e.run_register("Date.now()");
-    try std.testing.expectEqual(@as(f64, 1700000000000), e.completion().as_number());
-    // A far-future host time past the TimeClip range makes `new Date()` an invalid Date (NaN),
-    // not a crash: construct_time clips the host clock before storing it.
-    e.set_time(9000000000000000); // > 8.64e15
-    try e.run("new Date().getTime()");
-    try std.testing.expect(std.math.isNan(e.completion().as_number()));
-}
-
-test "Error: the constructor + subclass battery matches the oracle on both backends" {
-    const ta = std.testing.allocator;
-    // new Error / new TypeError(...) build instances with an own message and an inherited name;
-    // toString joins them; subclass prototypes chain to Error.prototype. Every case ends in a
-    // string; both backends must agree and the heap returns to baseline.
-    const cases = [_][2][]const u8{
-        .{ "new Error(\"boom\").message", "boom" },
-        .{ "new Error(\"boom\").name", "Error" }, // inherited from Error.prototype
-        .{ "new Error(\"boom\").toString()", "Error: boom" },
-        .{ "new Error().message", "" }, // no argument -> inherited empty message
-        .{ "new Error().toString()", "Error" },
-        .{ "new TypeError(\"x\").name", "TypeError" },
-        .{ "new TypeError(\"x\").toString()", "TypeError: x" },
-        .{ "new RangeError(\"y\").message", "y" },
-        .{ "new ReferenceError(\"r\").toString()", "ReferenceError: r" },
-        .{ "new SyntaxError(\"s\").toString()", "SyntaxError: s" },
-        .{ "new EvalError(\"e\").name", "EvalError" },
-        .{ "new URIError(\"u\").name", "URIError" },
-        .{ "TypeError(\"z\").message", "z" }, // callable without new
-        .{ "Error.prototype.name", "Error" },
-        .{ "TypeError.prototype.name", "TypeError" },
-        .{ "String(typeof new TypeError())", "object" },
-        // the subclass prototype chains to Error.prototype.
-        .{ "String(Object.getPrototypeOf(TypeError.prototype) === Error.prototype)", "true" },
-    };
-    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
 
 test "register backend: an object self-cycle is reclaimed by the collector" {

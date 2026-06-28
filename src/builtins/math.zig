@@ -86,3 +86,30 @@ pub fn register_math(globals: *Globals, heap: *gc.Heap) !void {
     const math = try build_math(heap);
     try host_iface.define_global(globals, heap, "Math", Value.ref(math));
 }
+
+test "engine: Math namespace functions" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    var engine = try engine_mod.Engine.init(ta);
+    defer engine.deinit();
+    try engine_mod.register_math(&engine);
+    const Case = struct { src: []const u8, want: f64 };
+    const cases = [_]Case{
+        .{ .src = "Math.floor(2.7);", .want = 2 },
+        .{ .src = "Math.ceil(2.1);", .want = 3 },
+        .{ .src = "Math.round(2.5);", .want = 3 }, // half rounds toward +Infinity
+        .{ .src = "Math.round(-2.5);", .want = -2 },
+        .{ .src = "Math.abs(-4);", .want = 4 },
+        .{ .src = "Math.sqrt(9);", .want = 3 },
+        .{ .src = "Math.pow(2, 10);", .want = 1024 },
+        .{ .src = "Math.min(3, 1, 2);", .want = 1 },
+        .{ .src = "Math.max(3, 1, 2);", .want = 3 },
+    };
+    for (cases) |c| {
+        try engine.run(c.src);
+        try std.testing.expectEqual(c.want, engine.completion().as_number());
+    }
+    // A missing argument is undefined -> NaN.
+    try engine.run("Math.floor();");
+    try std.testing.expect(std.math.isNan(engine.completion().as_number()));
+}

@@ -279,3 +279,32 @@ test "build_error subclass proto+ctor frees every partial allocation under OOM" 
         gc.drop(&heap, Value.ref(base)); // the collector reclaims any surviving cycle at deinit
     }
 }
+
+test "Error: the constructor + subclass battery matches the oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // new Error / new TypeError(...) build instances with an own message and an inherited name;
+    // toString joins them; subclass prototypes chain to Error.prototype. Every case ends in a
+    // string; both backends must agree and the heap returns to baseline.
+    const cases = [_][2][]const u8{
+        .{ "new Error(\"boom\").message", "boom" },
+        .{ "new Error(\"boom\").name", "Error" }, // inherited from Error.prototype
+        .{ "new Error(\"boom\").toString()", "Error: boom" },
+        .{ "new Error().message", "" }, // no argument -> inherited empty message
+        .{ "new Error().toString()", "Error" },
+        .{ "new TypeError(\"x\").name", "TypeError" },
+        .{ "new TypeError(\"x\").toString()", "TypeError: x" },
+        .{ "new RangeError(\"y\").message", "y" },
+        .{ "new ReferenceError(\"r\").toString()", "ReferenceError: r" },
+        .{ "new SyntaxError(\"s\").toString()", "SyntaxError: s" },
+        .{ "new EvalError(\"e\").name", "EvalError" },
+        .{ "new URIError(\"u\").name", "URIError" },
+        .{ "TypeError(\"z\").message", "z" }, // callable without new
+        .{ "Error.prototype.name", "Error" },
+        .{ "TypeError.prototype.name", "TypeError" },
+        .{ "String(typeof new TypeError())", "object" },
+        // the subclass prototype chains to Error.prototype.
+        .{ "String(Object.getPrototypeOf(TypeError.prototype) === Error.prototype)", "true" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}

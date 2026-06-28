@@ -343,3 +343,60 @@ pub fn register_number(globals: *Globals, heap: *gc.Heap) !void {
     try host_iface.define_native(globals, heap, "isFinite", &global_is_finite);
     host_iface.set_kind_proto(heap, .number, proto);
 }
+
+test "Number: the static and prototype battery matches the oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // Predicates, constants (compared, not formatted, so the assertion is format-independent),
+    // the parsers (Number.* and the bare globals), and Number.prototype reached through the
+    // primitive-number get_prop dispatch. Every case ends in a string; both backends must agree
+    // and the heap must return to baseline.
+    const cases = [_][2][]const u8{
+        // Number.isX do not coerce.
+        .{ "String(Number.isInteger(5))", "true" },
+        .{ "String(Number.isInteger(5.5))", "false" },
+        .{ "String(Number.isInteger(\"5\"))", "false" },
+        .{ "String(Number.isNaN(Number.NaN))", "true" },
+        .{ "String(Number.isNaN(5))", "false" },
+        .{ "String(Number.isFinite(5))", "true" },
+        .{ "String(Number.isFinite(Number.POSITIVE_INFINITY))", "false" },
+        .{ "String(Number.isSafeInteger(100))", "true" },
+        .{ "String(Number.isSafeInteger(9007199254740992))", "false" },
+        // Constants by comparison (no float formatting in the assertion).
+        .{ "String(Number.MAX_SAFE_INTEGER === 9007199254740991)", "true" },
+        .{ "String(Number.MAX_VALUE > Number.MAX_SAFE_INTEGER)", "true" },
+        .{ "String(Number.EPSILON > 0)", "true" },
+        .{ "String(Number.MIN_VALUE > 0)", "true" },
+        .{ "String(Number.NEGATIVE_INFINITY < 0)", "true" },
+        .{ "String(Number.POSITIVE_INFINITY > Number.MAX_VALUE)", "true" },
+        // The bare global isNaN / isFinite DO coerce.
+        .{ "String(isNaN(\"abc\"))", "true" },
+        .{ "String(isFinite(\"10\"))", "true" },
+        // parseInt / parseFloat (Number.* and the bare globals share the same function).
+        .{ "String(Number.parseInt(\"42\"))", "42" },
+        .{ "String(Number.parseInt(\"0xff\"))", "255" },
+        .{ "String(Number.parseInt(\"101\", 2))", "5" },
+        .{ "String(Number.parseInt(\"  -17px\"))", "-17" },
+        .{ "String(Number.parseInt(\"xyz\"))", "NaN" },
+        .{ "String(parseInt(\"100\"))", "100" },
+        .{ "String(Number.parseFloat(\"3.14\"))", "3.14" },
+        .{ "String(Number.parseFloat(\"  1.5e3abc\"))", "1500" },
+        .{ "String(parseFloat(\".5\"))", "0.5" },
+        // Number.prototype via the primitive-number get_prop dispatch.
+        .{ "(255).toString(16)", "ff" },
+        .{ "(255).toString(2)", "11111111" },
+        .{ "(8).toString(8)", "10" },
+        .{ "(3.5).toString(2)", "11.1" },
+        .{ "(42).toString()", "42" },
+        .{ "(2).toFixed(2)", "2.00" },
+        .{ "(3.14159).toFixed(2)", "3.14" },
+        .{ "(0).toFixed(0)", "0" },
+        .{ "(123.456).toExponential(2)", "1.23e+2" }, // a non-negative exponent keeps its '+'
+        .{ "(123.456).toExponential()", "1.23456e+2" },
+        .{ "(0.001).toExponential(2)", "1.00e-3" },
+        .{ "(5).toExponential(0)", "5e+0" },
+        .{ "(255).toLocaleString()", "255" }, // no locale data: plain base-10 text
+        .{ "String((42).valueOf())", "42" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}

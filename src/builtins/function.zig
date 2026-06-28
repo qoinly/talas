@@ -211,3 +211,36 @@ pub fn register_function(globals: *Globals, heap: *gc.Heap) !void {
     try host_iface.define_global(globals, heap, "Function", Value.ref(function_obj));
     host_iface.set_kind_proto(heap, .closure, proto);
 }
+
+test "Function.prototype call/apply/bind match the oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // The explicit-this re-entry (call/apply), partial application (bind), the no-thisArg
+    // (this=undefined) and primitive-thisArg paths, a throwing bound target (swallowed to
+    // undefined, identical on both backends), and nested bind. Every case reduces to a number so
+    // the completion compares format-independently; each runs on BOTH backends byte-identically,
+    // and the deinit leak oracle proves the re-entry + bound slots free cleanly.
+    const f = "function f(a){return this.v+a} var o={v:10}; ";
+    const add2 = "function add2(a,b){return this.v+a+b} var o={v:10}; ";
+    const cases = [_]struct { src: []const u8, want: f64 }{
+        .{ .src = f ++ "f.call(o,5)", .want = 15 }, // call: explicit this + one arg
+        .{ .src = f ++ "f.apply(o,[7])", .want = 17 }, // apply: this + array args
+        // apply with no argsArray -> no arguments.
+        .{ .src = "function fv(){return this.v} var o={v:10}; fv.apply(o)", .want = 10 },
+        .{ .src = f ++ "var g=f.bind(o,3); g()", .want = 13 }, // bind: this + partial arg
+        .{ .src = f ++ "var g2=f.bind(o); g2(8)", .want = 18 }, // bind: this only, call arg
+        .{ .src = add2 ++ "var h=add2.bind(o,3); h(4)", .want = 17 }, // bind partial ++ call concat
+        .{ .src = "function h(){return this===undefined?1:0} h.call()", .want = 1 }, // no thisArg
+        .{ .src = "function h(){return this===undefined?1:0} h.apply()", .want = 1 }, // apply none
+        .{ .src = "function p(){return this} p.call(5)", .want = 5 }, // primitive thisArg
+        // A throwing bound target: the re-entry error is swallowed (a Value-returning native
+        // cannot re-raise it in this subset), so the call yields undefined on both backends.
+        .{ .src = "function bad(){throw 1} var b=bad.bind({});" ++
+            " typeof b()===\"undefined\"?1:0", .want = 1 },
+        // Nested bind: b1 fixes this=o and arg 1; b2 binds b1 (its thisArg ignored) adding arg 2,
+        // so the call reaches f as f.call(o, 1) (f takes one param) -> 11.
+        .{ .src = "function f(a){return this.v+a} var o={v:10};" ++
+            " var b1=f.bind(o,1); var b2=b1.bind({v:99},2); b2()", .want = 11 },
+    };
+    for (cases) |c| try engine_mod.expect_fn_num(ta, c.src, c.want);
+}

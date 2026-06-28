@@ -615,3 +615,49 @@ test "build_object frees every partial allocation and leaks nothing under OOM" {
         }
     }
 }
+
+test "engine: the Object constructor global - reflection, prototype, and cycle teardown" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    var engine = try engine_mod.Engine.init(ta);
+    defer engine.deinit(); // asserts the Object <-> prototype constructor cycle is reclaimed
+    try engine_mod.register_std(&engine);
+    // keys/values/entries enumerate own enumerable props in insertion order.
+    try engine.run("JSON.stringify(Object.keys({a:1,b:2,c:3}));");
+    const keys = engine.completion().as(value.String).bytes;
+    try std.testing.expectEqualStrings("[\"a\",\"b\",\"c\"]", keys);
+    try engine.run("JSON.stringify(Object.values({a:1,b:2}));");
+    try std.testing.expectEqualStrings("[1,2]", engine.completion().as(value.String).bytes);
+    try engine.run("JSON.stringify(Object.entries({a:1,b:2}));");
+    const entries = engine.completion().as(value.String).bytes;
+    try std.testing.expectEqualStrings("[[\"a\",1],[\"b\",2]]", entries);
+    // assign copies own enumerable props left-to-right; later sources win.
+    try engine.run("JSON.stringify(Object.assign({}, {a:1}, {a:9, b:2}));");
+    const merged = engine.completion().as(value.String).bytes;
+    try std.testing.expectEqualStrings("{\"a\":9,\"b\":2}", merged);
+    // create sets the prototype; getPrototypeOf reads it back by identity.
+    try engine.run("var p = {tag: 7}; Object.getPrototypeOf(Object.create(p)) === p;");
+    try std.testing.expect(engine.completion().as_bool());
+    // a created object inherits through its prototype but reports only OWN keys.
+    try engine.run("var pp = {inh: 1}; var ch = Object.create(pp); ch.own = 2; ch.inh;");
+    try std.testing.expectEqual(@as(f64, 1), engine.completion().as_number());
+    try engine.run("JSON.stringify(Object.keys(ch));");
+    try std.testing.expectEqualStrings("[\"own\"]", engine.completion().as(value.String).bytes);
+    // defineProperty stores the data value; getOwnPropertyDescriptor reads it back.
+    try engine.run("var o = {}; Object.defineProperty(o, \"x\", {value: 42}); o.x;");
+    try std.testing.expectEqual(@as(f64, 42), engine.completion().as_number());
+    try engine.run("Object.getOwnPropertyDescriptor({a: 5}, \"a\").value;");
+    try std.testing.expectEqual(@as(f64, 5), engine.completion().as_number());
+    // a missing own property has no descriptor.
+    try engine.run("Object.getOwnPropertyDescriptor({a: 5}, \"z\");");
+    try std.testing.expect(engine.completion().is(.undef));
+    // Object.prototype.constructor === Object (the back-link identity).
+    try engine.run("Object.prototype.constructor === Object;");
+    try std.testing.expect(engine.completion().as_bool());
+    // setPrototypeOf re-roots but preserves the object's own slots.
+    try engine.run("var s = {k: 3}; Object.setPrototypeOf(s, {m: 4}); s.k + s.m;");
+    try std.testing.expectEqual(@as(f64, 7), engine.completion().as_number());
+    // empty enumeration is an empty array, not undefined.
+    try engine.run("JSON.stringify(Object.keys({}));");
+    try std.testing.expectEqualStrings("[]", engine.completion().as(value.String).bytes);
+}

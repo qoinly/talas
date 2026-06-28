@@ -67,3 +67,22 @@ pub fn register_boolean(globals: *Globals, heap: *gc.Heap) !void {
     try host_iface.define_global(globals, heap, "Boolean", Value.ref(boolean_obj));
     host_iface.set_kind_proto(heap, .boolean, proto);
 }
+
+test "Boolean: the prototype battery matches the oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // Boolean.prototype.toString/valueOf reached through the primitive-boolean get_prop dispatch,
+    // plus the Boolean namespace object. Every case ends in a string; both backends must agree
+    // byte-for-byte and the heap returns to the registered baseline.
+    const cases = [_][2][]const u8{
+        .{ "(true).toString()", "true" },
+        .{ "(false).toString()", "false" },
+        .{ "String((true).valueOf())", "true" },
+        .{ "String((false).valueOf())", "false" },
+        .{ "String(typeof Boolean.prototype)", "object" },
+        .{ "String(typeof Boolean.prototype.toString)", "function" },
+        // a missing property on a primitive boolean reads undefined (not a TypeError).
+        .{ "String((true).nope)", "undefined" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}

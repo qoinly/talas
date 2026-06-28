@@ -603,3 +603,78 @@ pub fn register_string_proto(heap: *gc.Heap) !void {
 pub fn register_string(globals: *Globals, heap: *gc.Heap) !void {
     try host_iface.define_native(globals, heap, "String", &js_string);
 }
+
+test "String.prototype: the expanded method battery matches the oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // Every case ends in a primitive string (numbers/bools are wrapped through String() so the
+    // completion is uniformly a string to compare). Each runs on BOTH backends with a byte-
+    // identical completion and returns the heap to baseline - native correctness + dual-backend
+    // identity + the leak oracle in one pass.
+    const cases = [_][2][]const u8{
+        .{ "\"Hello\".toUpperCase()", "HELLO" },
+        .{ "\"Hello\".toLowerCase()", "hello" },
+        .{ "\"abcdef\".slice(1, 3)", "bc" },
+        .{ "\"abcdef\".slice(-2)", "ef" },
+        .{ "\"abcdef\".substring(4, 1)", "bcd" }, // start > end swaps
+        .{ "\"abcdef\".substr(2, 2)", "cd" },
+        .{ "\"abcdef\".charAt(2)", "c" },
+        .{ "\"abcdef\".at(-1)", "f" },
+        .{ "String(\"abc\".charCodeAt(0))", "97" },
+        .{ "String(\"xyz\".codePointAt(1))", "121" },
+        .{ "String(\"abcabc\".indexOf(\"bc\"))", "1" },
+        .{ "String(\"abcabc\".lastIndexOf(\"bc\"))", "4" },
+        .{ "String(\"abc\".indexOf(\"zz\"))", "-1" },
+        .{ "String(\"abcabc\".includes(\"ca\"))", "true" },
+        .{ "String(\"abc\".startsWith(\"ab\"))", "true" },
+        .{ "String(\"abc\".endsWith(\"bc\"))", "true" },
+        .{ "String(\"abc\".endsWith(\"ab\"))", "false" },
+        .{ "\"  hi  \".trim()", "hi" },
+        .{ "\"  hi  \".trimStart()", "hi  " },
+        .{ "\"  hi  \".trimEnd()", "  hi" },
+        .{ "\"ab\".repeat(3)", "ababab" },
+        .{ "\"ab\".repeat(0)", "" },
+        // repeat's adversarial bounds: a huge finite count, a negative count, and a count
+        // whose product overflows the source cap all yield undefined, never a crash. The
+        // huge-count case is the @intFromFloat-out-of-range regression.
+        .{ "String(\"ab\".repeat(1000000000000000000000))", "undefined" },
+        .{ "String(\"\".repeat(1000000000000000000000))", "" },
+        .{ "String(\"ab\".repeat(-1))", "undefined" },
+        .{ "String(\"abcd\".repeat(20000))", "undefined" },
+        .{ "\"ab\".concat(\"cd\", \"ef\")", "abcdef" },
+        .{ "\"5\".padStart(3, \"0\")", "005" },
+        .{ "\"5\".padEnd(3, \"x\")", "5xx" },
+        .{ "\"abc\".padStart(2)", "abc" }, // target <= length is unchanged
+        .{ "\"abc\".toString()", "abc" },
+        .{ "\"abc\".valueOf()", "abc" },
+        .{ "String(\"abc\".length)", "3" }, // the exotic own length needs no prototype
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "String.prototype: replace/replaceAll/split/normalize match the oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // The methods added this round. split returns an array (compared via its comma toString and
+    // length); the rest return strings. Every case runs on both backends with a byte-identical
+    // completion and returns the heap to the registered baseline.
+    const cases = [_][2][]const u8{
+        .{ "\"abcabc\".replace(\"bc\", \"X\")", "aXabc" }, // first occurrence only
+        .{ "\"abc\".replace(\"z\", \"X\")", "abc" }, // no match -> unchanged
+        .{ "\"a-b\".replace(\"-\", \"[$&]\")", "a[-]b" }, // $& is the match
+        .{ "\"a.b.c\".replace(\".\", \"$$\")", "a$b.c" }, // $$ is a literal dollar
+        .{ "\"abcabc\".replaceAll(\"bc\", \"X\")", "aXaX" }, // every occurrence
+        .{ "\"abc\".replaceAll(\"\", \"-\")", "-a-b-c-" }, // empty search splits every gap
+        .{ "String(\"a,b,c\".split(\",\"))", "a,b,c" }, // array joins with comma
+        .{ "String(\"a,b,c\".split(\",\").length)", "3" },
+        .{ "String(\"abc\".split(\"\").length)", "3" }, // split into chars
+        .{ "String(\"a,b,c\".split(\",\", 2).length)", "2" }, // limit
+        .{ "String(\"abc\".split(\"x\").length)", "1" }, // no separator found -> whole string
+        .{ "String(\"abc\".split().length)", "1" }, // undefined separator -> [whole]
+        .{ "\"abc\".normalize()", "abc" }, // ASCII is unchanged
+        .{ "\"abc\".toLocaleUpperCase()", "ABC" },
+        .{ "String(\"abc\".isWellFormed())", "true" }, // byte strings are always well-formed
+        .{ "\"abc\".toWellFormed()", "abc" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
