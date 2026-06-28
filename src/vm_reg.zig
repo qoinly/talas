@@ -1487,6 +1487,13 @@ pub const VmReg = struct {
                 }
                 return Value.undef;
             },
+            // A primitive boolean resolves methods through its kind prototype, like a number.
+            .boolean => {
+                if (self.proto_lookup(.boolean, ic.atom)) |hit| {
+                    return dup_value(hit.holder.slots[hit.slot]);
+                }
+                return Value.undef;
+            },
             // A function reads `prototype` (auto-vivified) or one of its own statics; an
             // absent static is undefined. The result is borrowed from the closure's props,
             // so dup_value hands back an owned copy.

@@ -26,6 +26,7 @@ const string_b = @import("builtins/string.zig");
 const number_b = @import("builtins/number.zig");
 const json_b = @import("builtins/json.zig");
 const reflect_b = @import("builtins/reflect.zig");
+const boolean_b = @import("builtins/boolean.zig");
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -2201,9 +2202,15 @@ pub fn register_reflect(engine: *Engine) !void {
     try reflect_b.register_reflect(&engine.globals, &engine.heap);
 }
 
+/// Registers the `Boolean` global and Boolean.prototype (toString/valueOf), wired into
+/// kind_proto so a primitive boolean resolves its methods.
+pub fn register_boolean(engine: *Engine) !void {
+    try boolean_b.register_boolean(&engine.globals, &engine.heap);
+}
+
 /// The default host bundle (console + Math + the intrinsic prototypes + Object/String/JSON/
-/// Number/Reflect) for hosts that want the standard set; a sandboxed host instead calls only
-/// the registrars it chooses.
+/// Number/Reflect/Boolean) for hosts that want the standard set; a sandboxed host instead
+/// calls only the registrars it chooses.
 pub fn register_std(engine: *Engine) !void {
     try register_console(engine);
     try register_math(engine);
@@ -2213,6 +2220,7 @@ pub fn register_std(engine: *Engine) !void {
     try register_json(engine);
     try register_number(engine);
     try register_reflect(engine);
+    try register_boolean(engine);
 }
 
 test "engine: promiseAll resolves with the array of values" {
@@ -3368,6 +3376,24 @@ test "Reflect: the reflection battery matches the oracle on both backends" {
         .{ "var o = {}; String(Reflect.defineProperty(o, \"k\", {value: 7}))" ++
             " + \":\" + String(o.k)", "true:7" },
         .{ "String(Reflect.defineProperty(5, \"k\", {value: 7}))", "false" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "Boolean: the prototype battery matches the oracle on both backends" {
+    const ta = std.testing.allocator;
+    // Boolean.prototype.toString/valueOf reached through the primitive-boolean get_prop dispatch,
+    // plus the Boolean namespace object. Every case ends in a string; both backends must agree
+    // byte-for-byte and the heap returns to the registered baseline.
+    const cases = [_][2][]const u8{
+        .{ "(true).toString()", "true" },
+        .{ "(false).toString()", "false" },
+        .{ "String((true).valueOf())", "true" },
+        .{ "String((false).valueOf())", "false" },
+        .{ "String(typeof Boolean.prototype)", "object" },
+        .{ "String(typeof Boolean.prototype.toString)", "function" },
+        // a missing property on a primitive boolean reads undefined (not a TypeError).
+        .{ "String((true).nope)", "undefined" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
