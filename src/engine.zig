@@ -3166,6 +3166,123 @@ test "register backend: GC-value aliasing, property shuffles, and the set_prop c
     for (scripts) |src| try expect_register_matches(ta, src);
 }
 
+test "exceptions: the catch-only throw/try battery matches the stack oracle on both backends" {
+    const ta = std.testing.allocator;
+    // FUNCTION-FREE catch cases: the caught value is captured in a top-level local and read as
+    // the completion, so expect_register_matches proves byte-identical results AND, after
+    // dropping the completion, a clean heap (the leak oracle) on the register backend.
+    const free = [_][]const u8{
+        "var r = 0; try { throw 1 } catch (e) { r = e } r", // basic throw/catch -> 1
+        "var r = 0; try { throw 2 + 3 } catch (e) { r = e } r", // a thrown expression -> 5
+        "var r = 7; try { r = 1 } catch (e) { r = 2 } r", // no throw: the try body runs -> 1
+        "var r = 5; try {} catch (e) { r = 9 } r", // an empty try, catch never entered -> 5
+        // a throw inside a catch re-caught by an outer try -> 2
+        "var r = 0; try { try { throw 1 } catch (e) { throw e + 1 } } catch (e) { r = e } r",
+        // a bare catch discards the thrown value; the catch body still runs -> 1
+        "var r = 0; try { throw 5 } catch { r = 1 } r",
+    };
+    for (free) |src| try expect_register_matches(ta, src);
+
+    // A thrown STRING (a heap completion), compared by bytes; the helper drops it and checks 0.
+    try expect_register_matches(ta, "var r = 0; try { throw \"boom\" } catch (e) { r = e } r");
+
+    // FUNCTION-BEARING catch cases: a throw crossing function frames, a function that throws
+    // called from inside a try, and return-through-try (the handler must be trimmed so the
+    // return is not caught). The deinit leak assert covers the persisted closures.
+    const fns = [_][]const u8{
+        // a function that throws, called from inside a try -> 42
+        "function boom(){ throw 42 } var r = 0; try { boom() } catch (e) { r = e } r",
+        // a throw across three nested frames caught at the top -> 99
+        "function a(){ throw 99 } function b(){ a() } function c(){ b() }" ++
+            " var r = 0; try { c() } catch (e) { r = e } r",
+        // return THROUGH a try: the handler is trimmed at the frame's return, so the catch does
+        // not swallow the returned value -> 5
+        "function f(){ try { return 5 } catch (e) { return 0 } } f()",
+        // a function that catches its own throw and returns the bound value -> 8
+        "function f(){ var r = 0; try { throw 8 } catch (e) { r = e } return r } f()",
+        // a thrown GC value (an object) caught and a property read off it -> 3
+        "function f(){ try { throw {v: 3} } catch (e) { return e.v } } f()",
+        // a thrown GC value across two frames: a's and b's windows drop on the unwind while the
+        // object survives in the dup/move, landing in the top-level catch -> 5
+        "function a(){ throw {v: 5} } function b(){ a() }" ++
+            " var r = 0; try { b() } catch (e) { r = e.v } r",
+        // a throw from deep inside a value-stack sub-expression: the abandoned operand temps and
+        // the IIFE frame are dropped on the unwind, caught at the outer try -> 7
+        "var r = 0; try { var z = (1 + 2) + (function(){ throw 3 })() } catch (e) { r = 7 } r",
+    };
+    for (fns) |src| try expect_register_fn(ta, src);
+}
+
+test "exceptions: an uncaught throw surfaces error.Thrown with the rendered value (both backends)" {
+    const ta = std.testing.allocator;
+    // An uncaught throw becomes error.Thrown with err_message = the thrown value rendered via
+    // to_string, byte-identical on both backends. The heap returns to baseline (pending_exception
+    // dropped in unwind_all), which the deinit leak assert verifies.
+    const cases = [_]struct { src: []const u8, msg: []const u8 }{
+        .{ .src = "throw 1", .msg = "1" },
+        .{ .src = "throw 2 + 3", .msg = "5" },
+        .{ .src = "throw \"boom\"", .msg = "boom" },
+        .{ .src = "throw true", .msg = "true" },
+        .{ .src = "function f(){ throw 7 } f()", .msg = "7" },
+        // a re-throw from a catch that escapes every handler
+        .{ .src = "try { throw 1 } catch (e) { throw e + 9 }", .msg = "10" },
+    };
+    for (cases) |c| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try std.testing.expectError(error.Thrown, oracle.run_script(c.src));
+        try std.testing.expectEqualStrings(c.msg, oracle.err_message.?);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try std.testing.expectError(error.Thrown, reg.run_register(c.src));
+        try std.testing.expectEqualStrings(c.msg, reg.err_message.?);
+    }
+}
+
+test "exceptions: only a user throw is catchable; engine errors stay fatal (determinism)" {
+    const ta = std.testing.allocator;
+    // A throw handler must catch ONLY error.Thrown. A ReferenceError, a TypeError, and (the
+    // determinism law) fuel exhaustion inside a try must propagate FATALLY past the catch - a
+    // catch that swallowed FuelExhausted would defeat the instruction budget. Identical on both
+    // backends.
+    const ref = "try { missingGlobal } catch (e) { 0 }"; // ReferenceError, not caught
+    const typ = "var x = 5; try { x.field } catch (e) { 0 }"; // TypeError, not caught
+    const fuel = "try { while (1) {} } catch (e) { 0 }"; // FuelExhausted, not caught
+    inline for (.{
+        .{ ref, error.ReferenceError },
+        .{ typ, error.TypeError },
+        .{ fuel, error.FuelExhausted },
+    }) |pair| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try std.testing.expectError(pair[1], oracle.run_script(pair[0]));
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try std.testing.expectError(pair[1], reg.run_register(pair[0]));
+    }
+}
+
+test "exceptions: yield or await inside a try region is rejected at compile on both backends" {
+    const ta = std.testing.allocator;
+    // The coroutine save/restore does not carry the handler stack, so a yield/await whose
+    // suspension could span an open try region is rejected at compile time - identical
+    // TryAcrossYield on both backends. A yield in the CATCH (the try's handler is already
+    // consumed) is allowed, proving the rejection is the try BLOCK only.
+    const rejected = [_][]const u8{
+        "function* g(){ try { yield 1 } catch (e) {} } g()",
+        "async function f(){ try { await 1 } catch (e) {} } f()",
+    };
+    for (rejected) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try std.testing.expectError(error.TryAcrossYield, oracle.run_script(src));
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        // run_register surfaces the raw compile error before the comptime-flag run path maps it.
+        try std.testing.expectError(error.TryAcrossYield, reg.run_register(src));
+    }
+}
+
 test "register backend: a string-valued property overwrite frees the old string once" {
     const ta = std.testing.allocator;
     // set_prop overwriting a string-valued slot must drop the prior occupant EXACTLY once: the

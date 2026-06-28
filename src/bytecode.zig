@@ -53,6 +53,9 @@ pub const Op = enum(u8) {
     return_, // pop the return value, unwind the frame, push it for the caller
     yield, // pop the yielded value, suspend the generator frame to its coroutine
     await_, // pop the awaited value, suspend the async frame until it settles
+    push_handler, // operand: catch_pc -> open a try region recording {fp, catch_pc, sp}
+    pop_handler, // discard the top handler (the try body completed normally)
+    throw_, // pop the value; unwind to the top handler's catch, else raise it uncaught
     halt, // stop the top-level frame
 };
 
@@ -121,6 +124,9 @@ pub const ROp = enum(u8) {
     // settled value lands in reg[dst] (the slot the suspend zeroed).
     r_yield, // yield reg[a]; suspend the frame into its coroutine; resume sent -> reg[dst]
     r_await, // await reg[a]; register the resume, suspend; on settle the value -> reg[dst]
+    r_push_handler, // dst=catch_reg, a=catch_pc -> open a try region recording {fp, catch_pc, dst}
+    r_pop_handler, // discard the top handler (the try body completed normally)
+    r_throw, // a=value reg -> unwind to the top handler's catch (reg[a]->catch_reg), else raise
     r_halt, // stop; the completion value is reg[a]
 };
 

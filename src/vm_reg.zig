@@ -131,6 +131,12 @@ const RegFrame = struct {
     coro: ?*value.Coroutine = null,
 };
 
+// One open try region: catch_pc is the catch entry, catch_reg the frame-relative slot the
+// thrown value is delivered into (the register file has no value stack), fp the frame count at
+// try-entry (the unwind pops callee frames down to it and pop_frame trims a leaving frame's
+// handlers).
+const Handler = struct { fp: u32, catch_pc: u32, catch_reg: u32 };
+
 pub const VmReg = struct {
     heap: *gc.Heap,
     // The host the natives receive as their opaque context; a load/store_global resolves
@@ -151,6 +157,14 @@ pub const VmReg = struct {
     locals_top: u32 = 0,
     frames: [limits.call_depth_max]RegFrame = undefined,
     fp: u32 = 0,
+    // The open-try-region stack: r_push_handler records a Handler, r_pop_handler/r_throw/
+    // pop_frame remove them. hp is the active count.
+    handlers: [limits.handler_stack_max]Handler = undefined,
+    hp: u32 = 0,
+    // The in-flight thrown value during an unwind that escapes this run segment: OWNED while
+    // set, .undef otherwise. It survives the unwind to reach a catch (then becomes .undef) or
+    // is dropped when an uncaught throw tears the run down.
+    pending_exception: Value = Value.undef,
     // One owned reference handed from r_return / r_halt to whoever drove the run (run() for
     // the completion, call_value for a re-entered closure's result). Dropped in unwind_all.
     boundary_result: Value = Value.undef,
@@ -206,6 +220,41 @@ pub const VmReg = struct {
         if (frame.closure) |clo| gc.drop(self.heap, Value.ref(clo));
         self.locals_top = frame.reg_base;
         self.fp -= 1;
+        // Trim handlers that belonged to the leaving frame: a frame that exits via return/halt/
+        // normal flow (or is dropped during an unwind) must leave no handler behind, or a later
+        // throw could jump into a dead frame. A handler's fp is the frame count at try-entry, so
+        // handlers above the new fp belong to the just-popped frame.
+        while (self.hp > 0 and self.handlers[self.hp - 1].fp > self.fp) self.hp -= 1;
+    }
+
+    // Unwinds the in-flight throw to the innermost handler above `boundary_fp` (this run
+    // segment). Drops every callee frame (and its window) down to the handler's frame, then
+    // DELIVERS the already-owned thrown value into the catch slot via write (which drops the
+    // slot's prior occupant, so no dup). Returns false (the caller raises error.Thrown) when no
+    // handler is above the segment boundary. `thrown` carries one owned ref that lands in the
+    // catch slot or, on false, in pending_exception - exactly once either way.
+    fn unwind_to_handler(self: *VmReg, thrown: Value, boundary_fp: u32) bool {
+        if (self.hp == 0 or self.handlers[self.hp - 1].fp <= boundary_fp) return false;
+        const h = self.handlers[self.hp - 1];
+        self.hp -= 1; // consume the handler exactly once
+        // The handler's frame is at or below the throwing frame: a frame above would have been
+        // popped (return/throw), and pop_frame trims a leaving frame's handlers.
+        assert(h.fp <= self.fp);
+        while (self.fp > h.fp) self.pop_frame();
+        assert(self.fp == h.fp);
+        const frame = &self.frames[self.fp - 1];
+        // write drops the catch slot's prior occupant then installs the owned thrown ref.
+        self.write(frame.reg_base + h.catch_reg, thrown);
+        frame.ip = h.catch_pc;
+        return true;
+    }
+
+    // Drops an in-flight thrown value (set when an uncaught throw escapes a run segment) and
+    // clears it, so a partial unwind at a re-entry boundary (call_value, resume_coroutine)
+    // frees it exactly once. A no-op when nothing is in flight (.undef).
+    fn drop_pending_exception(self: *VmReg) void {
+        gc.drop(self.heap, self.pending_exception);
+        self.pending_exception = Value.undef;
     }
 
     // Runs the entry chunk to r_halt and returns the (owned) completion value. On error the
@@ -215,18 +264,35 @@ pub const VmReg = struct {
         assert(self.entry_chunk.reg_code.len > 0);
         try self.push_frame(self.entry_chunk, &.{}, null, self.program, 0, sentinel_return);
         self.run_until(0) catch |err| {
+            // An uncaught throw carries its value in pending_exception; render it into the
+            // arena BEFORE unwind_all drops it (the engine reports this message).
+            if (err == error.Thrown) self.set_thrown_message();
             self.unwind_all();
             return err;
         };
         assert(self.fp == 0);
+        assert(self.hp == 0); // every handler was popped on normal flow or trimmed at frame exit
         const completion = self.boundary_result;
         self.boundary_result = Value.undef;
         return completion;
     }
 
+    // Renders the uncaught exception value as the engine-facing error message. The bytes are
+    // copied into the arena so the message survives unwind_all dropping the value (to_string
+    // aliases a thrown String's heap bytes, which the drop would free).
+    fn set_thrown_message(self: *VmReg) void {
+        const rendered = value.to_string(self.arena, self.pending_exception) catch return;
+        self.err_message = self.arena.dupe(u8, rendered) catch null;
+    }
+
     // Drops the boundary result and every active frame so an aborted run frees all it
     // created; the leak counter returns to baseline.
     fn unwind_all(self: *VmReg) void {
+        // Drop an in-flight thrown value (an uncaught throw) and clear the handler stack so the
+        // teardown is leak-free and the next run starts clean.
+        gc.drop(self.heap, self.pending_exception);
+        self.pending_exception = Value.undef;
+        self.hp = 0;
         gc.drop(self.heap, self.boundary_result);
         self.boundary_result = Value.undef;
         while (self.fp > 0) self.pop_frame();
@@ -671,6 +737,43 @@ pub const VmReg = struct {
                 ip = frame.ip;
                 continue :dispatch code[ip].op;
             },
+            // Opens a try region: record the catch target and the catch-binding slot. A full
+            // handler stack is a fatal resource error (uncatchable, like the limits).
+            .r_push_handler => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                if (self.hp >= limits.handler_stack_max) return error.HandlerOverflow;
+                self.handlers[self.hp] = .{ .fp = self.fp, .catch_pc = i.a, .catch_reg = i.dst };
+                self.hp += 1;
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            // The try body finished normally: discard its handler so a later throw skips it.
+            .r_pop_handler => {
+                self.fuel -|= 1;
+                assert(self.hp > 0);
+                self.hp -= 1;
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            // The thrown value (reg[a]) is dup'd so it survives the window unwind, then moved
+            // into the catch slot (or pending_exception when uncaught in this segment). The
+            // unwind sets frame.ip = catch_pc, so reloading frame/base/ip resumes at the catch.
+            .r_throw => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const v = self.reg[base + i.a];
+                gc.dup(v); // own a ref that survives pop_frame freeing the throwing window
+                if (self.unwind_to_handler(v, boundary_fp)) {
+                    frame = &self.frames[self.fp - 1];
+                    base = frame.reg_base;
+                    code = frame.chunk.reg_code;
+                    ip = frame.ip;
+                    continue :dispatch code[ip].op;
+                }
+                self.pending_exception = v;
+                return error.Thrown;
+            },
             .r_halt => {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -957,6 +1060,7 @@ pub const VmReg = struct {
             gc.drop(self.heap, send); // suspended_start: no suspend expression to receive it
         }
         self.run_until(base_fp) catch |err| {
+            self.drop_pending_exception(); // an uncaught throw escaping the coroutine segment
             while (self.fp > base_fp) self.pop_frame();
             self.locals_top = base_top;
             coro.status = .completed;
@@ -1093,6 +1197,10 @@ pub const VmReg = struct {
                     return err;
                 };
                 self.run_until(boundary) catch |err| {
+                    // An uncaught throw from the re-entered closure leaves pending_exception
+                    // owned; drop it so this partial unwind leaks nothing. pop_frame's trim
+                    // restores hp to the segment baseline as the frames drop.
+                    self.drop_pending_exception();
                     while (self.fp > boundary) self.pop_frame();
                     self.locals_top = sb; // the scratch window was blanked by enter_closure_reg
                     return err;
@@ -1560,6 +1668,50 @@ test "vm_reg: make_closure + call + return delivers the result through the windo
     const r = try vr.run();
     try testing.expectEqual(@as(f64, 11), r.as_number());
     // The closure was created, called, and dropped at the entry unwind (program is null).
+    try testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "vm_reg: a thrown GC value survives the window unwind and reaches the catch (leak-free)" {
+    var heap = gc.Heap.init(testing.allocator);
+    defer heap.deinit();
+    // try { throw {} } catch (e) { e } - reg0 is the catch slot (a pinned local), reg1 the temp
+    // holding the thrown object. r_throw dups the object so it survives pop_frame freeing reg1,
+    // then the unwind writes it into reg0; r_halt delivers reg0 as the completion. A missed dup
+    // would free the object under the catch (a ReleaseSafe trap); a missed drop would leak.
+    const code = [_]RInst{
+        .{ .op = .r_push_handler, .dst = 0, .a = 3 }, // open a try region, catch_reg=0, catch_pc=3
+        .{ .op = .r_make_object, .dst = 1, .a = 0 }, // reg1 = {} (a GC value, owned)
+        .{ .op = .r_throw, .a = 1 }, // throw reg1
+        .{ .op = .r_halt, .a = 0 }, // catch_pc: completion = reg0 (the caught object)
+    };
+    var chunk = reg_chunk(&code, &.{}, 2);
+    var vr = VmReg{ .heap = &heap, .entry_chunk = &chunk };
+    const r = try vr.run();
+    try testing.expect(r.is(.object)); // the thrown object reached the catch
+    try testing.expectEqual(@as(u32, 0), vr.hp); // the handler was consumed by the throw
+    gc.drop(&heap, r); // drop the completion; the heap returns to baseline
+    try testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "vm_reg: a return through a try region trims the handler so the return is not caught" {
+    var heap = gc.Heap.init(testing.allocator);
+    defer heap.deinit();
+    // try { halt 5 } catch (e) { halt 9 } - r_halt unwinds the (only) frame; pop_frame must trim
+    // the still-open handler so a later throw could not jump into the dead frame. Here the halt
+    // simply must NOT be diverted to the catch: the completion is 5, and hp returns to 0.
+    const consts = [_]bc.Constant{ .{ .number = 5 }, .{ .number = 9 } };
+    const code = [_]RInst{
+        .{ .op = .r_push_handler, .dst = 0, .a = 3 }, // open a try region, catch_pc=3
+        .{ .op = .r_const, .dst = 1, .a = 0 }, // reg1 = 5
+        .{ .op = .r_halt, .a = 1 }, // halt 5: pop_frame trims the handler
+        .{ .op = .r_const, .dst = 1, .a = 1 }, // catch_pc (unreached): reg1 = 9
+        .{ .op = .r_halt, .a = 1 },
+    };
+    var chunk = reg_chunk(&code, &consts, 2);
+    var vr = VmReg{ .heap = &heap, .entry_chunk = &chunk };
+    const r = try vr.run();
+    try testing.expectEqual(@as(f64, 5), r.as_number()); // the halt was not diverted to the catch
+    try testing.expectEqual(@as(u32, 0), vr.hp); // the handler was trimmed at the frame exit
     try testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 

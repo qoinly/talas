@@ -96,6 +96,10 @@ const Compiler = struct {
     // function, a function declaration (its name is a real scope binding), and a coroutine
     // (a generator/async frame carries no closure, so load_self is unavailable there).
     self_name: ?[]const u8 = null,
+    // Nesting depth of try BLOCKS currently being compiled (not catch/finally bodies). A
+    // yield/await inside an open try region is rejected: the coroutine save/restore does not
+    // carry the handler stack, so an fp-keyed handler cannot span a suspension.
+    try_depth: u32 = 0,
 
     fn emit(self: *Compiler, op: bc.Op, operand: u32) Error!void {
         if (self.code.items.len >= limits.code_len_max) return error.CodeTooLong;
@@ -272,9 +276,41 @@ const Compiler = struct {
             },
             // Already bound by the scope's hoist pre-pass (callable before its line).
             .fn_decl => {},
+            .throw_ => |operand| {
+                // Evaluate the value, then throw it: the op pops it and unwinds.
+                try self.compile_expr(operand, depth + 1);
+                try self.emit(.throw_, 0);
+            },
+            .try_ => |t| try self.compile_try(t, depth),
             // These statements parse but have no codegen; a script using one stops cleanly here.
-            .throw_, .try_, .switch_, .break_ => return error.Unimplemented,
+            .switch_, .break_ => return error.Unimplemented,
         }
+    }
+
+    // A try/catch (a try with a finally clause, or a try with no catch, returns Unimplemented).
+    // push_handler opens the region over the try block; pop_handler discards it on normal
+    // completion, then a jump skips the catch. The catch entry binds the thrown value (the
+    // unwind pushed it): a NAMED binding is a frame local that reuses an existing same-name slot
+    // or declares a fresh one (the no-block-scope subset, matching the register backend's
+    // dedup); a BARE catch discards it with pop.
+    fn compile_try(self: *Compiler, t: *const ast.Stmt.Try, depth: u32) Error!void {
+        if (t.finally_block != null) return error.Unimplemented; // a finally clause is not compiled
+        const catch_block = t.catch_block orelse return error.Unimplemented; // a catch is required
+        const push_idx = try self.emit_jump(.push_handler); // operand = catch_pc, patched below
+        self.try_depth += 1;
+        for (t.block) |s| try self.compile_stmt(s, depth + 1);
+        self.try_depth -= 1;
+        try self.emit(.pop_handler, 0);
+        const end_jump = try self.emit_jump(.jump);
+        self.patch_jump(push_idx); // catch_pc = the catch entry
+        if (t.catch_binding) |name| {
+            const slot = self.resolve_local(name) orelse try self.declare_local(name, false);
+            try self.emit(.store_local, slot);
+        } else {
+            try self.emit(.pop, 0);
+        }
+        for (catch_block) |s| try self.compile_stmt(s, depth + 1);
+        self.patch_jump(end_jump);
     }
 
     // Compiles the last direct top-level statement so it LEAVES its completion
@@ -452,6 +488,7 @@ const Compiler = struct {
             .func => |func| try self.compile_func(func.*, depth),
             .yield_ => |operand| {
                 if (!self.in_generator) return error.YieldOutsideGenerator;
+                if (self.try_depth > 0) return error.TryAcrossYield;
                 // The yield op pops the value to the resumer; the resume pushes
                 // the sent value back, so the yield expression's result is it.
                 try self.compile_expr(operand, depth + 1);
@@ -459,6 +496,7 @@ const Compiler = struct {
             },
             .await_ => |operand| {
                 if (!self.in_async) return error.AwaitOutsideAsync;
+                if (self.try_depth > 0) return error.TryAcrossYield;
                 // await suspends until the value settles; the resume pushes the
                 // settled value, so the await expression's result is it.
                 try self.compile_expr(operand, depth + 1);

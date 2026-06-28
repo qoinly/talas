@@ -59,6 +59,12 @@ pub const Error = error{
 // r_load_self), or a global. Mirrors compiler.zig's Resolution.
 const Resolution = union(enum) { local: u32, capture: u32, self, global };
 
+// The slot-reservation key for a BARE `catch {}` (no binding). The unwind always delivers the
+// thrown value into a register, so a bare catch still needs a slot; this leading-space name can
+// never be a lexer identifier, so it never collides with a user binding and all bare catches in
+// one function share the one (invisible, discard-only) slot.
+const bare_catch_name = " catch";
+
 // The numeric/comparison op map. Short-circuit `&&`/`||` are folded into jumps, so they are
 // unreachable here, exactly as the stack compiler's binary_op_code.
 fn rop_of(op: ast.Expr.BinaryOp) ROp {
@@ -87,6 +93,8 @@ fn rop_of(op: ast.Expr.BinaryOp) ROp {
 fn dst_is_reg(op: ROp) bool {
     return switch (op) {
         .r_store_global, .r_jump, .r_jump_if_false, .r_jump_if_true, .r_halt, .r_return => false,
+        // r_pop_handler/r_throw carry no dst; r_push_handler's dst IS the catch-binding register.
+        .r_pop_handler, .r_throw => false,
         else => true,
     };
 }
@@ -97,6 +105,8 @@ fn a_is_reg(op: ROp) bool {
     return switch (op) {
         .r_const, .r_make_string, .r_load_global, .r_make_object, .r_jump => false,
         .r_make_closure, .r_load_capture => false,
+        // r_push_handler's a is the catch_pc code target; r_throw's a stays the value register.
+        .r_push_handler => false,
         else => true,
     };
 }
@@ -170,6 +180,10 @@ const RegCompiler = struct {
     // params ride saved_locals, every other live register (body vars and temps) saved_stack -
     // so a yield/await emits b = (free_reg - param_count). Set when params are declared.
     param_count: u32 = 0,
+    // Nesting depth of try BLOCKS currently being compiled (not catch/finally bodies). A
+    // yield/await inside an open try region is rejected: the coroutine save/restore does not
+    // carry the handler stack, so an fp-keyed handler cannot span a suspension.
+    try_depth: u32 = 0,
 
     // The watermark allocator state.
     free_reg: u32 = 0, // high-water cursor; a freed temp is reclaimed lazily, not dropped
@@ -220,6 +234,14 @@ const RegCompiler = struct {
     fn patch_jump_uncond(self: *RegCompiler, index: u32) void {
         assert(index < self.code.items.len);
         assert(self.code.items.len <= 1 << 16); // the target must fit RInst.a (u16)
+        self.code.items[index].a = @intCast(self.code.items.len);
+    }
+
+    // Patch an r_push_handler's catch_pc (its `a`, a code target) once the catch entry is known.
+    fn patch_handler_pc(self: *RegCompiler, index: u32) void {
+        assert(index < self.code.items.len);
+        assert(self.code.items[index].op == .r_push_handler);
+        assert(self.code.items.len <= 1 << 16); // the catch_pc target must fit RInst.a (u16)
         self.code.items[index].a = @intCast(self.code.items.len);
     }
 
@@ -404,10 +426,16 @@ const RegCompiler = struct {
             },
             // A `var` inside a try/catch/finally or a switch case hoists to the enclosing scope
             // (the subset has no block scoping), so its slot must be pre-reserved too: descend
-            // into each body. (The catch binding itself is reserved when the catch compiles.)
+            // into each body. The catch BINDING slot is pre-reserved here as well (invisible
+            // until the catch entry flips it), so the temp watermark sits above it.
             .try_ => |t| {
-                try self.prescan_vars(t.block, depth + 1);
-                if (t.catch_block) |cb| try self.prescan_vars(cb, depth + 1);
+                if (t.catch_block) |cb| {
+                    try self.prereserve_catch(t.catch_binding orelse bare_catch_name);
+                    try self.prescan_vars(t.block, depth + 1);
+                    try self.prescan_vars(cb, depth + 1);
+                } else {
+                    try self.prescan_vars(t.block, depth + 1);
+                }
                 if (t.finally_block) |fb| try self.prescan_vars(fb, depth + 1);
             },
             .switch_ => |sw| for (sw.cases) |case| try self.prescan_vars(case.body, depth + 1),
@@ -419,7 +447,25 @@ const RegCompiler = struct {
 
     fn prereserve_var(self: *RegCompiler, name: []const u8) Error!void {
         assert(name.len > 0);
+        // A top-level var in a function-bearing run is a GLOBAL, not a frame slot - it takes no
+        // reservation (compile_var_decl emits r_store_global and never touches a slot). The
+        // top-level prescan runs in both modes so catch slots are reserved either way, so this
+        // self-skip keeps a function-bearing top level from pinning wasted global-var slots.
+        if (self.enclosing == null and !self.top_level_locals) return;
         // Dedup: a name already reserved (an earlier var, or a param) keeps its one slot.
+        if (self.find_local_any(name) != null) return;
+        const slot = try self.declare_local(name, false, false); // reserved INVISIBLE
+        const r = try self.reserve_reg();
+        assert(r == slot); // a pinned local's declare index IS its register
+    }
+
+    // Pre-reserve the catch-binding slot for a try/catch, INVISIBLE until the catch entry flips
+    // it. Unlike a var, a catch binding is ALWAYS a frame local (even at the top level), so it
+    // takes no global-skip. Dedup with an existing same-name local: the no-block-scope subset
+    // shares the slot (and nested same-name catches share one slot), matching the stack
+    // backend's resolve-or-declare at catch entry, so the two backends stay byte-identical.
+    fn prereserve_catch(self: *RegCompiler, name: []const u8) Error!void {
+        assert(name.len > 0);
         if (self.find_local_any(name) != null) return;
         const slot = try self.declare_local(name, false, false); // reserved INVISIBLE
         const r = try self.reserve_reg();
@@ -434,6 +480,10 @@ const RegCompiler = struct {
     // compile_func. A name already reserved (an earlier var/param) keeps its one slot.
     fn prereserve_fn(self: *RegCompiler, name: []const u8) Error!void {
         assert(name.len > 0);
+        // A top-level function declaration in a function-bearing run is a GLOBAL (no slot);
+        // emit_fn_decl stores it via r_store_global. The top-level prescan now runs in both
+        // modes (catch slots), so skip a top-level-global fn the same way prereserve_var does.
+        if (self.enclosing == null and !self.top_level_locals) return;
         if (self.find_local_any(name) != null) return;
         const slot = try self.declare_local(name, false, false); // reserved INVISIBLE
         const r = try self.reserve_reg();
@@ -572,10 +622,12 @@ const RegCompiler = struct {
             .func => |func| try self.compile_func(func.*, dst, depth),
             .yield_ => |operand| {
                 if (!self.in_generator) return error.YieldOutsideGenerator;
+                if (self.try_depth > 0) return error.TryAcrossYield;
                 try self.compile_suspend(.r_yield, operand, dst, depth);
             },
             .await_ => |operand| {
                 if (!self.in_async) return error.AwaitOutsideAsync;
+                if (self.try_depth > 0) return error.TryAcrossYield;
                 try self.compile_suspend(.r_await, operand, dst, depth);
             },
             // These nodes parse but have no codegen; a script using one stops cleanly here.
@@ -1053,9 +1105,42 @@ const RegCompiler = struct {
             },
             // Already bound by the scope's hoist pre-pass (callable before its line).
             .fn_decl => {},
+            .throw_ => |operand| {
+                // Materialize the value into a temp, then throw it: the op unwinds.
+                const t = try self.reserve_reg();
+                try self.compile_expr_to(operand, t, depth + 1);
+                try self.emit(.r_throw, 0, t, 0);
+                self.shrink_after(t);
+            },
+            .try_ => |t| try self.compile_try(t, depth),
             // These statements parse but have no codegen; a script using one stops cleanly here.
-            .throw_, .try_, .switch_, .break_ => return error.Unimplemented,
+            .switch_, .break_ => return error.Unimplemented,
         }
+    }
+
+    // A try/catch (a try with a finally clause, or a try with no catch, returns Unimplemented).
+    // r_push_handler opens the region over the try block with the PRESCAN-PINNED catch slot as
+    // catch_reg; r_pop_handler discards it on normal completion, then a jump skips the catch.
+    // The unwind writes the thrown value into catch_reg, so a NAMED catch flips its slot visible
+    // at the catch entry (the binding is readable from there onward); a BARE catch leaves its
+    // shared sentinel slot invisible (the value is just discarded at frame unwind).
+    fn compile_try(self: *RegCompiler, t: *const ast.Stmt.Try, depth: u32) Error!void {
+        if (t.finally_block != null) return error.Unimplemented; // a finally clause is not compiled
+        const catch_block = t.catch_block orelse return error.Unimplemented; // a catch is required
+        const catch_slot = self.find_local_any(t.catch_binding orelse bare_catch_name).?;
+        assert(catch_slot < self.local_count());
+        const push_idx: u32 = @intCast(self.code.items.len);
+        try self.emit(.r_push_handler, catch_slot, 0, 0); // a = catch_pc, patched below
+        self.try_depth += 1;
+        for (t.block) |s| try self.compile_stmt(s, depth + 1);
+        self.try_depth -= 1;
+        try self.emit(.r_pop_handler, 0, 0, 0);
+        const end_jump = try self.emit_jump_uncond();
+        self.patch_handler_pc(push_idx); // catch_pc = the catch entry
+        // A named binding is visible from the catch entry onward; a bare catch stays invisible.
+        if (t.catch_binding != null) self.local_visible.items[catch_slot] = true;
+        for (catch_block) |s| try self.compile_stmt(s, depth + 1);
+        self.patch_jump_uncond(end_jump);
     }
 
     fn compile_var_decl(self: *RegCompiler, decl: ast.Stmt.VarDecl, depth: u32) Error!void {
@@ -1262,11 +1347,11 @@ pub fn compile(
         try compiler.emit(.r_undef, t, 0, 0);
         try compiler.emit(.r_halt, 0, t, 0);
     } else {
-        // Script mode pins top-level vars as frame locals: pre-reserve them ALL (the whole
-        // program, including the completion statement) so the temp watermark sits above every
-        // var. A function-bearing run (top_level_locals false) keeps top-level vars as globals -
-        // no slot, no pre-scan.
-        if (top_level_locals) try compiler.prescan_vars(program, 0);
+        // Pre-reserve the top-level frame slots so the temp watermark sits above every one. In
+        // script mode this pins top-level vars as frame locals; in a function-bearing run the
+        // var/fn reservations self-skip (those are globals) but the prescan still runs so any
+        // top-level catch-binding slot is reserved (a catch binding is always a frame local).
+        try compiler.prescan_vars(program, 0);
         // Hoist function declarations before the body runs: top-level ones become globals (a
         // function-bearing run keeps top_level_locals false), so a call before the
         // declaration's line resolves (the prologue defines its helpers this way).
