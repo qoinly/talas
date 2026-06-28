@@ -236,13 +236,64 @@ fn number_to_fixed(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return Value.ref(s);
 }
 
+// JS spells a non-negative exponent with an explicit '+', which Zig's {e} omits; insert it so
+// the text matches (e.g. Zig "1.5e3" -> "1.5e+3"). A negative exponent already carries its '-'.
+fn fix_exponent_sign(arena: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error![]const u8 {
+    const e = std.mem.indexOfScalar(u8, s, 'e') orelse return s;
+    if (e + 1 < s.len and (s[e + 1] == '+' or s[e + 1] == '-')) return s;
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(arena, s[0 .. e + 1]);
+    try buf.append(arena, '+');
+    try buf.appendSlice(arena, s[e + 1 ..]);
+    return buf.items;
+}
+
+// Number.prototype.toExponential(digits): exponential notation with `digits` fractional digits,
+// or as many as needed when the argument is absent. NaN / Infinity keep their words.
+fn number_to_exponential(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.number)) return Value.undef;
+    const n = this.as_number();
+    if (!std.math.isFinite(n)) {
+        const text = value.number_to_string(host.arena, n) catch return Value.undef;
+        const s = value.new_string(host.heap, text) catch return Value.undef;
+        return Value.ref(s);
+    }
+    const digits_arg = arg_at(args, 0);
+    const raw = if (digits_arg.is(.undef))
+        std.fmt.allocPrint(host.arena, "{e}", .{n}) catch return Value.undef
+    else raw: {
+        const d = str_to_integer(digits_arg);
+        if (d < 0 or d > 100) return Value.undef; // a RangeError; natives cannot throw
+        assert(d >= 0);
+        assert(d <= 100);
+        const dn: usize = @intFromFloat(d);
+        break :raw std.fmt.allocPrint(host.arena, "{e:.[1]}", .{ n, dn }) catch return Value.undef;
+    };
+    const text = fix_exponent_sign(host.arena, raw) catch return Value.undef;
+    const s = value.new_string(host.heap, text) catch return Value.undef;
+    return Value.ref(s);
+}
+
+// Number.prototype.toLocaleString: this engine carries no locale data, so it formats like
+// toString (base 10) - no digit grouping.
+fn number_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.number)) return Value.undef;
+    const text = value.number_to_string(host.arena, this.as_number()) catch return Value.undef;
+    const s = value.new_string(host.heap, text) catch return Value.undef;
+    return Value.ref(s);
+}
+
 pub fn build_number_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
     try p.set_named(heap, "toString", Value.from_native(&number_to_string_method));
     try p.set_named(heap, "toFixed", Value.from_native(&number_to_fixed));
+    try p.set_named(heap, "toExponential", Value.from_native(&number_to_exponential));
+    try p.set_named(heap, "toLocaleString", Value.from_native(&number_to_locale_string));
     try p.set_named(heap, "valueOf", Value.from_native(&number_value_of));
-    assert(p.shape.prop_count == 3);
+    assert(p.shape.prop_count == 5);
     return p;
 }
 

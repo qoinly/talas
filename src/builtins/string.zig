@@ -340,6 +340,183 @@ fn string_value_of(_: *anyopaque, this: Value, _: []const Value) Value {
     return this;
 }
 
+// String.prototype.normalize: the engine is ASCII/byte-oriented and ASCII is already in
+// canonical form under every NFC/NFD/NFKC/NFKD normalization, so this returns a copy of the
+// receiver unchanged. The form argument is accepted and ignored (an invalid form is a
+// RangeError in the spec, which a native cannot throw).
+fn string_normalize(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.string)) return Value.undef;
+    const s = value.new_string(host.heap, this.as(value.String).bytes) catch return Value.undef;
+    return Value.ref(s);
+}
+
+// Expand a string replacement template into `buf` for the match `src[start..end]`. Any $x
+// other than $$ / $& / $` / $' stays literal: there are no capture groups without a regex.
+fn append_replacement(
+    buf: *std.ArrayList(u8),
+    arena: std.mem.Allocator,
+    src: []const u8,
+    start: usize,
+    end: usize,
+    repl: []const u8,
+) std.mem.Allocator.Error!void {
+    assert(start <= end);
+    assert(end <= src.len);
+    var i: usize = 0;
+    while (i < repl.len) {
+        if (repl[i] == '$' and i + 1 < repl.len) {
+            switch (repl[i + 1]) {
+                '$' => try buf.append(arena, '$'),
+                '&' => try buf.appendSlice(arena, src[start..end]),
+                '`' => try buf.appendSlice(arena, src[0..start]),
+                '\'' => try buf.appendSlice(arena, src[end..]),
+                else => {
+                    try buf.append(arena, '$');
+                    i += 1;
+                    continue;
+                },
+            }
+            i += 2;
+        } else {
+            try buf.append(arena, repl[i]);
+            i += 1;
+        }
+    }
+}
+
+// String.prototype.replace WITHOUT a regex: replace the FIRST occurrence with $-pattern
+// expansion. A function replacement is not supported - it is ToString'd, not invoked.
+fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.string)) return Value.undef;
+    const src = this.as(value.String).bytes;
+    const search = value.to_string(host.arena, arg_at(args, 0)) catch return Value.undef;
+    const repl = value.to_string(host.arena, arg_at(args, 1)) catch return Value.undef;
+    const pos = std.mem.indexOf(u8, src, search) orelse {
+        const s = value.new_string(host.heap, src) catch return Value.undef;
+        return Value.ref(s);
+    };
+    assert(pos + search.len <= src.len);
+    var buf: std.ArrayList(u8) = .empty;
+    buf.appendSlice(host.arena, src[0..pos]) catch return Value.undef;
+    append_replacement(&buf, host.arena, src, pos, pos + search.len, repl) catch return Value.undef;
+    buf.appendSlice(host.arena, src[pos + search.len ..]) catch return Value.undef;
+    const s = value.new_string(host.heap, buf.items) catch return Value.undef;
+    return Value.ref(s);
+}
+
+// String.prototype.replaceAll WITHOUT a regex: replace EVERY non-overlapping occurrence. An
+// empty search inserts the replacement between every character and at both ends, matching the
+// spec's empty-pattern splitter. The advance-by-match loop is bounded by the source length.
+fn string_replace_all(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.string)) return Value.undef;
+    const src = this.as(value.String).bytes;
+    const search = value.to_string(host.arena, arg_at(args, 0)) catch return Value.undef;
+    const repl = value.to_string(host.arena, arg_at(args, 1)) catch return Value.undef;
+    var buf: std.ArrayList(u8) = .empty;
+    if (search.len == 0) {
+        var k: usize = 0;
+        while (k <= src.len) : (k += 1) {
+            append_replacement(&buf, host.arena, src, k, k, repl) catch return Value.undef;
+            if (k < src.len) buf.append(host.arena, src[k]) catch return Value.undef;
+        }
+    } else {
+        var i: usize = 0;
+        while (i <= src.len) {
+            const rel = std.mem.indexOfPos(u8, src, i, search);
+            const p = rel orelse {
+                buf.appendSlice(host.arena, src[i..]) catch return Value.undef;
+                break;
+            };
+            assert(i <= p);
+            assert(p + search.len <= src.len);
+            buf.appendSlice(host.arena, src[i..p]) catch return Value.undef;
+            append_replacement(&buf, host.arena, src, p, p + search.len, repl) catch
+                return Value.undef;
+            i = p + search.len;
+        }
+    }
+    const s = value.new_string(host.heap, buf.items) catch return Value.undef;
+    return Value.ref(s);
+}
+
+// Materialize a list of byte slices as a fresh heap array of strings (each a new owned String).
+// On any OOM the partially built array is unwound and undefined returned.
+fn strings_to_array(host: *Host, parts: []const []const u8) Value {
+    assert(parts.len <= limits.array_len_max);
+    if (parts.len == 0) {
+        const arr = value.new_array(host.heap, &.{}) catch return Value.undef;
+        return Value.ref(arr);
+    }
+    const items = host.heap.gpa.alloc(Value, parts.len) catch return Value.undef;
+    var built: u32 = 0;
+    for (parts, 0..) |part, i| {
+        const s = value.new_string(host.heap, part) catch {
+            var j: u32 = 0;
+            while (j < built) : (j += 1) gc.drop(host.heap, items[j]);
+            host.heap.gpa.free(items);
+            return Value.undef;
+        };
+        items[i] = Value.ref(s);
+        built += 1;
+    }
+    assert(built == items.len);
+    const arr = value.new_array(host.heap, items) catch {
+        var j: u32 = 0;
+        while (j < built) : (j += 1) gc.drop(host.heap, items[j]);
+        host.heap.gpa.free(items);
+        return Value.undef;
+    };
+    return Value.ref(arr);
+}
+
+// String.prototype.split WITHOUT a regex. An undefined separator yields a single-element array
+// of the whole string; an empty separator splits into characters; otherwise on each occurrence.
+// The result is capped at the array length limit and the optional `limit` argument. The
+// part-collecting loops are bounded by the source length (each advances past its match).
+fn string_split(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.string)) return Value.undef;
+    const src = this.as(value.String).bytes;
+    const limit_arg = arg_at(args, 1);
+    const limit: usize = if (limit_arg.is(.undef)) limits.array_len_max else blk: {
+        const l = str_to_integer(limit_arg);
+        if (l <= 0) break :blk 0;
+        if (l >= @as(f64, @floatFromInt(limits.array_len_max))) break :blk limits.array_len_max;
+        break :blk @intFromFloat(l);
+    };
+    assert(limit <= limits.array_len_max);
+    var parts: std.ArrayList([]const u8) = .empty;
+    const sep_arg = arg_at(args, 0);
+    if (sep_arg.is(.undef)) {
+        if (limit > 0) parts.append(host.arena, src) catch return Value.undef;
+    } else {
+        const sep = value.to_string(host.arena, sep_arg) catch return Value.undef;
+        if (sep.len == 0) {
+            var k: usize = 0;
+            while (k < src.len and parts.items.len < limit) : (k += 1) {
+                parts.append(host.arena, src[k .. k + 1]) catch return Value.undef;
+            }
+        } else {
+            var i: usize = 0;
+            while (parts.items.len < limit) {
+                const rel = std.mem.indexOfPos(u8, src, i, sep);
+                const p = rel orelse {
+                    parts.append(host.arena, src[i..]) catch return Value.undef;
+                    break;
+                };
+                assert(i <= p);
+                assert(p + sep.len <= src.len);
+                parts.append(host.arena, src[i..p]) catch return Value.undef;
+                i = p + sep.len;
+            }
+        }
+    }
+    return strings_to_array(host, parts.items);
+}
+
 pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
@@ -364,9 +541,16 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "concat", Value.from_native(&string_concat));
     try p.set_named(heap, "padStart", Value.from_native(&string_pad_start));
     try p.set_named(heap, "padEnd", Value.from_native(&string_pad_end));
+    try p.set_named(heap, "normalize", Value.from_native(&string_normalize));
+    try p.set_named(heap, "replace", Value.from_native(&string_replace));
+    try p.set_named(heap, "replaceAll", Value.from_native(&string_replace_all));
+    try p.set_named(heap, "split", Value.from_native(&string_split));
+    // toLocale{Upper,Lower}Case have no locale data here, so they are the plain ASCII casers.
+    try p.set_named(heap, "toLocaleUpperCase", Value.from_native(&string_to_upper));
+    try p.set_named(heap, "toLocaleLowerCase", Value.from_native(&string_to_lower));
     try p.set_named(heap, "toString", Value.from_native(&string_value_of));
     try p.set_named(heap, "valueOf", Value.from_native(&string_value_of));
-    assert(p.shape.prop_count == 23);
+    assert(p.shape.prop_count == 29);
     return p;
 }
 
