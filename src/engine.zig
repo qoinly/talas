@@ -25,6 +25,8 @@ const array_b = @import("builtins/array.zig");
 const string_b = @import("builtins/string.zig");
 const number_b = @import("builtins/number.zig");
 const json_b = @import("builtins/json.zig");
+const reflect_b = @import("builtins/reflect.zig");
+const boolean_b = @import("builtins/boolean.zig");
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -2200,9 +2202,21 @@ pub fn register_number(engine: *Engine) !void {
     try number_b.register_number(&engine.globals, &engine.heap);
 }
 
+/// Registers the `Reflect` global (a namespace object: get/set/has/ownKeys/getPrototypeOf/
+/// setPrototypeOf/defineProperty - a reflective layer over the object model).
+pub fn register_reflect(engine: *Engine) !void {
+    try reflect_b.register_reflect(&engine.globals, &engine.heap);
+}
+
+/// Registers the `Boolean` global and Boolean.prototype (toString/valueOf), wired into
+/// kind_proto so a primitive boolean resolves its methods.
+pub fn register_boolean(engine: *Engine) !void {
+    try boolean_b.register_boolean(&engine.globals, &engine.heap);
+}
+
 /// The default host bundle (console + Math + the intrinsic prototypes + Object/String/JSON/
-/// Number) for hosts that want the standard set; a sandboxed host instead calls only the
-/// registrars it chooses.
+/// Number/Reflect/Boolean) for hosts that want the standard set; a sandboxed host instead
+/// calls only the registrars it chooses.
 pub fn register_std(engine: *Engine) !void {
     try register_console(engine);
     try register_math(engine);
@@ -2212,6 +2226,8 @@ pub fn register_std(engine: *Engine) !void {
     try register_string(engine);
     try register_json(engine);
     try register_number(engine);
+    try register_reflect(engine);
+    try register_boolean(engine);
 }
 
 test "engine: promiseAll resolves with the array of values" {
@@ -3395,6 +3411,55 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "(3.14159).toFixed(2)", "3.14" },
         .{ "(0).toFixed(0)", "0" },
         .{ "String((42).valueOf())", "42" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "Reflect: the reflection battery matches the oracle on both backends" {
+    const ta = std.testing.allocator;
+    // get/set/has/ownKeys/getPrototypeOf/setPrototypeOf/defineProperty over the object model.
+    // Every case ends in a string (booleans/arrays wrapped through String()) so both backends'
+    // completions compare byte-for-byte and the heap returns to the registered baseline.
+    const cases = [_][2][]const u8{
+        .{ "String(Reflect.has({a: 1}, \"a\"))", "true" },
+        .{ "String(Reflect.has({a: 1}, \"b\"))", "false" },
+        .{ "String(Reflect.has({}, \"toString\"))", "true" }, // inherited from Object.prototype
+        .{ "String(Reflect.get({a: 5}, \"a\"))", "5" },
+        .{ "String(Reflect.get({a: 5}, \"b\"))", "undefined" },
+        .{ "String(Reflect.get({}, \"toString\") === Object.prototype.toString)", "true" },
+        .{ "var o = {}; String(Reflect.set(o, \"x\", 9)) + \":\" + String(o.x)", "true:9" },
+        .{ "String(Reflect.set(5, \"x\", 9))", "false" }, // a non-object target fails
+        .{ "String(Reflect.ownKeys({a: 1, b: 2}))", "a,b" },
+        .{ "String(Reflect.ownKeys({a: 1, b: 2}).length)", "2" },
+        .{ "String(Reflect.ownKeys({}).length)", "0" },
+        .{ "String(Reflect.getPrototypeOf({}) === Object.prototype)", "true" },
+        // setPrototypeOf re-roots onto a real object, observable through identity + inherited get.
+        .{ "var p = {t: 1}; var o = {}; Reflect.setPrototypeOf(o, p);" ++
+            " String(Reflect.getPrototypeOf(o) === p)", "true" },
+        .{ "var p = {t: 1}; var o = {}; Reflect.setPrototypeOf(o, p);" ++
+            " String(Reflect.get(o, \"t\"))", "1" },
+        .{ "String(Reflect.setPrototypeOf({}, null))", "true" },
+        .{ "var o = {}; String(Reflect.defineProperty(o, \"k\", {value: 7}))" ++
+            " + \":\" + String(o.k)", "true:7" },
+        .{ "String(Reflect.defineProperty(5, \"k\", {value: 7}))", "false" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "Boolean: the prototype battery matches the oracle on both backends" {
+    const ta = std.testing.allocator;
+    // Boolean.prototype.toString/valueOf reached through the primitive-boolean get_prop dispatch,
+    // plus the Boolean namespace object. Every case ends in a string; both backends must agree
+    // byte-for-byte and the heap returns to the registered baseline.
+    const cases = [_][2][]const u8{
+        .{ "(true).toString()", "true" },
+        .{ "(false).toString()", "false" },
+        .{ "String((true).valueOf())", "true" },
+        .{ "String((false).valueOf())", "false" },
+        .{ "String(typeof Boolean.prototype)", "object" },
+        .{ "String(typeof Boolean.prototype.toString)", "function" },
+        // a missing property on a primitive boolean reads undefined (not a TypeError).
+        .{ "String((true).nope)", "undefined" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
