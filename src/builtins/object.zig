@@ -354,16 +354,33 @@ fn object_order_keys(host: *Host, atoms: []u32) void {
 // Own string keys of `arg` as an array of fresh heap strings in spec OwnPropertyKeys order. When
 // `enumerable_only`, non-enumerable keys are dropped (Object.keys); otherwise every own key is
 // reported (Object.getOwnPropertyNames). A non-object yields an empty array.
+// Drop reserved internal keys (NUL-prefixed sentinels - a callable object's call/construct handler,
+// a boxed primitive's backing data slot) from a collected atom array in place, returning the
+// surviving count. These keys are engine internals, never valid JS property names, so the
+// reflection statics (keys/values/entries/getOwnPropertyNames/getOwnPropertyDescriptors) must not
+// report them.
+fn strip_internal_atoms(host: *Host, atoms: []u32) usize {
+    var n: usize = 0;
+    for (atoms) |a| {
+        const nm = host.heap.atoms.name(a);
+        if (nm.len != 0 and nm[0] == 0) continue;
+        atoms[n] = a;
+        n += 1;
+    }
+    return n;
+}
+
 fn object_own_keys(host: *Host, arg: Value, enumerable_only: bool) Value {
     const obj = reflect_object(arg) orelse return object_empty_array(host.heap);
     const n = obj.shape.prop_count;
     if (n == 0) return object_empty_array(host.heap);
     assert(n <= limits.property_count_max);
     const scratch = host.arena.alloc(u32, n) catch return Value.undef; // slot-order scratch
-    const count = if (enumerable_only)
+    const raw = if (enumerable_only)
         value.own_enum_atoms(obj, scratch)
     else
         value.own_atoms(obj, scratch);
+    const count = strip_internal_atoms(host, scratch[0..raw]);
     if (count == 0) return object_empty_array(host.heap);
     const atoms = scratch[0..count];
     object_order_keys(host, atoms);
@@ -461,7 +478,8 @@ fn object_values(ctx: *anyopaque, _: Value, args: []const Value) Value {
     assert(n <= limits.property_count_max);
     assert(obj.slots.len >= n);
     const scratch = host.arena.alloc(u32, n) catch return Value.undef;
-    const count = value.own_enum_atoms(obj, scratch); // enumerable own keys only
+    const raw = value.own_enum_atoms(obj, scratch); // enumerable own keys only
+    const count = strip_internal_atoms(host, scratch[0..raw]);
     if (count == 0) return object_empty_array(host.heap);
     const atoms = scratch[0..count];
     object_order_keys(host, atoms);
@@ -552,7 +570,8 @@ fn object_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
     assert(n <= limits.property_count_max);
     assert(obj.slots.len >= n);
     const scratch = host.arena.alloc(u32, n) catch return Value.undef;
-    const count = value.own_enum_atoms(obj, scratch); // enumerable own keys only
+    const raw = value.own_enum_atoms(obj, scratch); // enumerable own keys only
+    const count = strip_internal_atoms(host, scratch[0..raw]);
     if (count == 0) return object_empty_array(host.heap);
     const atoms = scratch[0..count];
     object_order_keys(host, atoms);
@@ -621,8 +640,30 @@ fn object_return_self(args: []const Value) Value {
     return args[0];
 }
 
-/// Object.setPrototypeOf(o, p): p must be an object or null, else o is returned unchanged.
-/// Re-roots o's shape chain onto p (see value.set_proto); on OOM o is left unchanged.
+// Does `target` lie on `start`'s prototype chain (start included)? The cycle guard for
+// setPrototypeOf - re-rooting `obj` onto a `start` whose chain already passes through `obj` would
+// form a loop, which the spec [[SetPrototypeOf]] rejects. Walks the same intrinsic fall-through as
+// a property lookup, bounded by proto_chain_max.
+fn proto_chain_contains(heap: *gc.Heap, start: *Object, target: *Object) bool {
+    const intrinsic = heap.kind_proto[@intFromEnum(value.Kind.object)];
+    var holder: *Object = start;
+    var depth: u32 = 0;
+    while (true) {
+        if (holder == target) return true;
+        depth += 1;
+        if (depth >= limits.proto_chain_max) return false;
+        if (holder.shape.proto) |next| {
+            holder = next;
+        } else if (intrinsic) |i| {
+            if (holder == i) return false; // reached Object.prototype: the chain ends
+            holder = i;
+        } else return false;
+    }
+}
+
+/// Object.setPrototypeOf(o, p): p must be an object or null. Re-roots o's shape chain onto p (see
+/// value.set_proto). A non-extensible o whose [[Prototype]] would actually change is a TypeError, as
+/// is a change that would make o's chain cyclic; setting the SAME prototype is always allowed.
 fn object_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const o = common.arg_at(args, 0);
@@ -643,7 +684,20 @@ fn object_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     };
     if (!o.is(.object)) return object_return_self(args); // a coercible primitive O is a no-op
-    value.set_proto(host.heap, o.as(Object), new_proto) catch {};
+    const obj = o.as(Object);
+    // SameValue(new_proto, current [[Prototype]]): a no-op (allowed even on a non-extensible o). A
+    // plain object's null shape.proto means it inherits the intrinsic Object.prototype.
+    const cur: ?*Object = obj.shape.proto orelse host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    if (new_proto == cur) return object_return_self(args);
+    if (!obj.extensible) {
+        host.throw_error(.type_error, "Object is not extensible");
+        return Value.undef;
+    }
+    if (new_proto) |np| if (proto_chain_contains(host.heap, np, obj)) {
+        host.throw_error(.type_error, "Cyclic prototype value");
+        return Value.undef;
+    };
+    value.set_proto(host.heap, obj, new_proto) catch {};
     return object_return_self(args);
 }
 
@@ -655,7 +709,8 @@ fn object_copy_into(host: *Host, target: *Object, src: *const Object) gc.Error!v
     assert(n <= limits.property_count_max);
     assert(src.slots.len >= n);
     const scratch = host.arena.alloc(u32, n) catch return error.OutOfMemory;
-    const count = value.own_enum_atoms(src, scratch); // assign copies enumerable own keys only
+    const raw = value.own_enum_atoms(src, scratch); // assign copies enumerable own keys only
+    const count = strip_internal_atoms(host, scratch[0..raw]);
     for (scratch[0..count]) |a| {
         const slot = src.shape.find_slot(a).?;
         const v = src.slots[slot];
@@ -753,7 +808,8 @@ fn object_define_from(host: *Host, target: *Object, descs: *const Object) gc.Err
     assert(n <= limits.property_count_max);
     assert(descs.slots.len >= n);
     const scratch = host.arena.alloc(u32, n) catch return error.OutOfMemory;
-    const count = value.own_enum_atoms(descs, scratch);
+    const raw = value.own_enum_atoms(descs, scratch);
+    const count = strip_internal_atoms(host, scratch[0..raw]);
     // ToPropertyDescriptor: a primitive descriptor is the spec TypeError (e.g.
     // `defineProperties(o, {p: null})` or `{p: ''}`). The spec reads each enumerable descriptor via
     // [[Get]] and throws before any is applied. We can only throw when the map is UNAMBIGUOUSLY a
@@ -809,11 +865,21 @@ fn object_create(ctx: *anyopaque, _: Value, args: []const Value) Value {
         gc.drop(host.heap, Value.ref(obj));
         return Value.undef;
     };
-    if (args.len >= 2 and args[1].is(.object)) {
-        object_define_from(host, obj, args[1].as(Object)) catch {
+    // ObjectDefineProperties(obj, Properties) runs only when Properties is supplied (not undefined);
+    // ToObject(Properties) then throws on null, and a primitive boxes to a wrapper with no own keys.
+    const props = common.arg_at(args, 1);
+    if (args.len >= 2 and !props.is(.undef)) {
+        if (props.is(.nul)) {
             gc.drop(host.heap, Value.ref(obj));
+            host.throw_error(.type_error, "Cannot convert undefined or null to object");
             return Value.undef;
-        };
+        }
+        if (props.is(.object)) {
+            object_define_from(host, obj, props.as(Object)) catch {
+                gc.drop(host.heap, Value.ref(obj));
+                return Value.undef;
+            };
+        }
     }
     assert(obj.header.ref_count == 1);
     return Value.ref(obj);
@@ -942,11 +1008,12 @@ fn object_get_own_descriptors(ctx: *anyopaque, _: Value, args: []const Value) Va
     }
     assert(n <= limits.property_count_max);
     assert(obj.slots.len >= n);
-    const atoms = host.arena.alloc(u32, n) catch {
+    const scratch = host.arena.alloc(u32, n) catch {
         gc.drop(host.heap, Value.ref(out));
         return Value.undef;
     };
-    _ = value.own_atoms(obj, atoms);
+    const raw = value.own_atoms(obj, scratch);
+    const atoms = scratch[0..strip_internal_atoms(host, scratch[0..raw])];
     object_order_keys(host, atoms);
     for (atoms) |a| {
         const sf = obj.shape.find_slot_flags(a).?;
