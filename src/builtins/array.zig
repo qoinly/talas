@@ -55,6 +55,48 @@ fn empty_array(heap: *gc.Heap) Value {
     return Value.ref(arr);
 }
 
+// A generic (array-like) receiver normalized to an Array value the prototype methods can index
+// directly. A real array is BORROWED unchanged (owned == false); any other receiver - a string,
+// an array-like object, or a primitive - is MATERIALIZED into a fresh snapshot array
+// (owned == true) the caller drops. The snapshot mirrors Array.from's gather: a string spreads
+// its bytes as one-char strings, an object reads `length` (ToLength) then its 0..length indices,
+// and a primitive (number/boolean/undefined/null) yields an EMPTY array - the spec's
+// ToObject-then-no-indices, since a Value-returning native cannot raise the null/undefined
+// TypeError ToObject would. So `Array.prototype.slice.call(x)` for a non-array `x` reaches the
+// real per-method logic on a faithful index snapshot. Returns null only on OOM.
+const Recv = struct { val: Value, owned: bool };
+
+fn array_receiver(host: *Host, this: Value) ?Recv {
+    if (this.is(.array)) return .{ .val = this, .owned = false };
+    var list: std.ArrayList(Value) = .empty;
+    // Only a string or an array-like object carries collectable indices; a bare primitive
+    // gathers nothing (an empty snapshot). from_gather returns false only on OOM here.
+    if (this.is(.string) or this.is(.object)) {
+        if (!from_gather(host, this, &list)) {
+            drop_list(host, &list);
+            return null;
+        }
+    }
+    if (list.items.len == 0) {
+        list.deinit(host.heap.gpa);
+        const e = empty_array(host.heap);
+        return if (e.is(.array)) .{ .val = e, .owned = true } else null;
+    }
+    const slice = list.toOwnedSlice(host.heap.gpa) catch {
+        drop_list(host, &list);
+        return null;
+    };
+    const arr = array_of(host.heap, slice); // transfers the snapshot's element refs in
+    return if (arr.is(.array)) .{ .val = arr, .owned = true } else null;
+}
+
+// Release a receiver from array_receiver: the materialized snapshot is dropped; a borrowed real
+// array is left to the VM (the method never owned it). A no-op for the common array fast path.
+fn drop_receiver(host: *Host, r: Recv) void {
+    assert(r.val.is(.array));
+    if (r.owned) gc.drop(host.heap, r.val);
+}
+
 // Clamp a (possibly negative or infinite) relative index to [0, len], the slice/fill/at
 // normalization: a negative index counts from the end, an out-of-range one saturates.
 fn clamp_index(rel: f64, len: usize) usize {
@@ -256,9 +298,10 @@ fn array_splice(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // ---- accessors (no VM re-entry) ----
 
 fn array_at(ctx: *anyopaque, this: Value, args: []const Value) Value {
-    _ = ctx;
-    if (!this.is(.array)) return Value.undef;
-    const arr = this.as(Array);
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const len = arr.items.len;
     const rel = common.str_to_integer(common.arg_at(args, 0));
     const flen: f64 = @floatFromInt(len);
@@ -270,9 +313,10 @@ fn array_at(ctx: *anyopaque, this: Value, args: []const Value) Value {
 }
 
 fn array_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
-    _ = ctx;
-    if (!this.is(.array)) return Value.num(-1);
-    const arr = this.as(Array);
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const recv = array_receiver(host, this) orelse return Value.num(-1);
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const len = arr.items.len;
     const search = common.arg_at(args, 0);
     var k = if (args.len >= 2) clamp_index(common.str_to_integer(args[1]), len) else 0;
@@ -284,9 +328,10 @@ fn array_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
 }
 
 fn array_last_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
-    _ = ctx;
-    if (!this.is(.array)) return Value.num(-1);
-    const arr = this.as(Array);
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const recv = array_receiver(host, this) orelse return Value.num(-1);
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const len = arr.items.len;
     if (len == 0) return Value.num(-1);
     const search = common.arg_at(args, 0);
@@ -308,9 +353,10 @@ fn array_last_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value 
 }
 
 fn array_includes(ctx: *anyopaque, this: Value, args: []const Value) Value {
-    _ = ctx;
-    if (!this.is(.array)) return Value.from_bool(false);
-    const arr = this.as(Array);
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const recv = array_receiver(host, this) orelse return Value.from_bool(false);
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const len = arr.items.len;
     const search = common.arg_at(args, 0);
     var k = if (args.len >= 2) clamp_index(common.str_to_integer(args[1]), len) else 0;
@@ -325,8 +371,9 @@ fn array_includes(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // them with the separator (default ","). The result is a fresh heap string.
 fn array_join(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
-    const arr = this.as(Array);
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const sep: []const u8 = if (args.len >= 1 and !args[0].is(.undef))
         value.to_string(host.arena, args[0]) catch return Value.undef
     else
@@ -347,8 +394,8 @@ fn array_join(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // Object.prototype.toString only when join is not callable - always callable here). A non-array
 // receiver yields undefined. Identical to join() with no separator.
 fn array_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
-    if (!this.is(.array)) return Value.undef;
-    assert(this.is(.array));
+    // join() already normalizes a generic (array-like) receiver, so delegate unconditionally;
+    // a primitive receiver joins its (empty) snapshot to "".
     return array_join(ctx, this, &.{});
 }
 
@@ -357,8 +404,9 @@ fn array_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
 // element through a property lookup, so it coerces like toString). null/undefined join as "".
 fn array_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
-    const arr = this.as(Array);
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     var buf: std.ArrayList(u8) = .empty;
     for (arr.items, 0..) |elem, i| {
         assert(i < limits.array_len_max);
@@ -375,8 +423,9 @@ fn array_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value 
 // normalization; each copied element is dup'd into the new array.
 fn array_slice(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
-    const arr = this.as(Array);
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const len = arr.items.len;
     const start = if (args.len >= 1) clamp_index(common.str_to_integer(args[0]), len) else 0;
     const end = if (args.len >= 2 and !args[1].is(.undef))
@@ -399,8 +448,9 @@ fn array_slice(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // dup'd into the result.
 fn array_concat(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
-    const arr = this.as(Array);
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     var total = arr.items.len;
     for (args) |a| total += if (a.is(.array)) a.as(Array).items.len else 1;
     if (total > limits.array_len_max) return Value.undef;
@@ -453,8 +503,9 @@ fn flat_into(
 
 fn array_flat(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
-    const arr = this.as(Array);
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const depth: u32 = if (args.len == 0) 1 else blk: {
         const n = common.str_to_integer(args[0]);
         if (n <= 0) break :blk 0;
@@ -485,15 +536,17 @@ inline fn elem_at(arr: *const Array, i: usize) Value {
 
 fn array_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array) or args.len < 1) return Value.undef;
-    const arr = this.as(Array);
+    if (args.len < 1) return Value.undef;
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len; // the iterated length, captured once
     var i: usize = 0;
     while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
-        const cb = &.{ elem, Value.num(@floatFromInt(i)), this };
+        const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
         const r = host.call_with_this(args[0], this_arg, cb) catch
             return Value.undef; // a throw stops iteration; nothing partial to release
         gc.drop(host.heap, r); // forEach ignores the callback's result
@@ -503,8 +556,10 @@ fn array_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array) or args.len < 1) return Value.undef;
-    const arr = this.as(Array);
+    if (args.len < 1) return Value.undef;
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len;
     if (len == 0) return empty_array(host.heap);
@@ -516,7 +571,7 @@ fn array_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
         const r = host.call_with_this(
             args[0],
             this_arg,
-            &.{ elem, Value.num(@floatFromInt(built)), this },
+            &.{ elem, Value.num(@floatFromInt(built)), recv.val },
         ) catch {
             // A throw mid-map releases the results built so far and the buffer.
             for (out[0..built]) |v| gc.drop(host.heap, v);
@@ -530,8 +585,10 @@ fn array_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_filter(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array) or args.len < 1) return Value.undef;
-    const arr = this.as(Array);
+    if (args.len < 1) return Value.undef;
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const len = arr.items.len;
     if (len == 0) return empty_array(host.heap);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
@@ -542,7 +599,7 @@ fn array_filter(ctx: *anyopaque, this: Value, args: []const Value) Value {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
         gc.dup(elem); // own a ref across the callback: it may drop this element's last array slot
-        const cb = &.{ elem, Value.num(@floatFromInt(i)), this };
+        const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
         const r = host.call_with_this(args[0], this_arg, cb) catch {
             gc.drop(host.heap, elem); // release the held ref on a throw
             for (out[0..kept]) |v| gc.drop(host.heap, v);
@@ -570,8 +627,10 @@ fn array_filter(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_reduce(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array) or args.len < 1) return Value.undef;
-    const arr = this.as(Array);
+    if (args.len < 1) return Value.undef;
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const len = arr.items.len;
     var i: usize = 0;
     var acc: Value = undefined;
@@ -592,7 +651,7 @@ fn array_reduce(ctx: *anyopaque, this: Value, args: []const Value) Value {
         const elem = elem_at(arr, i);
         const r = host.call_value(
             args[0],
-            &.{ acc, elem, Value.num(@floatFromInt(i)), this },
+            &.{ acc, elem, Value.num(@floatFromInt(i)), recv.val },
         ) catch {
             gc.drop(host.heap, acc); // release the in-flight accumulator on a throw
             return Value.undef;
@@ -605,15 +664,17 @@ fn array_reduce(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_some(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array) or args.len < 1) return Value.from_bool(false);
-    const arr = this.as(Array);
+    if (args.len < 1) return Value.from_bool(false);
+    const recv = array_receiver(host, this) orelse return Value.from_bool(false);
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len;
     var i: usize = 0;
     while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
-        const cb = &.{ elem, Value.num(@floatFromInt(i)), this };
+        const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
         const r = host.call_with_this(args[0], this_arg, cb) catch return Value.undef;
         const truthy = r.is_truthy();
         gc.drop(host.heap, r);
@@ -624,15 +685,17 @@ fn array_some(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_every(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array) or args.len < 1) return Value.from_bool(true);
-    const arr = this.as(Array);
+    if (args.len < 1) return Value.from_bool(true);
+    const recv = array_receiver(host, this) orelse return Value.from_bool(true);
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len;
     var i: usize = 0;
     while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
-        const cb = &.{ elem, Value.num(@floatFromInt(i)), this };
+        const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
         const r = host.call_with_this(args[0], this_arg, cb) catch return Value.undef;
         const truthy = r.is_truthy();
         gc.drop(host.heap, r);
@@ -643,8 +706,10 @@ fn array_every(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_find(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array) or args.len < 1) return Value.undef;
-    const arr = this.as(Array);
+    if (args.len < 1) return Value.undef;
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len;
     var i: usize = 0;
@@ -652,7 +717,7 @@ fn array_find(ctx: *anyopaque, this: Value, args: []const Value) Value {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
         gc.dup(elem); // own a ref across the callback: it may drop this element's last array slot
-        const cb = &.{ elem, Value.num(@floatFromInt(i)), this };
+        const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
         const r = host.call_with_this(args[0], this_arg, cb) catch {
             gc.drop(host.heap, elem); // release the held ref on a throw
             return Value.undef;
@@ -667,15 +732,17 @@ fn array_find(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_find_index(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array) or args.len < 1) return Value.num(-1);
-    const arr = this.as(Array);
+    if (args.len < 1) return Value.num(-1);
+    const recv = array_receiver(host, this) orelse return Value.num(-1);
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len;
     var i: usize = 0;
     while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
-        const cb = &.{ elem, Value.num(@floatFromInt(i)), this };
+        const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
         const r = host.call_with_this(args[0], this_arg, cb) catch return Value.undef;
         const truthy = r.is_truthy();
         gc.drop(host.heap, r);
@@ -690,8 +757,10 @@ fn array_find_index(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // across the callback; the spread dups each sub-element and drops the mapped array after.
 fn array_flat_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array) or args.len < 1) return Value.undef;
-    const arr = this.as(Array);
+    if (args.len < 1) return Value.undef;
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len;
     var out: std.ArrayList(Value) = .empty;
@@ -699,7 +768,7 @@ fn array_flat_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
     while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
-        const cb = &.{ elem, Value.num(@floatFromInt(i)), this };
+        const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
         const r = host.call_with_this(args[0], this_arg, cb) catch {
             for (out.items) |v| gc.drop(host.heap, v);
             out.deinit(host.heap.gpa);
@@ -739,8 +808,10 @@ fn array_flat_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // the element's last array slot cannot leave the returned element dangling.
 fn array_find_last(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array) or args.len < 1) return Value.undef;
-    const arr = this.as(Array);
+    if (args.len < 1) return Value.undef;
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     var i: usize = arr.items.len;
     while (i > 0) {
@@ -748,7 +819,7 @@ fn array_find_last(ctx: *anyopaque, this: Value, args: []const Value) Value {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
         gc.dup(elem); // own a ref across the callback (it may drop this element's last slot)
-        const cb = &.{ elem, Value.num(@floatFromInt(i)), this };
+        const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
         const r = host.call_with_this(args[0], this_arg, cb) catch {
             gc.drop(host.heap, elem);
             return Value.undef;
@@ -765,15 +836,17 @@ fn array_find_last(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // truthy, else -1. The index is returned, not the element, so no element ref is held.
 fn array_find_last_index(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array) or args.len < 1) return Value.num(-1);
-    const arr = this.as(Array);
+    if (args.len < 1) return Value.num(-1);
+    const recv = array_receiver(host, this) orelse return Value.num(-1);
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     var i: usize = arr.items.len;
     while (i > 0) {
         i -= 1;
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
-        const cb = &.{ elem, Value.num(@floatFromInt(i)), this };
+        const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
         const r = host.call_with_this(args[0], this_arg, cb) catch return Value.undef;
         const truthy = r.is_truthy();
         gc.drop(host.heap, r);
@@ -787,8 +860,10 @@ fn array_find_last_index(ctx: *anyopaque, this: Value, args: []const Value) Valu
 // subset cannot throw). Mirrors reduce's owned-accumulator discipline.
 fn array_reduce_right(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array) or args.len < 1) return Value.undef;
-    const arr = this.as(Array);
+    if (args.len < 1) return Value.undef;
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const len = arr.items.len;
     var acc: Value = undefined;
     var i: isize = undefined;
@@ -808,7 +883,7 @@ fn array_reduce_right(ctx: *anyopaque, this: Value, args: []const Value) Value {
         const elem = elem_at(arr, idx);
         const r = host.call_value(
             args[0],
-            &.{ acc, elem, Value.num(@floatFromInt(idx)), this },
+            &.{ acc, elem, Value.num(@floatFromInt(idx)), recv.val },
         ) catch {
             gc.drop(host.heap, acc); // release the in-flight accumulator on a throw
             return Value.undef;
@@ -1075,23 +1150,23 @@ fn make_array_iterator(heap: *gc.Heap, arr_val: Value, kind: f64) Value {
 
 fn array_entries(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
-    assert(this.is(.array));
-    return make_array_iterator(host.heap, this, iter_kind_entries);
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv); // make_array_iterator dups the backing array
+    return make_array_iterator(host.heap, recv.val, iter_kind_entries);
 }
 
 fn array_keys(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
-    assert(this.is(.array));
-    return make_array_iterator(host.heap, this, iter_kind_keys);
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    return make_array_iterator(host.heap, recv.val, iter_kind_keys);
 }
 
 fn array_values(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
-    assert(this.is(.array));
-    return make_array_iterator(host.heap, this, iter_kind_values);
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    return make_array_iterator(host.heap, recv.val, iter_kind_values);
 }
 
 // ---- the ES2023 copying methods (toReversed / toSorted / with / toSpliced) ----
@@ -1100,8 +1175,9 @@ fn array_values(ctx: *anyopaque, this: Value, _: []const Value) Value {
 // unchanged. Each copied element is dup'd into the result.
 fn array_to_reversed(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
-    const arr = this.as(Array);
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const len = arr.items.len;
     if (len == 0) return empty_array(host.heap);
     const out = host.heap.gpa.alloc(Value, len) catch return Value.undef;
@@ -1119,8 +1195,9 @@ fn array_to_reversed(ctx: *anyopaque, this: Value, _: []const Value) Value {
 // which a Value-returning native cannot throw, so it yields undefined.
 fn array_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
-    const arr = this.as(Array);
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const len = arr.items.len;
     const rel = common.str_to_integer(common.arg_at(args, 0));
     const flen: f64 = @floatFromInt(len);
@@ -1142,8 +1219,9 @@ fn array_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // dup'd), sorts the snapshot with the shared stable merge sort, then wraps it as a new array.
 fn array_to_sorted(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
-    const arr = this.as(Array);
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const len = arr.items.len;
     if (len == 0) return empty_array(host.heap);
     const cmp: ?Value = if (args.len >= 1 and !args[0].is(.undef)) args[0] else null;
@@ -1164,8 +1242,9 @@ fn array_to_sorted(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // edit applied and leaves the receiver unchanged (every element copied in is dup'd).
 fn array_to_spliced(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
-    const arr = this.as(Array);
+    const recv = array_receiver(host, this) orelse return Value.undef;
+    defer drop_receiver(host, recv);
+    const arr = recv.val.as(Array);
     const len = arr.items.len;
     const span = splice_span(args, len);
     const insert: []const Value = if (args.len > 2) args[2..] else &.{};
