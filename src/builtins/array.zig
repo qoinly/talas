@@ -1884,6 +1884,39 @@ test "Array: the prototype + static battery matches the oracle on both backends"
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
 
+test "Array: object index/length/element arguments re-enter valueOf/toString, byte-identical on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // An index / length / element argument the spec coerces with ToInteger/ToLength/ToString now
+    // re-enters the object's user valueOf/toString through the active VM. Every case ends in a
+    // STRING completion both backends must produce byte-identically while the heap returns to the
+    // registered baseline (the leak oracle).
+    const cases = [_][2][]const u8{
+        // A fromIndex / start / end object argument coerces via valueOf.
+        .{ "String([0,1,2].indexOf(0,{valueOf:function(){return 1}}))", "-1" },
+        .{ "[0,1,2,3,4].slice(0,{valueOf:function(){return 2}}).join(\",\")", "0,1" },
+        .{ "[1,2,3,4].splice({valueOf:function(){return 1}},{valueOf:function(){return 2}}).join(\",\")", "2,3" },
+        .{ "String([1,2,3].at({valueOf:function(){return -1}}))", "3" },
+        .{ "[0,0,0,0].fill(9,{valueOf:function(){return 1}},{valueOf:function(){return 3}}).join(\",\")", "0,9,9,0" },
+        // join / toString coerce an object element through its user toString.
+        .{ "[1,{toString:function(){return \"X\"}},3].join(\"-\")", "1-X-3" },
+        .{ "[{toString:function(){return \"a\"}}].toString()", "a" },
+        // An array-like receiver's length coerces via valueOf (ToLength).
+        .{ "Array.prototype.join.call({length:{valueOf:function(){return 2}},\"0\":\"p\",\"1\":\"q\"},\",\")", "p,q" },
+        // ToInteger of an object whose valueOf+toString yield non-primitives is a TypeError.
+        .{ "var r='no'; try { [1,2,3].slice({valueOf:function(){return {}},toString:function(){return {}}}) } catch(e){ r=e.name } r", "TypeError" },
+        // A Symbol index / length / depth argument is the spec ToNumber TypeError.
+        .{ "var r='no'; try { [1,2].copyWithin(0,Symbol()) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { [1,2].flat(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
+        // Array.from: a null source / non-callable mapper is the spec TypeError.
+        .{ "var r='no'; try { Array.from(null) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { Array.from([], Symbol()) } catch(e){ r=e.name } r", "TypeError" },
+        // Array.from maps an array-like whose length coerces via valueOf.
+        .{ "Array.from({length:{valueOf:function(){return 2}},\"0\":\"a\",\"1\":\"b\"}).join(\",\")", "a,b" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
 test "Array: the spec throws are catchable Errors, byte-identical on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;

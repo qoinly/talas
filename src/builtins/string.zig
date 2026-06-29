@@ -1278,3 +1278,36 @@ test "String.prototype: the spec throws are catchable Errors, byte-identical on 
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
+
+test "String: object arguments + receivers re-enter valueOf/toString, byte-identical on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // A String method's object argument / receiver now coerces through the object's user
+    // valueOf/toString (re-entering the active VM), so the result matches the spec's ToString /
+    // ToInteger. Every case ends in a STRING completion both backends must produce byte-identically
+    // while the heap returns to the registered baseline (the leak oracle).
+    const cases = [_][2][]const u8{
+        // A search/position object argument coerces via toString / valueOf.
+        .{ "String(\"abcabc\".indexOf({toString:function(){return \"c\"}}))", "2" },
+        .{ "\"abcdef\".slice({valueOf:function(){return 1}}, {valueOf:function(){return 3}})", "bc" },
+        .{ "String(\"abcdef\".charAt({valueOf:function(){return 2}}))", "c" },
+        .{ "String(\"abcde\".includes(\"d\", {valueOf:function(){return 4}}))", "false" },
+        // A plain-object receiver ToString's through its user toString (an IIFE keeps `o` a local,
+        // off the persistent global table, so the leak oracle holds).
+        .{ "(function(){var o={toString:function(){return \"hello\"}}; o.up=String.prototype.toUpperCase; return o.up()})()", "HELLO" },
+        // String() coerces an object through its user toString (not "[object Object]").
+        .{ "String({toString:function(){return \"x\"}})", "x" },
+        // String() uses the string hint: toString is tried before valueOf.
+        .{ "String({toString:function(){return \"T\"},valueOf:function(){return 9}})", "T" },
+        // An object whose valueOf AND toString yield non-primitives is the ToPrimitive TypeError.
+        .{ "var r='no'; try { \"ab\".charAt({valueOf:function(){return {}},toString:function(){return {}}}) } catch(e){ r=e.name } r", "TypeError" },
+        // fromCharCode / fromCodePoint ToNumber each unit; a wrapper object round-trips.
+        .{ "String(String.fromCharCode(new Number(65)))", "A" },
+        .{ "String(String.fromCodePoint(new Number(66)))", "B" },
+        // fromCodePoint: a non-integral / out-of-range / Symbol code point is the spec throw.
+        .{ "var r='no'; try { String.fromCodePoint(3.14) } catch(e){ r=e.name } r", "RangeError" },
+        .{ "var r='no'; try { String.fromCodePoint(-1) } catch(e){ r=e.name } r", "RangeError" },
+        .{ "var r='no'; try { String.fromCodePoint(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
