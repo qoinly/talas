@@ -29,6 +29,31 @@ pub fn to_number(host: *Host, v: Value) !f64 {
     return value.to_number(prim);
 }
 
+/// 7.1.17 ToString(argument): a non-object value converts directly; an object first goes through
+/// ToPrimitive(string) (running a user toString/valueOf, whose thrown value propagates). Returns
+/// an OWNED String. (A Symbol is a spec TypeError; it renders as "Symbol(desc)" until F4.)
+pub fn to_string(host: *Host, v: Value) !Value {
+    if (v.is(.string)) {
+        gc.dup(v);
+        return v;
+    }
+    const prim = try host.to_primitive(v, .string);
+    defer gc.drop(host.heap, prim);
+    const bytes = value.to_string(host.arena, prim) catch return error.OutOfMemory;
+    return Value.ref(try value.new_string(host.heap, bytes));
+}
+
+/// 7.1.19 ToPropertyKey(argument): ToPrimitive(string), then a Symbol key is returned as the key
+/// itself; any other value is ToString'd. Returns an OWNED String (the string arm) or the Symbol.
+/// The caller interns the string arm to a property atom; the symbol arm awaits F4.
+pub fn to_property_key(host: *Host, v: Value) !Value {
+    const key = try host.to_primitive(v, .string);
+    if (key.is(.symbol)) return key; // owned; a symbol is its own property key
+    defer gc.drop(host.heap, key);
+    const bytes = value.to_string(host.arena, key) catch return error.OutOfMemory;
+    return Value.ref(try value.new_string(host.heap, bytes));
+}
+
 /// 7.1.5 ToIntegerOrInfinity(argument): ToNumber, then NaN becomes 0, the infinities pass
 /// through, and a finite number truncates toward zero.
 pub fn to_integer_or_infinity(host: *Host, v: Value) !f64 {

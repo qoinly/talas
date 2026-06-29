@@ -9,6 +9,7 @@ const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -1122,20 +1123,11 @@ pub fn js_string(ctx: *anyopaque, _: Value, args: []const Value) Value {
         const s = value.new_string(host.heap, "") catch return Value.undef;
         return Value.ref(s);
     }
-    if (args[0].is(.string)) {
-        gc.dup(args[0]); // the borrowed arg's ref is dropped by the VM; own a copy to return
-        return args[0];
-    }
-    if (args[0].is(.object)) {
-        const prim = to_primitive(host, args[0], .string) orelse return Value.undef;
-        defer gc.drop(host.heap, prim); // owned primitive: released once copied to the heap string
-        const text = value.to_string(host.arena, prim) catch return Value.undef;
-        const s = value.new_string(host.heap, text) catch return Value.undef;
-        return Value.ref(s);
-    }
-    const text = value.to_string(host.arena, args[0]) catch return Value.undef; // arena scratch
-    const s = value.new_string(host.heap, text) catch return Value.undef; // a fresh owned rc1
-    return Value.ref(s);
+    // ToString via the shared sec.7.1.17 abstract operation: an object coerces through
+    // ToPrimitive(string) running a user toString/valueOf, whose thrown value now propagates
+    // (instead of becoming undefined). A symbol still renders as "Symbol(desc)" here, the String
+    // function's deliberate allowance, since the shared ToString uses value.to_string.
+    return abstract_ops.to_string(host, args[0]) catch return Value.undef;
 }
 
 /// Installs the intrinsic `String.prototype` into heap.kind_proto (which owns the ref). A
