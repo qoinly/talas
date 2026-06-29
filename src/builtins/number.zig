@@ -9,6 +9,7 @@ const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -17,7 +18,6 @@ const Globals = host_iface.Globals;
 
 const js_ws = common.js_ws;
 const arg_at = common.arg_at;
-const str_to_integer = common.str_to_integer;
 
 const number_max_safe: f64 = 9007199254740991; // 2^53 - 1
 
@@ -48,58 +48,49 @@ fn this_number_or_throw(host: *Host, this: Value) ?f64 {
     };
 }
 
-// Re-entrant OrdinaryToPrimitive(v, number): a non-object is returned as-is (dup'd, so the result
-// is OWNED on every path); an OBJECT re-enters the active backend, trying the user's valueOf then
-// toString (host.call_with_this binds the object as `this`) and taking the first PRIMITIVE result.
-// Returns null to ABORT: a method that threw (the thrown value rides the host channel for a native
-// callee, or was released for a closure callee - either way the caller returns undefined and the
-// VM re-raises any staged throw), or NEITHER method yielding a primitive, in which case a TypeError
-// is staged natively (the spec's "Cannot convert object to primitive value"). The discarded
-// non-primitive result is released, so the coercion leaves the heap balanced.
-fn to_primitive_number(host: *Host, v: Value) ?Value {
-    if (v.is(.array)) {
-        // An array carries no own valueOf/toString here, so ToPrimitive(array, number) reduces to
-        // ToString(array) - the comma join. Hand it back as a fresh OWNED string the caller drops.
-        const joined = value.to_string(host.arena, v) catch return null;
-        const s = value.new_string(host.heap, joined) catch return null;
-        return Value.ref(s);
+// Surface an aborted coercion onto the native throw channel. A user valueOf/toString that THREW
+// leaves its value in the backend's pending_exception, which host.to_primitive already bridged to
+// pending_error - so it is left untouched. The abstract op's OWN "Cannot convert object to primitive
+// value" abort, though, surfaces as a bare error.TypeError (a message, no JS object), so stage that
+// spec TypeError natively when nothing is pending yet. A genuine OOM / determinism error stays
+// unstaged for the VM's fatal path.
+fn stage_coercion_abort(host: *Host, e: anyerror) void {
+    if (e == error.TypeError and host.pending_error.is(.undef)) {
+        host.throw_error(.type_error, "Cannot convert object to primitive value");
     }
-    if (!v.is(.object)) {
-        gc.dup(v);
-        return v;
-    }
-    const o = v.as(Object);
-    inline for (.{ "valueOf", "toString" }) |name| {
-        const key = host.heap.atoms.intern(host.heap.gpa, name) catch return null;
-        const method = value.get_method(host.heap, o, key);
-        if (value.is_callable(method, &host.heap.atoms)) {
-            const r = host.call_with_this(method, v, &.{}) catch return null; // a method threw
-            if (value.is_primitive(r)) return r; // OWNED; the caller drops it
-            gc.drop(host.heap, r); // a non-primitive result: try the next method
-        }
-    }
-    host.throw_error(.type_error, "Cannot convert object to primitive value");
-    return null;
 }
 
-// Re-entrant ToNumber: ToPrimitive(v, number) then value.to_number. A Symbol primitive is a
-// TypeError (ToNumber(Symbol) per spec), staged natively. Returns null to abort (a throw, staged
-// either by the re-entry or here). The owned primitive is released before returning its value.
-fn to_number_reenter(host: *Host, v: Value) ?f64 {
-    const prim = to_primitive_number(host, v) orelse return null;
-    defer gc.drop(host.heap, prim);
-    if (prim.is(.symbol)) {
+// Re-entrant ToNumber routed through the shared sec.7.1.4 abstract op: a non-primitive goes through
+// ToPrimitive(number), running a user valueOf/toString in spec order (a throwing one propagates its
+// value), then the primitive is converted - so one correct operation fixes the object/array operand
+// and throwing-coercion edges for every Number coercion at once. The abstract op DEFERS
+// ToNumber(Symbol) to NaN (a documented F1 gap), so a DIRECT Symbol argument is given its spec
+// TypeError here; a Symbol produced by a user valueOf still funnels to NaN, the same gap the op
+// carries. Returns null to ABORT - a staged throw the VM re-raises after the native returns.
+fn to_number_arg(host: *Host, v: Value) ?f64 {
+    if (v.is(.symbol)) {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
         return null;
     }
-    return value.to_number(prim);
+    return abstract_ops.to_number(host, v) catch |e| {
+        stage_coercion_abort(host, e);
+        return null;
+    };
 }
 
-// Re-entrant ToInteger: ToNumber then truncate toward zero (NaN -> 0). Returns null to abort.
-fn to_integer_reenter(host: *Host, v: Value) ?f64 {
-    const n = to_number_reenter(host, v) orelse return null;
-    if (std.math.isNan(n)) return 0;
-    return @trunc(n);
+// Re-entrant ToIntegerOrInfinity routed through the shared sec.7.1.5 abstract op (ToNumber, then NaN
+// -> 0, the infinities pass through, a finite number truncates toward zero), with the same
+// DIRECT-Symbol TypeError guard. The radix of toString and the digit argument of
+// toFixed/toExponential/toPrecision share this.
+fn to_integer_arg(host: *Host, v: Value) ?f64 {
+    if (v.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
+        return null;
+    }
+    return abstract_ops.to_integer_or_infinity(host, v) catch |e| {
+        stage_coercion_abort(host, e);
+        return null;
+    };
 }
 
 // The Number.isX predicates do NOT coerce: a non-number argument is always false. (The
@@ -211,18 +202,31 @@ fn parse_float_impl(text: []const u8) f64 {
     return std.fmt.parseFloat(f64, s[0..prefix]) catch std.math.nan(f64);
 }
 
+// parseInt(string, radix): ToString(string) FIRST (spec order), then ToIntegerOrInfinity(radix),
+// both routed through the shared abstract ops so an OBJECT argument re-enters valueOf/toString and a
+// throwing coercion propagates (a staged throw the VM re-raises). The owned coerced string is
+// released after the scan.
 pub fn js_parse_int(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const text = value.to_string(host.arena, arg_at(args, 0)) catch
+    const str_val = abstract_ops.to_string(host, arg_at(args, 0)) catch |e| {
+        stage_coercion_abort(host, e);
         return Value.num(std.math.nan(f64));
-    return Value.num(parse_int_impl(text, str_to_integer(arg_at(args, 1))));
+    };
+    defer gc.drop(host.heap, str_val);
+    const radix = to_integer_arg(host, arg_at(args, 1)) orelse return Value.undef;
+    return Value.num(parse_int_impl(str_val.as(value.String).bytes, radix));
 }
 
+// parseFloat(string): ToString(string) routed through the shared abstract op (an OBJECT re-enters
+// valueOf/toString, a throwing coercion propagates). The owned coerced string is released after.
 pub fn js_parse_float(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const text = value.to_string(host.arena, arg_at(args, 0)) catch
+    const str_val = abstract_ops.to_string(host, arg_at(args, 0)) catch |e| {
+        stage_coercion_abort(host, e);
         return Value.num(std.math.nan(f64));
-    return Value.num(parse_float_impl(text));
+    };
+    defer gc.drop(host.heap, str_val);
+    return Value.num(parse_float_impl(str_val.as(value.String).bytes));
 }
 
 fn number_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
@@ -286,7 +290,7 @@ fn number_to_string_method(ctx: *anyopaque, this: Value, args: []const Value) Va
         const s = value.new_string(host.heap, text) catch return Value.undef;
         return Value.ref(s);
     }
-    const r = to_integer_reenter(host, radix_arg) orelse return Value.undef; // object re-enters
+    const r = to_integer_arg(host, radix_arg) orelse return Value.undef; // object re-enters
     if (r < 2 or r > 36) { // spec: a radix outside [2, 36] is a RangeError
         host.throw_error(.range_error, "toString() radix must be between 2 and 36");
         return Value.undef;
@@ -308,7 +312,7 @@ fn number_to_fixed(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const raw_n = this_number_or_throw(host, this) orelse return Value.undef;
     const n = if (raw_n == 0) @as(f64, 0) else raw_n; // -0 prints without a sign (x < 0 is false)
-    const digits_f = to_integer_reenter(host, arg_at(args, 0)) orelse return Value.undef;
+    const digits_f = to_integer_arg(host, arg_at(args, 0)) orelse return Value.undef;
     if (digits_f < 0 or digits_f > 100) { // spec: digits outside [0, 100] is a RangeError
         host.throw_error(.range_error, "toFixed() digits argument must be between 0 and 100");
         return Value.undef;
@@ -347,7 +351,7 @@ fn number_to_exponential(ctx: *anyopaque, this: Value, args: []const Value) Valu
     // hoisted above the finite check (and re-checked there only to skip the digit count).
     const digits_arg = arg_at(args, 0);
     const has_digits = !digits_arg.is(.undef);
-    const d = if (has_digits) (to_integer_reenter(host, digits_arg) orelse return Value.undef) else 0;
+    const d = if (has_digits) (to_integer_arg(host, digits_arg) orelse return Value.undef) else 0;
     if (has_digits and (d < 0 or d > 100)) { // spec: fractionDigits outside [0, 100] is a RangeError
         host.throw_error(.range_error, "toExponential() argument must be between 0 and 100");
         return Value.undef;
@@ -451,7 +455,7 @@ fn number_to_precision(ctx: *anyopaque, this: Value, args: []const Value) Value 
     }
     // spec step 3: ToInteger(precision) runs BEFORE the NaN/Infinity check and the range check, so
     // a present precision's valueOf is observed even on a NaN receiver (an object re-enters).
-    const p_f = to_integer_reenter(host, prec_arg) orelse return Value.undef;
+    const p_f = to_integer_arg(host, prec_arg) orelse return Value.undef;
     if (!std.math.isFinite(n)) { // spec step 4: NaN/Infinity is ToString, after the coercion
         const text = value.number_to_string(host.arena, n) catch return Value.undef;
         const s = value.new_string(host.heap, text) catch return Value.undef;
@@ -477,7 +481,7 @@ fn js_number(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
     if (args.len == 0) return Value.num(0);
-    const n = to_number_reenter(host, args[0]) orelse return Value.undef;
+    const n = to_number_arg(host, args[0]) orelse return Value.undef;
     return Value.num(n);
 }
 
@@ -489,7 +493,7 @@ fn number_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     assert(args.len <= limits.call_args_max);
     const heap = host.heap;
     // ToNumber(x) FIRST (an object re-enters; a throw aborts before the wrapper is built).
-    const n = if (args.len == 0) 0 else (to_number_reenter(host, args[0]) orelse return Value.undef);
+    const n = if (args.len == 0) 0 else (to_number_arg(host, args[0]) orelse return Value.undef);
     const obj = value.new_object(heap) catch return Value.undef; // ref 1, returned to the VM
     if (heap.kind_proto[@intFromEnum(value.Kind.number)]) |p| {
         value.set_proto(heap, obj, p) catch {

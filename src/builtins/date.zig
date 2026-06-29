@@ -16,6 +16,7 @@ const value = @import("../value.zig");
 const gc = @import("../gc.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -76,38 +77,26 @@ fn fi(n: i64) f64 {
     return @floatFromInt(n);
 }
 
-// Re-entrant OrdinaryToPrimitive(v, number) - the coercion every Date.UTC / `new Date` / setter
-// argument begins with. A non-object is returned as-is (dup'd, so the result is OWNED on every
-// path). An OBJECT re-enters the active backend, trying the user's valueOf then toString
-// (host.call_with_this binds the object as `this`); the first PRIMITIVE result wins and is handed
-// back OWNED. Returns null to ABORT - a method that threw (the thrown value rides the host channel
-// for a native callee, or was released for a closure callee; either way the caller returns
-// undefined and the VM re-raises any staged throw), or neither method yielding a primitive (a spec
-// TypeError this re-entry cannot itself raise). The discarded non-primitive result is released.
-fn to_primitive_number(host: *Host, v: Value) ?Value {
-    if (!v.is(.object)) {
-        gc.dup(v);
-        return v;
+// Surface an aborted coercion onto the native throw channel: a user valueOf/toString that THREW was
+// already bridged to pending_error by host.to_primitive, so it is left untouched; the abstract op's
+// OWN no-primitive abort surfaces as a bare error.TypeError, so stage that spec TypeError natively
+// when nothing is pending yet. A genuine OOM / determinism error stays unstaged for the fatal path.
+fn stage_coercion_abort(host: *Host, e: anyerror) void {
+    if (e == error.TypeError and host.pending_error.is(.undef)) {
+        host.throw_error(.type_error, "Cannot convert object to primitive value");
     }
-    const o = v.as(Object);
-    inline for (.{ "valueOf", "toString" }) |name| {
-        const key = host.heap.atoms.intern(host.heap.gpa, name) catch return null;
-        const method = value.get_method(host.heap, o, key);
-        if (value.is_callable(method, &host.heap.atoms)) {
-            const r = host.call_with_this(method, v, &.{}) catch return null;
-            if (value.is_primitive(r)) return r; // OWNED; the caller drops it
-            gc.drop(host.heap, r); // a non-primitive result: try the next method
-        }
-    }
-    return null;
 }
 
-// Re-entrant ToNumber: ToPrimitive(v, number) then the pure value.to_number. Returns null to abort
-// (a throwing coercion). The owned primitive is released before returning its numeric value.
+// Re-entrant ToNumber routed through the shared sec.7.1.4 abstract op - the coercion every Date.UTC
+// / `new Date` field / setter argument begins with. A non-primitive goes through ToPrimitive(number)
+// (a user valueOf/toString runs in spec order, an array reduces to its toString join, a throwing one
+// propagates its value), then the primitive is converted. Returns null to ABORT - a staged throw the
+// VM re-raises after the native returns.
 fn arg_to_number(host: *Host, v: Value) ?f64 {
-    const prim = to_primitive_number(host, v) orelse return null;
-    defer gc.drop(host.heap, prim);
-    return value.to_number(prim);
+    return abstract_ops.to_number(host, v) catch |e| {
+        stage_coercion_abort(host, e);
+        return null;
+    };
 }
 
 // The epoch ms for a set of UTC calendar fields (month 0-based, year taken literally - NO
@@ -294,12 +283,14 @@ fn parse_zone(s: []const u8, i: *usize) ?i64 {
 
 fn date_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const a = arg_at(args, 0);
-    if (!a.is(.string)) {
-        const text = value.to_string(host.arena, a) catch return Value.num(std.math.nan(f64));
-        return Value.num(date_parse_impl(text));
-    }
-    return Value.num(date_parse_impl(a.as(value.String).bytes));
+    // ToString(arg) routed through the shared abstract op (an OBJECT re-enters valueOf/toString, a
+    // throwing coercion propagates). A string argument is dup'd through, so the parse path is one.
+    const str_val = abstract_ops.to_string(host, arg_at(args, 0)) catch |e| {
+        stage_coercion_abort(host, e);
+        return Value.num(std.math.nan(f64));
+    };
+    defer gc.drop(host.heap, str_val);
+    return Value.num(date_parse_impl(str_val.as(value.String).bytes));
 }
 
 // The instance time value lives under this reserved key (a leading NUL the lexer cannot
@@ -769,7 +760,10 @@ fn date_to_json(ctx: *anyopaque, this: Value, _: []const Value) Value {
         return Value.undef;
     }
     // 3. tv = ToPrimitive(O, number); 4. a non-finite Number time value serializes as JSON null.
-    const tv = to_primitive_number(host, this) orelse return Value.undef; // a staged coercion throw
+    const tv = host.to_primitive(this, .number) catch |e| {
+        stage_coercion_abort(host, e);
+        return Value.undef;
+    };
     const non_finite = tv.is(.number) and !std.math.isFinite(tv.as_number());
     gc.drop(host.heap, tv);
     if (non_finite) return Value.nul;
@@ -804,7 +798,13 @@ fn construct_time(host: *Host, args: []const Value) ?f64 {
             const v = a.as(Object).get_named(&host.heap.atoms, date_value_key);
             if (v.is(.number)) return time_clip(v.as_number());
         }
-        const prim = to_primitive_number(host, a) orelse return null;
+        // ToPrimitive(a, number) through the shared substrate (an object/array re-enters
+        // valueOf/toString; a throwing coercion is bridged and propagates). A String result is
+        // PARSED as a date; anything else is ToNumber'd.
+        const prim = host.to_primitive(a, .number) catch |e| {
+            stage_coercion_abort(host, e);
+            return null;
+        };
         defer gc.drop(host.heap, prim);
         if (prim.is(.string)) return date_parse_impl(prim.as(value.String).bytes);
         return time_clip(value.to_number(prim));

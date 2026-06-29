@@ -15,10 +15,14 @@ const Globals = host_iface.Globals;
 
 const Host = host_iface.Host;
 
-// The argument to a 1-ary Math native, coerced through JS ToNumber; a missing
-// argument is undefined, which ToNumber maps to NaN.
-fn math_arg(args: []const Value, i: usize) f64 {
-    return value.to_number(if (i < args.len) args[i] else Value.undef);
+// The argument to a Math native, coerced through the shared sec.7.1.4 ToNumber abstract op so an
+// OBJECT/array operand routes through ToPrimitive (running a user valueOf/toString in spec order)
+// and a throwing coercion propagates - the native's ctx IS the Host. A missing argument is
+// undefined, which ToNumber maps to NaN. A thrown coercion stages its value on the host; this
+// returns NaN and the calling native sees the pending throw after it returns and propagates it.
+fn math_arg(ctx: *anyopaque, args: []const Value, i: usize) f64 {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return coerce_number(host, if (i < args.len) args[i] else Value.undef);
 }
 
 // ToPrimitive(obj, number) for a heap OBJECT receiver: probe valueOf then toString (the number
@@ -35,117 +39,119 @@ fn coerce_number(host: *Host, v: Value) f64 {
     return abstract_ops.to_number(host, v) catch std.math.nan(f64);
 }
 
-fn math_floor(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(@floor(math_arg(args, 0)));
+fn math_floor(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@floor(math_arg(ctx, args, 0)));
 }
-fn math_ceil(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(@ceil(math_arg(args, 0)));
+fn math_ceil(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@ceil(math_arg(ctx, args, 0)));
 }
-fn math_round(_: *anyopaque, _: Value, args: []const Value) Value {
+fn math_round(ctx: *anyopaque, _: Value, args: []const Value) Value {
     // JS rounds to the closest integer with ties going toward +Infinity. The naive `floor(x+0.5)`
     // is WRONG at the precision edges: for x just below 0.5 the sum rounds up to 1.0 (round-half-
     // to-even on the add), and for a large integral x the +0.5 perturbs it - so compute the
     // fraction against `floor(x)` directly instead. NaN, the infinities, and +/-0 pass through
     // unchanged (Math.round(-0) stays -0); an already-integral x returns itself; an x in (-0.5, 0)
     // rounds to -0 (the general fold would yield +0, losing the sign).
-    const x = math_arg(args, 0);
+    const x = math_arg(ctx, args, 0);
     if (std.math.isNan(x) or std.math.isInf(x) or x == 0) return Value.num(x);
     if (@floor(x) == x) return Value.num(x);
     if (x < 0 and x >= -0.5) return Value.num(-0.0);
     const lower = @floor(x);
     return Value.num(if (x - lower >= 0.5) lower + 1 else lower);
 }
-fn math_abs(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(@abs(math_arg(args, 0)));
+fn math_abs(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@abs(math_arg(ctx, args, 0)));
 }
-fn math_sqrt(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(@sqrt(math_arg(args, 0)));
+fn math_sqrt(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@sqrt(math_arg(ctx, args, 0)));
 }
-fn math_pow(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.pow(f64, math_arg(args, 0), math_arg(args, 1)));
+fn math_pow(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    // ToNumber(base) then ToNumber(exponent): Zig evaluates call arguments left-to-right, so the
+    // base's valueOf runs before the exponent's (the spec's coercion order).
+    return Value.num(std.math.pow(f64, math_arg(ctx, args, 0), math_arg(ctx, args, 1)));
 }
 
 // The transcendental 1-ary natives. Each delegates to the LLVM intrinsic / std.math, which
 // already follow the IEEE-754 + ECMAScript edge cases (NaN -> NaN, +/-0 preserved, the +/-
 // Infinity and out-of-domain results), so no special-casing is needed here.
-fn math_sin(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(@sin(math_arg(args, 0)));
+fn math_sin(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@sin(math_arg(ctx, args, 0)));
 }
-fn math_cos(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(@cos(math_arg(args, 0)));
+fn math_cos(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@cos(math_arg(ctx, args, 0)));
 }
-fn math_tan(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.tan(math_arg(args, 0)));
+fn math_tan(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.tan(math_arg(ctx, args, 0)));
 }
-fn math_asin(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.asin(math_arg(args, 0)));
+fn math_asin(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.asin(math_arg(ctx, args, 0)));
 }
-fn math_acos(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.acos(math_arg(args, 0)));
+fn math_acos(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.acos(math_arg(ctx, args, 0)));
 }
-fn math_atan(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.atan(math_arg(args, 0)));
+fn math_atan(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.atan(math_arg(ctx, args, 0)));
 }
-fn math_atan2(_: *anyopaque, _: Value, args: []const Value) Value {
-    // JS order is atan2(y, x); std.math.atan2(y, x) matches.
-    return Value.num(std.math.atan2(math_arg(args, 0), math_arg(args, 1)));
+fn math_atan2(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    // JS order is atan2(y, x); std.math.atan2(y, x) matches, and Zig coerces y before x.
+    return Value.num(std.math.atan2(math_arg(ctx, args, 0), math_arg(ctx, args, 1)));
 }
-fn math_sinh(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.sinh(math_arg(args, 0)));
+fn math_sinh(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.sinh(math_arg(ctx, args, 0)));
 }
-fn math_cosh(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.cosh(math_arg(args, 0)));
+fn math_cosh(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.cosh(math_arg(ctx, args, 0)));
 }
-fn math_tanh(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.tanh(math_arg(args, 0)));
+fn math_tanh(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.tanh(math_arg(ctx, args, 0)));
 }
-fn math_asinh(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.asinh(math_arg(args, 0)));
+fn math_asinh(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.asinh(math_arg(ctx, args, 0)));
 }
-fn math_acosh(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.acosh(math_arg(args, 0)));
+fn math_acosh(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.acosh(math_arg(ctx, args, 0)));
 }
-fn math_atanh(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.atanh(math_arg(args, 0)));
+fn math_atanh(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.atanh(math_arg(ctx, args, 0)));
 }
-fn math_exp(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(@exp(math_arg(args, 0)));
+fn math_exp(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@exp(math_arg(ctx, args, 0)));
 }
-fn math_expm1(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.expm1(math_arg(args, 0)));
+fn math_expm1(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.expm1(math_arg(ctx, args, 0)));
 }
-fn math_log(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(@log(math_arg(args, 0)));
+fn math_log(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@log(math_arg(ctx, args, 0)));
 }
-fn math_log2(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(@log2(math_arg(args, 0)));
+fn math_log2(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@log2(math_arg(ctx, args, 0)));
 }
-fn math_log10(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(@log10(math_arg(args, 0)));
+fn math_log10(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@log10(math_arg(ctx, args, 0)));
 }
-fn math_log1p(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.log1p(math_arg(args, 0)));
+fn math_log1p(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.log1p(math_arg(ctx, args, 0)));
 }
-fn math_cbrt(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(std.math.cbrt(math_arg(args, 0)));
+fn math_cbrt(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(std.math.cbrt(math_arg(ctx, args, 0)));
 }
-fn math_trunc(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.num(@trunc(math_arg(args, 0)));
+fn math_trunc(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    return Value.num(@trunc(math_arg(ctx, args, 0)));
 }
 
 // Math.fround: round to the nearest single-precision value, then widen back. @floatCast uses
 // round-to-nearest-even and propagates NaN, the signed zeros, and an out-of-f32-range magnitude
 // to +/-Infinity - exactly the spec result.
-fn math_fround(_: *anyopaque, _: Value, args: []const Value) Value {
-    const x = math_arg(args, 0);
+fn math_fround(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const x = math_arg(ctx, args, 0);
     const narrowed: f32 = @floatCast(x);
     return Value.num(@as(f64, narrowed));
 }
 
 // Math.sign: +1 for a positive, -1 for a negative, and the input itself for NaN/+0/-0 so the
 // signed zero and NaN are preserved.
-fn math_sign(_: *anyopaque, _: Value, args: []const Value) Value {
-    const x = math_arg(args, 0);
+fn math_sign(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const x = math_arg(ctx, args, 0);
     if (std.math.isNan(x)) return Value.num(x);
     if (x > 0) return Value.num(1);
     if (x < 0) return Value.num(-1);
@@ -166,8 +172,8 @@ fn to_uint32(n: f64) u32 {
 }
 
 // Math.clz32: the count of leading zero bits in ToUint32(x); @clz(0) is 32.
-fn math_clz32(_: *anyopaque, _: Value, args: []const Value) Value {
-    const bits = to_uint32(math_arg(args, 0));
+fn math_clz32(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const bits = to_uint32(math_arg(ctx, args, 0));
     const leading: u32 = @clz(bits);
     assert(leading <= 32);
     assert(bits != 0 or leading == 32);
@@ -176,10 +182,10 @@ fn math_clz32(_: *anyopaque, _: Value, args: []const Value) Value {
 
 // Math.imul: the low 32 bits of the product of ToUint32 of each argument, reinterpreted as a
 // signed 32-bit integer.
-fn math_imul(_: *anyopaque, _: Value, args: []const Value) Value {
+fn math_imul(ctx: *anyopaque, _: Value, args: []const Value) Value {
     assert(args.len <= limits.call_args_max);
-    const a = to_uint32(math_arg(args, 0));
-    const b = to_uint32(math_arg(args, 1));
+    const a = to_uint32(math_arg(ctx, args, 0));
+    const b = to_uint32(math_arg(ctx, args, 1));
     const product: u32 = a *% b; // wraps modulo 2^32
     const signed: i32 = @bitCast(product);
     return Value.num(@floatFromInt(signed));
@@ -188,14 +194,17 @@ fn math_imul(_: *anyopaque, _: Value, args: []const Value) Value {
 // Math.hypot(...values): sqrt of the sum of squares. Per spec a +/-Infinity argument wins
 // (returns +Infinity even alongside a NaN), then a NaN yields NaN; all-zero yields +0. The sum
 // is scaled by the largest magnitude so a large or tiny set neither overflows nor underflows.
-fn math_hypot(_: *anyopaque, _: Value, args: []const Value) Value {
+fn math_hypot(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
     var coerced: [limits.call_args_max]f64 = undefined;
     var any_inf = false;
     var any_nan = false;
     var max: f64 = 0;
     for (args, 0..) |a, i| {
-        const x = value.to_number(a);
+        // ToNumber each argument IN ORDER through the shared abstract op (an object re-enters
+        // valueOf/toString); a throwing coercion stages on the host and propagates after return.
+        const x = coerce_number(host, a);
         coerced[i] = x;
         if (std.math.isInf(x)) any_inf = true;
         if (std.math.isNan(x)) any_nan = true;
