@@ -714,6 +714,19 @@ fn object_copy_into(host: *Host, target: *Object, src: *const Object) gc.Error!v
     for (scratch[0..count]) |a| {
         const slot = src.shape.find_slot(a).?;
         const v = src.slots[slot];
+        // Object.assign performs Set(target, key, value, Throw=true): writing a non-writable
+        // existing data key, or adding a NEW key to a non-extensible target, fails and the whole
+        // assign throws a TypeError. (error.OutOfMemory is the stop signal here; the staged
+        // TypeError in the host channel is the value the VM actually re-raises.)
+        if (target.shape.find_slot_flags(a)) |sf| {
+            if (sf.flags & value.attr_writable == 0) {
+                host.throw_error(.type_error, "Cannot assign to read only property");
+                return error.OutOfMemory;
+            }
+        } else if (!target.extensible) {
+            host.throw_error(.type_error, "Cannot add property, object is not extensible");
+            return error.OutOfMemory;
+        }
         gc.dup(v); // target's slot owns its own ref; set transfers it in
         target.set(host.heap, a, v) catch |e| {
             gc.drop(host.heap, v); // set failed before moving v in: release our ref
@@ -1305,13 +1318,18 @@ pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     try obj.set_named(heap, "freeze", Value.from_native(&object_freeze));
     try obj.set_named(heap, "isSealed", Value.from_native(&object_is_sealed));
     try obj.set_named(heap, "isFrozen", Value.from_native(&object_is_frozen));
+    // `Object.prototype` is a non-writable, non-enumerable, non-configurable data property of the
+    // constructor (per spec), so getOwnPropertyDescriptor(Object, "prototype") reports all-false.
+    const proto_key = try heap.atoms.intern(heap.gpa, "prototype");
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on the intrinsic
-    obj.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
+    value.define(heap, obj, proto_key, Value.ref(proto), 0) catch |e| {
         gc.drop(heap, Value.ref(proto)); // the orphaned dup; obj's errdefer drops obj
         return e;
     };
+    // The `prototype.constructor` back-link is writable + configurable but NON-enumerable.
+    const ctor_key = try heap.atoms.intern(heap.gpa, "constructor");
     gc.dup(Value.ref(obj)); // the back-link's `constructor` slot owns a ref on Object
-    proto.set_named(heap, "constructor", Value.ref(obj)) catch |e| {
+    value.define(heap, proto, ctor_key, Value.ref(obj), value.attr_writable | value.attr_configurable) catch |e| {
         gc.drop(heap, Value.ref(obj));
         return e;
     };
