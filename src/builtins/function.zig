@@ -225,6 +225,11 @@ pub fn build_function_proto(heap: *gc.Heap) gc.Error!*Object {
 // The `Function` namespace object: it carries only `prototype` (the `new Function(src)`
 // dynamic-code constructor is out of subset), dup'ing proto for its slot - kind_proto owns the
 // other ref. Not callable, like the Boolean namespace object.
+//
+// NOTE: the spec's `Function.prototype.constructor === Function` back-link is deliberately NOT
+// wired. This subset cannot mark it non-enumerable, so an enumerable own `constructor` on the
+// shared function prototype leaks into for-in / Object.keys over every function and REGRESSES
+// the conformance corpus - a net loss until the engine models property descriptors (core).
 pub fn build_function(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
@@ -304,4 +309,31 @@ test "Function.prototype.bind derives the name and length own slots on both back
         .{ "String(typeof Math.max.bind(null).length)", "number" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "build_function frees every partial allocation and leaks nothing under OOM" {
+    // Sweep an injected allocation failure across the whole build. Each partial build must unwind
+    // to no live user object (the leak oracle: heap.deinit asserts live_count == 0).
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
+        var heap = gc.Heap.init(failing.allocator());
+        defer heap.deinit();
+        const proto = build_function_proto(&heap) catch {
+            failing.fail_index = std.math.maxInt(usize);
+            try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+            continue;
+        };
+        const built = build_function(&heap, proto);
+        failing.fail_index = std.math.maxInt(usize);
+        if (built) |obj| {
+            gc.drop(&heap, Value.ref(obj)); // release the Function namespace builder ref
+        } else |err| {
+            try std.testing.expect(err == error.OutOfMemory);
+        }
+        gc.drop(&heap, Value.ref(proto)); // release the proto builder ref either way
+    }
 }
