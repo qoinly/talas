@@ -742,6 +742,18 @@ fn date_to_iso_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.ref(s);
 }
 
+// toJSON(): the ISO string for a finite Date, else `null`. Unlike toISOString (which yields
+// undefined where the spec would RangeError), toJSON's spec path tests ToPrimitive(this, number)
+// for finiteness FIRST and serializes a non-finite time value as JSON null - so an invalid Date,
+// or a non-Date receiver with no usable time value, serializes to null rather than undefined.
+fn date_to_json(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const t = instance_time(host, this) orelse return Value.nul;
+    const text = format_iso(host.arena, t) catch return Value.undef;
+    const s = value.new_string(host.heap, text) catch return Value.undef;
+    return Value.ref(s);
+}
+
 // The epoch ms for `new Date(...)`: no args is the host clock; one string parses; one Date copies
 // its time; any other single value is ToNumber + TimeClip; two or more are UTC calendar fields.
 fn construct_time(host: *Host, args: []const Value) f64 {
@@ -818,7 +830,7 @@ pub fn build_date_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "getTime", Value.from_native(&date_get_time));
     try p.set_named(heap, "valueOf", Value.from_native(&date_get_time));
     try p.set_named(heap, "toISOString", Value.from_native(&date_to_iso_string));
-    try p.set_named(heap, "toJSON", Value.from_native(&date_to_iso_string));
+    try p.set_named(heap, "toJSON", Value.from_native(&date_to_json));
     try p.set_named(heap, "getTimezoneOffset", Value.from_native(&date_get_tz_offset));
     try p.set_named(heap, "setTime", Value.from_native(&date_set_time));
     // No local time zone, so each local getter equals its UTC counterpart.
@@ -978,6 +990,11 @@ test "Date.prototype: instances + getters + toISOString match the oracle on both
         .{ "String(new Date(3661123).getUTCMilliseconds())", "123" },
         .{ "new Date(0).toISOString()", "1970-01-01T00:00:00.000Z" },
         .{ "new Date(1700000000123).toISOString()", "2023-11-14T22:13:20.123Z" },
+        // toJSON mirrors toISOString for a finite Date, but serializes an invalid Date as null
+        // (where toISOString yields undefined). A non-Date receiver also serializes to null.
+        .{ "new Date(0).toJSON()", "1970-01-01T00:00:00.000Z" },
+        .{ "String(new Date(Number.NaN).toJSON())", "null" },
+        .{ "String(typeof new Date(0).toISOString())", "string" },
         .{ "String(new Date(\"2000-01-01T00:00:00.000Z\").getTime())", "946684800000" },
         .{ "String(new Date(2000, 0, 1).getUTCFullYear())", "2000" }, // fields are UTC here
         .{ "String(new Date(0).getTimezoneOffset())", "0" },

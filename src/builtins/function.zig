@@ -15,8 +15,12 @@
 //! so call/apply/the bound dispatch return undefined - identical on both backends.
 //!
 //! A bound function is callable but not constructable (`new boundF()` does not route to the
-//! target's construct path), and it carries no own `length` or `name`: this subset models
-//! neither a non-enumerable own `length` nor a function `name`.
+//! target's construct path). It DOES carry the two derived own slots the spec mandates: a
+//! `length` of max(0, targetLength - boundArgsCount) and a `name` of "bound " ++ targetName.
+//! These are plain own slots (this subset does not model their non-enumerable descriptor), and
+//! a bare native target reports length 0 / name "" (it has no per-native arity or name), so a
+//! native's bound function is length 0, name "bound "; binding another bound function reads
+//! that bound function's own length/name slots and chains them.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -106,6 +110,28 @@ fn bound_call(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return host.call_with_this(target, bound_this, buf[0..n]) catch Value.undef;
 }
 
+// The target function's own `length` as an f64 (the unbound arity), used to derive a bound
+// function's `length`. A bare native has no per-native arity, so it reads 0; a callable object
+// (a nested bound function) carries its own numeric `length` slot. Anything else is 0.
+fn target_length(host: *Host, target: Value) f64 {
+    if (target.is(.object)) {
+        const v = target.as(Object).get_named(&host.heap.atoms, "length");
+        if (v.is(.number)) return v.as_number();
+    }
+    return 0;
+}
+
+// The target function's own `name` bytes, used to derive a bound function's "bound X" name. A
+// bare native has no per-native name, so it reads "" (yielding "bound "); a callable object (a
+// nested bound function) carries its own string `name` slot. Anything else is "".
+fn target_name(host: *Host, target: Value) []const u8 {
+    if (target.is(.object)) {
+        const v = target.as(Object).get_named(&host.heap.atoms, "name");
+        if (v.is(.string)) return v.as(value.String).bytes;
+    }
+    return "";
+}
+
 // Build the bound-function object (ref 1): a callable object whose reserved slots own `target`,
 // `bound_this`, and a fresh array of the partially-applied `bound` arguments. Its prototype is
 // Function.prototype so call/apply/bind/toString resolve on the bound function itself (e.g. a
@@ -144,6 +170,17 @@ fn make_bound(
     };
     obj.set_named(heap, bound_args_key, Value.ref(arr)) catch |e| {
         gc.drop(heap, Value.ref(arr)); // drops the array and its elements
+        return e;
+    };
+    // The two derived own slots: length = max(0, targetLength - boundArgsCount) (a number, so
+    // no orphan to release on a set failure - errdefer's object-children walk frees the rest),
+    // and name = "bound " ++ targetName (a fresh String dropped on its own set failure).
+    const blen = @max(0.0, target_length(host, target) - @as(f64, @floatFromInt(bound.len)));
+    try obj.set_named(heap, "length", Value.num(blen));
+    const name_text = try std.fmt.allocPrint(host.arena, "bound {s}", .{target_name(host, target)});
+    const name_str = try value.new_string(heap, name_text);
+    obj.set_named(heap, "name", Value.ref(name_str)) catch |e| {
+        gc.drop(heap, Value.ref(name_str)); // the fresh String is not yet owned by a slot
         return e;
     };
     // Re-root onto Function.prototype so call/apply/bind/toString resolve on the bound object;
@@ -247,4 +284,24 @@ test "Function.prototype call/apply/bind match the oracle on both backends" {
             " var b1=f.bind(o,1); var b2=b1.bind({v:99},2); b2()", .want = 11 },
     };
     for (cases) |c| try engine_mod.expect_fn_num(ta, c.src, c.want);
+}
+
+test "Function.prototype.bind derives the name and length own slots on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // A bound function carries the spec-derived `name` ("bound " ++ targetName) and `length`
+    // (max(0, targetLength - boundArgsCount)) as own slots. The targets here are NATIVES (no
+    // closure is allocated), so each script is function-free and the heap returns to baseline -
+    // expect_str_method's gc oracle holds. A bare native reports name "" and length 0, so its
+    // bound function is "bound " / 0; binding the bound function again reads ITS slots and
+    // chains the name to "bound bound ". Both backends must agree byte-for-byte.
+    const cases = [_][2][]const u8{
+        .{ "Math.max.bind(null).name", "bound " }, // native target name "" -> "bound "
+        .{ "String(Math.max.bind(null).length)", "0" }, // native length 0 -> max(0, 0) = 0
+        .{ "String(Math.max.bind(null, 1, 2).length)", "0" }, // max(0, 0 - 2) = 0
+        .{ "Math.max.bind(null).bind(null).name", "bound bound " }, // chained through the slot
+        .{ "String(typeof Math.max.bind(null).name)", "string" },
+        .{ "String(typeof Math.max.bind(null).length)", "number" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
