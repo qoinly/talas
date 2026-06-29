@@ -1526,6 +1526,34 @@ fn array_to_string(
 }
 
 // JS prints integral, in-range floats without a trailing ".0".
+// JS Number::toString exponential form ("1e-7", "1.5e+21") for a magnitude below 1e-6 or at/above
+// 1e21, reformatted from Zig's shortest scientific output ("1.5e21") to the spec's notation: the
+// leading digit, an optional fraction, then "e", an explicit exponent sign, and the unpadded
+// exponent.
+fn js_exponential(arena: std.mem.Allocator, n: f64) std.mem.Allocator.Error![]const u8 {
+    const neg = n < 0;
+    const sci = try std.fmt.allocPrint(arena, "{e}", .{@abs(n)});
+    const e_pos = std.mem.indexOfScalar(u8, sci, 'e') orelse return sci;
+    const sci_exp = std.fmt.parseInt(i32, sci[e_pos + 1 ..], 10) catch return sci;
+    // The significant digits with the decimal point removed and any trailing zeros stripped.
+    var digits: [32]u8 = undefined;
+    var k: usize = 0;
+    for (sci[0..e_pos]) |c| {
+        if (c == '.') continue;
+        if (k < digits.len) {
+            digits[k] = c;
+            k += 1;
+        }
+    }
+    while (k > 1 and digits[k - 1] == '0') k -= 1;
+    const s = digits[0..k];
+    const sign: u8 = if (sci_exp >= 0) '+' else '-';
+    const abs_exp: u32 = @intCast(if (sci_exp < 0) -sci_exp else sci_exp);
+    const prefix: []const u8 = if (neg) "-" else "";
+    if (k == 1) return std.fmt.allocPrint(arena, "{s}{s}e{c}{d}", .{ prefix, s, sign, abs_exp });
+    return std.fmt.allocPrint(arena, "{s}{c}.{s}e{c}{d}", .{ prefix, s[0], s[1..], sign, abs_exp });
+}
+
 pub fn number_to_string(arena: std.mem.Allocator, n: f64) std.mem.Allocator.Error![]const u8 {
     // JS spells the non-finite values Infinity / -Infinity / NaN, not Zig's
     // inf / nan; match it so arithmetic results (x/0, 0/0) print as a script expects.
@@ -1533,6 +1561,9 @@ pub fn number_to_string(arena: std.mem.Allocator, n: f64) std.mem.Allocator.Erro
     if (std.math.isInf(n)) return if (n < 0) "-Infinity" else "Infinity";
     const integral = std.math.isFinite(n) and @floor(n) == n and @abs(n) < 1e15;
     if (integral) return std.fmt.allocPrint(arena, "{d}", .{@as(i64, @intFromFloat(n))});
+    // JS uses exponential notation outside [1e-6, 1e21); Zig's {d} prints fixed across that edge.
+    const mag = @abs(n);
+    if (mag < 1e-6 or mag >= 1e21) return js_exponential(arena, n);
     return std.fmt.allocPrint(arena, "{d}", .{n});
 }
 
