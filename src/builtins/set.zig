@@ -322,6 +322,16 @@ test "Set: the constructor + core methods match the oracle on both backends" {
         .{ "String(Set.prototype.constructor===Set)", "true" },
         // a re-add after delete works (the slot was reusable).
         .{ "var s=new Set(); s.add(1); s.delete(1); s.add(1); String(s.has(1))", "true" },
+        // add returns the receiver, so the calls chain.
+        .{ "String(new Set().add(1).add(2).add(2).size())", "2" },
+        // generic receivers via Function.prototype.call on the now-first-class native methods:
+        // a prototype method invoked with an explicit Set `this` (Set.prototype.add.call(s, v)).
+        .{ "var s=new Set(); Set.prototype.add.call(s,1); String(s.has(1))", "true" },
+        .{ "var s=new Set([1,2,3]); String(Set.prototype.has.call(s,2))", "true" },
+        .{ "var s=new Set([1,2,3]); Set.prototype.delete.call(s,2); String(s.size())", "2" },
+        .{ "var s=new Set([1,2,3]); String(Set.prototype.size.call(s))", "3" },
+        // bind fixes the Set receiver, so the bound method mutates it on a later bare call.
+        .{ "var s=new Set(); var add=s.add.bind(s); add(7); String(s.has(7))", "true" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
@@ -355,6 +365,12 @@ test "Set.prototype.forEach matches the stack oracle on both backends" {
         },
         // an empty set never calls back -> 0
         .{ .src = "var s=new Set();var c=0;s.forEach((v)=>{c=c+1;});c", .want = 0 },
+        // forEach reached generically via Function.prototype.call (explicit Set this) -> 3
+        .{
+            .src = "var s=new Set();s.add(1);s.add(2);var t=0;" ++
+                "Set.prototype.forEach.call(s,function(v){t=t+v;});t",
+            .want = 3,
+        },
         // deleting the current element shifts the cursor past its successor (honest array
         // semantics): visiting 1 then 2 (which deletes 2) ends iteration -> 3, never reaching 3
         .{

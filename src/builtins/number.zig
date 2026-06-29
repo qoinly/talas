@@ -574,6 +574,19 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "String(new Number(5).constructor === Number)", "true" }, // the back-link
         .{ "String((42).constructor === Number)", "true" }, // resolved via the proto chain
         .{ "String(Number.length)", "1" }, // the constructor's arity
+        // toString radix edges: zero, a negative magnitude, and the top base-36 digit.
+        .{ "(0).toString(2)", "0" },
+        .{ "(1).toString(2)", "1" },
+        .{ "(-255).toString(16)", "-ff" },
+        .{ "(35).toString(36)", "z" },
+        // generic receivers via Function.prototype.call/bind on the now-first-class native
+        // methods: a Number.prototype method invoked with an explicit primitive/wrapper `this`.
+        .{ "Number.prototype.toString.call(255, 16)", "ff" },
+        .{ "Number.prototype.toString.call(255)", "255" },
+        .{ "String(Number.prototype.valueOf.call(42))", "42" },
+        .{ "Number.prototype.toFixed.call(3.14159, 2)", "3.14" },
+        .{ "Number.prototype.toString.call(new Number(255), 16)", "ff" }, // wrapper receiver
+        .{ "var f=(255).toString.bind(255); f(16)", "ff" }, // bind fixes the primitive receiver
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

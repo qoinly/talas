@@ -382,6 +382,17 @@ test "Map: the constructor + core methods match the oracle on both backends" {
         .{ "String(Map.prototype.constructor===Map)", "true" },
         // a re-set after delete re-establishes the entry.
         .{ "var m=new Map(); m.set(1,2); m.delete(1); m.set(1,9); String(m.get(1))", "9" },
+        // set returns the receiver, so the calls chain.
+        .{ "String(new Map().set(1,2).set(3,4).size())", "2" },
+        .{ "String(new Map().set(1,2).set(1,9).get(1))", "9" }, // chained replace
+        // generic receivers via Function.prototype.call on the now-first-class native methods:
+        // a prototype method invoked with an explicit Map `this` (Map.prototype.set.call(m, k, v)).
+        .{ "var m=new Map(); Map.prototype.set.call(m,1,2); String(m.get(1))", "2" },
+        .{ "var m=new Map([[1,10]]); String(Map.prototype.get.call(m,1))", "10" },
+        .{ "var m=new Map([[1,10],[2,20]]); String(Map.prototype.has.call(m,2))", "true" },
+        .{ "var m=new Map([[1,10],[2,20]]); String(Map.prototype.size.call(m))", "2" },
+        // bind fixes the Map receiver, so the bound method mutates it on a later bare call.
+        .{ "var m=new Map(); var set=m.set.bind(m); set(5,50); String(m.get(5))", "50" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
@@ -417,6 +428,12 @@ test "Map.prototype.forEach matches the stack oracle on both backends" {
         },
         // an empty map never calls back -> 0
         .{ .src = "var m=new Map();var c=0;m.forEach((v)=>{c=c+1;});c", .want = 0 },
+        // forEach reached generically via Function.prototype.call (explicit Map this) -> 30
+        .{
+            .src = "var m=new Map();m.set(1,10);m.set(2,20);var t=0;" ++
+                "Map.prototype.forEach.call(m,function(v){t=t+v;});t",
+            .want = 30,
+        },
     };
     for (cases) |c| try engine_mod.expect_fn_num(ta, c.src, c.want);
 }
