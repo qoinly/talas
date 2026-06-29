@@ -38,21 +38,31 @@ fn this_boolean(host: *Host, this: Value) ?bool {
     return null;
 }
 
+// thisBooleanValue or a staged TypeError: a Boolean.prototype method requires a Boolean receiver
+// (a primitive or a `new Boolean(x)` wrapper); a foreign `this` is a TypeError in the spec, now
+// raised natively. The caller threads the null through `orelse return Value.undef`.
+fn this_boolean_or_throw(host: *Host, this: Value) ?bool {
+    return this_boolean(host, this) orelse {
+        host.throw_error(.type_error, "Boolean.prototype method called on a non-boolean");
+        return null;
+    };
+}
+
 // Boolean.prototype.toString: "true" / "false" for a boolean receiver (primitive or wrapper). A
-// non-boolean is undefined (a TypeError in the spec, which a native cannot throw).
+// non-boolean receiver is a TypeError (now raised natively).
 fn boolean_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const b = this_boolean(host, this) orelse return Value.undef;
+    const b = this_boolean_or_throw(host, this) orelse return Value.undef;
     const text: []const u8 = if (b) "true" else "false";
     const s = value.new_string(host.heap, text) catch return Value.undef;
     return Value.ref(s);
 }
 
 // Boolean.prototype.valueOf: the primitive boolean of the receiver (a primitive returns itself; a
-// wrapper unboxes its data slot). An immediate, so there is no refcount to balance.
+// wrapper unboxes its data slot). A non-boolean receiver is a TypeError (now raised natively).
 fn boolean_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const b = this_boolean(host, this) orelse return Value.undef;
+    const b = this_boolean_or_throw(host, this) orelse return Value.undef;
     return Value.from_bool(b);
 }
 
@@ -210,6 +220,10 @@ test "Boolean: the callable/constructable/prototype battery matches the oracle o
         .{ "String(new Boolean(true).constructor === Boolean)", "true" },
         .{ "String((true).constructor === Boolean)", "true" },
         .{ "String(Boolean.length)", "1" }, // the constructor's arity
+        // a prototype method on a non-Boolean `this` is a catchable TypeError.
+        .{ "var r=''; try { Boolean.prototype.toString.call({}) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Boolean.prototype.valueOf.call(5) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=false; try { Boolean.prototype.valueOf.call(\"x\") } catch(e){ r = e instanceof TypeError } String(r)", "true" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

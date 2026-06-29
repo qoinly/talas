@@ -54,29 +54,41 @@ fn is_callable(host: *Host, v: Value) bool {
 }
 
 // Function.prototype.call(thisArg, ...args): invoke `this` (the function) with `thisArg` as
-// its `this` and the trailing arguments. A non-callable receiver yields undefined (the spec's
-// TypeError, which a Value-returning native cannot raise). A thrown callee yields undefined.
+// its `this` and the trailing arguments. A non-callable receiver is a TypeError (now raised
+// natively). A thrown callee yields undefined (a Value-returning native cannot re-raise it).
 fn function_call(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!is_callable(host, this)) return Value.undef;
+    if (!is_callable(host, this)) {
+        host.throw_error(.type_error, "Function.prototype.call called on a non-callable");
+        return Value.undef;
+    }
     const this_arg = common.arg_at(args, 0);
     const rest = if (args.len > 1) args[1..] else &.{};
     return host.call_with_this(this, this_arg, rest) catch Value.undef;
 }
 
 // Function.prototype.apply(thisArg, argsArray): invoke `this` with `thisArg` and the elements
-// of argsArray (an array; null/undefined/non-array means no arguments - the spec throws on a
-// non-array, which this subset cannot do). The element count is clamped to the call-path bound
-// (call_args_max), keeping the spread statically bounded.
+// of argsArray (an array; null/undefined or an unsupported array-like object means no arguments).
+// A non-callable receiver, or a PRIMITIVE argsArray, is a TypeError (now raised natively). The
+// element count is clamped to the call-path bound (call_args_max), keeping the spread bounded.
 fn function_apply(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!is_callable(host, this)) return Value.undef;
+    if (!is_callable(host, this)) {
+        host.throw_error(.type_error, "Function.prototype.apply called on a non-callable");
+        return Value.undef;
+    }
     const this_arg = common.arg_at(args, 0);
     const arr = common.arg_at(args, 1);
     if (arr.is(.array)) {
         const items = arr.as(Array).items;
         const n = @min(items.len, limits.call_args_max);
         return host.call_with_this(this, this_arg, items[0..n]) catch Value.undef;
+    }
+    // null/undefined means no arguments, and an array-like object is unsupported here (treated as
+    // no arguments); but a PRIMITIVE argument list is a TypeError (CreateListFromArrayLike).
+    if (!arr.is(.undef) and !arr.is(.nul) and !arr.is(.object)) {
+        host.throw_error(.type_error, "Function.prototype.apply: arguments list is not an object");
+        return Value.undef;
     }
     return host.call_with_this(this, this_arg, &.{}) catch Value.undef;
 }
@@ -190,12 +202,14 @@ fn make_bound(
 }
 
 // Function.prototype.bind(thisArg, ...boundArgs): a bound function fixing `this`'s receiver to
-// thisArg and prepending boundArgs. A non-callable receiver yields undefined (the spec's
-// TypeError). The bound-arg count is clamped to call_args_max so the partial application is
-// statically bounded.
+// thisArg and prepending boundArgs. A non-callable receiver is a TypeError (now raised natively).
+// The bound-arg count is clamped to call_args_max so the partial application is statically bounded.
 fn function_bind(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!is_callable(host, this)) return Value.undef;
+    if (!is_callable(host, this)) {
+        host.throw_error(.type_error, "Function.prototype.bind called on a non-callable");
+        return Value.undef;
+    }
     const this_arg = common.arg_at(args, 0);
     const bound = if (args.len > 1) args[1..] else &.{};
     const n = @min(bound.len, limits.call_args_max);
@@ -307,6 +321,32 @@ test "Function.prototype.bind derives the name and length own slots on both back
         .{ "Math.max.bind(null).bind(null).name", "bound bound " }, // chained through the slot
         .{ "String(typeof Math.max.bind(null).name)", "string" },
         .{ "String(typeof Math.max.bind(null).length)", "number" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Function.prototype call/apply/bind spec throws surface as catchable errors on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // call/apply/bind invoked with a non-callable `this` are TypeErrors, as is apply with a
+    // primitive arguments list. The callees are NATIVES (Math.max), so each script is
+    // function-free and the heap returns to baseline - expect_str_method's gc oracle holds (a
+    // declared closure would persist as a global and trip it). Both backends agree byte-for-byte.
+    const cases = [_][2][]const u8{
+        // a non-callable receiver via the first-class native methods reached through .call.
+        .{ "var r=''; try { Function.prototype.call.call(undefined) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Function.prototype.apply.call(5) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Function.prototype.bind.call({}) } catch(e){ r = e.name } r", "TypeError" },
+        // apply with a primitive arguments list -> TypeError (null/undefined stay no-args).
+        .{ "var r=''; try { Math.max.apply(null, 5) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Math.max.apply(null, \"ab\") } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Math.max.apply(null, true) } catch(e){ r = e.name } r", "TypeError" },
+        // a genuine instance, not just a name match.
+        .{ "var r=false; try { Function.prototype.call.call(7) } catch(e){ r = e instanceof TypeError } String(r)", "true" },
+        // the valid paths still work (no throw shadows them); null/undefined args = no arguments.
+        .{ "var r=0; try { r = Math.max.apply(null, [4, 2]) } catch(e){ r = -1 } String(r)", "4" },
+        .{ "var r=0; try { r = Math.max.call(null, 7, 3) } catch(e){ r = -1 } String(r)", "7" },
+        .{ "var r=0; try { r = Math.max.bind(null, 7, 3)() } catch(e){ r = -1 } String(r)", "7" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

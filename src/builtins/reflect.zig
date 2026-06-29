@@ -30,12 +30,16 @@ fn read_key(host: *Host, key_val: Value) ?u32 {
 
 // Reflect.get(target, key): the ordinary [[Get]] - own property, else the prototype chain,
 // else undefined. The optional receiver argument only matters for accessors, which this
-// subset does not model, so it is ignored. A non-object target is undefined (a TypeError in
-// the spec, which a native cannot throw).
+// subset does not model, so it is ignored. A non-object target is a TypeError (now raised
+// natively).
 fn reflect_get(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    if (args.len < 2 or !args[0].is(.object)) return Value.undef;
+    if (args.len < 1 or !args[0].is(.object)) {
+        host.throw_error(.type_error, "Reflect.get called on non-object");
+        return Value.undef;
+    }
+    if (args.len < 2) return Value.undef;
     const obj = args[0].as(Object);
     assert(obj.slots.len >= obj.shape.prop_count);
     const key = read_key(host, args[1]) orelse return Value.undef;
@@ -55,11 +59,16 @@ fn reflect_get(ctx: *anyopaque, _: Value, args: []const Value) Value {
 }
 
 // Reflect.set(target, key, value): the ordinary [[Set]] of an own data property; returns the
-// boolean success. A non-object target or a non-string key is false (no symbol keys here).
+// boolean success. A non-object target is a TypeError (now raised natively); a non-string key
+// is false (no symbol keys here).
 fn reflect_set(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    if (args.len < 3 or !args[0].is(.object) or !args[1].is(.string)) return Value.from_bool(false);
+    if (args.len < 1 or !args[0].is(.object)) {
+        host.throw_error(.type_error, "Reflect.set called on non-object");
+        return Value.undef;
+    }
+    if (args.len < 3 or !args[1].is(.string)) return Value.from_bool(false);
     const obj = args[0].as(Object);
     assert(obj.slots.len >= obj.shape.prop_count);
     const key = host.heap.atoms.intern(host.heap.gpa, args[1].as(value.String).bytes) catch
@@ -74,11 +83,15 @@ fn reflect_set(ctx: *anyopaque, _: Value, args: []const Value) Value {
 }
 
 // Reflect.has(target, key): the `in` operator - own property or anywhere on the prototype
-// chain. A non-object target is false.
+// chain. A non-object target is a TypeError (now raised natively).
 fn reflect_has(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    if (args.len < 2 or !args[0].is(.object)) return Value.from_bool(false);
+    if (args.len < 1 or !args[0].is(.object)) {
+        host.throw_error(.type_error, "Reflect.has called on non-object");
+        return Value.undef;
+    }
+    if (args.len < 2) return Value.from_bool(false);
     const obj = args[0].as(Object);
     const key = read_key(host, args[1]) orelse return Value.from_bool(false);
     if (obj.shape.find_slot(key) != null) return Value.from_bool(true);
@@ -101,12 +114,14 @@ fn empty_array(heap: *gc.Heap) Value {
 
 // Reflect.ownKeys(target): the own string keys in insertion order as an array of fresh heap
 // strings. No symbol keys in this subset, so this equals Object.getOwnPropertyNames. A
-// non-object target yields an empty array (a TypeError in the spec, which a native cannot
-// throw).
+// non-object target is a TypeError (now raised natively).
 fn reflect_own_keys(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    if (args.len < 1 or !args[0].is(.object)) return empty_array(host.heap);
+    if (args.len < 1 or !args[0].is(.object)) {
+        host.throw_error(.type_error, "Reflect.ownKeys called on non-object");
+        return Value.undef;
+    }
     const obj = args[0].as(Object);
     assert(obj.slots.len >= obj.shape.prop_count);
     const n = obj.shape.prop_count;
@@ -129,11 +144,14 @@ fn reflect_own_keys(ctx: *anyopaque, _: Value, args: []const Value) Value {
 
 // Reflect.getPrototypeOf(target): a plain object's shape carries no proto (it inherits the
 // intrinsic Object.prototype via the kind table), so a null shape.proto reports that
-// intrinsic. A non-object target is null (no primitive boxing here).
+// intrinsic. A non-object target is a TypeError (now raised natively).
 fn reflect_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    if (args.len < 1 or !args[0].is(.object)) return Value.nul;
+    if (args.len < 1 or !args[0].is(.object)) {
+        host.throw_error(.type_error, "Reflect.getPrototypeOf called on non-object");
+        return Value.undef;
+    }
     const obj = args[0].as(Object);
     assert(obj.slots.len >= obj.shape.prop_count);
     const proto = obj.shape.proto orelse host.heap.kind_proto[@intFromEnum(value.Kind.object)];
@@ -145,19 +163,25 @@ fn reflect_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
 }
 
 // Reflect.setPrototypeOf(target, proto): re-root target's shape chain onto proto (an object
-// or null); returns the boolean success. A non-object target, a non-object/non-null proto,
-// or an OOM is false.
+// or null); returns the boolean success. A non-object target, or a proto that is neither an
+// object nor null, is a TypeError (now raised natively); an OOM is false.
 fn reflect_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    if (args.len < 2 or !args[0].is(.object)) return Value.from_bool(false);
+    if (args.len < 1 or !args[0].is(.object)) {
+        host.throw_error(.type_error, "Reflect.setPrototypeOf called on non-object");
+        return Value.undef;
+    }
     const obj = args[0].as(Object);
-    const new_proto: ?*Object = if (args[1].is(.object))
-        args[1].as(Object)
-    else if (args[1].is(.nul))
+    const proto_arg = common.arg_at(args, 1);
+    const new_proto: ?*Object = if (proto_arg.is(.object))
+        proto_arg.as(Object)
+    else if (proto_arg.is(.nul))
         null
-    else
-        return Value.from_bool(false);
+    else {
+        host.throw_error(.type_error, "Reflect.setPrototypeOf: prototype must be an object or null");
+        return Value.undef;
+    };
     value.set_proto(host.heap, obj, new_proto) catch return Value.from_bool(false);
     return Value.from_bool(true);
 }
@@ -169,7 +193,11 @@ fn reflect_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn reflect_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    if (args.len < 3 or !args[0].is(.object) or !args[1].is(.string)) return Value.from_bool(false);
+    if (args.len < 1 or !args[0].is(.object)) {
+        host.throw_error(.type_error, "Reflect.defineProperty called on non-object");
+        return Value.undef;
+    }
+    if (args.len < 3 or !args[1].is(.string)) return Value.from_bool(false);
     const obj = args[0].as(Object);
     assert(obj.slots.len >= obj.shape.prop_count);
     const key = host.heap.atoms.intern(host.heap.gpa, args[1].as(value.String).bytes) catch
@@ -215,7 +243,6 @@ test "Reflect: the reflection battery matches the oracle on both backends" {
         .{ "String(Reflect.get({a: 5}, \"b\"))", "undefined" },
         .{ "String(Reflect.get({}, \"toString\") === Object.prototype.toString)", "true" },
         .{ "var o = {}; String(Reflect.set(o, \"x\", 9)) + \":\" + String(o.x)", "true:9" },
-        .{ "String(Reflect.set(5, \"x\", 9))", "false" }, // a non-object target fails
         .{ "String(Reflect.ownKeys({a: 1, b: 2}))", "a,b" },
         .{ "String(Reflect.ownKeys({a: 1, b: 2}).length)", "2" },
         .{ "String(Reflect.ownKeys({}).length)", "0" },
@@ -228,7 +255,32 @@ test "Reflect: the reflection battery matches the oracle on both backends" {
         .{ "String(Reflect.setPrototypeOf({}, null))", "true" },
         .{ "var o = {}; String(Reflect.defineProperty(o, \"k\", {value: 7}))" ++
             " + \":\" + String(o.k)", "true:7" },
-        .{ "String(Reflect.defineProperty(5, \"k\", {value: 7}))", "false" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Reflect: a non-object target (or bad proto) is a catchable TypeError on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // Every Reflect method requires an object target; a primitive target is a TypeError, as is a
+    // setPrototypeOf proto that is neither object nor null. Each is caught and its `name` taken (a
+    // string completion), so both backends agree and the heap returns to baseline.
+    const cases = [_][2][]const u8{
+        .{ "var r=''; try { Reflect.get(5, \"x\") } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Reflect.set(5, \"x\", 9) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Reflect.has(5, \"x\") } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Reflect.ownKeys(5) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Reflect.getPrototypeOf(\"x\") } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Reflect.setPrototypeOf(5, null) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Reflect.defineProperty(5, \"k\", {value: 7}) } catch(e){ r = e.name } r", "TypeError" },
+        // a proto argument that is neither an object nor null -> TypeError.
+        .{ "var r=''; try { Reflect.setPrototypeOf({}, 5) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Reflect.setPrototypeOf({}, undefined) } catch(e){ r = e.name } r", "TypeError" },
+        // a genuine instance, not just a name match.
+        .{ "var r=false; try { Reflect.ownKeys(true) } catch(e){ r = e instanceof TypeError } String(r)", "true" },
+        // a valid call still works (no throw shadows the success path).
+        .{ "var r=''; try { r = String(Reflect.has({a:1}, \"a\")) } catch(e){ r = e.name } r", "true" },
+        .{ "String(Reflect.setPrototypeOf({}, null))", "true" }, // null proto is valid
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

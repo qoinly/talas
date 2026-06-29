@@ -37,6 +37,17 @@ fn this_number(host: *Host, this: Value) ?f64 {
     return null;
 }
 
+// thisNumberValue or a staged TypeError: a Number.prototype method requires a Number receiver
+// (a primitive or a `new Number(x)` wrapper); a foreign `this` is a TypeError in the spec, now
+// raised natively. The caller threads the null through `orelse return Value.undef`, and the VM
+// re-raises the staged error after the native returns.
+fn this_number_or_throw(host: *Host, this: Value) ?f64 {
+    return this_number(host, this) orelse {
+        host.throw_error(.type_error, "Number.prototype method called on a non-number");
+        return null;
+    };
+}
+
 // The Number.isX predicates do NOT coerce: a non-number argument is always false. (The
 // bare-global isNaN/isFinite below DO coerce through ToNumber - a separate contract.)
 fn number_is_finite(_: *anyopaque, _: Value, args: []const Value) Value {
@@ -162,7 +173,7 @@ pub fn js_parse_float(ctx: *anyopaque, _: Value, args: []const Value) Value {
 
 fn number_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const n = this_number(host, this) orelse return Value.undef;
+    const n = this_number_or_throw(host, this) orelse return Value.undef;
     return Value.num(n); // a number is an immediate - no refcount to balance
 }
 
@@ -214,7 +225,7 @@ fn number_to_radix(arena: std.mem.Allocator, n: f64, radix: u8) std.mem.Allocato
 
 fn number_to_string_method(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const n = this_number(host, this) orelse return Value.undef;
+    const n = this_number_or_throw(host, this) orelse return Value.undef;
     const radix_arg = arg_at(args, 0);
     if (radix_arg.is(.undef)) {
         const text = value.number_to_string(host.arena, n) catch return Value.undef;
@@ -222,7 +233,10 @@ fn number_to_string_method(ctx: *anyopaque, this: Value, args: []const Value) Va
         return Value.ref(s);
     }
     const r = str_to_integer(radix_arg);
-    if (r < 2 or r > 36) return Value.undef; // a RangeError in the spec; natives cannot throw
+    if (r < 2 or r > 36) { // spec: a radix outside [2, 36] is a RangeError
+        host.throw_error(.range_error, "toString() radix must be between 2 and 36");
+        return Value.undef;
+    }
     assert(r >= 2);
     assert(r <= 36);
     const radix: u8 = @intFromFloat(r);
@@ -238,10 +252,13 @@ fn number_to_string_method(ctx: *anyopaque, this: Value, args: []const Value) Va
 // Magnitudes at or above 1e21 fall back to ToString, matching the spec.
 fn number_to_fixed(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const raw_n = this_number(host, this) orelse return Value.undef;
+    const raw_n = this_number_or_throw(host, this) orelse return Value.undef;
     const n = if (raw_n == 0) @as(f64, 0) else raw_n; // -0 prints without a sign (x < 0 is false)
     const digits_f = str_to_integer(arg_at(args, 0));
-    if (digits_f < 0 or digits_f > 100) return Value.undef; // a RangeError; natives cannot throw
+    if (digits_f < 0 or digits_f > 100) { // spec: digits outside [0, 100] is a RangeError
+        host.throw_error(.range_error, "toFixed() digits argument must be between 0 and 100");
+        return Value.undef;
+    }
     assert(digits_f >= 0);
     assert(digits_f <= 100);
     const digits: usize = @intFromFloat(digits_f);
@@ -269,7 +286,7 @@ fn fix_exponent_sign(arena: std.mem.Allocator, s: []const u8) std.mem.Allocator.
 // or as many as needed when the argument is absent. NaN / Infinity keep their words.
 fn number_to_exponential(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const raw_n = this_number(host, this) orelse return Value.undef;
+    const raw_n = this_number_or_throw(host, this) orelse return Value.undef;
     const n = if (raw_n == 0) @as(f64, 0) else raw_n; // -0 prints without a sign (x < 0 is false)
     if (!std.math.isFinite(n)) {
         const text = value.number_to_string(host.arena, n) catch return Value.undef;
@@ -281,7 +298,10 @@ fn number_to_exponential(ctx: *anyopaque, this: Value, args: []const Value) Valu
         std.fmt.allocPrint(host.arena, "{e}", .{n}) catch return Value.undef
     else raw: {
         const d = str_to_integer(digits_arg);
-        if (d < 0 or d > 100) return Value.undef; // a RangeError; natives cannot throw
+        if (d < 0 or d > 100) { // spec: fractionDigits outside [0, 100] is a RangeError
+            host.throw_error(.range_error, "toExponential() argument must be between 0 and 100");
+            return Value.undef;
+        }
         assert(d >= 0);
         assert(d <= 100);
         const dn: usize = @intFromFloat(d);
@@ -296,7 +316,7 @@ fn number_to_exponential(ctx: *anyopaque, this: Value, args: []const Value) Valu
 // toString (base 10) - no digit grouping.
 fn number_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const n = this_number(host, this) orelse return Value.undef;
+    const n = this_number_or_throw(host, this) orelse return Value.undef;
     const text = value.number_to_string(host.arena, n) catch return Value.undef;
     const s = value.new_string(host.heap, text) catch return Value.undef;
     return Value.ref(s);
@@ -361,10 +381,10 @@ fn format_precision(arena: std.mem.Allocator, x_in: f64, p: usize) std.mem.Alloc
 
 // Number.prototype.toPrecision(precision): `precision` significant digits, in fixed or
 // exponential form. An absent precision is ToString; NaN/Infinity keep their words; a
-// precision outside [1,100] is a RangeError in the spec (returned as undefined here).
+// precision outside [1,100] is a RangeError (now raised natively).
 fn number_to_precision(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const n = this_number(host, this) orelse return Value.undef;
+    const n = this_number_or_throw(host, this) orelse return Value.undef;
     const prec_arg = arg_at(args, 0);
     if (prec_arg.is(.undef) or !std.math.isFinite(n)) {
         const text = value.number_to_string(host.arena, n) catch return Value.undef;
@@ -372,7 +392,10 @@ fn number_to_precision(ctx: *anyopaque, this: Value, args: []const Value) Value 
         return Value.ref(s);
     }
     const p_f = str_to_integer(prec_arg);
-    if (p_f < 1 or p_f > 100) return Value.undef; // a RangeError; natives cannot throw
+    if (p_f < 1 or p_f > 100) { // spec: precision outside [1, 100] is a RangeError
+        host.throw_error(.range_error, "toPrecision() argument must be between 1 and 100");
+        return Value.undef;
+    }
     assert(p_f >= 1);
     assert(p_f <= 100);
     const p: usize = @intFromFloat(p_f);
@@ -587,6 +610,36 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "Number.prototype.toFixed.call(3.14159, 2)", "3.14" },
         .{ "Number.prototype.toString.call(new Number(255), 16)", "ff" }, // wrapper receiver
         .{ "var f=(255).toString.bind(255); f(16)", "ff" }, // bind fixes the primitive receiver
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Number: the spec throw cases surface as catchable JS errors on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // The out-of-range digit/radix arguments are RangeErrors and a foreign `this` is a TypeError;
+    // each is caught and its `name` taken (a string completion), so both backends agree and the
+    // heap returns to baseline (the catch binding + thrown error drop on the frame unwind).
+    const cases = [_][2][]const u8{
+        // toFixed / toPrecision / toExponential with out-of-range digits -> RangeError.
+        .{ "var r=''; try { (1).toFixed(101) } catch(e){ r = e.name } r", "RangeError" },
+        .{ "var r=''; try { (1).toFixed(-1) } catch(e){ r = e.name } r", "RangeError" },
+        .{ "var r=''; try { (1).toPrecision(0) } catch(e){ r = e.name } r", "RangeError" },
+        .{ "var r=''; try { (1).toPrecision(101) } catch(e){ r = e.name } r", "RangeError" },
+        .{ "var r=''; try { (1).toExponential(101) } catch(e){ r = e.name } r", "RangeError" },
+        // toString with a bad radix -> RangeError.
+        .{ "var r=''; try { (1).toString(1) } catch(e){ r = e.name } r", "RangeError" },
+        .{ "var r=''; try { (1).toString(37) } catch(e){ r = e.name } r", "RangeError" },
+        .{ "var r=''; try { (1).toString(0) } catch(e){ r = e.name } r", "RangeError" },
+        // a prototype method on a non-Number `this` -> TypeError.
+        .{ "var r=''; try { Number.prototype.toString.call({}) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Number.prototype.valueOf.call(\"x\") } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Number.prototype.toFixed.call(true, 2) } catch(e){ r = e.name } r", "TypeError" },
+        // the RangeError is a genuine catchable instance, not just a name match.
+        .{ "var r=false; try { (1).toFixed(101) } catch(e){ r = e instanceof RangeError } String(r)", "true" },
+        .{ "var r=false; try { Number.prototype.valueOf.call({}) } catch(e){ r = e instanceof TypeError } String(r)", "true" },
+        // a valid in-range call still works (the throw path does not shadow the success path).
+        .{ "var r=''; try { r = (255).toString(16) } catch(e){ r = e.name } r", "ff" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

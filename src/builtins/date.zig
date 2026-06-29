@@ -732,18 +732,27 @@ fn format_iso(arena: std.mem.Allocator, t: i64) std.mem.Allocator.Error![]const 
     });
 }
 
-// toISOString(): the instance time as "YYYY-MM-DDTHH:mm:ss.sssZ". An invalid Date is a RangeError
-// in the spec; a native cannot throw, so it yields undefined.
+// toISOString(): the instance time as "YYYY-MM-DDTHH:mm:ss.sssZ". A non-Date receiver is a
+// TypeError (thisTimeValue) and an invalid (NaN) Date is a RangeError - both now raised natively.
 fn date_to_iso_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const t = instance_time(host, this) orelse return Value.undef;
+    const raw = date_time_raw(host, this) orelse {
+        host.throw_error(.type_error, "Date.prototype.toISOString called on a non-Date");
+        return Value.undef;
+    };
+    if (!std.math.isFinite(raw)) { // an invalid (NaN/non-finite) Date has no ISO form
+        host.throw_error(.range_error, "Invalid time value");
+        return Value.undef;
+    }
+    assert(@abs(raw) <= time_value_max);
+    const t: i64 = @intFromFloat(raw);
     const text = format_iso(host.arena, t) catch return Value.undef;
     const s = value.new_string(host.heap, text) catch return Value.undef;
     return Value.ref(s);
 }
 
-// toJSON(): the ISO string for a finite Date, else `null`. Unlike toISOString (which yields
-// undefined where the spec would RangeError), toJSON's spec path tests ToPrimitive(this, number)
+// toJSON(): the ISO string for a finite Date, else `null`. Unlike toISOString (which is a
+// RangeError on an invalid Date), toJSON's spec path tests ToPrimitive(this, number)
 // for finiteness FIRST and serializes a non-finite time value as JSON null - so an invalid Date,
 // or a non-Date receiver with no usable time value, serializes to null rather than undefined.
 fn date_to_json(ctx: *anyopaque, this: Value, _: []const Value) Value {
@@ -991,10 +1000,14 @@ test "Date.prototype: instances + getters + toISOString match the oracle on both
         .{ "new Date(0).toISOString()", "1970-01-01T00:00:00.000Z" },
         .{ "new Date(1700000000123).toISOString()", "2023-11-14T22:13:20.123Z" },
         // toJSON mirrors toISOString for a finite Date, but serializes an invalid Date as null
-        // (where toISOString yields undefined). A non-Date receiver also serializes to null.
+        // (where toISOString is a RangeError). A non-Date receiver also serializes to null.
         .{ "new Date(0).toJSON()", "1970-01-01T00:00:00.000Z" },
         .{ "String(new Date(Number.NaN).toJSON())", "null" },
         .{ "String(typeof new Date(0).toISOString())", "string" },
+        // toISOString on an invalid (NaN) Date -> RangeError; on a non-Date receiver -> TypeError.
+        .{ "var r=''; try { new Date(Number.NaN).toISOString() } catch(e){ r = e.name } r", "RangeError" },
+        .{ "var r=''; try { Date.prototype.toISOString.call({}) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=false; try { new Date(NaN).toISOString() } catch(e){ r = e instanceof RangeError } String(r)", "true" },
         .{ "String(new Date(\"2000-01-01T00:00:00.000Z\").getTime())", "946684800000" },
         .{ "String(new Date(2000, 0, 1).getUTCFullYear())", "2000" }, // fields are UTC here
         .{ "String(new Date(0).getTimezoneOffset())", "0" },

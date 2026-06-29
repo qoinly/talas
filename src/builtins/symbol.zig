@@ -64,7 +64,10 @@ fn symbol_for(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn symbol_key_for(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const a = arg_at(args, 0);
-    if (!a.is(.symbol)) return Value.undef; // spec: TypeError; a native cannot throw
+    if (!a.is(.symbol)) { // spec: a non-symbol argument is a TypeError
+        host.throw_error(.type_error, "Symbol.keyFor requires a symbol argument");
+        return Value.undef;
+    }
     const sym = a.as(Symbol);
     var it = host.heap.symbol_registry.iterator();
     var seen: u32 = 0;
@@ -81,10 +84,13 @@ fn symbol_key_for(ctx: *anyopaque, _: Value, args: []const Value) Value {
 }
 
 // Symbol.prototype.toString: "Symbol(desc)" for a symbol receiver (value.to_string yields
-// exactly this form). A non-symbol receiver is undefined (a TypeError in the spec).
+// exactly this form). A non-symbol receiver is a TypeError (now raised natively).
 fn symbol_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.symbol)) return Value.undef;
+    if (!this.is(.symbol)) {
+        host.throw_error(.type_error, "Symbol.prototype.toString called on a non-symbol");
+        return Value.undef;
+    }
     const text = value.to_string(host.arena, this) catch return Value.undef;
     const s = value.new_string(host.heap, text) catch return Value.undef;
     return Value.ref(s);
@@ -92,20 +98,26 @@ fn symbol_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
 
 // Symbol.prototype.description: the symbol's description string, or undefined if it has none.
 // A METHOD approximation of the spec accessor (the subset models no getters), so it is called
-// `sym.description()` rather than read `sym.description`.
+// `sym.description()` rather than read `sym.description`. A non-symbol receiver is a TypeError.
 fn symbol_description(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.symbol)) return Value.undef;
+    if (!this.is(.symbol)) {
+        host.throw_error(.type_error, "Symbol.prototype.description called on a non-symbol");
+        return Value.undef;
+    }
     const d = this.as(Symbol).desc orelse return Value.undef;
     const s = value.new_string(host.heap, d) catch return Value.undef;
     return Value.ref(s);
 }
 
 // Symbol.prototype.valueOf: the symbol primitive itself for a symbol receiver (the boxed-symbol
-// unwrap). A non-symbol receiver is undefined (a TypeError in the spec this native cannot raise).
+// unwrap). A non-symbol receiver is a TypeError (now raised natively).
 fn symbol_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
-    _ = ctx;
-    if (!this.is(.symbol)) return Value.undef;
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.symbol)) {
+        host.throw_error(.type_error, "Symbol.prototype.valueOf called on a non-symbol");
+        return Value.undef;
+    }
     assert(this.is(.symbol));
     gc.dup(this); // the returned reference is owned by the caller (the VM drops it)
     return this;
@@ -208,6 +220,32 @@ test "Symbol: well-known values and prototype methods match the oracle on both b
         // generic receivers via Function.prototype.call on the now-first-class native methods.
         .{ "Symbol.prototype.toString.call(Symbol(\"d\"))", "Symbol(d)" },
         .{ "typeof Symbol.prototype.valueOf.call(Symbol(\"x\"))", "symbol" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Symbol: the spec throw cases surface as catchable errors on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // keyFor on a non-symbol, `new Symbol()`, and a prototype method on a non-Symbol `this` are
+    // all TypeErrors. Each is caught and its `name` taken; both backends agree and the heap
+    // returns to baseline (the catch binding + thrown error drop on the frame unwind).
+    const cases = [_][2][]const u8{
+        // Symbol.keyFor on a non-symbol -> TypeError.
+        .{ "var r=''; try { Symbol.keyFor(\"x\") } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Symbol.keyFor(42) } catch(e){ r = e.name } r", "TypeError" },
+        // Symbol() with new -> TypeError (Symbol is not a constructor).
+        .{ "var r=''; try { new Symbol() } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { new Symbol(\"d\") } catch(e){ r = e.name } r", "TypeError" },
+        // a prototype method on a non-Symbol `this` -> TypeError.
+        .{ "var r=''; try { Symbol.prototype.toString.call({}) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Symbol.prototype.valueOf.call(5) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Symbol.prototype.description.call(\"x\") } catch(e){ r = e.name } r", "TypeError" },
+        // genuine instances, not just name matches.
+        .{ "var r=false; try { Symbol.keyFor(1) } catch(e){ r = e instanceof TypeError } String(r)", "true" },
+        .{ "var r=false; try { new Symbol() } catch(e){ r = e instanceof TypeError } String(r)", "true" },
+        // valid receivers still work (no throw shadows them).
+        .{ "var r=''; try { r = Symbol.keyFor(Symbol.for(\"kf2\")) } catch(e){ r = e.name } r", "kf2" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

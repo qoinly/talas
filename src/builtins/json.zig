@@ -1,5 +1,10 @@
 //! The `JSON` namespace global (JSON.stringify / JSON.parse). A native namespace object
 //! like Math, delegating to the audited json.zig serializer/parser. Opt-in.
+//!
+//! MISSING CORE HOOK: Host.ErrorKind has no `syntax_error` variant, so Host.throw_error cannot
+//! mint a SyntaxError. JSON.parse therefore mints one locally through the registered `SyntaxError`
+//! global constructor (throw_syntax_error below). Adding `.syntax_error` to Host.ErrorKind (mapping
+//! to the "SyntaxError" global) would let this drop the local workaround for a plain throw_error.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -69,10 +74,31 @@ pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(s);
 }
 
+// JSON.parse throws a SyntaxError on malformed text. SyntaxError is NOT one of Host.ErrorKind's
+// variants (a missing core hook - see the module note), so this mints the instance directly
+// through the registered `SyntaxError` global constructor (the exact path Host.make_error takes)
+// and stages it in the native throw channel; the VM drains it after the native returns. A
+// sandboxed host with no SyntaxError global degrades to a cleared channel (an undefined result),
+// exactly as Host.throw_error does when its Error built-ins are absent.
+fn throw_syntax_error(host: *Host, msg: []const u8) void {
+    assert(host.pending_error.is(.undef)); // one staged native throw at a time
+    const ctor = host.global("SyntaxError") orelse return;
+    if (!ctor.is(.object)) return;
+    const handler = value.object_call_handler(ctor.as(Object), &host.heap.atoms) orelse return;
+    const msg_str = value.new_string(host.heap, msg) catch return;
+    defer gc.drop(host.heap, Value.ref(msg_str)); // the handler borrows it; drop our ref
+    const args = [_]Value{Value.ref(msg_str)};
+    const ctx: *anyopaque = @ptrCast(host);
+    const built = handler(ctx, Value.undef, &args);
+    if (built.is(.undef)) return; // the build failed (OOM): leave the channel clear
+    host.pending_error = built; // OWNED ref transfers to the channel
+}
+
 /// JSON.parse(text): the value tree of the JSON text, via the audited json.parse. The argument
 /// is coerced to a string first (so `JSON.parse(-0)` reads "0" -> 0, `JSON.parse(null)` reads
-/// "null" -> null), matching the spec's ToString(text). Malformed text yields undefined (the
-/// spec throws a SyntaxError, which a Value-returning native cannot raise - a noted divergence).
+/// "null" -> null), matching the spec's ToString(text). Malformed text is a SyntaxError (now
+/// raised natively); a resource bound (nesting/object/atom/shape limits) or an OOM stays an
+/// undefined result, never a fabricated SyntaxError, so the determinism bounds hold.
 pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -81,7 +107,15 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
         a.as(value.String).bytes
     else
         value.to_string(host.arena, a) catch return Value.undef;
-    return json.parse(host.heap, host.arena, text) catch Value.undef;
+    return json.parse(host.heap, host.arena, text) catch |err| switch (err) {
+        error.InvalidJson => {
+            throw_syntax_error(host, "Unexpected token in JSON");
+            return Value.undef;
+        },
+        // A resource limit or OOM is not a spec SyntaxError: degrade to undefined (the prior
+        // behavior), keeping the engine's determinism/resource bounds non-catchable.
+        else => return Value.undef,
+    };
 }
 
 /// Builds the `JSON` namespace object (stringify/parse) on the GC heap, like Math: native
@@ -137,6 +171,27 @@ test "JSON.parse: whitespace, nesting, and ToString coercion match the oracle" {
         .{ "String(JSON.parse(123))", "123" }, // a non-string argument is ToString-coerced
         .{ "String(JSON.parse(true))", "true" },
         .{ "String(JSON.parse(null))", "null" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "JSON.parse: malformed text is a catchable SyntaxError on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // Malformed JSON throws a SyntaxError minted through the registered global constructor; each
+    // is caught and its `name` taken (a string completion), so both backends agree and the heap
+    // returns to baseline (the catch binding + thrown error drop on the frame unwind).
+    const cases = [_][2][]const u8{
+        .{ "var r=''; try { JSON.parse('{') } catch(e){ r = e.name } r", "SyntaxError" },
+        .{ "var r=''; try { JSON.parse('[1,2') } catch(e){ r = e.name } r", "SyntaxError" },
+        .{ "var r=''; try { JSON.parse('xyz') } catch(e){ r = e.name } r", "SyntaxError" },
+        .{ "var r=''; try { JSON.parse('{\"a\":}') } catch(e){ r = e.name } r", "SyntaxError" },
+        .{ "var r=''; try { JSON.parse('') } catch(e){ r = e.name } r", "SyntaxError" },
+        // a genuine instance, not just a name match (chains to Error.prototype).
+        .{ "var r=false; try { JSON.parse('{bad}') } catch(e){ r = e instanceof SyntaxError } String(r)", "true" },
+        .{ "var r=false; try { JSON.parse('nope') } catch(e){ r = e instanceof Error } String(r)", "true" },
+        // valid JSON still parses (no throw shadows the success path).
+        .{ "var r=''; try { r = String(JSON.parse('[1,2,3]')[0]) } catch(e){ r = e.name } r", "1" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
