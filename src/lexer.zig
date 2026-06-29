@@ -82,6 +82,8 @@ pub const TokenKind = enum {
     assign,
     arrow,
     dot,
+    // `...` - the rest/spread marker (a destructuring rest element `[a, ...r]` / `{...r}`).
+    dotdotdot,
     lparen,
     rparen,
     lbracket,
@@ -162,7 +164,7 @@ const Lexer = struct {
             '/' => return self.read_op_eq(.slash, .slash_eq),
             '%' => return self.read_op_eq(.percent, .percent_eq),
             '=' => return self.read_eq(),
-            '.' => return self.punct(.dot),
+            '.' => return self.read_dot(),
             '(' => return self.punct(.lparen),
             ')' => return self.punct(.rparen),
             '[' => return self.punct(.lbracket),
@@ -205,6 +207,19 @@ const Lexer = struct {
             }
             break;
         }
+    }
+
+    // `.`: the bare member dot, or `...` (the rest/spread marker). `...` is matched as one
+    // token so a destructuring rest `[a, ...r]` reads cleanly; a lone `.` stays the dot.
+    fn read_dot(self: *Lexer) Token {
+        assert(self.source[self.pos] == '.');
+        if (self.pos + 2 < self.len and
+            self.source[self.pos + 1] == '.' and self.source[self.pos + 2] == '.')
+        {
+            self.pos += 3;
+            return .{ .kind = .dotdotdot };
+        }
+        return self.punct(.dot);
     }
 
     fn read_eq(self: *Lexer) Token {

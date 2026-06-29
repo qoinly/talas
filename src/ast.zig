@@ -33,6 +33,17 @@ pub const Expr = union(enum) {
     // clauses) - never an argument list or array literal, where a comma separates elements.
     // Always two or more operands.
     sequence: []const *Expr,
+    // The rest element of an ARRAY destructuring pattern (`[a, ...r]`): a fresh array of
+    // `source`'s elements from index `start` onward (source.slice(start)). The parser lowers a
+    // pattern to plain AST and emits this for the rest binding's initializer.
+    array_rest: *const ArrayRest,
+    // The rest element of an OBJECT destructuring pattern (`{a, ...r}`): a fresh object holding
+    // shallow copies of `source`'s own enumerable properties. The desugaring then deletes the
+    // already-bound keys from it, leaving the remaining own enumerable props.
+    obj_rest: *Expr,
+    // A destructuring assignment held transiently (`[a, b] = rhs`); the statement layer
+    // lowers it to a block. The compilers reject a residual one (an unsupported nested use).
+    destructure_assign: *const DestructureAssign,
     // `this` inside a function body; a void tag like null_/undefined_.
     this_,
     // `new Callee(args)` / `new Callee`. The callee is the constructed function plus any
@@ -40,6 +51,8 @@ pub const Expr = union(enum) {
     new_: New,
 
     pub const New = struct { callee: *Expr, args: []const *Expr };
+    // `source.slice(start)` for an array-pattern rest element (see the array_rest tag).
+    pub const ArrayRest = struct { source: *Expr, start: u32 };
     pub const Member = struct { object: *Expr, name: []const u8 };
     // The key is borrowed source bytes (an identifier or string literal); the
     // compiler interns it to an atom, so nothing here owns the key.
@@ -96,6 +109,48 @@ pub const Expr = union(enum) {
     // `++`/`--` on a named binding. prefix yields the new value, postfix the old.
     pub const Update = struct { inc: bool, prefix: bool, target: []const u8 };
 };
+
+// A destructuring pattern - an array pattern `[a, b, ...r]` or an object pattern
+// `{x, y: z, ...r}`. The parser builds one for a declaration target, a function parameter,
+// or an assignment LHS, then LOWERS it to plain AST (var decls / assignments over indexed
+// or property access, ternary defaults, and the array_rest/obj_rest primitives), so the
+// compilers never see a Pattern directly. A DestructureAssign carries one until the
+// statement layer expands it. Nesting is bounded by the parser's depth cap.
+pub const Pattern = union(enum) {
+    array: []const ArrayElem,
+    object: ObjectPattern,
+
+    // One array-pattern element. A HOLE (elision, `[, x]`) has target == null and is_rest
+    // false. A rest element (`...r`) is last and carries no default.
+    pub const ArrayElem = struct {
+        target: ?Target = null,
+        default: ?*Expr = null,
+        is_rest: bool = false,
+    };
+    pub const ObjectPattern = struct {
+        props: []const ObjectProp,
+        rest: ?Target = null,
+    };
+    // One object-pattern property. `key` is the SOURCE property name; `target` the binding /
+    // nested pattern it lands in (shorthand `{x}` has key == the identifier of `target`).
+    pub const ObjectProp = struct {
+        key: []const u8,
+        target: Target,
+        default: ?*Expr = null,
+    };
+    // A pattern leaf: an identifier (a binding, or an assignment LHS), a member assignment LHS
+    // (`obj.x`, assignment context only), or a NESTED pattern.
+    pub const Target = union(enum) {
+        ident: []const u8,
+        member: Expr.Member, // assignment LHS obj.name; the value is supplied at lowering
+        nested: *const Pattern,
+    };
+};
+
+// A destructuring ASSIGNMENT, `[a, b] = rhs` / `({x: y} = rhs)`: held transiently by the
+// parser until the statement layer lowers it to a block. The compilers reject a residual one
+// (a destructuring assignment used as a nested sub-expression value is not lowered).
+pub const DestructureAssign = struct { pattern: *const Pattern, value: *Expr };
 
 pub const Stmt = union(enum) {
     var_decl: VarDecl,

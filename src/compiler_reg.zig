@@ -128,6 +128,8 @@ fn b_is_reg(op: ROp) bool {
         .r_call, .r_call_method, .r_new => false,
         .r_jump_if_false, .r_jump_if_true => false,
         .r_yield, .r_await => false,
+        // r_array_rest's b is the start index (an immediate); r_obj_rest's b is unused.
+        .r_array_rest, .r_obj_rest => false,
         // r_delete_prop's b is the property-IC site carrying the atom; r_delete_index's b is
         // the key register.
         .r_delete_prop => false,
@@ -673,6 +675,24 @@ const RegCompiler = struct {
                 try self.emit(.r_get_index, dst, o, k);
                 self.free_to(save);
             },
+            // The destructuring rest primitives (the parser lowers a pattern to plain AST and
+            // emits these): materialize the source into a register, then the op reads it before
+            // writing dst (dst may alias the source register), so no aliasing copy is needed.
+            .array_rest => |ar| {
+                const save = self.free_reg;
+                const s = try self.operand_reg(ar.source, null, depth + 1);
+                try self.emit(.r_array_rest, dst, s, ar.start);
+                self.free_to(save);
+            },
+            .obj_rest => |source| {
+                const save = self.free_reg;
+                const s = try self.operand_reg(source, null, depth + 1);
+                try self.emit(.r_obj_rest, dst, s, 0);
+                self.free_to(save);
+            },
+            // A destructuring assignment is lowered to a block at statement position; a residual
+            // one (a nested sub-expression value) has no codegen.
+            .destructure_assign => return error.Unimplemented,
             .object => |props| try self.compile_object_to(props, dst, depth),
             .array => |elems| try self.compile_array_to(elems, dst, depth),
             .set_prop => |sp| try self.compile_set_prop_to(sp.*, dst, depth),

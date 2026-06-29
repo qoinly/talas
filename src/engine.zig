@@ -2625,6 +2625,59 @@ pub fn expect_fn_num(ta: std.mem.Allocator, src: []const u8, want: f64) !void {
     };
 }
 
+test "register backend: destructuring matches the stack oracle and is leak-clean" {
+    const ta = std.testing.allocator;
+    // DESTRUCTURING battery: array/object patterns in declarations, an assignment target, and
+    // function parameters - holes, defaults, rest, rename, nesting. Each script runs the stack
+    // oracle (run_script) AND the register backend (run_register); the completions must be
+    // byte-identical, via expect_fn_num. The source is evaluated ONCE (a call counter) and a
+    // null source is a caught TypeError.
+    const Case = struct { src: []const u8, want: f64 };
+    const cases = [_]Case{
+        .{ .src = "var [a,b]=[1,2]; a+b", .want = 3 },
+        .{ .src = "var [a,,c]=[1,2,3]; a+c", .want = 4 }, // a hole skips index 1
+        .{ .src = "var [a=9,b=9]=[1]; a+b", .want = 10 }, // a default fills a missing element
+        .{ .src = "var [a,...r]=[1,2,3]; r.length", .want = 2 }, // an array rest
+        .{ .src = "var {x,y}={x:1,y:2}; x+y", .want = 3 },
+        .{ .src = "var {x:z}={x:5}; z", .want = 5 }, // a renamed property
+        .{ .src = "var {x=7}={}; x", .want = 7 }, // an object default
+        .{ .src = "var {a,...r}={a:1,b:2,c:3}; r.b+r.c", .want = 5 }, // an object rest
+        .{ .src = "var [{x}]=[{x:8}]; x", .want = 8 }, // nesting: a pattern element
+        .{ .src = "var {a:[b,c]}={a:[1,2]}; b+c", .want = 3 }, // nesting: a pattern property
+        .{ .src = "var a=0; var b=0; [a,b]=[2,3]; a+b", .want = 5 }, // an assignment target
+        .{ .src = "function f([a,b]){return a+b;} f([4,5])", .want = 9 }, // a pattern parameter
+        // A pattern parameter alongside a default parameter.
+        .{ .src = "function g({x},y=2){return x+y;} g({x:3})", .want = 5 },
+        // The source is evaluated exactly once even with several bindings (the counter is 1).
+        .{
+            .src = "var n=0; function src(){ n=n+1; return [10,20]; } var [a,b]=src(); n",
+            .want = 1,
+        },
+        // A null source for an object pattern is a TypeError, caught.
+        .{
+            .src = "var ok=0;try{var {x}=null;}catch(e){ok=(e instanceof TypeError)?1:0;}ok",
+            .want = 1,
+        },
+    };
+    for (cases) |c| try expect_fn_num(ta, c.src, c.want);
+    // Steady-state leak oracle for the heap-allocating cases (rest array / object): a second
+    // register run returns to the same live-object count.
+    const leak_cases = [_][]const u8{
+        "var [a,...r]=[1,2,3]; r.length",
+        "var {a,...r}={a:1,b:2,c:3}; r.b+r.c",
+        "var [{x}]=[{x:8}]; x",
+    };
+    for (leak_cases) |src| {
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try register_std(&reg);
+        try reg.run_register(src);
+        const after_first = reg.gc_object_count();
+        try reg.run_register(src);
+        try std.testing.expectEqual(after_first, reg.gc_object_count());
+    }
+}
+
 test "register backend: numeric scripts match the stack oracle" {
     const ta = std.testing.allocator;
     // A battery of FUNCTION-FREE NUMERIC scripts: arithmetic + precedence, var/assign,

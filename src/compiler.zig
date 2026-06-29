@@ -658,6 +658,20 @@ const Compiler = struct {
                 try self.compile_expr(idx.key, depth + 1);
                 try self.emit(.get_index, 0);
             },
+            // The destructuring rest primitives (the parser lowers a pattern to plain AST and
+            // emits these for a rest binding's initializer): evaluate the source, then the op
+            // builds the remaining-elements array / remaining-props object.
+            .array_rest => |ar| {
+                try self.compile_expr(ar.source, depth + 1);
+                try self.emit(.array_rest, ar.start);
+            },
+            .obj_rest => |source| {
+                try self.compile_expr(source, depth + 1);
+                try self.emit(.obj_rest, 0);
+            },
+            // A destructuring assignment is lowered to a block at statement position; a residual
+            // one (used as a nested sub-expression value) has no codegen.
+            .destructure_assign => return error.Unimplemented,
             .object => |props| {
                 // The empty object is presized to the literal's arity, then each
                 // property's value is compiled and folded in (init_prop leaves the

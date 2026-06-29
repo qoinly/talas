@@ -511,6 +511,16 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .array_rest => {
+                try self.exec_array_rest(inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .obj_rest => {
+                try self.exec_obj_rest();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .make_closure => {
                 try self.exec_make_closure(frame.chunk, inst.operand, frame.program);
                 inst = self.step(frame);
@@ -1086,6 +1096,10 @@ pub const Vm = struct {
         const obj = self.pop();
         defer gc.drop(self.heap, obj);
         defer gc.drop(self.heap, key);
+        if (obj.is(.nul) or obj.is(.undef)) {
+            self.err_message = "cannot read index of null or undefined";
+            return error.TypeError;
+        }
         if (obj.is(.array) and key.is(.number)) {
             const items = obj.as(value.Array).items;
             const n = key.as_number();
@@ -1113,6 +1127,32 @@ pub const Vm = struct {
             return err;
         };
         self.push(Value.ref(arr));
+    }
+
+    // `[a, ...r]` rest: pop the source, push a fresh array of source[start..len]. A non-array
+    // source (e.g. `[...x] = null`) is a TypeError; the source is dropped on every path.
+    fn exec_array_rest(self: *Vm, start: u32) Error!void {
+        const src = self.pop();
+        defer gc.drop(self.heap, src);
+        if (!src.is(.array)) {
+            self.err_message = "cannot destructure a non-array value";
+            return error.TypeError;
+        }
+        const arr = try value.array_rest(self.heap, src.as(value.Array), start);
+        self.push(Value.ref(arr));
+    }
+
+    // `{a, ...r}` rest: pop the source, push a clone of its own enumerable props (the bound keys
+    // are deleted afterward by delete_prop). A non-object source is a TypeError; source dropped.
+    fn exec_obj_rest(self: *Vm) Error!void {
+        const src = self.pop();
+        defer gc.drop(self.heap, src);
+        if (!src.is(.object)) {
+            self.err_message = "cannot destructure a non-object value";
+            return error.TypeError;
+        }
+        const obj = try value.clone_enumerable(self.heap, src.as(value.Object));
+        self.push(Value.ref(obj));
     }
 
     fn exec_make_closure(

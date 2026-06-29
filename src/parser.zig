@@ -82,6 +82,10 @@ const Parser = struct {
     // advanced past it (parse_primary); other sites leave the cursor on the bad
     // token, so parse_diag falls back to peek() when this is null.
     err_pos: ?u32 = null,
+    // Monotone counter minting unique SYNTHETIC binding names for destructuring desugaring
+    // (a source temp, a nested sub-source, an object-rest scratch). Each name leads with a
+    // space, which no lexer identifier can, so it never collides with a user binding.
+    synth_count: u32 = 0,
 
     fn peek(self: *const Parser) Token {
         assert(self.pos < self.tokens.len);
@@ -148,6 +152,11 @@ const Parser = struct {
                 // and yields b.
                 const expr = try self.parse_sequence(0);
                 _ = self.eat_semicolon();
+                // A statement-position destructuring assignment (`[a, b] = rhs`) lowers to a
+                // block here, where a synthetic source temp can be declared.
+                if (expr.* == .destructure_assign) {
+                    return self.expand_destructure_assign(expr.destructure_assign);
+                }
                 return .{ .expr = expr };
             },
         }
@@ -179,9 +188,13 @@ const Parser = struct {
         return .{ .block = decls.items };
     }
 
-    // One `name [= init]` binding of a var/let/const declaration; the initializer stops at a
-    // comma (the subset has no comma operator), so a comma list re-enters this per binding.
+    // One binding of a var/let/const declaration. A plain `name [= init]` is a var_decl (the
+    // initializer stops at a comma, so a comma list re-enters this per binding). A `[..]` / `{..}`
+    // pattern binding is a destructuring declaration, lowered to a block of plain decls.
     fn parse_one_binding(self: *Parser, is_const: bool) Error!ast.Stmt {
+        if (self.peek().kind == .lbracket or self.peek().kind == .lbrace) {
+            return self.parse_destructure_binding(is_const);
+        }
         const name = (try self.expect(.ident)).text;
         var value: ?*ast.Expr = null;
         if (self.peek().kind == .assign) {
@@ -189,6 +202,362 @@ const Parser = struct {
             value = try self.parse_expr(0);
         }
         return .{ .var_decl = .{ .name = name, .value = value, .is_const = is_const } };
+    }
+
+    // A `var/let/const PATTERN = init` destructuring declaration: evaluate `init` ONCE into a
+    // synthetic source temp, then lower the pattern against it into a block of plain var decls
+    // (indexed get for arrays, property get for objects), ternary defaults, and the rest
+    // primitives. An initializer is required (a bare `var [a]` has nothing to destructure).
+    fn parse_destructure_binding(self: *Parser, is_const: bool) Error!ast.Stmt {
+        const pattern = try self.parse_pattern(0);
+        _ = try self.expect(.assign);
+        const value = try self.parse_expr(0);
+        var out: std.ArrayList(ast.Stmt) = .empty;
+        const src = try self.synth_name();
+        const src_ref = try self.mk_ident(src);
+        try out.append(self.arena, .{ .var_decl = .{ .name = src, .value = value } });
+        try self.desugar_pattern(&out, .{ .declare = is_const }, pattern, src_ref, 0);
+        return .{ .block = out.items };
+    }
+
+    // The destructuring lowering target: DECLARE each leaf as a fresh binding (carrying the
+    // declaration's const-ness), or ASSIGN it to an existing binding / member.
+    const BindKind = union(enum) { declare: bool, assign };
+
+    // Parse a pattern - `[..]` (array) or `{..}` (object) - consuming the opening bracket.
+    fn parse_pattern(self: *Parser, depth: u32) Error!*const ast.Pattern {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        const node = try self.arena.create(ast.Pattern);
+        switch (self.advance().kind) {
+            .lbracket => node.* = .{ .array = try self.parse_array_pattern(depth) },
+            .lbrace => node.* = .{ .object = try self.parse_object_pattern(depth) },
+            else => return error.UnexpectedToken,
+        }
+        return node;
+    }
+
+    // The elements of an array pattern, after `[`. Holes (`[, a]`) append an empty element;
+    // a `...rest` is last; each element may carry a default.
+    fn parse_array_pattern(self: *Parser, depth: u32) Error![]const ast.Pattern.ArrayElem {
+        var elems: std.ArrayList(ast.Pattern.ArrayElem) = .empty;
+        while (self.peek().kind != .rbracket) {
+            if (elems.items.len >= limits.array_len_max) return error.TooManyElements;
+            if (self.peek().kind == .comma) { // an elision (a hole)
+                try elems.append(self.arena, .{});
+                _ = self.advance();
+                continue;
+            }
+            if (self.peek().kind == .dotdotdot) {
+                _ = self.advance();
+                const t = try self.parse_pattern_target(depth);
+                try elems.append(self.arena, .{ .target = t, .is_rest = true });
+                break; // a rest element is the last element
+            }
+            const t = try self.parse_pattern_target(depth);
+            var def: ?*ast.Expr = null;
+            if (self.peek().kind == .assign) {
+                _ = self.advance();
+                def = try self.parse_expr(depth + 1);
+            }
+            try elems.append(self.arena, .{ .target = t, .default = def });
+            if (self.peek().kind == .comma) _ = self.advance() else break;
+        }
+        _ = try self.expect(.rbracket);
+        return elems.items;
+    }
+
+    // The properties of an object pattern, after `{`. Each is shorthand `{x}`, renamed
+    // `{x: y}`, or nested `{a: [b]}`, with an optional default; a `...rest` is last.
+    fn parse_object_pattern(self: *Parser, depth: u32) Error!ast.Pattern.ObjectPattern {
+        var props: std.ArrayList(ast.Pattern.ObjectProp) = .empty;
+        var rest: ?ast.Pattern.Target = null;
+        while (self.peek().kind != .rbrace) {
+            if (props.items.len >= limits.property_count_max) return error.TooManyProperties;
+            if (self.peek().kind == .dotdotdot) {
+                _ = self.advance();
+                rest = try self.parse_pattern_target(depth);
+                break; // a rest element is the last element
+            }
+            const key_tok = self.advance();
+            if (key_tok.kind != .ident and key_tok.kind != .string) {
+                self.err_pos = key_tok.pos;
+                return error.UnexpectedToken;
+            }
+            var target: ast.Pattern.Target = undefined;
+            if (self.peek().kind == .colon) {
+                _ = self.advance();
+                target = try self.parse_pattern_target(depth);
+            } else {
+                // Shorthand `{x}`: the key IS the binding identifier (a string key needs a `:`).
+                if (key_tok.kind != .ident) {
+                    self.err_pos = key_tok.pos;
+                    return error.UnexpectedToken;
+                }
+                target = .{ .ident = key_tok.text };
+            }
+            var def: ?*ast.Expr = null;
+            if (self.peek().kind == .assign) {
+                _ = self.advance();
+                def = try self.parse_expr(depth + 1);
+            }
+            try props.append(self.arena, .{
+                .key = key_tok.text,
+                .target = target,
+                .default = def,
+            });
+            if (self.peek().kind == .comma) _ = self.advance() else break;
+        }
+        _ = try self.expect(.rbrace);
+        return .{ .props = props.items, .rest = rest };
+    }
+
+    // A pattern leaf in a DECLARATION / parameter context: an identifier binding or a nested
+    // pattern (a member target appears only in assignment patterns, built by expr_to_target).
+    fn parse_pattern_target(self: *Parser, depth: u32) Error!ast.Pattern.Target {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (self.peek().kind) {
+            .lbracket, .lbrace => return .{ .nested = try self.parse_pattern(depth + 1) },
+            .ident => return .{ .ident = self.advance().text },
+            else => {
+                self.err_pos = self.peek().pos;
+                return if (self.peek().kind == .eof) error.UnexpectedEof else error.UnexpectedToken;
+            },
+        }
+    }
+
+    // Lower `pattern` against the already-evaluated `source` expression into `out`. Array
+    // elements read source[i] (indexed get); object props read source.key (property get); a
+    // default wraps the read in `read === undefined ? default : read`; a rest builds a fresh
+    // array (slice) or object (clone-then-delete-bound-keys). Nested targets recurse against a
+    // fresh sub-source temp. Bounded by the parser depth cap.
+    fn desugar_pattern(
+        self: *Parser,
+        out: *std.ArrayList(ast.Stmt),
+        kind: BindKind,
+        pattern: *const ast.Pattern,
+        source: *ast.Expr,
+        depth: u32,
+    ) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (pattern.*) {
+            .array => |elems| {
+                for (elems, 0..) |elem, i| {
+                    if (elem.target == null and !elem.is_rest) continue; // a hole reads nothing
+                    const idx: u32 = @intCast(i);
+                    if (elem.is_rest) {
+                        const rest_expr = try self.mk_array_rest(source, idx);
+                        try self.desugar_bind(out, kind, elem.target.?, rest_expr, depth);
+                    } else {
+                        var v = try self.mk_index(source, idx);
+                        if (elem.default) |d| v = try self.mk_default(v, d);
+                        try self.desugar_bind(out, kind, elem.target.?, v, depth);
+                    }
+                }
+            },
+            .object => |op| {
+                for (op.props) |prop| {
+                    var v = try self.mk_member(source, prop.key);
+                    if (prop.default) |d| v = try self.mk_default(v, d);
+                    try self.desugar_bind(out, kind, prop.target, v, depth);
+                }
+                if (op.rest) |rest_target| {
+                    // Clone source's own enumerable props into a scratch binding, delete every
+                    // already-bound key, then bind the remaining-props object to the rest target.
+                    const scratch = try self.synth_name();
+                    const clone = try self.mk_obj_rest(source);
+                    try out.append(self.arena, .{
+                        .var_decl = .{ .name = scratch, .value = clone },
+                    });
+                    for (op.props) |prop| {
+                        const del = try self.mk_delete_member(try self.mk_ident(scratch), prop.key);
+                        try out.append(self.arena, .{ .expr = del });
+                    }
+                    const scratch_ref = try self.mk_ident(scratch);
+                    try self.desugar_bind(out, kind, rest_target, scratch_ref, depth);
+                }
+            },
+        }
+    }
+
+    // Bind one already-built value expression to a pattern leaf: declare a fresh binding,
+    // assign to an existing one, set a member, or recurse into a nested pattern through a temp.
+    fn desugar_bind(
+        self: *Parser,
+        out: *std.ArrayList(ast.Stmt),
+        kind: BindKind,
+        target: ast.Pattern.Target,
+        value: *ast.Expr,
+        depth: u32,
+    ) Error!void {
+        switch (target) {
+            .ident => |name| switch (kind) {
+                .declare => |is_const| try out.append(self.arena, .{
+                    .var_decl = .{ .name = name, .value = value, .is_const = is_const },
+                }),
+                .assign => try out.append(self.arena, .{ .expr = try self.mk_assign(name, value) }),
+            },
+            .member => |m| switch (kind) {
+                .declare => return error.UnexpectedToken, // cannot DECLARE into a member target
+                .assign => try out.append(self.arena, .{
+                    .expr = try self.mk_set_prop(m.object, m.name, value),
+                }),
+            },
+            .nested => |sub| {
+                // Materialize the extracted sub-source into a fresh temp, then recurse.
+                const t = try self.synth_name();
+                try out.append(self.arena, .{ .var_decl = .{ .name = t, .value = value } });
+                try self.desugar_pattern(out, kind, sub, try self.mk_ident(t), depth + 1);
+            },
+        }
+    }
+
+    // Reinterpret an already-parsed array/object EXPRESSION as an assignment pattern (the
+    // destructuring-assignment LHS). Object shorthand `{x}` and array/object rest are not
+    // expressible as a literal, so they are not reachable here.
+    fn expr_to_pattern(self: *Parser, e: *const ast.Expr, depth: u32) Error!*const ast.Pattern {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        const node = try self.arena.create(ast.Pattern);
+        switch (e.*) {
+            .array => |elems| {
+                var out: std.ArrayList(ast.Pattern.ArrayElem) = .empty;
+                for (elems) |el| {
+                    switch (el.*) {
+                        .assign => |a| try out.append(self.arena, .{
+                            .target = .{ .ident = a.name },
+                            .default = a.value,
+                        }),
+                        else => try out.append(self.arena, .{
+                            .target = try self.expr_to_target(el, depth),
+                        }),
+                    }
+                }
+                node.* = .{ .array = out.items };
+            },
+            .object => |props| {
+                var out: std.ArrayList(ast.Pattern.ObjectProp) = .empty;
+                for (props) |p| {
+                    switch (p.value.*) {
+                        .assign => |a| try out.append(self.arena, .{
+                            .key = p.key,
+                            .target = .{ .ident = a.name },
+                            .default = a.value,
+                        }),
+                        else => try out.append(self.arena, .{
+                            .key = p.key,
+                            .target = try self.expr_to_target(p.value, depth),
+                        }),
+                    }
+                }
+                node.* = .{ .object = .{ .props = out.items, .rest = null } };
+            },
+            else => return error.UnexpectedToken,
+        }
+        return node;
+    }
+
+    fn expr_to_target(self: *Parser, e: *const ast.Expr, depth: u32) Error!ast.Pattern.Target {
+        switch (e.*) {
+            .ident => |n| return .{ .ident = n },
+            .member => |m| return .{ .member = m },
+            .array, .object => return .{ .nested = try self.expr_to_pattern(e, depth + 1) },
+            else => return error.UnexpectedToken,
+        }
+    }
+
+    // `left = value` where `left` is an array/object pattern: a destructuring assignment, held
+    // as a transient node the statement layer expands. The `=` is the current token.
+    fn finish_destructure_assign(self: *Parser, left: *ast.Expr, depth: u32) Error!*ast.Expr {
+        _ = self.advance(); // =
+        const value = try self.parse_assign(depth + 1);
+        const pattern = try self.expr_to_pattern(left, depth);
+        const da = try self.arena.create(ast.DestructureAssign);
+        da.* = .{ .pattern = pattern, .value = value };
+        return self.new_expr(.{ .destructure_assign = da });
+    }
+
+    // Expand a statement-position destructuring assignment into a block: a synthetic source
+    // temp evaluated once, then the pattern lowered with each leaf an ASSIGNMENT.
+    fn expand_destructure_assign(self: *Parser, da: *const ast.DestructureAssign) Error!ast.Stmt {
+        var out: std.ArrayList(ast.Stmt) = .empty;
+        const src = try self.synth_name();
+        try out.append(self.arena, .{ .var_decl = .{ .name = src, .value = da.value } });
+        try self.desugar_pattern(&out, .assign, da.pattern, try self.mk_ident(src), 0);
+        return .{ .block = out.items };
+    }
+
+    // A unique synthetic binding name. The leading space cannot start a lexer identifier, so
+    // it never collides with a user binding (and each call's counter keeps them distinct).
+    fn synth_name(self: *Parser) Error![]const u8 {
+        const n = self.synth_count;
+        self.synth_count += 1;
+        return std.fmt.allocPrint(self.arena, " d{d}", .{n});
+    }
+
+    fn mk_ident(self: *Parser, name: []const u8) Error!*ast.Expr {
+        return self.new_expr(.{ .ident = name });
+    }
+
+    fn mk_index(self: *Parser, obj: *ast.Expr, i: u32) Error!*ast.Expr {
+        const key = try self.new_expr(.{ .number = @floatFromInt(i) });
+        return self.new_expr(.{ .index = .{ .object = obj, .key = key } });
+    }
+
+    fn mk_member(self: *Parser, obj: *ast.Expr, name: []const u8) Error!*ast.Expr {
+        return self.new_expr(.{ .member = .{ .object = obj, .name = name } });
+    }
+
+    fn mk_assign(self: *Parser, name: []const u8, value: *ast.Expr) Error!*ast.Expr {
+        return self.new_expr(.{ .assign = .{ .name = name, .value = value } });
+    }
+
+    fn mk_set_prop(
+        self: *Parser,
+        object: *ast.Expr,
+        name: []const u8,
+        value: *ast.Expr,
+    ) Error!*ast.Expr {
+        const sp = try self.arena.create(ast.Expr.SetProp);
+        sp.* = .{ .object = object, .name = name, .value = value };
+        return self.new_expr(.{ .set_prop = sp });
+    }
+
+    // `value === undefined ? default : value` - the default applies only when the read is
+    // undefined, and `default` is evaluated only on that branch (the ternary short-circuits).
+    fn mk_default(self: *Parser, value: *ast.Expr, default: *ast.Expr) Error!*ast.Expr {
+        const undef = try self.new_expr(.undefined_);
+        const cond = try self.new_expr(.{
+            .binary = .{ .op = .strict_eq, .left = value, .right = undef },
+        });
+        return self.new_expr(.{ .ternary = .{ .cond = cond, .then_ = default, .else_ = value } });
+    }
+
+    fn mk_array_rest(self: *Parser, source: *ast.Expr, start: u32) Error!*ast.Expr {
+        const ar = try self.arena.create(ast.Expr.ArrayRest);
+        ar.* = .{ .source = source, .start = start };
+        return self.new_expr(.{ .array_rest = ar });
+    }
+
+    fn mk_obj_rest(self: *Parser, source: *ast.Expr) Error!*ast.Expr {
+        return self.new_expr(.{ .obj_rest = source });
+    }
+
+    fn mk_delete_member(self: *Parser, obj: *ast.Expr, name: []const u8) Error!*ast.Expr {
+        const m = try self.mk_member(obj, name);
+        return self.new_expr(.{ .unary = .{ .op = .delete_, .operand = m } });
+    }
+
+    // Prepend a parameter prologue (default fixups + pattern destructuring) to a function body,
+    // so it runs before the body. An empty prologue returns the body unchanged (the common case).
+    fn prepend_prologue(
+        self: *Parser,
+        prologue: std.ArrayList(ast.Stmt),
+        body: []const ast.Stmt,
+    ) Error![]const ast.Stmt {
+        if (prologue.items.len == 0) return body;
+        var out: std.ArrayList(ast.Stmt) = .empty;
+        try out.appendSlice(self.arena, prologue.items);
+        try out.appendSlice(self.arena, body);
+        return out.items;
     }
 
     fn parse_block(self: *Parser) Error!ast.Stmt {
@@ -326,6 +695,8 @@ const Parser = struct {
         if (self.peek().kind == .assign) {
             switch (left.*) {
                 .ident, .member => {},
+                // An array/object LHS is a destructuring-assignment pattern, not a plain target.
+                .array, .object => return self.finish_destructure_assign(left, depth),
                 else => return error.UnexpectedToken,
             }
             _ = self.advance();
@@ -570,13 +941,19 @@ const Parser = struct {
         }
     }
 
-    // Parses an identifier parameter list up to and including the closing `)`.
-    fn parse_params(self: *Parser) Error![]const []const u8 {
+    // Parses a parameter list up to and including the closing `)`. Each parameter occupies one
+    // name slot; a pattern parameter (`[a, b]` / `{x}`) takes a synthetic slot and appends its
+    // destructuring to `prologue`, and a default (`x = e`) appends a fixup - so `prologue` holds
+    // the statements the caller prepends to the function body, in left-to-right order.
+    fn parse_params(
+        self: *Parser,
+        prologue: *std.ArrayList(ast.Stmt),
+    ) Error![]const []const u8 {
         var params: std.ArrayList([]const u8) = .empty;
         if (self.peek().kind != .rparen) {
             while (true) {
                 if (params.items.len >= limits.call_args_max) return error.TooManyArgs;
-                try params.append(self.arena, (try self.expect(.ident)).text);
+                try self.parse_one_param(&params, prologue);
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
             }
@@ -585,15 +962,55 @@ const Parser = struct {
         return params.items;
     }
 
+    fn parse_one_param(
+        self: *Parser,
+        params: *std.ArrayList([]const u8),
+        prologue: *std.ArrayList(ast.Stmt),
+    ) Error!void {
+        if (self.peek().kind == .lbracket or self.peek().kind == .lbrace) {
+            // A pattern parameter: the synthetic slot holds the raw argument; the body prologue
+            // destructures it (after a default fixup when the parameter has one).
+            const pattern = try self.parse_pattern(0);
+            const synth = try self.synth_name();
+            try params.append(self.arena, synth);
+            if (self.peek().kind == .assign) {
+                _ = self.advance();
+                const def = try self.parse_expr(0);
+                try prologue.append(self.arena, try self.mk_param_default(synth, def));
+            }
+            const synth_ref = try self.mk_ident(synth);
+            try self.desugar_pattern(prologue, .{ .declare = false }, pattern, synth_ref, 0);
+            return;
+        }
+        const name = (try self.expect(.ident)).text;
+        try params.append(self.arena, name);
+        if (self.peek().kind == .assign) {
+            _ = self.advance();
+            const def = try self.parse_expr(0);
+            try prologue.append(self.arena, try self.mk_param_default(name, def));
+        }
+    }
+
+    // `name = (name === undefined ? def : name)` - a default-parameter fixup statement, run at
+    // the top of the body so a later parameter's default sees the earlier ones already set.
+    fn mk_param_default(self: *Parser, name: []const u8, def: *ast.Expr) Error!ast.Stmt {
+        const cur = try self.mk_ident(name);
+        const fixed = try self.mk_default(cur, def);
+        return .{ .expr = try self.mk_assign(name, fixed) };
+    }
+
     fn parse_arrow(self: *Parser, depth: u32) Error!*ast.Expr {
         self.has_functions = true;
-        const params = try self.parse_params();
+        var prologue: std.ArrayList(ast.Stmt) = .empty;
+        const params = try self.parse_params(&prologue);
         _ = try self.expect(.arrow);
         const arrow = try self.arena.create(ast.Expr.Arrow);
         if (self.peek().kind == .lbrace) {
             const blk = try self.parse_block();
-            arrow.* = .{ .params = params, .body = .{ .block = blk.block } };
+            const body = try self.prepend_prologue(prologue, blk.block);
+            arrow.* = .{ .params = params, .body = .{ .block = body } };
         } else {
+            // arrow_ahead admits only identifier parameters, so the prologue is empty here.
             arrow.* = .{ .params = params, .body = .{ .expr = try self.parse_expr(depth + 1) } };
         }
         return self.new_expr(.{ .arrow = arrow });
@@ -714,12 +1131,14 @@ const Parser = struct {
         var name: ?[]const u8 = null;
         if (self.peek().kind == .ident) name = self.advance().text;
         _ = try self.expect(.lparen);
-        const params = try self.parse_params();
+        var prologue: std.ArrayList(ast.Stmt) = .empty;
+        const params = try self.parse_params(&prologue);
         const block = try self.parse_block();
+        const body = try self.prepend_prologue(prologue, block.block);
         const func = try self.arena.create(ast.Expr.Func);
         func.* = .{
             .params = params,
-            .body = block.block,
+            .body = body,
             .name = name,
             .is_generator = is_generator,
             .is_async = is_async,

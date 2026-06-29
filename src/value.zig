@@ -729,6 +729,56 @@ pub fn new_array(heap: *gc.Heap, items: []Value) gc.Error!*Array {
     return arr;
 }
 
+/// A fresh array holding shallow copies of `src.items[start..]` - the array-destructuring rest
+/// element `[a, ...r]` (source.slice(start)). `start` past the end yields an empty array. Each
+/// copied element takes its own ref; on OOM the partial buffer's refs are dropped and freed.
+/// `src` is unchanged.
+pub fn array_rest(heap: *gc.Heap, src: *const Array, start: u32) gc.Error!*Array {
+    const len: u32 = @intCast(src.items.len);
+    const from = @min(start, len);
+    const count = len - from;
+    if (count == 0) return new_array(heap, &.{});
+    // The array items buffer is not billed (free_cell bills only the Array cell), matching
+    // new_array / make_array; only the cell itself counts toward the heap total.
+    const items = try heap.gpa.alloc(Value, count);
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const v = src.items[from + i];
+        gc.dup(v);
+        items[i] = v;
+    }
+    return new_array(heap, items) catch |e| {
+        for (items[0..count]) |v| gc.drop(heap, v);
+        heap.gpa.free(items);
+        return e;
+    };
+}
+
+/// A fresh object holding shallow copies of every OWN ENUMERABLE property of `src`, in
+/// insertion order - the object-destructuring rest `{a, ...r}` before the bound keys are
+/// deleted. Each copied value takes its own ref; on OOM the partial object is dropped and the
+/// error propagates. `src` is unchanged.
+pub fn clone_enumerable(heap: *gc.Heap, src: *const Object) gc.Error!*Object {
+    const n = src.shape.prop_count;
+    const out = try new_object_sized(heap, n);
+    errdefer gc.drop(heap, Value.ref(out));
+    if (n == 0) return out;
+    const atoms_buf = try heap.gpa.alloc(u32, n);
+    defer heap.gpa.free(atoms_buf);
+    const count = own_enum_atoms(src, atoms_buf);
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const key = atoms_buf[i];
+        const v = src.get(key);
+        gc.dup(v);
+        out.set(heap, key, v) catch |e| {
+            gc.drop(heap, v); // set transfers the ref only on success
+            return e;
+        };
+    }
+    return out;
+}
+
 /// A fresh heap String owning a copy of `bytes` (refcount 1). The source may be
 /// freed afterwards; the String keeps its own gpa-owned copy.
 pub fn new_string(heap: *gc.Heap, bytes: []const u8) gc.Error!*String {

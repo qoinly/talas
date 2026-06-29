@@ -546,6 +546,10 @@ pub const VmReg = struct {
                 self.fuel -|= 1;
                 const obj = self.reg[base + i.a];
                 const key = self.reg[base + i.b];
+                if (obj.is(.nul) or obj.is(.undef)) {
+                    self.err_message = "cannot read index of null or undefined";
+                    return error.TypeError;
+                }
                 // R3: read both operands and DUP the element before the write drops dst.
                 var result = Value.undef;
                 if (obj.is(.array) and key.is(.number)) {
@@ -616,6 +620,36 @@ pub const VmReg = struct {
                     return err;
                 };
                 self.write(base + i.dst, Value.ref(arr));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_array_rest => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // `[a, ...r]` rest: reg[a] is the source array, b the start index. Read the
+                // source before the write drops dst (dst may alias a). A non-array is a TypeError.
+                const src = self.reg[base + i.a];
+                if (!src.is(.array)) {
+                    self.err_message = "cannot destructure a non-array value";
+                    return error.TypeError;
+                }
+                const arr = try value.array_rest(self.heap, src.as(value.Array), i.b);
+                self.write(base + i.dst, Value.ref(arr));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_obj_rest => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // `{a, ...r}` rest: reg[a] is the source object; clone its own enumerable props
+                // (the bound keys are deleted afterward). A non-object is a TypeError.
+                const src = self.reg[base + i.a];
+                if (!src.is(.object)) {
+                    self.err_message = "cannot destructure a non-object value";
+                    return error.TypeError;
+                }
+                const obj = try value.clone_enumerable(self.heap, src.as(value.Object));
+                self.write(base + i.dst, Value.ref(obj));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },

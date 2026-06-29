@@ -29,6 +29,12 @@ pub const Op = enum(u8) {
     init_prop, // operand: atom -> pop value, set top object's [atom] (the object stays)
     set_prop, // operand: property atom -> pop value, pop obj, obj[atom] = value, push value
     make_array, // operand: count -> pop count values, push them as an array
+    // operand: start index -> pop a source array, push a fresh array of source[start..len]
+    // (the `[a, ...r]` rest element). A non-array source is a TypeError.
+    array_rest,
+    // pop a source object, push a fresh object holding shallow copies of its own enumerable
+    // props (the `{a, ...r}` rest, before the bound keys are deleted); a non-object -> TypeError.
+    obj_rest,
     make_closure, // operand: proto index -> pop captures, push a closure
     call, // operand: argc -> pop argc args + callee, push result or enter a frame
     call_method, // operand: argc -> pop args + method + receiver, call the method
@@ -103,6 +109,12 @@ pub const ROp = enum(u8) {
     r_init_prop, // reg[dst][prop_ic[b].atom] = dup(reg[a])             (the value stays in reg[a])
     r_set_prop, // reg[dst][prop_ic[b].atom] = dup(reg[a])    (reg[a] is the result)
     r_make_array, // reg[dst] = array MOVE'd from reg[a..a+b]; sources nulled (R8); dst may == a
+    // reg[dst] = a fresh array of reg[a][b..len] (the `[a, ...r]` rest; b is the start index, an
+    // immediate). reg[a] must be an array, else a TypeError.
+    r_array_rest,
+    // reg[dst] = a fresh object of reg[a]'s own enumerable props (the `{a, ...r}` rest, before
+    // the bound keys are deleted). reg[a] must be an object, else a TypeError.
+    r_obj_rest,
     // Calls, returns, closures (the register-window calling convention).
     r_call, // callee=reg[a], args=reg[a+1..a+1+b]; result -> reg[dst] after the callee unwinds
     r_call_method, // recv=reg[a]=this, method=reg[a+1], args=reg[a+2..a+2+b]; result -> reg[dst]
