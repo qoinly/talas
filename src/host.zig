@@ -119,9 +119,85 @@ pub const Host = struct {
     // register coroutine job-drain), else null. A re-entrant native checks this first to
     // route to the register VM; the stack path leaves it null and uses `vm`.
     vm_reg: ?*VmReg = null,
+    // The native throw channel: a JS Error object a native staged with throw_error, .undef when
+    // no native throw is in flight. OWNED while set. A native that needs to throw stages the
+    // matching Error here and returns Value.undef; the VM drains this after every native dispatch
+    // (the call op's native/object arms, exec_new's construct handler, call_value/call_with_this)
+    // and re-raises it as a catchable exception. Drained into the VM's pending_exception at the
+    // dispatch loop (where the handler stack unwinds), or dropped at a teardown boundary.
+    pending_error: Value = Value.undef,
 
     pub fn global(self: *const Host, name: []const u8) ?Value {
         return self.globals.get(name);
+    }
+
+    /// The standard Error classes a native or the engine can mint and throw. Each names a
+    /// registered global constructor; an embedder that did not register the Error built-ins
+    /// cannot mint one (make_error returns null), so the matching engine fault stays fatal.
+    pub const ErrorKind = enum {
+        plain,
+        type_error,
+        range_error,
+        reference_error,
+
+        /// The registered global constructor name minting consults.
+        pub fn global_name(self: ErrorKind) []const u8 {
+            return switch (self) {
+                .plain => "Error",
+                .type_error => "TypeError",
+                .range_error => "RangeError",
+                .reference_error => "ReferenceError",
+            };
+        }
+
+        /// The message used when a fault site supplied none.
+        pub fn default_message(self: ErrorKind) []const u8 {
+            return switch (self) {
+                .plain => "error",
+                .type_error => "type error",
+                .range_error => "range error",
+                .reference_error => "reference error",
+            };
+        }
+    };
+
+    /// Mint a fresh JS Error object of `kind` carrying `msg`, by invoking the registered
+    /// constructor's call handler (the same path `new TypeError(msg)` takes) so the instance has
+    /// the right prototype, name, and message. The returned Value is OWNED by the caller. Null
+    /// when the matching Error global is not registered (a sandboxed host) or the build failed
+    /// (OOM): the caller then keeps the underlying engine error fatal. `msg` is borrowed - the
+    /// instance copies it into its own `message` string.
+    pub fn make_error(self: *Host, kind: ErrorKind, msg: []const u8) ?Value {
+        const ctor = self.globals.get(kind.global_name()) orelse return null;
+        if (!ctor.is(.object)) return null;
+        const handler = value.object_call_handler(ctor.as(Object), &self.heap.atoms) orelse
+            return null;
+        const msg_str = value.new_string(self.heap, msg) catch return null;
+        defer gc.drop(self.heap, Value.ref(msg_str)); // the handler borrows it; drop our ref
+        const args = [_]Value{Value.ref(msg_str)};
+        const ctx: *anyopaque = @ptrCast(self);
+        const built = handler(ctx, Value.undef, &args);
+        // The constructor never uses the throw channel; an undefined result means the build
+        // failed (OOM), reported as a mint failure so no half-built object escapes.
+        if (built.is(.undef)) return null;
+        return built;
+    }
+
+    /// Stage a JS Error of `kind` (`msg`) in the native throw channel, then the native returns
+    /// Value.undef; the VM drains the channel and re-raises it as a catchable exception. A no-op
+    /// throw (the channel stays clear) when the Error built-ins are not registered, so a sandboxed
+    /// host degrades to an undefined result rather than a fabricated object.
+    pub fn throw_error(self: *Host, kind: ErrorKind, msg: []const u8) void {
+        assert(self.pending_error.is(.undef)); // one staged native throw at a time
+        self.pending_error = self.make_error(kind, msg) orelse Value.undef;
+    }
+
+    /// Drop and clear a staged native throw abandoned at a teardown boundary (a job handler
+    /// native that threw, with no enclosing dispatch frame to drain the channel). A no-op when
+    /// the channel is already clear.
+    pub fn drop_pending_error(self: *Host) void {
+        gc.drop(self.heap, self.pending_error);
+        self.pending_error = Value.undef;
     }
 
     /// Stores `v` under a global name (a top-level `var` or assignment, off the

@@ -504,6 +504,11 @@ pub const Engine = struct {
 
         const arena = self.fba.allocator();
         var host = self.make_host(arena);
+        // A native job handler that threw via the host channel has no enclosing dispatch frame to
+        // drain it (the register path calls call_value directly); drop any staged Error so the
+        // abandoned channel leaks nothing. A no-op on success and on the stack path (run_job
+        // already drains it).
+        defer host.drop_pending_error();
         // The reaction handler (a closure or native) runs on the build's backend: the register
         // VM drives it through call_value (a 1-arg re-entry, the register analog of run_job),
         // the stack VM through run_job. A COMPTIME branch, so only the selected VM links.
@@ -785,6 +790,16 @@ fn native_sum(ctx: *anyopaque, _: Value, args: []const Value) Value {
         if (arg.is(.number)) total += arg.as_number();
     }
     return Value.num(total);
+}
+
+// A native that THROWS via the host channel: it stages a TypeError, then returns undefined. The
+// VM drains the channel after the call and re-raises it as a catchable exception, so a try/catch
+// around throwTypeError() sees a real TypeError. Demonstrates the native throw channel.
+fn native_throw_type_error(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    _ = args;
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    host.throw_error(.type_error, "native boom");
+    return Value.undef;
 }
 
 fn native_apply(ctx: *anyopaque, _: Value, args: []const Value) Value {
@@ -4020,12 +4035,12 @@ test "exceptions: an uncaught throw surfaces error.Thrown with the rendered valu
     }
 }
 
-test "exceptions: only a user throw is catchable; engine errors stay fatal (determinism)" {
+test "exceptions: without the Error built-ins a semantic fault stays fatal and uncatchable" {
     const ta = std.testing.allocator;
-    // A throw handler must catch ONLY error.Thrown. A ReferenceError, a TypeError, and (the
-    // determinism law) fuel exhaustion inside a try must propagate FATALLY past the catch - a
-    // catch that swallowed FuelExhausted would defeat the instruction budget. Identical on both
-    // backends.
+    // With NO Error constructors registered, a semantic fault cannot mint a JS Error, so it stays
+    // fatal even inside a try: a ReferenceError and a TypeError propagate past the catch as their
+    // raw error, and (the determinism law) fuel exhaustion does the same. A catch that swallowed
+    // FuelExhausted would defeat the instruction budget. Identical on both backends.
     const ref = "try { missingGlobal } catch (e) { 0 }"; // ReferenceError, not caught
     const typ = "var x = null; try { x.field } catch (e) { 0 }"; // TypeError, not caught
     const fuel = "try { while (1) {} } catch (e) { 0 }"; // FuelExhausted, not caught
@@ -4039,6 +4054,140 @@ test "exceptions: only a user throw is catchable; engine errors stay fatal (dete
         try std.testing.expectError(pair[1], oracle.run_script(pair[0]));
         var reg = try Engine.init(ta);
         defer reg.deinit();
+        try std.testing.expectError(pair[1], reg.run_register(pair[0]));
+    }
+}
+
+// What a throws-battery script's completion must be: a true boolean (a class check) or a
+// specific string (a name/message). The assertion runs while the engines are still live.
+const ThrowExpect = union(enum) { true_bool, string: []const u8 };
+
+// Run `src` on the stack oracle and the register backend, each with the std bundle AND the
+// throwTypeError native, asserting the two completions agree byte-identically AND equal `want`.
+// The deinit leak assert is the strong oracle: a caught Error must drop exactly once, or the
+// live-object count at deinit is non-zero. The completion is checked before either deinit runs.
+fn expect_dual_throws(ta: std.mem.Allocator, src: []const u8, want: ThrowExpect) !void {
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try register_std(&oracle);
+    try oracle.define_native("throwTypeError", &native_throw_type_error);
+    try oracle.run_script(src);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_std(&reg);
+    try reg.define_native("throwTypeError", &native_throw_type_error);
+    try reg.run_register(src);
+    expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+        std.debug.print("register/oracle mismatch on throws script: {s}\n", .{src});
+        return err;
+    };
+    const c = oracle.completion();
+    switch (want) {
+        .true_bool => try std.testing.expect(c.is(.boolean) and c.as_bool()),
+        .string => |s| {
+            try std.testing.expect(c.is(.string));
+            try std.testing.expectEqualStrings(s, c.as(value.String).bytes);
+        },
+    }
+}
+
+test "exceptions: engine semantic faults and native throws are catchable JS Errors" {
+    const ta = std.testing.allocator;
+    // With the Error built-ins registered, a semantic fault (TypeError/ReferenceError/a not-
+    // callable call) and a native throw (the host channel) become CATCHABLE JS Error objects with
+    // the right class, name, and message - the negative-runtime tests' "throws a TypeError" path.
+    // Each script ends in a bool/string that proves the catch saw the right error; both backends
+    // run byte-identically (expect_dual_throws) and leak-clean (the deinit assert).
+    const t = ThrowExpect.true_bool;
+    // a null-receiver member read is a catchable TypeError, chaining to Error.prototype
+    try expect_dual_throws(
+        ta,
+        "var r=false; try { null.x } catch(e){ r = e instanceof TypeError } r",
+        t,
+    );
+    try expect_dual_throws(
+        ta,
+        "var r=false; try { null.x } catch(e){ r = e instanceof Error } r",
+        t,
+    );
+    // an unresolved global is a catchable ReferenceError
+    try expect_dual_throws(
+        ta,
+        "var r=false; try { nopeNope() } catch(e){ r = e instanceof ReferenceError } r",
+        t,
+    );
+    // a not-callable call and a non-callable instanceof RHS are catchable TypeErrors
+    try expect_dual_throws(
+        ta,
+        "var r=false; try { (5)() } catch(e){ r = e instanceof TypeError } r",
+        t,
+    );
+    try expect_dual_throws(
+        ta,
+        "var r=false; try { ({}) instanceof 5 } catch(e){ r = e instanceof TypeError } r",
+        t,
+    );
+    // a set on a primitive receiver is a catchable TypeError
+    try expect_dual_throws(
+        ta,
+        "var r=false; try { var n=5; n.p=1 } catch(e){ r = e instanceof TypeError } r",
+        t,
+    );
+    // a native that throws via the host channel is caught with the right class
+    try expect_dual_throws(
+        ta,
+        "var r=false; try { throwTypeError() } catch(e){ r = e instanceof TypeError } r",
+        t,
+    );
+    // a function whose body faults, caught at the call site (the assert.throws shape)
+    try expect_dual_throws(
+        ta,
+        "function bad(){ return null.q }" ++
+            " var r=false; try { bad() } catch(e){ r = e instanceof TypeError } r",
+        t,
+    );
+    // String completions: the standard name, the engine-rendered message, the native message,
+    // and a user throw of a constructed Error (which still works).
+    try expect_dual_throws(
+        ta,
+        "var r=''; try { null.x } catch(e){ r = e.name } r",
+        .{ .string = "TypeError" },
+    );
+    try expect_dual_throws(
+        ta,
+        "var r=''; try { nopeNope() } catch(e){ r = e.message } r",
+        .{ .string = "nopeNope is not defined" },
+    );
+    try expect_dual_throws(
+        ta,
+        "var r=''; try { throwTypeError() } catch(e){ r = e.message } r",
+        .{ .string = "native boom" },
+    );
+    try expect_dual_throws(
+        ta,
+        "var r=''; try { throw new TypeError(\"m\") } catch(e){ r = e.message } r",
+        .{ .string = "m" },
+    );
+}
+
+test "exceptions: determinism faults stay fatal past a catch even with the Error built-ins" {
+    const ta = std.testing.allocator;
+    // The LAW: a resource/determinism fault must NOT be catchable, even with the Error
+    // constructors registered. Fuel exhaustion and call-stack overflow inside a try propagate
+    // FATALLY past the catch - a swallow would defeat the budget/depth bounds. Identical on both
+    // backends; a try/catch around them never runs the handler.
+    const deep = "function rec(){ return rec() } try { rec() } catch (e) { 0 }";
+    inline for (.{
+        .{ "try { while (1) {} } catch (e) { 0 }", error.FuelExhausted },
+        .{ deep, error.CallDepthExceeded },
+    }) |pair| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try register_std(&oracle);
+        try std.testing.expectError(pair[1], oracle.run_script(pair[0]));
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try register_std(&reg);
         try std.testing.expectError(pair[1], reg.run_register(pair[0]));
     }
 }

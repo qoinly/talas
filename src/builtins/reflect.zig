@@ -13,6 +13,7 @@ const value = @import("../value.zig");
 const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
+const common = @import("common.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -161,10 +162,10 @@ fn reflect_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.from_bool(true);
 }
 
-// Reflect.defineProperty(target, key, desc): store desc.value under key (a data property) and
-// return the boolean success. The attribute flags and any get/set accessor are ignored (not
-// modelled). A descriptor without an own `value` leaves an existing key untouched and creates
-// a missing key as undefined.
+// Reflect.defineProperty(target, key, desc): define `key` as a data property from `desc` (its
+// value plus the writable/enumerable/configurable bits) and return the boolean success. For a NEW
+// key an unspecified attribute is false; a REDEFINE keeps each unspecified attribute (and value)
+// as it was. Accessor (get/set) descriptors are out of subset.
 fn reflect_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -173,21 +174,9 @@ fn reflect_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value
     assert(obj.slots.len >= obj.shape.prop_count);
     const key = host.heap.atoms.intern(host.heap.gpa, args[1].as(value.String).bytes) catch
         return Value.from_bool(false);
-    const desc = args[2];
-    const value_atom = host.heap.atoms.intern(host.heap.gpa, "value") catch
-        return Value.from_bool(false);
-    const has_value = desc.is(.object) and desc.as(Object).shape.find_slot(value_atom) != null;
-    if (has_value) {
-        const v = desc.as(Object).get(value_atom);
-        gc.dup(v);
-        obj.set(host.heap, key, v) catch {
-            gc.drop(host.heap, v);
-            return Value.from_bool(false);
-        };
-    } else if (obj.shape.find_slot(key) == null) {
-        obj.set(host.heap, key, Value.undef) catch return Value.from_bool(false);
-    }
-    return Value.from_bool(true);
+    const dd = common.read_data_descriptor(host.heap, args[2]);
+    const ok = common.apply_descriptor(host.heap, obj, key, dd) catch return Value.from_bool(false);
+    return Value.from_bool(ok);
 }
 
 /// Builds the `Reflect` namespace object on the GC heap, like Math/JSON: native functions

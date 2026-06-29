@@ -314,14 +314,84 @@ pub const VmReg = struct {
     // created; the leak counter returns to baseline.
     fn unwind_all(self: *VmReg) void {
         // Drop an in-flight thrown value (an uncaught throw) and clear the handler stack so the
-        // teardown is leak-free and the next run starts clean.
+        // teardown is leak-free and the next run starts clean. A staged-but-undrained native
+        // throw (the host channel) is dropped too, so an aborted run frees it exactly once.
         gc.drop(self.heap, self.pending_exception);
         self.pending_exception = Value.undef;
+        self.host.drop_pending_error();
         self.hp = 0;
         gc.drop(self.heap, self.boundary_result);
         self.boundary_result = Value.undef;
         while (self.fp > 0) self.pop_frame();
         assert(self.locals_top == 0);
+    }
+
+    // Drives the dispatch loop, catching the CATCHABLE faults it raises and routing them through
+    // the handler stack so try/catch sees a JS Error. A user throw, a native throw (the host
+    // channel, already a JS Error in pending_exception), and the engine's semantic faults
+    // (TypeError/ReferenceError/NotCallable, minted here into the matching Error object) unwind
+    // to the innermost handler in this segment; when none is open the fault re-propagates
+    // unchanged. The DETERMINISM/RESOURCE faults (FuelExhausted/CallDepthExceeded/StackOverflow/
+    // LocalsOverflow/HandlerOverflow/OutOfMemory/Unimplemented/the TooMany*) are NOT catchable:
+    // catch_value leaves them null so they propagate FATALLY past every catch (the bounds - LAW).
+    fn run_until(self: *VmReg, boundary_fp: u32) Error!void {
+        while (true) {
+            self.run_dispatch(boundary_fp) catch |err| {
+                if (self.handler_above(boundary_fp)) {
+                    if (self.catch_value(err)) |thrown| {
+                        const caught = self.unwind_to_handler(thrown, boundary_fp);
+                        assert(caught); // handler_above proved one is open in this segment
+                        self.err_message = null; // a fresh message for the next fault
+                        continue;
+                    }
+                }
+                return err;
+            };
+            return;
+        }
+    }
+
+    // Is an exception handler open above `boundary_fp` (catchable in this run segment)? The exact
+    // condition unwind_to_handler accepts, so a true here makes the unwind below succeed.
+    fn handler_above(self: *const VmReg, boundary_fp: u32) bool {
+        return self.hp > 0 and self.handlers[self.hp - 1].fp > boundary_fp;
+    }
+
+    // The OWNED thrown value for a CATCHABLE fault, or null for a FATAL one (no Error minted).
+    // error.Thrown already carries its value in pending_exception (a user/native throw); a
+    // semantic fault mints the matching JS Error from the VM's message. A null result (a
+    // resource/determinism fault, or a mint failure when Error is unregistered) is uncatchable.
+    fn catch_value(self: *VmReg, err: Error) ?Value {
+        return switch (err) {
+            error.Thrown => blk: {
+                const v = self.pending_exception;
+                self.pending_exception = Value.undef;
+                assert(!v.is(.undef));
+                break :blk v;
+            },
+            error.TypeError, error.NotCallable => self.mint_error(.type_error),
+            error.ReferenceError => self.mint_error(.reference_error),
+            else => null,
+        };
+    }
+
+    // Mint the JS Error object for a semantic fault, message from the fault site (err_message)
+    // or the kind's default. Null when the Error built-ins are not registered, leaving the
+    // underlying fault fatal.
+    fn mint_error(self: *VmReg, kind: Host.ErrorKind) ?Value {
+        const msg = self.err_message orelse kind.default_message();
+        return self.host.make_error(kind, msg);
+    }
+
+    // Drain a staged native throw (host.pending_error) into the VM's pending_exception and raise
+    // error.Thrown, entering the handler-stack unwind. The native returned Value.undef, so the
+    // dispatch arm dropped that result before calling this.
+    fn raise_pending(self: *VmReg) Error {
+        assert(!self.host.pending_error.is(.undef));
+        assert(self.pending_exception.is(.undef));
+        self.pending_exception = self.host.pending_error;
+        self.host.pending_error = Value.undef;
+        return error.Thrown;
     }
 
     // Drives frames until the stack unwinds to `boundary_fp`. run() drives from 0 (the
@@ -330,7 +400,7 @@ pub const VmReg = struct {
     // jumps straight to the next via the labeled switch, so only the frame-changing ops
     // (r_call/r_call_method/r_return) reload the cached frame/base/code - the common ops
     // keep them. The owned result is left in boundary_result for the driver to read.
-    fn run_until(self: *VmReg, boundary_fp: u32) Error!void {
+    fn run_dispatch(self: *VmReg, boundary_fp: u32) Error!void {
         assert(self.fp > boundary_fp);
         var frame = &self.frames[self.fp - 1];
         var base = frame.reg_base;
@@ -792,10 +862,11 @@ pub const VmReg = struct {
                 // the boolean result write, so a dst aliasing the object register is safe.
                 const atom_id = frame.chunk.prop_ic[i.b].atom;
                 const obj = self.reg[base + i.a];
-                if (obj.is(.object)) {
-                    _ = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
-                }
-                self.write(base + i.dst, Value.from_bool(true));
+                const ok = if (obj.is(.object))
+                    try value.delete_key(self.heap, obj.as(value.Object), atom_id)
+                else
+                    true;
+                self.write(base + i.dst, Value.from_bool(ok));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -803,12 +874,13 @@ pub const VmReg = struct {
                 const i = code[ip];
                 self.fuel -|= 1;
                 const obj = self.reg[base + i.a];
+                var ok = true;
                 if (obj.is(.object)) {
                     if (try self.key_atom_lookup(self.reg[base + i.b])) |atom_id| {
-                        _ = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
+                        ok = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
                     }
                 }
-                self.write(base + i.dst, Value.from_bool(true));
+                self.write(base + i.dst, Value.from_bool(ok));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -940,6 +1012,10 @@ pub const VmReg = struct {
                 const ctx: *anyopaque = @ptrCast(self.host);
                 const result = fn_ptr(ctx, Value.undef, args);
                 self.reclaim_window(win, 1 + @as(u32, argc)); // callee + args -> dropped, nulled
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, result); // the throwing native returned undefined
+                    return self.raise_pending();
+                }
                 self.write(ret_reg, result); // the native returns a fresh owned reference
             },
             .closure => {
@@ -971,6 +1047,10 @@ pub const VmReg = struct {
                 // ignore it.
                 const result = handler(ctx, callee, args);
                 self.reclaim_window(win, 1 + @as(u32, argc));
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, result);
+                    return self.raise_pending();
+                }
                 self.write(ret_reg, result);
             },
             // Not callable: the window keeps callee+args, so the run's unwind drops them.
@@ -992,6 +1072,10 @@ pub const VmReg = struct {
                 const ctx: *anyopaque = @ptrCast(self.host);
                 const result = fn_ptr(ctx, recv, args); // recv as `this` (borrowed)
                 self.reclaim_window(win, 2 + @as(u32, argc)); // recv + method + args
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, result);
+                    return self.raise_pending();
+                }
                 self.write(ret_reg, result);
             },
             .closure => {
@@ -1034,6 +1118,10 @@ pub const VmReg = struct {
                 const ctx: *anyopaque = @ptrCast(self.host);
                 const result = handler(ctx, Value.undef, args);
                 self.reclaim_window(win, 1 + @as(u32, argc));
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, result);
+                    return self.raise_pending();
+                }
                 self.write(ret_reg, result);
                 return;
             }
@@ -1428,7 +1516,14 @@ pub const VmReg = struct {
         switch (callee.kind()) {
             .native => {
                 const ctx: *anyopaque = @ptrCast(self.host);
-                return callee.as_native()(ctx, Value.undef, args);
+                const r = callee.as_native()(ctx, Value.undef, args);
+                // Leave a staged native throw in the host channel for the enclosing dispatch arm
+                // to drain; surface error.Thrown so this re-entry's caller stops at once.
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, r);
+                    return error.Thrown;
+                }
+                return r;
             },
             .closure => {
                 const clo = callee.as(Closure);
@@ -1484,7 +1579,12 @@ pub const VmReg = struct {
                 const ctx: *anyopaque = @ptrCast(self.host);
                 // The callable object is its own `this` (borrowed) so a bound function reads its
                 // slots; the caller still owns callee on return.
-                return handler(ctx, callee, args);
+                const r = handler(ctx, callee, args);
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, r);
+                    return error.Thrown;
+                }
+                return r;
             },
             else => return error.NotCallable,
         }
@@ -1507,7 +1607,12 @@ pub const VmReg = struct {
         switch (callee.kind()) {
             .native => {
                 const ctx: *anyopaque = @ptrCast(self.host);
-                return callee.as_native()(ctx, this_val, args);
+                const r = callee.as_native()(ctx, this_val, args);
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, r);
+                    return error.Thrown;
+                }
+                return r;
             },
             .closure => {
                 const clo = callee.as(Closure);
@@ -1557,7 +1662,12 @@ pub const VmReg = struct {
                 const handler = value.object_call_handler(obj, &self.heap.atoms) orelse
                     return error.NotCallable;
                 const ctx: *anyopaque = @ptrCast(self.host);
-                return handler(ctx, callee, args); // the object is its own this (reads its slots)
+                const r = handler(ctx, callee, args); // the object is its own this (reads slots)
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, r);
+                    return error.Thrown;
+                }
+                return r;
             },
             else => return error.NotCallable,
         }
@@ -1836,10 +1946,22 @@ pub const VmReg = struct {
                 return;
             }
         }
-        // A non-extensible object rejects a NEW key: the add is a silent no-op (sloppy-mode
-        // semantics); v stays owned by its register as the assignment's result. An existing
-        // key (own_slot above, or find_slot here) still overwrites via o.set's in-place path.
-        if (!o.extensible and o.shape.find_slot(ic.atom) == null) return;
+        // IC miss: one find_slot_flags walk resolves the key and its attributes. An existing key
+        // overwrites in place when writable, else the assignment is a silent no-op (sloppy-mode;
+        // a strict-mode TypeError is out of subset). Only a writable slot is warmed, so the
+        // own-write IC hit above (which writes blind) can only ever cache a writable slot.
+        if (o.shape.find_slot_flags(ic.atom)) |sf| {
+            if (sf.flags & value.attr_writable == 0) return; // non-writable data key: no-op
+            assert(sf.slot < o.slots.len);
+            const old = o.slots[sf.slot];
+            gc.dup(v); // the object slot owns its own ref; v stays in the register
+            o.slots[sf.slot] = v;
+            gc.drop(self.heap, old);
+            ic.warm_own(o.shape.id, sf.slot);
+            return;
+        }
+        // A new key on a non-extensible object is a silent no-op; v stays owned by its register.
+        if (!o.extensible) return;
         gc.dup(v); // dup before set takes the ref; drop it back on the error path
         o.set(self.heap, ic.atom, v) catch |e| {
             gc.drop(self.heap, v);
