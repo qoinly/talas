@@ -1276,15 +1276,37 @@ fn object_define_properties(ctx: *anyopaque, _: Value, args: []const Value) Valu
     return object_return_self(args);
 }
 
-/// The callable `Object(x)` handler (ToObject): an object/array argument passes through (a new
-/// owned ref), and everything else - undefined, null, or a primitive this subset cannot box -
-/// yields a fresh empty object. Shared by `Object(x)` and `new Object(x)`.
+// The wrapper constructor that boxes a primitive of kind `k` (ToObject), or null when the kind has
+// no boxing wrapper (undefined/null yield a fresh plain object).
+fn box_ctor_name(k: value.Kind) ?[]const u8 {
+    return switch (k) {
+        .boolean => "Boolean",
+        .number => "Number",
+        .string => "String",
+        else => null,
+    };
+}
+
+/// The callable `Object(x)` handler (ToObject): an object-like argument (object/array/function/...)
+/// passes through (a new owned ref); a boolean/number/string primitive boxes into its wrapper via
+/// the registered Boolean/Number/String constructor (so the result has the right brand, prototype,
+/// and valueOf); undefined/null (and a primitive whose wrapper is not registered) yield a fresh
+/// empty object. Shared by `Object(x)` and `new Object(x)`.
 fn js_object(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const a = common.arg_at(args, 0);
-    if (a.is(.object) or a.is(.array)) {
-        gc.dup(a); // the returned reference is owned by the caller
+    if (!is_primitive(a)) {
+        gc.dup(a); // an existing object is returned unchanged; the ref is owned by the caller
         return a;
+    }
+    if (box_ctor_name(a.kind())) |name| {
+        if (host.global(name)) |ctor| if (ctor.is(.object)) {
+            if (value.object_construct_handler(ctor.as(Object), &host.heap.atoms)) |handler| {
+                // The wrapper constructor borrows the primitive and returns a fresh box (ref 1).
+                const box = handler(ctx, Value.undef, args[0..1]);
+                if (!box.is(.undef)) return box;
+            }
+        };
     }
     const obj = value.new_object(host.heap) catch return Value.undef;
     return Value.ref(obj);
