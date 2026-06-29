@@ -149,6 +149,25 @@ fn arg_integer(host: *Host, v: Value) ?f64 {
     return str_to_integer(prim);
 }
 
+// ToNumber on an ARGUMENT (the RAW number, NOT truncated - fromCharCode's ToUint16 and
+// fromCodePoint's integral/range checks need the fractional value): a symbol is the spec's
+// TypeError; an object re-enters its user valueOf/toString via ToPrimitive(number); else
+// value.to_number. Null on a thrown / staged coercion.
+fn arg_number(host: *Host, v: Value) ?f64 {
+    if (v.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
+        return null;
+    }
+    if (!v.is(.object)) return value.to_number(v);
+    const prim = to_primitive(host, v, .number) orelse return null;
+    defer gc.drop(host.heap, prim);
+    if (prim.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
+        return null;
+    }
+    return value.to_number(prim);
+}
+
 fn string_to_upper(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const src = this_string(host, this) orelse return Value.undef;
@@ -486,27 +505,36 @@ fn string_from_char_code(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
     const buf = host.arena.alloc(u8, args.len) catch return Value.undef;
-    for (args, 0..) |a, i| buf[i] = @truncate(to_uint16(value.to_number(a)));
+    // ToNumber each unit re-entrant (a symbol throws; an object coerces via valueOf/toString),
+    // then ToUint16; the byte model keeps the low byte (units >= 256 lose their high half).
+    for (args, 0..) |a, i| buf[i] = @truncate(to_uint16(arg_number(host, a) orelse return Value.undef));
     assert(buf.len == args.len);
     const s = value.new_string(host.heap, buf) catch return Value.undef;
     return Value.ref(s);
 }
 
-// String.fromCodePoint(...points): build a string from Unicode code points, UTF-8 encoded. A
-// non-integer, negative, or > U+10FFFF point is a RangeError in the spec (returned as undefined
-// here). A code point that cannot be UTF-8 encoded (a lone surrogate) also yields undefined.
+// String.fromCodePoint(...points): build a string from Unicode code points, UTF-8 encoded. Each
+// point is ToNumber'd re-entrant (a symbol throws TypeError; an object coerces via valueOf/
+// toString); a non-integral, negative, or > U+10FFFF point is the spec's RangeError (steps 2b/2c).
+// A code point that cannot be UTF-8 encoded (a lone surrogate) yields undefined - the byte model
+// cannot represent it (an engine limitation, not a spec throw). The buffer lives in gpa so the
+// interleaved re-entrant arena allocations cannot bloat or dangle it.
 fn string_from_code_point(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
     var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(host.heap.gpa);
     for (args) |a| {
-        const n = value.to_number(a);
-        if (!std.math.isFinite(n) or @trunc(n) != n or n < 0 or n > 0x10FFFF) return Value.undef;
+        const n = arg_number(host, a) orelse return Value.undef; // a symbol / thrown coercion
+        if (!std.math.isFinite(n) or @trunc(n) != n or n < 0 or n > 0x10FFFF) {
+            host.throw_error(.range_error, "Invalid code point");
+            return Value.undef;
+        }
         const cp: u21 = @intFromFloat(n);
         var tmp: [4]u8 = undefined;
         const len = std.unicode.utf8Encode(cp, &tmp) catch return Value.undef;
         assert(len >= 1 and len <= 4);
-        buf.appendSlice(host.arena, tmp[0..len]) catch return Value.undef;
+        buf.appendSlice(host.heap.gpa, tmp[0..len]) catch return Value.undef;
     }
     const s = value.new_string(host.heap, buf.items) catch return Value.undef;
     return Value.ref(s);
@@ -536,7 +564,7 @@ fn string_normalize(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const bytes = this_string(host, this) orelse return Value.undef;
     const form_arg = arg_at(args, 0);
     if (!form_arg.is(.undef)) {
-        const form = value.to_string(host.arena, form_arg) catch return Value.undef;
+        const form = arg_string(host, form_arg) orelse return Value.undef; // ToString re-entrant
         const valid = std.mem.eql(u8, form, "NFC") or std.mem.eql(u8, form, "NFD") or
             std.mem.eql(u8, form, "NFKC") or std.mem.eql(u8, form, "NFKD");
         if (!valid) {
