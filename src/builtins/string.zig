@@ -58,8 +58,9 @@ fn wrapper_bytes(host: *Host, o: *Object) ?[]const u8 {
 // ToString-of-Symbol TypeError: each is staged on the host throw channel and `null` is returned,
 // so the caller's `orelse` default returns and the VM re-raises the throw as a catchable
 // exception. Returns null on the OOM scratch path too (with the channel clear, degrading to the
-// no-receiver default). A plain object with a user toString renders as "[object Object]" (a
-// LIMITATION: value.to_string does not re-enter a user callback).
+// no-receiver default). A plain object receiver ToString's through its user toString/valueOf
+// (arg_string re-enters the active VM), so `String.prototype.indexOf.call({toString(){return "ab"}})`
+// sees "ab" rather than "[object Object]".
 fn this_string(host: *Host, this: Value) ?[]const u8 {
     if (this.is(.string)) return this.as(value.String).bytes;
     if (this.is(.undef) or this.is(.nul)) {
@@ -72,32 +73,80 @@ fn this_string(host: *Host, this: Value) ?[]const u8 {
     }
     if (this.is(.object)) {
         if (wrapper_bytes(host, this.as(Object))) |b| return b;
+        return arg_string(host, this); // a plain object: ToString via its user toString/valueOf
     }
     return value.to_string(host.arena, this) catch null;
 }
 
+// OrdinaryToPrimitive on an OBJECT, re-entering its user valueOf/toString through the active VM
+// (host.call_with_this), exactly as the operators' ToPrimitive does, so a String method's object
+// argument or receiver coerces to spec. `hint` orders the probe (number: valueOf then toString;
+// string the reverse); the first CALLABLE method whose result is a primitive wins (returned
+// OWNED). Null when the coercion FAILS: a method threw (a native throw left the host channel set
+// and re-raises when this native returns; a swallowed closure throw stages a generic TypeError
+// instead - the exact thrown value is lost, a deferred core item, the preserve_throw re-entry is
+// not exposed to a built-in), neither method yielded a primitive (a staged TypeError), or OOM.
+// `v` MUST be an object.
+fn to_primitive(host: *Host, v: Value, hint: value.ToPrimitiveHint) ?Value {
+    assert(v.is(.object));
+    const obj = v.as(Object);
+    for (value.to_primitive_methods(hint)) |name| {
+        const key = host.heap.atoms.intern(host.heap.gpa, name) catch return null;
+        const method = value.get_method(host.heap, obj, key);
+        if (!value.is_callable(method, &host.heap.atoms)) continue;
+        const r = host.call_with_this(method, v, &.{}) catch {
+            if (host.pending_error.is(.undef))
+                host.throw_error(.type_error, "Cannot convert object to primitive value");
+            return null;
+        };
+        if (value.is_primitive(r)) return r; // owned
+        gc.drop(host.heap, r); // an object result: try the next probe method
+    }
+    host.throw_error(.type_error, "Cannot convert object to primitive value");
+    return null;
+}
+
 // ToString on an ARGUMENT the spec coerces with ToString (a search string, a replacement, a
-// separator, a fill, ...): a symbol is the spec's TypeError (ToString of a Symbol), staged on the
-// host throw channel; any other value coerces into arena scratch. Returns null on the throw (the
-// caller returns its default and the VM re-raises) or on OOM (channel clear, degrading silently).
-// NOT used by the String()/new String() coercions, where String(symbol) -> "Symbol(desc)" is valid.
+// separator, a fill, ...): a symbol is the spec's TypeError (ToString of a Symbol); an object
+// re-enters its user toString/valueOf via ToPrimitive(string); any other value coerces into arena
+// scratch. Returns null on a thrown / staged coercion (the caller returns its default and the VM
+// re-raises) or on OOM (channel clear, degrading silently). NOT used by the String()/new String()
+// coercions, where String(symbol) -> "Symbol(desc)" is valid.
 fn arg_string(host: *Host, v: Value) ?[]const u8 {
     if (v.is(.symbol)) {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
         return null;
     }
-    return value.to_string(host.arena, v) catch null;
+    if (!v.is(.object)) return value.to_string(host.arena, v) catch null;
+    const prim = to_primitive(host, v, .string) orelse return null;
+    defer gc.drop(host.heap, prim); // owned primitive: released once the bytes are copied out
+    if (prim.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
+        return null;
+    }
+    const s = value.to_string(host.arena, prim) catch return null;
+    // `s` borrows prim's String bytes when prim is a string; copy them before the deferred drop
+    // can free the cell. A non-string prim already produced fresh arena bytes (drop is harmless).
+    return if (prim.is(.string)) (host.arena.dupe(u8, s) catch null) else s;
 }
 
 // ToIntegerOrInfinity on an ARGUMENT (a position / count / length): ToNumber(symbol) is a spec
-// TypeError, staged on the host throw channel (returns null so the caller's `orelse` default
-// returns and the VM re-raises). Any other value truncates via the shared ToInteger.
+// TypeError; an object re-enters its user valueOf/toString via ToPrimitive(number); any other
+// value truncates via the shared ToInteger. Returns null (the caller's `orelse` default returns
+// and the VM re-raises) on a thrown / staged coercion.
 fn arg_integer(host: *Host, v: Value) ?f64 {
     if (v.is(.symbol)) {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
         return null;
     }
-    return str_to_integer(v);
+    if (!v.is(.object)) return str_to_integer(v);
+    const prim = to_primitive(host, v, .number) orelse return null;
+    defer gc.drop(host.heap, prim);
+    if (prim.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
+        return null;
+    }
+    return str_to_integer(prim);
 }
 
 fn string_to_upper(ctx: *anyopaque, this: Value, _: []const Value) Value {
@@ -961,8 +1010,10 @@ pub fn build_string(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
 /// The `String` global called as a plain function (this is undefined): String(x) coerces x
 /// to a primitive string. With no argument it is the empty string. The arguments are
 /// BORROWED (the VM drops them), so the already-a-string fast path DUPs rather than reallocs;
-/// every other value coerces through value.to_string into a fresh owned heap string. (This
-/// does not invoke a user toString - an object becomes "[object Object]".)
+/// an object re-enters its user toString/valueOf via ToPrimitive(string) (so
+/// `String({toString(){return "x"}})` is "x"); a symbol renders "Symbol(desc)" (the explicit
+/// coercion the spec permits, unlike implicit ToString); every other value coerces through
+/// value.to_string into a fresh owned heap string.
 pub fn js_string(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -973,6 +1024,13 @@ pub fn js_string(ctx: *anyopaque, _: Value, args: []const Value) Value {
     if (args[0].is(.string)) {
         gc.dup(args[0]); // the borrowed arg's ref is dropped by the VM; own a copy to return
         return args[0];
+    }
+    if (args[0].is(.object)) {
+        const prim = to_primitive(host, args[0], .string) orelse return Value.undef;
+        defer gc.drop(host.heap, prim); // owned primitive: released once copied to the heap string
+        const text = value.to_string(host.arena, prim) catch return Value.undef;
+        const s = value.new_string(host.heap, text) catch return Value.undef;
+        return Value.ref(s);
     }
     const text = value.to_string(host.arena, args[0]) catch return Value.undef; // arena scratch
     const s = value.new_string(host.heap, text) catch return Value.undef; // a fresh owned rc1
