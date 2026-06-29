@@ -927,12 +927,22 @@ pub const Vm = struct {
                     }
                 }
                 // Own miss -> resolve via the shape (the megamorphic tier IS this bounded
-                // find_slot), then warm a free way (warm_own no-ops once the N ways fill).
-                if (o.shape.find_slot(ic.atom)) |slot| {
-                    ic.warm_own(sid, slot);
-                    return self.push_dup(o.slots[slot]);
+                // find_slot_flags), then warm a free way (warm_own no-ops once the N ways fill).
+                // An ACCESSOR slot dispatches its getter and is NEVER warmed into the data IC.
+                if (o.shape.find_slot_flags(ic.atom)) |sf| {
+                    if (sf.flags & value.attr_accessor != 0) {
+                        const acc = o.slots[sf.slot].as(value.Accessor);
+                        return self.push(try self.accessor_get(acc, obj));
+                    }
+                    ic.warm_own(sid, sf.slot);
+                    return self.push_dup(o.slots[sf.slot]);
                 }
                 if (value.object_proto_lookup(self.heap, o, ic.atom)) |hit| { // proto walk + warm
+                    // An inherited accessor dispatches its getter; never cached as a data read.
+                    if (hit.flags & value.attr_accessor != 0) {
+                        const acc = hit.holder.slots[hit.slot].as(value.Accessor);
+                        return self.push(try self.accessor_get(acc, obj));
+                    }
                     ic.proto_shape_id = o.shape.id;
                     ic.holder_id = hit.holder.shape.id;
                     ic.holder_slot = hit.slot;
@@ -947,7 +957,7 @@ pub const Vm = struct {
                     return self.push(Value.num(@floatFromInt(obj.as(value.Array).items.len)));
                 }
                 if (self.proto_lookup(.array, ic.atom)) |hit| {
-                    return self.push_dup(hit.holder.slots[hit.slot]);
+                    return self.push(try self.proto_get(hit, obj));
                 }
                 self.push(Value.undef);
             },
@@ -956,7 +966,7 @@ pub const Vm = struct {
                     return self.push(Value.num(@floatFromInt(obj.as(value.String).bytes.len)));
                 }
                 if (self.proto_lookup(.string, ic.atom)) |hit| {
-                    return self.push_dup(hit.holder.slots[hit.slot]);
+                    return self.push(try self.proto_get(hit, obj));
                 }
                 self.push(Value.undef);
             },
@@ -964,14 +974,14 @@ pub const Vm = struct {
             // a missing property reads undefined - only null/undefined receivers are a TypeError.
             .number => {
                 if (self.proto_lookup(.number, ic.atom)) |hit| {
-                    return self.push_dup(hit.holder.slots[hit.slot]);
+                    return self.push(try self.proto_get(hit, obj));
                 }
                 self.push(Value.undef);
             },
             // A primitive boolean resolves methods through its kind prototype, like a number.
             .boolean => {
                 if (self.proto_lookup(.boolean, ic.atom)) |hit| {
-                    return self.push_dup(hit.holder.slots[hit.slot]);
+                    return self.push(try self.proto_get(hit, obj));
                 }
                 self.push(Value.undef);
             },
@@ -979,26 +989,30 @@ pub const Vm = struct {
             // like a number; a missing property reads undefined.
             .symbol => {
                 if (self.proto_lookup(.symbol, ic.atom)) |hit| {
-                    return self.push_dup(hit.holder.slots[hit.slot]);
+                    return self.push(try self.proto_get(hit, obj));
                 }
                 self.push(Value.undef);
             },
             // A function reads `prototype` (auto-vivified) or one of its own statics; an
             // absent static is undefined. The result is borrowed from the closure's props,
-            // so push_dup gives the pushed copy its own ref.
+            // so push_dup gives the pushed copy its own ref. An accessor static dispatches.
             .closure => {
                 const clo = obj.as(Closure);
                 if (self.is_named(ic.atom, "prototype")) {
                     return self.push_dup(Value.ref(try value.closure_prototype(self.heap, clo)));
                 }
                 if (clo.props) |props| {
-                    if (props.shape.find_slot(ic.atom)) |slot| {
-                        return self.push_dup(props.slots[slot]);
+                    if (props.shape.find_slot_flags(ic.atom)) |sf| {
+                        if (sf.flags & value.attr_accessor != 0) {
+                            const acc = props.slots[sf.slot].as(value.Accessor);
+                            return self.push(try self.accessor_get(acc, obj));
+                        }
+                        return self.push_dup(props.slots[sf.slot]);
                     }
                 }
                 // An own-static miss falls through to Function.prototype (call/apply/bind).
                 if (self.proto_lookup(.closure, ic.atom)) |hit| {
-                    return self.push_dup(hit.holder.slots[hit.slot]);
+                    return self.push(try self.proto_get(hit, obj));
                 }
                 self.push(Value.undef);
             },
@@ -1014,7 +1028,7 @@ pub const Vm = struct {
                 if (self.is_length(ic.atom)) return self.push(Value.num(0));
                 if (self.is_named(ic.atom, "prototype")) return self.push(Value.undef);
                 if (self.proto_lookup(.native, ic.atom)) |hit| {
-                    return self.push_dup(hit.holder.slots[hit.slot]);
+                    return self.push(try self.proto_get(hit, obj));
                 }
                 self.push(Value.undef);
             },
@@ -1034,6 +1048,39 @@ pub const Vm = struct {
         self.push(v);
     }
 
+    // An accessor property READ: invoke `acc`'s getter with `receiver` as `this`, returning the
+    // OWNED result, or undefined when there is no getter (sloppy). A re-entry that throws
+    // propagates (error.Thrown). The getter is borrowed - call_with_this dups it before any
+    // re-entry, the same contract to_primitive relies on, so no extra dup is needed here.
+    fn accessor_get(self: *Vm, acc: *value.Accessor, receiver: Value) Error!Value {
+        if (!value.is_callable(acc.get, &self.heap.atoms)) return Value.undef;
+        // preserve_throw: a getter that throws must propagate its value to the enclosing
+        // try/catch (the property read behaves as if IT threw), not be swallowed like a callback.
+        return self.call_with_this_impl(acc.get, receiver, &.{}, true);
+    }
+
+    // An accessor property WRITE: invoke `acc`'s setter with `receiver` as `this` and `v` as the
+    // sole argument; a missing setter is a sloppy no-op. `v` is borrowed (call_with_this dups it);
+    // the setter's return value is discarded. A re-entry that throws propagates.
+    fn accessor_set(self: *Vm, acc: *value.Accessor, receiver: Value, v: Value) Error!void {
+        if (!value.is_callable(acc.set, &self.heap.atoms)) return; // no setter: silent no-op
+        // preserve_throw: a setter that throws propagates its value to the enclosing try/catch.
+        const r = try self.call_with_this_impl(acc.set, receiver, &.{v}, true);
+        gc.drop(self.heap, r);
+    }
+
+    // Resolve a proto-chain hit to the OWNED property value: a data slot is borrow-dup'd; an
+    // accessor slot dispatches its getter with `receiver` (the original access target, not the
+    // holder) as `this`.
+    fn proto_get(self: *Vm, hit: ProtoHit, receiver: Value) Error!Value {
+        if (hit.flags & value.attr_accessor != 0) {
+            return self.accessor_get(hit.holder.slots[hit.slot].as(value.Accessor), receiver);
+        }
+        const v = hit.holder.slots[hit.slot];
+        gc.dup(v);
+        return v;
+    }
+
     fn is_length(self: *const Vm, atom: u32) bool {
         return std.mem.eql(u8, self.heap.atoms.name(atom), "length");
     }
@@ -1046,17 +1093,19 @@ pub const Vm = struct {
         return self.heap.kind_proto[@intFromEnum(k)];
     }
 
-    const ProtoHit = struct { holder: *value.Object, slot: u32 };
+    const ProtoHit = struct { holder: *value.Object, slot: u32, flags: u8 };
 
     // Walks `k`'s prototype chain (kind_proto[k] -> .shape.proto -> ...), bounded by
-    // proto_chain_max. v1 intrinsic protos have a null proto, so this is depth-1.
+    // proto_chain_max. v1 intrinsic protos have a null proto, so this is depth-1. The hit carries
+    // the key's flags so the caller can dispatch an inherited accessor instead of reading the slot.
     fn proto_lookup(self: *const Vm, k: value.Kind, atom: u32) ?ProtoHit {
         var holder = self.kind_proto(k) orelse return null;
         var depth: u32 = 0;
         while (true) {
             assert(depth < limits.proto_chain_max);
             depth += 1;
-            if (holder.shape.find_slot(atom)) |slot| return .{ .holder = holder, .slot = slot };
+            if (holder.shape.find_slot_flags(atom)) |sf|
+                return .{ .holder = holder, .slot = sf.slot, .flags = sf.flags };
             holder = holder.shape.proto orelse return null;
         }
     }
@@ -1094,6 +1143,17 @@ pub const Vm = struct {
                     gc.drop(self.heap, v);
                     return e;
                 };
+                // An accessor static dispatches its setter rather than overwriting the cell.
+                if (props.shape.find_slot_flags(ic.atom)) |sf| {
+                    if (sf.flags & value.attr_accessor != 0) {
+                        const acc = props.slots[sf.slot].as(value.Accessor);
+                        self.accessor_set(acc, obj, v) catch |e| {
+                            gc.drop(self.heap, v);
+                            return e;
+                        };
+                        return self.push(v);
+                    }
+                }
                 props.set(self.heap, ic.atom, v) catch |e| {
                     gc.drop(self.heap, v);
                     return e;
@@ -1128,6 +1188,15 @@ pub const Vm = struct {
         // a strict-mode TypeError is out of subset). Only a writable slot is warmed, so the
         // own-write IC hit above (which writes blind) can only ever cache a writable slot.
         if (o.shape.find_slot_flags(ic.atom)) |sf| {
+            // An own ACCESSOR dispatches its setter (or is a no-op without one); the accessor slot
+            // is never warmed into the data IC. `v` is the assignment result either way.
+            if (sf.flags & value.attr_accessor != 0) {
+                self.accessor_set(o.slots[sf.slot].as(value.Accessor), obj, v) catch |e| {
+                    gc.drop(self.heap, v); // the setter threw before v became the result
+                    return e;
+                };
+                return self.push(v);
+            }
             if (sf.flags & value.attr_writable == 0) return self.push(v);
             assert(sf.slot < o.slots.len);
             const old = o.slots[sf.slot];
@@ -1136,6 +1205,19 @@ pub const Vm = struct {
             ic.warm_own(o.shape.id, sf.slot);
             gc.dup(v); // the original ref moved into the slot; the result keeps its own
             return self.push(v);
+        }
+        // An own miss consults the prototype chain for an inherited ACCESSOR: a setter is invoked
+        // (receiver = o), a setter-less accessor is a no-op. A non-accessor proto hit falls through
+        // to define an own (shadowing) data key. This proto walk runs only on the cold new-key
+        // path - a warmed own-write hits the IC fast path above and never reaches here.
+        if (value.object_proto_lookup(self.heap, o, ic.atom)) |hit| {
+            if (hit.flags & value.attr_accessor != 0) {
+                self.accessor_set(hit.holder.slots[hit.slot].as(value.Accessor), obj, v) catch |e| {
+                    gc.drop(self.heap, v);
+                    return e;
+                };
+                return self.push(v);
+            }
         }
         // A new key on a non-extensible object is a silent no-op; the popped value is the result.
         if (!o.extensible) return self.push(v);

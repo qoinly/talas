@@ -2678,6 +2678,82 @@ test "register backend: destructuring matches the stack oracle and is leak-clean
     }
 }
 
+test "register backend: accessor properties match the stack oracle and are leak-clean" {
+    const ta = std.testing.allocator;
+    // ACCESSOR battery: Object.defineProperty get/set, getOwnPropertyDescriptor, the get/set
+    // dispatch (own and inherited), a getter that reads `this`, a throwing getter caught, the
+    // value-vs-accessor mutual-exclusion TypeError, and a data property left untouched. Each
+    // script runs the stack oracle (run_script) AND the register backend (run_register); the
+    // completions must be byte-identical, via expect_fn_num.
+    const Case = struct { src: []const u8, want: f64 };
+    const cases = [_]Case{
+        // A getter read invokes the getter and yields its result.
+        .{ .src = "var o={}; Object.defineProperty(o,\"x\"," ++
+            "{get:function(){return 42;}}); o.x", .want = 42 },
+        // A setter write invokes the setter (which records into a captured outer var).
+        .{ .src = "var log=0; var o={}; Object.defineProperty(o,\"y\"," ++
+            "{set:function(v){log=v;}}); o.y=7; log", .want = 7 },
+        // A get+set pair over a backing field: write through the setter, read through the getter.
+        .{ .src = "var o={}; var b=0; Object.defineProperty(o,\"v\"," ++
+            "{get:function(){return b;},set:function(x){b=x;}}); o.v=5; o.v", .want = 5 },
+        // getOwnPropertyDescriptor of an accessor: .get is a function, .set is undefined,
+        // .enumerable is false (1+2+4 = 7).
+        .{ .src = "var o={}; Object.defineProperty(o,\"x\",{get:function(){return 1;}});" ++
+            " var d=Object.getOwnPropertyDescriptor(o,\"x\"); (typeof d.get===\"function\"?1:0)" ++
+            "+(d.set===undefined?2:0)+(d.enumerable===false?4:0)", .want = 7 },
+        // A getter that reads `this` (the receiver's data property).
+        .{ .src = "var o={backing:9}; Object.defineProperty(o,\"x\"," ++
+            "{get:function(){return this.backing;}}); o.x", .want = 9 },
+        // An accessor INHERITED from a prototype: defineProperty on the proto, read via an
+        // instance, with `this` bound to the instance.
+        .{ .src = "var p={}; Object.defineProperty(p,\"x\",{get:function(){return this.v;}});" ++
+            " var o=Object.create(p); o.v=11; o.x", .want = 11 },
+        // An inherited SETTER: assigning an inherited accessor invokes its setter with this=o.
+        .{ .src = "var p={}; var log=0; Object.defineProperty(p,\"x\"," ++
+            "{set:function(v){log=v;}}); var o=Object.create(p); o.x=8; log", .want = 8 },
+        // A getter that THROWS propagates and is caught by try/catch.
+        .{ .src = "var o={}; Object.defineProperty(o,\"x\",{get:function(){throw 5;}});" ++
+            " var r=0; try{r=o.x;}catch(e){r=e;} r", .want = 5 },
+        // A setter-less accessor: a write is a sloppy no-op; the getter still governs the read.
+        .{ .src = "var o={}; Object.defineProperty(o,\"x\",{get:function(){return 4;}});" ++
+            " o.x=99; o.x", .want = 4 },
+        // A data property is unchanged: value/writable, no getter call.
+        .{ .src = "var o={}; Object.defineProperty(o,\"x\",{value:3,writable:true});" ++
+            " o.x=o.x+1; o.x", .want = 4 },
+        // defineProperty with BOTH value AND get is a TypeError, caught.
+        .{ .src = "var o={}; var r=0; try{Object.defineProperty(o,\"x\"," ++
+            "{value:1,get:function(){}});}catch(e){r=(e instanceof TypeError)?1:0;} r", .want = 1 },
+        // Redefining an accessor MERGES: a second descriptor adds a setter, keeping the getter.
+        .{ .src = "var o={}; var b=1; Object.defineProperty(o,\"v\"," ++
+            "{get:function(){return b;},configurable:true});" ++
+            " Object.defineProperty(o,\"v\",{set:function(x){b=x;}}); o.v=6; o.v", .want = 6 },
+    };
+    for (cases) |c| try expect_fn_num(ta, c.src, c.want);
+    // Steady-state leak oracle, including an accessor CYCLE: the getter closure captures the very
+    // object whose property it is (o -> accessor -> getter closure -> o), reclaimable only by the
+    // cycle collector. A second register run returns to the same live-object count.
+    const leak_cases = [_][]const u8{
+        "var o={}; Object.defineProperty(o,\"x\",{get:function(){return 42;}}); o.x",
+        "var o={}; var b=0; Object.defineProperty(o,\"v\"," ++
+            "{get:function(){return b;},set:function(x){b=x;}}); o.v=5; o.v",
+        "var o={}; Object.defineProperty(o,\"self\"," ++
+            "{get:function(){return o;},configurable:true}); (o.self===o)?1:0",
+        "var o={}; Object.defineProperty(o,\"x\",{get:function(){throw 5;}});" ++
+            " var r=0; try{r=o.x;}catch(e){r=e;} r",
+    };
+    for (leak_cases) |src| {
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try register_std(&reg);
+        try reg.run_register(src);
+        reg.collect();
+        const after_first = reg.gc_object_count();
+        try reg.run_register(src);
+        reg.collect();
+        try std.testing.expectEqual(after_first, reg.gc_object_count());
+    }
+}
+
 test "register backend: mutable closure captures match the stack oracle and are leak-clean" {
     const ta = std.testing.allocator;
     // MUTABLE-CAPTURE battery: a closure that REASSIGNS a captured outer-function local boxes
