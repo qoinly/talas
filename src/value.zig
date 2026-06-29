@@ -1417,12 +1417,58 @@ pub fn abstract_equal(arena: std.mem.Allocator, a: Value, b: Value) std.mem.Allo
 
 /// Whether `k` is an object-like (ToPrimitive-able) kind: every reference kind plus a
 /// native function. The primitives (undefined/null/boolean/number/string/symbol) are not.
-fn is_object_like(k: Kind) bool {
+pub fn is_object_like(k: Kind) bool {
     return switch (k) {
         .undef, .nul, .boolean, .number, .string, .symbol => false,
         .native, .object, .array, .closure => true,
         .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
         .shape => unreachable, // a shape is never a user-facing Value
+    };
+}
+
+/// Whether `v` is a PRIMITIVE - a value ToPrimitive returns unchanged and a coercion accepts as
+/// its result. The complement of is_object_like.
+pub fn is_primitive(v: Value) bool {
+    return !is_object_like(v.kind());
+}
+
+/// A primitive that makes abstract equality coerce the OTHER operand when it is an object: a
+/// number, string, boolean, or symbol. null and undefined are excluded - Object vs null/undefined
+/// is false with no coercion (the user's valueOf/toString must not even be invoked).
+pub fn is_coercible_primitive(v: Value) bool {
+    return is_primitive(v) and !v.is(.nul) and !v.is(.undef);
+}
+
+/// The probe order for ECMAScript OrdinaryToPrimitive: which of valueOf/toString a coercion tries
+/// first. `number` (the default for `+`, `==`, the relational and arithmetic operators) tries
+/// valueOf then toString; `string` tries toString then valueOf. Symbol.toPrimitive is never
+/// present - symbols cannot be property keys in this subset - so there is no exotic branch.
+pub const ToPrimitiveHint = enum { number, string };
+
+/// The two method names a ToPrimitive probe tries, in order, for `hint`.
+pub fn to_primitive_methods(hint: ToPrimitiveHint) [2][]const u8 {
+    return switch (hint) {
+        .number => .{ "valueOf", "toString" },
+        .string => .{ "toString", "valueOf" },
+    };
+}
+
+/// Resolve `key` on object `o`: its own slot, else along the prototype chain, else undefined.
+/// The method probe ToPrimitive uses to find an own or inherited valueOf/toString.
+pub fn get_method(heap: *gc.Heap, o: *const Object, key: u32) Value {
+    if (o.shape.find_slot(key)) |slot| return o.slots[slot];
+    if (object_proto_lookup(heap, o, key)) |hit| return hit.holder.slots[hit.slot];
+    return Value.undef;
+}
+
+/// Whether `v` can be invoked in a call position: a native, a closure, or a callable host object
+/// (one carrying a reserved native call handler). The ToPrimitive probe skips a non-callable
+/// valueOf/toString (e.g. a data property) and tries the next name.
+pub fn is_callable(v: Value, atoms: *const atom.AtomTable) bool {
+    return switch (v.kind()) {
+        .native, .closure => true,
+        .object => object_call_handler(v.as(Object), atoms) != null,
+        else => false,
     };
 }
 

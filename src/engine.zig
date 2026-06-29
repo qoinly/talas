@@ -4241,6 +4241,54 @@ test "register backend: mixed string and number concatenation matches the oracle
     for (scripts) |src| try expect_register_matches(ta, src);
 }
 
+test "register backend: object coercion (ToPrimitive) matches the oracle" {
+    const ta = std.testing.allocator;
+    // The `+`, `==`, the relational and the arithmetic operators ToPrimitive an object operand by
+    // invoking its user valueOf/toString (re-entering the active backend), so both backends must
+    // agree byte-for-byte and leave the heap clean - including a valueOf that THROWS (the thrown
+    // value propagates to the catch on both). The Addition picks string concat vs numeric add
+    // AFTER coercion, so a primitive pair like `1 + null` now adds (-> 1), not concatenates.
+    const scripts = [_][]const u8{
+        "var o = {valueOf: function(){ return 42; }}; o + 1", // valueOf -> 42, then 42 + 1 = 43
+        "var o = {valueOf: function(){ return 42; }}; o * 2", // numeric op coerces -> 84
+        "var o = {valueOf: function(){ return 42; }}; o - 2", // -> 40
+        "var o = {valueOf: function(){ return 42; }}; o == 42", // object vs number -> true
+        "var o = {valueOf: function(){ return 42; }}; o < 50", // relational coerces -> true
+        "var o = {valueOf: function(){ return 42; }}; o > 50", // -> false
+        "var s = {toString: function(){ return \"hi\"; }}; s + \"!\"", // toString -> "hi!"
+        "\"x\" + {}", // default toString -> "x[object Object]"
+        "var a = {valueOf: function(){ return 1; }}; var b = {valueOf: function(){ return 2; }};" ++
+            " a + b", // both coerce numerically -> 3
+        "var a = {valueOf: function(){ return {}; }, toString: function(){ return 7; }}; a + 1",
+        "({}) == ({})", // distinct refs, no coercion needed -> false
+        "1 + null", // primitives unchanged: numeric add -> 1
+        "1 + undefined", // -> NaN
+        // A valueOf that THROWS propagates to the catch (the same thrown value on both backends).
+        "var o = {valueOf: function(){ throw \"boom\"; }}; var r; try { r = o + 1; }" ++
+            " catch (e) { r = e; } r",
+        "var o = {valueOf: function(){ throw \"boom\"; }}; var r; try { r = o < 5; }" ++
+            " catch (e) { r = e; } r",
+    };
+    // The default toString/valueOf cases need Object.prototype, so each engine gets the std
+    // bundle; the deinit leak oracle (it drops the surviving globals, releases their programs, and
+    // reclaims any clo<->prototype cycle) is the no-leak guard - including the throwing-valueOf
+    // re-entry, which must drop its args and the owned method result on the throwing path too.
+    for (scripts) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try register_std(&oracle);
+        try oracle.run_script(src);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try register_std(&reg);
+        try reg.run_register(src);
+        expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+            std.debug.print("coercion mismatch on: {s}\n", .{src});
+            return err;
+        };
+    }
+}
+
 test "register backend: a polymorphic get site over three-plus shapes matches the oracle" {
     const ta = std.testing.allocator;
     // One get_prop site (o.v in the arrow body) hit with three distinct shapes rotates the
