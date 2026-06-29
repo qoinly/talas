@@ -187,9 +187,21 @@ fn parse_fraction(s: []const u8, i: *usize) ?i64 {
 fn date_parse_impl(text: []const u8) f64 {
     const s = std.mem.trim(u8, text, common.js_ws);
     var i: usize = 0;
-    const year = parse_digits(s, &i, 4) orelse return std.math.nan(f64);
-    assert(year >= 0); // a 4-digit parse, so days_from_civil(year, ...) stays in range
-    assert(year <= 9999);
+    // The year: the basic 4-digit form, or the extended +-6-digit form (a mandatory sign before
+    // exactly six digits, e.g. "-271821" / "+275760"). "-000000" is disallowed (a negative zero
+    // year is a RangeError -> NaN). days_from_civil handles any signed year.
+    var year: i64 = undefined;
+    if (i < s.len and (s[i] == '+' or s[i] == '-')) {
+        const neg = s[i] == '-';
+        i += 1;
+        const mag = parse_digits(s, &i, 6) orelse return std.math.nan(f64);
+        if (neg and mag == 0) return std.math.nan(f64); // "-000000" rejects
+        year = if (neg) -mag else mag;
+    } else {
+        year = parse_digits(s, &i, 4) orelse return std.math.nan(f64);
+    }
+    // A 6-digit year can exceed the Date range (e.g. "+999999"); time_clip below folds any
+    // out-of-range result to NaN, so days_from_civil (i64, no overflow) needs no year bound here.
     var month: i64 = 1;
     var day: i64 = 1;
     if (i < s.len and s[i] == '-') {
@@ -981,6 +993,16 @@ test "Date: the static UTC/parse battery matches the oracle on both backends" {
         .{ "String(Date.parse(\"2000-01-01T01:00:00+01:00\"))", "946684800000" },
         .{ "String(Date.parse(\"garbage\"))", "NaN" },
         .{ "String(typeof Date.now())", "number" },
+        // The extended +-6-digit year (ISO 8601), at and beyond the TimeClip range. The
+        // round-trip with toISOString (which emits the same extended form) must close.
+        .{ "String(Date.parse(\"-271821-04-20T00:00:00.000Z\"))", "-8640000000000000" },
+        .{ "String(Date.parse(\"+275760-09-13T00:00:00.000Z\"))", "8640000000000000" },
+        // one ms past either bound TimeClips to NaN, and "-000000" is a disallowed negative zero.
+        .{ "String(Date.parse(\"-271821-04-19T23:59:59.999Z\"))", "NaN" },
+        .{ "String(Date.parse(\"+275760-09-13T00:00:00.001Z\"))", "NaN" },
+        .{ "String(Date.parse(\"-000000-01-01T00:00:00.000Z\"))", "NaN" },
+        // a negative extended-year date-only string parses and decomposes back through getUTCFullYear.
+        .{ "String(new Date(\"-000001-07-01T00:00Z\").getUTCFullYear())", "-1" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
