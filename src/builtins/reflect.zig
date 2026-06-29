@@ -210,6 +210,14 @@ fn reflect_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Reflect.setPrototypeOf: prototype must be an object or null");
         return Value.undef;
     };
+    // Object.prototype is an immutable-prototype exotic object (spec 9.4.7.1): its [[Prototype]] is
+    // null and cannot change. SameValue(V, null) returns true; any other V returns false WITHOUT
+    // re-rooting it (re-rooting forms an intrinsic-fall-through cycle that unbounds later prototype
+    // walks). object_set_proto throws here; Reflect.setPrototypeOf returns the boolean.
+    const intrinsic_obj_proto = host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    if (intrinsic_obj_proto != null and obj == intrinsic_obj_proto.?) {
+        return Value.from_bool(new_proto == null);
+    }
     value.set_proto(host.heap, obj, new_proto) catch return Value.from_bool(false);
     return Value.from_bool(true);
 }

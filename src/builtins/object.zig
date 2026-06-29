@@ -703,6 +703,16 @@ fn object_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     if (!o.is(.object)) return object_return_self(args); // a coercible primitive O is a no-op
     const obj = o.as(Object);
+    // Object.prototype is an immutable-prototype exotic object (spec 9.4.7.1 / 19.1.3): its
+    // [[Prototype]] is null and cannot change. SameValue(V, null) is a no-op success; any other V
+    // makes [[SetPrototypeOf]] return false, so Object.setPrototypeOf throws. Re-rooting it onto a
+    // plain object forms an intrinsic-fall-through cycle that unbounds later prototype walks.
+    const intrinsic_obj_proto = host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    if (intrinsic_obj_proto != null and obj == intrinsic_obj_proto.?) {
+        if (new_proto == null) return object_return_self(args);
+        host.throw_error(.type_error, "Immutable prototype object's prototype cannot be changed");
+        return Value.undef;
+    }
     // SameValue(new_proto, current [[Prototype]]): a no-op (allowed even on a non-extensible o). A
     // plain object's null shape.proto means it inherits the intrinsic Object.prototype.
     const cur: ?*Object = obj.shape.proto orelse host.heap.kind_proto[@intFromEnum(value.Kind.object)];
