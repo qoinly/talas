@@ -838,11 +838,19 @@ fn string_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
     const heap = host.heap;
-    const text = if (args.len == 0)
-        ""
+    // The boxed [[StringData]]: ToString(arg) via the shared sec.7.1.17 op so an object argument
+    // re-enters its user toString/valueOf and a throwing one PROPAGATES its exact thrown value onto
+    // the native channel (the old ad-hoc value.to_string rendered "[object Object]" and swallowed
+    // the throw). No argument boxes "". String(symbol) -> "Symbol(desc)" stays the valid explicit
+    // coercion here (to_string renders it, no throw). Returns an OWNED heap String the slot takes.
+    const data = if (args.len == 0)
+        value.new_string(heap, "") catch return Value.undef // rc1; the slot owns it
     else
-        value.to_string(host.arena, args[0]) catch return Value.undef;
-    const data = value.new_string(heap, text) catch return Value.undef; // rc1; the slot owns it
+        (abstract_ops.to_string(host, args[0]) catch |e| {
+            coercion_failed(host, e);
+            return Value.undef;
+        }).as(value.String);
+    const text = data.bytes;
     const obj = value.new_object(heap) catch {
         gc.drop(heap, Value.ref(data));
         return Value.undef;
@@ -888,7 +896,10 @@ fn string_create_html(
     buf.append(host.arena, '<') catch return Value.undef;
     buf.appendSlice(host.arena, tag) catch return Value.undef;
     if (attribute.len != 0) {
-        const v = value.to_string(host.arena, value_arg) catch return Value.undef;
+        // ToString(value) via the shared sec.7.1.17 op (an object re-enters its user toString/
+        // valueOf, a throwing one propagates); a symbol still renders "Symbol(desc)" here, as the
+        // ad-hoc value.to_string did. coerce_to_bytes copies the result into arena scratch.
+        const v = coerce_to_bytes(host, value_arg) orelse return Value.undef;
         buf.append(host.arena, ' ') catch return Value.undef;
         buf.appendSlice(host.arena, attribute) catch return Value.undef;
         buf.appendSlice(host.arena, "=\"") catch return Value.undef;
