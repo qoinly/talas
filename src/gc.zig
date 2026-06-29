@@ -28,6 +28,10 @@ pub const ObjKind = enum(u6) {
     coroutine,
     combinator,
     finalization_registry,
+    // A single-slot heap box (value.Cell) holding one Value: the shared mutable binding a
+    // closure captures when it reassigns an outer-function local. Refcounted; its one GC
+    // child is its Value.
+    cell,
     // Last: keeps the one-for-one cast to value.Kind (shape is also last there). A
     // Shape is GC-managed/refcounted but never wrapped in a user-facing Value.
     shape,
@@ -415,6 +419,14 @@ pub const Heap = struct {
                 self.bytes_allocated -= @sizeOf(value.Symbol) + payload;
                 self.gpa.destroy(sym);
             },
+            .cell => {
+                const c: *value.Cell = parent_of(value.Cell, header);
+                // The caller already decremented the one Value child (drop_children / the
+                // collector); only the cell itself remains to reclaim.
+                assert(self.bytes_allocated >= @sizeOf(value.Cell));
+                self.bytes_allocated -= @sizeOf(value.Cell);
+                self.gpa.destroy(c);
+            },
             .shape => {
                 const shp: *value.Shape = parent_of(value.Shape, header);
                 // Prune the NON-OWNING shape_hash entry DEREF-FREE via the denormalized
@@ -652,6 +664,10 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
         },
         .string => {}, // a string is a leaf: no owned GC children to walk
         .symbol => {}, // a symbol is a leaf: its description is owned bytes, not a GC child
+        .cell => {
+            const c: *value.Cell = parent_of(value.Cell, header);
+            decref_child(heap, c.value, pending); // the cell's one owned child
+        },
         .shape => {
             const shp: *value.Shape = parent_of(value.Shape, header);
             if (shp.parent) |p| decref_child(heap, Value.ref(p), pending);
@@ -800,6 +816,10 @@ fn decref_internal(header: *GCHeader) void {
         },
         .string => {}, // a string is a leaf: no owned GC children to walk
         .symbol => {}, // a symbol is a leaf: its description is owned bytes, not a GC child
+        .cell => {
+            const c: *value.Cell = parent_of(value.Cell, header);
+            decref_one(c.value); // the cell's one owned child
+        },
         .shape => {
             const shp: *value.Shape = parent_of(value.Shape, header);
             if (shp.parent) |p| decref_one(Value.ref(p));
@@ -865,6 +885,10 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
         },
         .string => {}, // a string is a leaf: no owned GC children to walk
         .symbol => {}, // a symbol is a leaf: its description is owned bytes, not a GC child
+        .cell => {
+            const c: *value.Cell = parent_of(value.Cell, header);
+            restore_one(c.value, worklist, top, cap); // the cell's one owned child
+        },
         .shape => {
             const shp: *value.Shape = parent_of(value.Shape, header);
             if (shp.parent) |p| restore_one(Value.ref(p), worklist, top, cap);
