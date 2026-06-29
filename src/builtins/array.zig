@@ -155,93 +155,67 @@ fn nullish_throws(host: *Host, this: Value) bool {
     return false;
 }
 
-// ---- re-entrant coercion (ToPrimitive via a user valueOf/toString) ----
+// ---- re-entrant coercion routed through the sec.7.1 abstract operations ----
 //
-// The index/length/element arguments the spec coerces with ToInteger/ToLength/ToString now
-// re-enter an object argument's user valueOf/toString through the active VM, exactly as the
-// operators' ToPrimitive does, so `arr.slice(0, {valueOf(){return 2}})` and the
-// "object with no primitive valueOf/toString -> TypeError" cases behave to spec. A user method
-// that THROWS is a LIMITATION: host.call_with_this (a callback re-entry) SWALLOWS a closure's
-// thrown value, so the exact value cannot be re-raised; a generic TypeError is staged instead
-// (the operation still faults, just not with the user's value - a deferred core item, the
-// preserve_throw re-entry is not exposed to a built-in). A NATIVE throw rides up intact (it
-// leaves the host channel set, re-raised when this native returns).
+// The index/length/element arguments the spec coerces with ToInteger/ToLength/ToString route
+// through abstract_ops, so each built-in INHERITS the shared coercion edges fixed once there: an
+// object/array argument re-enters its user valueOf/toString via the active backend's ToPrimitive,
+// a THROWN valueOf/toString now PROPAGATES its real value (no longer swallowed into a generic
+// TypeError), ToNumber(String) reads 0b/0o, and a number renders with JS exponential notation
+// outside [1e-6, 1e21). A Symbol argument is still staged as the spec's ToNumber/ToString
+// TypeError HERE: the abstract ToNumber/ToString yield NaN/"Symbol(desc)" until symbols land, so
+// the throw must originate in this subset (an object whose valueOf RETURNS a symbol is the same
+// spec TypeError, likewise deferred to when the abstract layer learns to throw on symbols).
 
-// OrdinaryToPrimitive on an OBJECT, re-entering its user valueOf/toString. `hint` orders the
-// probe (number: valueOf then toString; string the reverse); the first CALLABLE method whose
-// result is a primitive wins (returned OWNED). Null when the coercion FAILS: a method threw (a
-// native throw left the host channel set and re-raises when this native returns; a closure throw
-// was swallowed, so a generic TypeError is staged), neither method yielded a primitive (a staged
-// "convert to primitive" TypeError), or OOM (no throw staged - the caller's default degrades).
-// `v` MUST be an object.
-fn to_primitive(host: *Host, v: Value, hint: value.ToPrimitiveHint) ?Value {
-    assert(v.is(.object));
-    const obj = v.as(Object);
-    for (value.to_primitive_methods(hint)) |name| {
-        const key = host.heap.atoms.intern(host.heap.gpa, name) catch return null;
-        const method = value.get_method(host.heap, obj, key);
-        if (!value.is_callable(method, &host.heap.atoms)) continue;
-        const r = host.call_with_this(method, v, &.{}) catch {
-            // A native throw left the channel set (re-raised on return); a swallowed closure
-            // throw left it clear, so stage a generic TypeError so the operation still faults.
-            if (host.pending_error.is(.undef))
-                host.throw_error(.type_error, "Cannot convert object to primitive value");
-            return null;
-        };
-        if (value.is_primitive(r)) return r; // owned
-        gc.drop(host.heap, r); // an object result: try the next probe method
+// Bridge a coercion error from an abstract op onto the host throw channel, so the native's
+// "return its default" path is re-raised by the VM as a CATCHABLE exception. host.to_primitive /
+// host.get_property already stage a user valueOf/toString throw (error.Thrown) - the channel is
+// then set, so this is a no-op. A SEMANTIC fault the abstract op itself raises (the "Cannot
+// convert object to primitive value" TypeError when neither valueOf nor toString yields a
+// primitive, a not-callable, a reference fault) arrives as a bare Zig error with the channel
+// CLEAR; mirror the VM's catch_value mapping and stage the matching Error here. A resource /
+// determinism / OOM fault leaves the channel clear and degrades to the native's default.
+fn stage_coercion_throw(host: *Host, e: anyerror) void {
+    if (!host.pending_error.is(.undef)) return; // a user throw (error.Thrown) is already staged
+    switch (e) {
+        error.TypeError, error.NotCallable => host.throw_error(.type_error, "Cannot convert object to primitive value"),
+        error.ReferenceError => host.throw_error(.reference_error, "reference error during coercion"),
+        else => {}, // a swallowed callback throw, or a resource/OOM fault: degrade to the default
     }
-    host.throw_error(.type_error, "Cannot convert object to primitive value");
-    return null;
 }
 
-// ToIntegerOrInfinity on an ARGUMENT (an index / count / length), re-entrant: a symbol is the
-// spec's ToNumber TypeError; an object coerces through ToPrimitive(number) then ToInteger. Null
-// (the caller returns its no-arg default and the VM re-raises any staged throw) on a thrown /
-// staged coercion. A non-object, non-symbol uses the shared ToInteger directly.
+// ToIntegerOrInfinity on an ARGUMENT (an index / count / length / depth): a symbol is the spec's
+// ToNumber TypeError; everything else routes through abstract_ops.to_integer_or_infinity, whose
+// ToPrimitive re-entry runs a user valueOf/toString (a thrown value propagates) and reduces an
+// array to its comma join. Null - the caller returns its no-arg default and the VM re-raises any
+// staged throw - on a thrown / staged coercion or OOM.
 fn arg_to_integer(host: *Host, v: Value) ?f64 {
     if (v.is(.symbol)) {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
         return null;
     }
-    if (v.is(.array)) {
-        // An array carries no own valueOf/toString here, so ToPrimitive(array, number) reduces to
-        // ToString(array) - the comma join; ToInteger of that (e.g. `indexOf(x, ["1"])` -> 1).
-        const joined = value.to_string(host.arena, v) catch return null;
-        const s = value.new_string(host.heap, joined) catch return null;
-        defer gc.drop(host.heap, Value.ref(s));
-        return common.str_to_integer(Value.ref(s));
-    }
-    if (!v.is(.object)) return common.str_to_integer(v);
-    const prim = to_primitive(host, v, .number) orelse return null;
-    defer gc.drop(host.heap, prim);
-    if (prim.is(.symbol)) {
-        host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
+    return abstract_ops.to_integer_or_infinity(host, v) catch |e| {
+        stage_coercion_throw(host, e);
         return null;
-    }
-    return common.str_to_integer(prim);
+    };
 }
 
-// ToString on an ARGUMENT / element, re-entrant: a symbol is the spec's ToString TypeError; an
-// object coerces through ToPrimitive(string) then ToString. The result is arena scratch (the
-// caller copies it into a heap string before the arena is reused). Null on a thrown / staged
-// coercion or OOM. A non-object, non-symbol uses value.to_string directly.
+// ToString on an ARGUMENT / element: a symbol is the spec's ToString TypeError; everything else
+// routes through abstract_ops.to_string, whose ToPrimitive re-entry runs a user toString/valueOf
+// (a thrown value propagates). The abstract op returns an OWNED heap String; its bytes are copied
+// into the arena scratch the callers expect, then the String is released. Null on a thrown /
+// staged coercion or OOM.
 fn arg_to_string(host: *Host, v: Value) ?[]const u8 {
     if (v.is(.symbol)) {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
         return null;
     }
-    if (!v.is(.object)) return value.to_string(host.arena, v) catch null;
-    const prim = to_primitive(host, v, .string) orelse return null;
-    defer gc.drop(host.heap, prim); // owned primitive: released once the bytes are copied out
-    if (prim.is(.symbol)) {
-        host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
+    const sval = abstract_ops.to_string(host, v) catch |e| {
+        stage_coercion_throw(host, e);
         return null;
-    }
-    const s = value.to_string(host.arena, prim) catch return null;
-    // `s` borrows prim's String bytes when prim is a string; copy them before the deferred drop
-    // can free the cell. A non-string prim already produced fresh arena bytes (drop is harmless).
-    return if (prim.is(.string)) (host.arena.dupe(u8, s) catch null) else s;
+    };
+    defer gc.drop(host.heap, sval);
+    return host.arena.dupe(u8, sval.as(value.String).bytes) catch null;
 }
 
 // ---- mutators (push/pop and friends) ----
@@ -1166,13 +1140,24 @@ fn array_copy_within(ctx: *anyopaque, this: Value, args: []const Value) Value {
 fn sort_before(host: *Host, cmp: ?Value, x: Value, y: Value) anyerror!bool {
     if (cmp) |c| {
         const r = try host.call_value(c, &.{ x, y }); // x, y borrowed; call_value dups them
-        const n = value.to_number(r);
+        // 7.1.4 ToNumber(comparator result): an object result re-enters its valueOf (a thrown
+        // value PROPAGATES) instead of degrading to NaN; a number is returned unchanged.
+        const n = abstract_ops.to_number(host, r) catch |e| {
+            gc.drop(host.heap, r);
+            return e;
+        };
         gc.drop(host.heap, r);
         return n < 0;
     }
-    const sx = try value.to_string(host.arena, x);
-    const sy = try value.to_string(host.arena, y);
-    return std.mem.order(u8, sx, sy) == .lt;
+    // The default comparator is ToString ascending: each element re-enters its user toString via
+    // 7.1.17 ToString (a thrown toString PROPAGATES, aborting the sort). The owned String holds
+    // its bytes across the compare; both are released at return. The snapshot owns x and y, so a
+    // re-entrant toString that mutates the original array cannot dangle them.
+    const sx = try abstract_ops.to_string(host, x);
+    defer gc.drop(host.heap, sx);
+    const sy = try abstract_ops.to_string(host, y);
+    defer gc.drop(host.heap, sy);
+    return std.mem.order(u8, sx.as(value.String).bytes, sy.as(value.String).bytes) == .lt;
 }
 
 // One bottom-up merge pass over `buf` at the given run width, merging adjacent runs into
@@ -1262,11 +1247,14 @@ fn array_sort(ctx: *anyopaque, this: Value, args: []const Value) Value {
         gc.dup(v); // the snapshot owns its own ref on every element
         buf[idx] = v;
     }
-    sort_items(host, cmp, buf) catch {
-        // A throwing comparator (or OOM) aborts: buf is still a permutation of the `len`
-        // owned snapshot refs, so drop them all and leave the array untouched.
+    sort_items(host, cmp, buf) catch |e| {
+        // A throwing comparator/coercion (or OOM) aborts: buf is still a permutation of the `len`
+        // owned snapshot refs, so drop them all and leave the array untouched. A semantic coercion
+        // fault (the default comparator's ToString, the comparator-result ToNumber) is staged so
+        // the VM re-raises it; a swallowed callback throw or a resource fault degrades to undefined.
         for (buf) |v| gc.drop(host.heap, v);
         host.heap.gpa.free(buf);
+        stage_coercion_throw(host, e);
         return Value.undef;
     };
     // Replace the array's (possibly mutated) contents with the sorted snapshot. Re-read items:
@@ -1469,9 +1457,10 @@ fn array_to_sorted(ctx: *anyopaque, this: Value, args: []const Value) Value {
         gc.dup(v); // the snapshot owns its own ref on every element
         buf[idx] = v;
     }
-    sort_items(host, cmp, buf) catch {
+    sort_items(host, cmp, buf) catch |e| {
         for (buf) |v| gc.drop(host.heap, v);
         host.heap.gpa.free(buf);
+        stage_coercion_throw(host, e);
         return Value.undef;
     };
     return array_of(host.heap, buf);
@@ -1602,10 +1591,14 @@ fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value)) bool {
     }
     if (src.is(.object)) {
         const o = src.as(Object);
-        // ToLength(Get(O,"length")) - re-entrant: an object length coerces through valueOf/toString
-        // (a symbol or no-primitive length is the spec's TypeError, staged on the host channel).
-        const len_f = arg_to_integer(host, o.get_named(&host.heap.atoms, "length")) orelse return false;
-        if (!(len_f >= 1)) return true; // NaN/<=0 -> an empty result (ToLength clamps to 0)
+        // 7.3.20 LengthOfArrayLike = ToLength(Get(O,"length")): the read is getter-aware and the
+        // length coerces through the shared ToPrimitive (a thrown valueOf PROPAGATES; a symbol or
+        // no-primitive length is the spec's TypeError; ToLength clamps to [0, 2^53-1]).
+        const len_f = abstract_ops.length_of_array_like(host, src) catch |e| {
+            stage_coercion_throw(host, e);
+            return false;
+        };
+        if (!(len_f >= 1)) return true; // <=0 clamps to 0 -> an empty result
         const fmax: f64 = @floatFromInt(limits.array_len_max);
         const length: usize = if (len_f >= fmax) limits.array_len_max else @intFromFloat(len_f);
         var i: usize = 0;
