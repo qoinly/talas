@@ -858,6 +858,22 @@ pub const Vm = struct {
                 }
                 self.push(Value.undef);
             },
+            // A native function resolves call/apply/bind/toString through Function.prototype
+            // (kind_proto[.native], the same intrinsic a closure uses). A native carries no
+            // per-native storage, so the intrinsic own-ish props are answered minimally and
+            // honestly: name is "", length is 0, and prototype is undefined (a bare native is
+            // not a constructor with its own prototype). Everything else falls through.
+            .native => {
+                if (self.is_named(ic.atom, "name")) {
+                    return self.push(Value.ref(try value.new_string(self.heap, "")));
+                }
+                if (self.is_length(ic.atom)) return self.push(Value.num(0));
+                if (self.is_named(ic.atom, "prototype")) return self.push(Value.undef);
+                if (self.proto_lookup(.native, ic.atom)) |hit| {
+                    return self.push_dup(hit.holder.slots[hit.slot]);
+                }
+                self.push(Value.undef);
+            },
             else => {
                 self.err_message = std.fmt.allocPrint(
                     self.arena,
@@ -1207,16 +1223,36 @@ pub const Vm = struct {
         self.push(result);
     }
 
-    // The instanceof relation: ctor must be callable (a closure), then x's prototype chain is
-    // walked to ctor.prototype - the SAME prototype object get_prop("prototype") resolves, so
-    // `f.prototype` and `x instanceof f` always agree on identity.
+    // The instanceof relation: ctor must be callable, then x's prototype chain is walked to
+    // ctor's prototype. A script closure uses its (auto-vivified) `prototype` - the SAME object
+    // get_prop("prototype") resolves, so `f.prototype` and `x instanceof f` agree on identity. A
+    // callable host object (Array/Object - one carrying a call or construct handler) uses its own
+    // `prototype` property; with none, nothing is an instance. A bare native is callable but has
+    // no prototype object, so nothing is its instance (false, not a crash). A non-callable rhs is
+    // a TypeError. Both VMs route through value.instance_of so the walk is identical.
     fn op_instanceof(self: *Vm, x: Value, ctor: Value) Error!Value {
-        if (!ctor.is(.closure)) {
-            self.err_message = "Right-hand side of 'instanceof' is not callable";
-            return error.TypeError;
-        }
-        const proto = try value.closure_prototype(self.heap, ctor.as(Closure));
-        return Value.from_bool(value.instance_of_chain(x, proto));
+        const target: *value.Object = switch (ctor.kind()) {
+            .closure => try value.closure_prototype(self.heap, ctor.as(Closure)),
+            .object => blk: {
+                const o = ctor.as(value.Object);
+                const atoms = &self.heap.atoms;
+                if (value.object_call_handler(o, atoms) == null and
+                    value.object_construct_handler(o, atoms) == null)
+                {
+                    self.err_message = "Right-hand side of 'instanceof' is not callable";
+                    return error.TypeError;
+                }
+                const pv = o.get_named(atoms, "prototype");
+                if (!pv.is(.object)) return Value.from_bool(false);
+                break :blk pv.as(value.Object);
+            },
+            .native => return Value.from_bool(false),
+            else => {
+                self.err_message = "Right-hand side of 'instanceof' is not callable";
+                return error.TypeError;
+            },
+        };
+        return Value.from_bool(value.instance_of(self.heap, x, target));
     }
 
     // `key in obj`: HasProperty (own OR inherited). The RHS must be an object (a non-object is

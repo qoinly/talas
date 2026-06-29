@@ -4110,3 +4110,73 @@ test "register backend: a polymorphic get site over three-plus shapes matches th
     };
     for (scripts) |src| try expect_register_fn(ta, src);
 }
+
+test "native functions are first-class: call/apply/bind resolve through Function.prototype" {
+    const ta = std.testing.allocator;
+    // A native method (Array.prototype.indexOf/push/reduce) now resolves .call/.apply/.bind off
+    // Function.prototype (the native->Function.prototype get_prop fall-through), so a host native
+    // is callable with an explicit receiver exactly like a script function. Each case reduces to a
+    // number both backends must agree on; expect_fn_num's deinit oracle (live_count == 0) is the
+    // no-leak guard, and a boolean predicate is folded to 1/0 so it compares format-independently.
+    const cases = [_]struct { src: []const u8, want: f64 }{
+        .{ .src = "Array.prototype.indexOf.call([3, 4, 5], 4)", .want = 1 }, // receiver + arg
+        .{ .src = "[].push.call([1], 2)", .want = 2 }, // push returns the new length
+        .{ .src = "Array.prototype.indexOf.apply([3, 4, 5], [5])", .want = 2 }, // apply args array
+        .{ .src = "var f = [].indexOf.bind([7, 8, 9]); f(8)", .want = 1 }, // bind the receiver
+        .{ .src = "[1,2,3].reduce.call([10,20,30],function(a,b){return a+b;},0)", .want = 60 },
+        .{ .src = "typeof Array.prototype.map == \"function\" ? 1 : 0", .want = 1 }, // a native
+        .{ .src = "typeof [].push.call == \"function\" ? 1 : 0", .want = 1 }, // .call is a native
+        .{ .src = "Array.prototype.map.length", .want = 0 }, // a native's intrinsic length
+        .{ .src = "Array.prototype.map.name == \"\" ? 1 : 0", .want = 1 }, // no name -> ""
+        .{ .src = "typeof Array.prototype.map.prototype == \"undefined\" ? 1 : 0", .want = 1 },
+    };
+    for (cases) |c| try expect_fn_num(ta, c.src, c.want);
+}
+
+test "instanceof works for native and callable-object constructors on both backends" {
+    const ta = std.testing.allocator;
+    // op_instanceof now accepts a callable host object (Array/Object - carrying a call or
+    // construct handler) as the right side, reading its own `prototype` and walking x's kind-aware
+    // prototype chain (an array starts at Array.prototype, falling through to Object.prototype). A
+    // bare native is callable but prototype-less, so nothing is its instance. Each relation is
+    // folded to 1/0 so both backends compare format-independently; the deinit oracle is the leak
+    // guard.
+    const cases = [_]struct { src: []const u8, want: f64 }{
+        .{ .src = "[] instanceof Array ? 1 : 0", .want = 1 }, // reaches Array.prototype
+        .{ .src = "({}) instanceof Object ? 1 : 0", .want = 1 }, // reaches Object.prototype
+        .{ .src = "[] instanceof Object ? 1 : 0", .want = 1 }, // falls through to Object.prototype
+        .{ .src = "(1) instanceof Array ? 1 : 0", .want = 0 }, // a primitive is never an instance
+        .{ .src = "\"s\" instanceof Object ? 1 : 0", .want = 0 }, // a primitive string is not one
+        .{ .src = "({}) instanceof Array ? 1 : 0", .want = 0 }, // does not reach Array.prototype
+        .{ .src = "Array instanceof Object ? 1 : 0", .want = 1 }, // the Array global is an object
+    };
+    for (cases) |c| try expect_fn_num(ta, c.src, c.want);
+}
+
+test "re-entrant capture through a native method's call is leak-clean on both backends" {
+    const ta = std.testing.allocator;
+    // The re-entrant-capture battery: a script closure that reads a captured outer object and
+    // reassigns an outer (global) binding to a freshly built object is invoked THROUGH a native
+    // method's re-entry (Array.prototype.forEach/reduce reached via .call, plus f.call/apply/bind),
+    // so the captured ref crosses the call_value / call_with_this boundary every iteration. Each
+    // reduces to a number both backends must agree on; expect_fn_num's deinit oracle (live_count
+    // == 0) is the no-leak guard, proving the captured/global refs balance across the re-entry.
+    const cases = [_]struct { src: []const u8, want: f64 }{
+        // forEach reached via .call; the callback reassigns the global `sum` each iteration.
+        .{ .src = "var sum = 0; function add(x) { sum = sum + x; }" ++
+            " [1, 2, 3, 4].forEach.call([1, 2, 3, 4], add); sum", .want = 10 },
+        // A captured object read across the re-entry, while the outer global is rebuilt each step.
+        .{ .src = "var base = { n: 100 }; var acc = { t: 0 };" ++
+            " function step(x) { acc = { t: acc.t + base.n + x }; }" ++
+            " [1, 2, 3].forEach(step); acc.t", .want = 306 },
+        // f.call with an explicit receiver, repeated, reassigning a global to a new object.
+        .{ .src = "var last={v:0};function set(x){last={v:this.k+x};return last.v;}" ++
+            " var o={k:10};set.call(o,1);set.call(o,2);last.v", .want = 12 },
+        // reduce reached via .call: a captured accumulator object threaded through the re-entry.
+        .{ .src = "var seed={base:1};" ++
+            " [1,2,3].reduce.call([1,2,3],function(a,b){return a+b+seed.base;},0)", .want = 9 },
+        // A bound native re-entered repeatedly; the bound receiver array is captured in the slot.
+        .{ .src = "var f=[10,20,30].indexOf.bind([10,20,30]);f(10)+f(20)+f(30)", .want = 3 },
+    };
+    for (cases) |c| try expect_fn_num(ta, c.src, c.want);
+}

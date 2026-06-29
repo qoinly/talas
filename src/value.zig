@@ -910,6 +910,44 @@ pub fn instance_of_chain(x: Value, proto: *const Object) bool {
     return false;
 }
 
+/// The prototype object at which `x`'s instanceof chain starts, by kind, or null for a value that
+/// is no instance of anything. Only the object-like kinds have a chain: a plain object begins at
+/// its own prototype (or the intrinsic Object.prototype when it has none); an array begins at
+/// Array.prototype; a function (native or closure) begins at Function.prototype. A PRIMITIVE
+/// (number/boolean/string/symbol) and undefined/null are never an instanceof anything (the spec's
+/// OrdinaryHasInstance returns false for a non-object left side - a primitive is not boxed here),
+/// so null. Lets the VMs' instanceof walk every object-like receiver kind, not just plain objects.
+fn instance_start_proto(heap: *gc.Heap, x: Value) ?*Object {
+    return switch (x.kind()) {
+        .object => x.as(Object).shape.proto orelse heap.kind_proto[@intFromEnum(Kind.object)],
+        .array => heap.kind_proto[@intFromEnum(Kind.array)],
+        .native, .closure => heap.kind_proto[@intFromEnum(Kind.closure)],
+        else => null,
+    };
+}
+
+/// Does `x`'s prototype chain reach `target` - the `instanceof` relation, kind-aware? Walks from
+/// x's starting prototype up the `.shape.proto` links, then falls through to the intrinsic
+/// Object.prototype once at the end of the user chain (the intrinsic protos reach it only via
+/// this fall-through, not a stored link), bounded by proto_chain_max. Both VMs route every
+/// instanceof through this so the answer is identical across backends. Pure + allocator-free.
+pub fn instance_of(heap: *gc.Heap, x: Value, target: *const Object) bool {
+    const intrinsic = heap.kind_proto[@intFromEnum(Kind.object)];
+    var holder = instance_start_proto(heap, x) orelse return false;
+    var depth: u32 = 0;
+    while (true) {
+        assert(depth < limits.proto_chain_max);
+        depth += 1;
+        if (holder == target) return true;
+        if (holder.shape.proto) |next| {
+            holder = next;
+        } else if (intrinsic) |i| {
+            if (holder == i) return false; // already at Object.prototype: the chain ends
+            holder = i; // end of the user chain -> consult Object.prototype once
+        } else return false;
+    }
+}
+
 /// Does object `o` have property `atom`, own OR inherited through its prototype chain (the
 /// `in` operator's HasProperty)? Single-sourced so both VMs answer identically. Pure +
 /// allocator-free: own membership is a shape walk, inheritance the shared proto lookup.

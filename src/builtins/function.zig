@@ -1,6 +1,7 @@
-//! The intrinsic `Function.prototype` (call/apply/bind/toString), wired into heap.kind_proto
-//! so a closure resolves these methods through the function-prototype fall-through both VMs
-//! share, plus a minimal non-callable `Function` namespace object carrying that prototype.
+//! The intrinsic `Function.prototype` (call/apply/bind/toString), wired into heap.kind_proto for
+//! both the closure and the native kinds so a script closure AND a bare host native resolve these
+//! methods through the function-prototype fall-through both VMs share, plus a minimal non-callable
+//! `Function` namespace object carrying that prototype.
 //!
 //! call/apply re-enter the active backend through host.call_with_this - the explicit-this
 //! re-entry sibling of host.call_value - threading the script-supplied thisArg into the
@@ -199,17 +200,20 @@ pub fn build_function(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     return o;
 }
 
-/// Registers the `Function` global plus Function.prototype (wired into kind_proto[.closure] so a
-/// closure resolves its methods). The prototype is built first and handed to both the namespace
-/// object's `prototype` slot and the kind table.
+/// Registers the `Function` global plus Function.prototype, wired into kind_proto for BOTH
+/// .closure and .native so a closure AND a bare native resolve call/apply/bind/toString through
+/// the one intrinsic. The prototype is built first and handed to the namespace object's
+/// `prototype` slot and to both kind-table slots (each owns its own ref).
 pub fn register_function(globals: *Globals, heap: *gc.Heap) !void {
-    const proto = try build_function_proto(heap); // rc1; kind_proto takes this ref last
-    // Covers every fallible step below; set_kind_proto consumes the ref last and infallibly,
-    // so this never fires on success. function_obj keeps its own dup of proto alive.
+    const proto = try build_function_proto(heap); // rc1; the two kind_proto slots take refs last
+    // Covers every fallible step below; the dup + two set_kind_proto calls are infallible, so
+    // this never fires on success. function_obj keeps its own dup of proto alive.
     errdefer gc.drop(heap, Value.ref(proto));
     const function_obj = try build_function(heap, proto);
     try host_iface.define_global(globals, heap, "Function", Value.ref(function_obj));
-    host_iface.set_kind_proto(heap, .closure, proto);
+    gc.dup(Value.ref(proto)); // a second owned ref: kind_proto[.native] shares the one intrinsic
+    host_iface.set_kind_proto(heap, .closure, proto); // consumes the build ref
+    host_iface.set_kind_proto(heap, .native, proto); // consumes the dup'd ref
 }
 
 test "Function.prototype call/apply/bind match the oracle on both backends" {
