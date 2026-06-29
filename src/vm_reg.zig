@@ -2026,7 +2026,8 @@ pub const VmReg = struct {
         var holder = self.kind_proto(k) orelse return null;
         var depth: u32 = 0;
         while (true) {
-            assert(depth < limits.proto_chain_max);
+            // A real runtime bound (holds under ReleaseFast): a proto cycle ends as "not found".
+            if (depth >= limits.proto_chain_max) return null;
             depth += 1;
             if (holder.shape.find_slot_flags(atom)) |sf|
                 return .{ .holder = holder, .slot = sf.slot, .flags = sf.flags };

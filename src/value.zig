@@ -1119,7 +1119,9 @@ pub fn instance_of_chain(x: Value, proto: *const Object) bool {
     var shape = x.as(Object).shape;
     var depth: u32 = 0;
     while (shape.proto) |p| {
-        assert(depth < limits.proto_chain_max);
+        // A real runtime bound (not an assert: it must hold under ReleaseFast): a prototype
+        // cycle terminates the walk as "not an instance" instead of looping forever.
+        if (depth >= limits.proto_chain_max) return false;
         depth += 1;
         if (p == proto) return true;
         shape = p.shape;
@@ -1156,7 +1158,9 @@ pub fn instance_of(heap: *gc.Heap, x: Value, target: *const Object) bool {
     var holder = instance_start_proto(heap, x) orelse return false;
     var depth: u32 = 0;
     while (true) {
-        assert(depth < limits.proto_chain_max);
+        // A real runtime bound (holds under ReleaseFast): a prototype cycle ends the walk as
+        // "not an instance" instead of hanging.
+        if (depth >= limits.proto_chain_max) return false;
         depth += 1;
         if (holder == target) return true;
         if (holder.shape.proto) |next| {
@@ -1345,7 +1349,9 @@ pub fn object_proto_lookup(heap: *gc.Heap, o: *const Object, key: u32) ?ProtoHit
     var holder = o.shape.proto orelse intrinsic orelse return null;
     var depth: u32 = 0;
     while (true) {
-        assert(depth < limits.proto_chain_max);
+        // A real runtime bound (holds under ReleaseFast): a prototype cycle ends the lookup as
+        // "not found" instead of hanging.
+        if (depth >= limits.proto_chain_max) return null;
         depth += 1;
         if (holder.shape.find_slot_flags(key)) |sf|
             return .{ .holder = holder, .slot = sf.slot, .flags = sf.flags };
@@ -1355,6 +1361,27 @@ pub fn object_proto_lookup(heap: *gc.Heap, o: *const Object, key: u32) ?ProtoHit
             if (holder == i) return null; // already at Object.prototype: the chain ends
             holder = i; // end of the user chain -> consult Object.prototype once
         } else return null;
+    }
+}
+
+/// Does the prototype chain starting at `start` pass through `target`? The OrdinarySetPrototypeOf
+/// cycle check: re-rooting an object onto a prototype whose chain already contains it would form a
+/// loop. Walks the same intrinsic Object.prototype fall-through as a lookup, with a real runtime
+/// bound (holds under ReleaseFast).
+pub fn proto_chain_contains(heap: *gc.Heap, start: *Object, target: *const Object) bool {
+    const intrinsic = heap.kind_proto[@intFromEnum(Kind.object)];
+    var holder: *Object = start;
+    var depth: u32 = 0;
+    while (true) {
+        if (holder == target) return true;
+        depth += 1;
+        if (depth >= limits.proto_chain_max) return false;
+        if (holder.shape.proto) |next| {
+            holder = next;
+        } else if (intrinsic) |i| {
+            if (holder == i) return false; // reached Object.prototype: the chain ends
+            holder = i;
+        } else return false;
     }
 }
 

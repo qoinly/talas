@@ -218,6 +218,11 @@ fn reflect_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     if (intrinsic_obj_proto != null and obj == intrinsic_obj_proto.?) {
         return Value.from_bool(new_proto == null);
     }
+    // OrdinarySetPrototypeOf: re-rooting onto a prototype whose chain already passes through obj
+    // forms a cycle, which returns false (and must not be applied, or later proto walks loop).
+    if (new_proto) |np| {
+        if (value.proto_chain_contains(host.heap, np, obj)) return Value.from_bool(false);
+    }
     value.set_proto(host.heap, obj, new_proto) catch return Value.from_bool(false);
     return Value.from_bool(true);
 }
