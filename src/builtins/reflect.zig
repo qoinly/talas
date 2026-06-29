@@ -112,8 +112,7 @@ fn reflect_has(ctx: *anyopaque, _: Value, args: []const Value) Value {
     if (args.len < 2) return Value.from_bool(false);
     const obj = args[0].as(Object);
     const key = read_key(host, args[1]) orelse return Value.from_bool(false);
-    if (obj.shape.find_slot(key) != null) return Value.from_bool(true);
-    return Value.from_bool(value.object_proto_lookup(host.heap, obj, key) != null);
+    return Value.from_bool(abstract_ops.has_property(host.heap, obj, key)); // sec.7.3.12
 }
 
 // Drop the first `built` elements of a partly-filled items slice and free it, returning

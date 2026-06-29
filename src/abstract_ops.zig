@@ -179,3 +179,15 @@ pub fn length_of_array_like(host: *Host, obj: Value) !f64 {
 pub fn call(host: *Host, f: Value, this_arg: Value, args: []const Value) !Value {
     return host.call_with_this(f, this_arg, args);
 }
+
+/// 7.3.12 HasProperty(O, P): the `in` relation - O carries P as an own or inherited property.
+/// (This is the ordinary-object path; the `in` operator additionally checks an array's exotic
+/// integer indices.)
+pub fn has_property(heap: *gc.Heap, o: *const value.Object, atom: u32) bool {
+    return value.has_property(heap, o, atom);
+}
+
+/// 7.3.13 HasOwnProperty(O, P): O carries P as an OWN property (not inherited).
+pub fn has_own_property(o: *const value.Object, atom: u32) bool {
+    return o.shape.find_slot(atom) != null;
+}

@@ -91,7 +91,7 @@ fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const name = to_property_key(host, common.arg_at(args, 0)) catch
         return Value.from_bool(false);
     const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
-    return Value.from_bool(obj.shape.find_slot(key) != null);
+    return Value.from_bool(abstract_ops.has_own_property(obj, key)); // sec.7.3.13
 }
 
 // The `[object Tag]` body of Object.prototype.toString for `this`. The builtin tag is read
