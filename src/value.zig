@@ -483,7 +483,13 @@ pub const Object = struct {
     /// (JSON, generators).
     pub fn set_named(self: *Object, heap: *gc.Heap, name: []const u8, v: Value) gc.Error!void {
         const key = try heap.atoms.intern(heap.gpa, name);
-        try self.set(heap, key, v);
+        // A built-in method (any callable) is non-enumerable per spec; a data property keeps the
+        // default attributes. set_named is the registration/builder path, never a user assignment.
+        const flags: u8 = if (is_callable(v, &heap.atoms))
+            attr_writable | attr_configurable
+        else
+            attr_default;
+        try define(heap, self, key, v, flags);
     }
 
     /// Look up by NAME without minting an atom: a never-interned name is a property of
