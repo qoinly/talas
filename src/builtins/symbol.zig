@@ -14,6 +14,7 @@ const value = @import("../value.zig");
 const gc = @import("../gc.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -34,32 +35,14 @@ const well_known = [_][]const u8{
     "unscopables", "dispose",       "asyncDispose",
 };
 
-// ToPrimitive(obj, string) for a heap OBJECT receiver: probe toString then valueOf (the string
-// hint order), invoking the first callable one through the host's VM re-entry and returning its
-// OWNED result when it is a primitive (including an actual `undefined` a valueOf yields). Null
-// when NEITHER method yields a primitive (or a method threw, swallowed at the boundary) - the
-// spec's ToPrimitive TypeError, which the caller raises. A non-primitive intermediate result is
-// released before the next probe.
-fn to_primitive_string(host: *Host, obj_val: Value) ?Value {
-    const obj = obj_val.as(Object);
-    const names = value.to_primitive_methods(.string); // {"toString", "valueOf"}
-    for (names) |name| {
-        const key = host.heap.atoms.lookup(name) orelse continue;
-        const method = value.get_method(host.heap, obj, key);
-        if (!value.is_callable(method, &host.heap.atoms)) continue;
-        const r = host.call_with_this(method, obj_val, &.{}) catch return null;
-        if (!r.is(.object) and !r.is(.array)) return r; // a primitive (incl. undefined) wins
-        gc.drop(host.heap, r); // a non-primitive: release it and try the next method
-    }
-    return null;
-}
-
 // Symbol(desc): a fresh unique symbol. An undefined description yields a symbol with no
-// description; an object description is ToString-coerced through ToPrimitive(string) (which may
-// run a user toString/valueOf); a Symbol description (here or as a ToPrimitive result) is the
-// ToString TypeError; any other primitive uses value.to_string. `this` is ignored (Symbol is a
-// plain factory). The returned symbol is a fresh owned reference. NOT constructable: `new Symbol()`
-// is rejected by the VM's new path (a callable object is not a closure -> NotCallable).
+// description; any other description is ToString-coerced through the shared sec.7.1.17 abstract op
+// (so an object runs its user toString/valueOf in spec order and a throwing one PROPAGATES, where
+// the old local ToPrimitive swallowed the throw). A Symbol description is the spec's ToString
+// TypeError, guarded explicitly (the abstract op renders a symbol as text until F4). `this` is
+// ignored (Symbol is a plain factory). The returned symbol is a fresh owned reference. NOT
+// constructable: `new Symbol()` is rejected by the VM's new path (a callable object is not a
+// closure -> NotCallable).
 fn js_symbol(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const desc_arg = arg_at(args, 0);
@@ -71,31 +54,40 @@ fn js_symbol(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
         return Value.undef;
     }
-    if (desc_arg.is(.object)) {
-        const prim = to_primitive_string(host, desc_arg) orelse {
-            host.throw_error(.type_error, "Cannot convert object to a primitive value");
-            return Value.undef;
-        };
-        defer gc.drop(host.heap, prim); // release the owned ToPrimitive result after the copy
-        if (prim.is(.symbol)) {
-            host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
-            return Value.undef;
-        }
-        const text = value.to_string(host.arena, prim) catch return Value.undef;
-        const sym = value.new_symbol(host.heap, text) catch return Value.undef; // copies text
-        return Value.ref(sym);
-    }
-    const text = value.to_string(host.arena, desc_arg) catch return Value.undef; // arena scratch
-    const sym = value.new_symbol(host.heap, text) catch return Value.undef; // owns its own copy
+    const str = abstract_ops.to_string(host, desc_arg) catch |e| {
+        // A non-coercible object is the spec's ToPrimitive TypeError; the VM's error.TypeError is
+        // not bridged by the host (it bridges only a user error.Thrown), so stage it here. A user
+        // throw is already staged; OOM / a resource bound degrades to undefined.
+        if (e == error.TypeError and host.pending_error.is(.undef))
+            host.throw_error(.type_error, "Cannot convert object to primitive value");
+        return Value.undef;
+    };
+    defer gc.drop(host.heap, str); // owned coercion string; new_symbol copies its bytes below
+    const sym = value.new_symbol(host.heap, str.as(value.String).bytes) catch return Value.undef;
     return Value.ref(sym);
 }
 
 // Symbol.for(key): the registry's symbol for `key`, registering a fresh one on first use, so
-// Symbol.for(k) === Symbol.for(k). The key is coerced to a string.
+// Symbol.for(k) === Symbol.for(k). The key is ToString-coerced through the shared sec.7.1.17
+// abstract op (an object runs its user toString/valueOf, a throwing one propagates); a Symbol key
+// is the spec's ToString TypeError, guarded explicitly (the abstract op renders it as text until F4).
 fn symbol_for(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const key = value.to_string(host.arena, arg_at(args, 0)) catch return Value.undef;
-    const sym = value.intern_symbol(host.heap, key) catch return Value.undef; // a fresh caller ref
+    const key_arg = arg_at(args, 0);
+    if (key_arg.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
+        return Value.undef;
+    }
+    const str = abstract_ops.to_string(host, key_arg) catch |e| {
+        // A non-coercible object is the spec's ToPrimitive TypeError; stage it (the host bridges
+        // only a user error.Thrown). OOM / a resource bound degrades to undefined.
+        if (e == error.TypeError and host.pending_error.is(.undef))
+            host.throw_error(.type_error, "Cannot convert object to primitive value");
+        return Value.undef;
+    };
+    defer gc.drop(host.heap, str); // owned coercion string; intern_symbol copies its bytes
+    const sym = value.intern_symbol(host.heap, str.as(value.String).bytes) catch
+        return Value.undef; // a fresh caller ref
     return Value.ref(sym);
 }
 

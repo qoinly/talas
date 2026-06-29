@@ -21,12 +21,40 @@ const Object = value.Object;
 const Host = host_iface.Host;
 const Globals = host_iface.Globals;
 
-// The interned atom for a string key argument, or null when the argument is not a string
-// or its name was never interned (so it is a property of no object). A lookup, never an
-// intern: an adversarial computed key must not grow the atom table on a read.
+// ToPropertyKey(key_val) resolved to an interned atom for a READ. The shared sec.7.1.19 abstract
+// op coerces the key first (so `Reflect.get(o, 0)` reads o["0"] and a key's user toString/valueOf
+// runs, with a throw PROPAGATED), then the string arm is LOOKED UP - never interned - so an
+// adversarial computed key cannot grow the atom table on a read. Null when the key names no
+// existing atom, when it coerces to a symbol (no string atom in this subset, so it indexes
+// nothing), or when the coercion threw (the staged throw re-raises) / OOM'd.
 fn read_key(host: *Host, key_val: Value) ?u32 {
-    if (!key_val.is(.string)) return null;
-    return host.heap.atoms.lookup(key_val.as(value.String).bytes);
+    const key = abstract_ops.to_property_key(host, key_val) catch |e| {
+        // A non-coercible key object is the spec's ToPrimitive TypeError; the VM's error.TypeError
+        // is not bridged by the host (it bridges only a user error.Thrown), so stage it here. A
+        // user throw is already staged; an OOM / resource bound degrades to undefined.
+        if (e == error.TypeError and host.pending_error.is(.undef))
+            host.throw_error(.type_error, "Cannot convert object to primitive value");
+        return null;
+    };
+    defer gc.drop(host.heap, key);
+    if (!key.is(.string)) return null; // a symbol property key indexes nothing here
+    return host.heap.atoms.lookup(key.as(value.String).bytes);
+}
+
+// ToPropertyKey(key_val) resolved to an interned atom for a WRITE (set/defineProperty): like
+// read_key, but the coerced string arm is INTERNED, since a write legitimately introduces a new
+// key. Null on a symbol key (unsupported - the caller rejects with false), a thrown coercion, or OOM.
+fn write_key(host: *Host, key_val: Value) ?u32 {
+    const key = abstract_ops.to_property_key(host, key_val) catch |e| {
+        // A non-coercible key object is the spec's ToPrimitive TypeError; stage it (the host
+        // bridges only a user error.Thrown). An OOM / resource bound degrades to undefined.
+        if (e == error.TypeError and host.pending_error.is(.undef))
+            host.throw_error(.type_error, "Cannot convert object to primitive value");
+        return null;
+    };
+    defer gc.drop(host.heap, key);
+    if (!key.is(.string)) return null; // a symbol property key has no string atom here
+    return host.heap.atoms.intern(host.heap.gpa, key.as(value.String).bytes) catch return null;
 }
 
 // Reflect.get(target, key): the ordinary [[Get]] - own property, else the prototype chain,
@@ -74,11 +102,12 @@ fn reflect_set(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Reflect.set called on non-object");
         return Value.undef;
     }
-    if (args.len < 3 or !args[1].is(.string)) return Value.from_bool(false);
+    if (args.len < 3) return Value.from_bool(false);
     const target = args[0].as(Object);
     assert(target.slots.len >= target.shape.prop_count);
-    const key = host.heap.atoms.intern(host.heap.gpa, args[1].as(value.String).bytes) catch
-        return Value.from_bool(false);
+    // ToPropertyKey(args[1]) via the shared sec.7.1.19 op (so `Reflect.set(o, 0, v)` writes o["0"]);
+    // a symbol key (no string atom here) rejects with false.
+    const key = write_key(host, args[1]) orelse return Value.from_bool(false);
     // The target's resolved data descriptor: a non-writable property cannot be set.
     if (!resolved_writable(host.heap, target, key)) return Value.from_bool(false);
     // The receiver (4th arg, else the target itself) takes the write; it must be an object.
@@ -227,11 +256,12 @@ fn reflect_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value
         host.throw_error(.type_error, "Reflect.defineProperty called on non-object");
         return Value.undef;
     }
-    if (args.len < 3 or !args[1].is(.string)) return Value.from_bool(false);
+    if (args.len < 3) return Value.from_bool(false);
     const obj = args[0].as(Object);
     assert(obj.slots.len >= obj.shape.prop_count);
-    const key = host.heap.atoms.intern(host.heap.gpa, args[1].as(value.String).bytes) catch
-        return Value.from_bool(false);
+    // ToPropertyKey(args[1]) via the shared sec.7.1.19 op; a symbol key (no string atom here)
+    // rejects with false.
+    const key = write_key(host, args[1]) orelse return Value.from_bool(false);
     const dd = common.read_data_descriptor(host.heap, args[2]);
     // Reflect.defineProperty RETURNS the boolean success (where Object.defineProperty THROWS):
     // a redefinition the data-property model forbids (a new key on a non-extensible object, or an
