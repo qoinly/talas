@@ -22,11 +22,13 @@ const Globals = host_iface.Globals;
 
 fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object) or args.len < 1 or !args[0].is(.string)) return Value.from_bool(false);
-    // lookup (not intern): a never-seen key is a property of no object, and an
-    // adversarial computed key must not grow the atom table.
-    const key = host.heap.atoms.lookup(args[0].as(value.String).bytes) orelse
+    if (!this.is(.object)) return Value.from_bool(false);
+    // ToPropertyKey: coerce a non-string key to its string form. lookup (not intern): a
+    // never-seen key is a property of no object, and an adversarial computed key must not grow
+    // the atom table.
+    const name = value.to_string(host.arena, common.arg_at(args, 0)) catch
         return Value.from_bool(false);
+    const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
     return Value.from_bool(this.as(Object).shape.find_slot(key) != null);
 }
 
@@ -327,12 +329,22 @@ fn object_string_keys(host: *Host, arg: Value, with_length: bool) Value {
 
 fn object_keys(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    return object_string_keys(host, common.arg_at(args, 0), false);
+    const a = common.arg_at(args, 0);
+    if (a.is(.undef) or a.is(.nul)) {
+        host.throw_error(.type_error, "Object.keys called on null or undefined");
+        return Value.undef;
+    }
+    return object_string_keys(host, a, false);
 }
 
 fn object_get_own_names(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    return object_string_keys(host, common.arg_at(args, 0), true);
+    const a = common.arg_at(args, 0);
+    if (a.is(.undef) or a.is(.nul)) {
+        host.throw_error(.type_error, "Object.getOwnPropertyNames called on null or undefined");
+        return Value.undef;
+    }
+    return object_string_keys(host, a, true);
 }
 
 /// Object.values: own enumerable values in spec OwnPropertyKeys order (array indices ascending,
@@ -341,6 +353,10 @@ fn object_get_own_names(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn object_values(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const arg = common.arg_at(args, 0);
+    if (arg.is(.undef) or arg.is(.nul)) {
+        host.throw_error(.type_error, "Object.values called on null or undefined");
+        return Value.undef;
+    }
     if (!arg.is(.object)) {
         const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
         if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
@@ -429,6 +445,10 @@ fn object_indexed_entry(host: *Host, v: Value, i: usize) ?Value {
 fn object_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const arg = common.arg_at(args, 0);
+    if (arg.is(.undef) or arg.is(.nul)) {
+        host.throw_error(.type_error, "Object.entries called on null or undefined");
+        return Value.undef;
+    }
     if (!arg.is(.object)) {
         const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
         if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
@@ -476,6 +496,10 @@ fn object_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
     const a = common.arg_at(args, 0);
+    if (a.is(.undef) or a.is(.nul)) {
+        host.throw_error(.type_error, "Object.getPrototypeOf called on null or undefined");
+        return Value.undef;
+    }
     const kp = host.heap.kind_proto;
     const proto: ?*Object = switch (a.kind()) {
         .object => blk: {
@@ -511,15 +535,25 @@ fn object_return_self(args: []const Value) Value {
 /// Re-roots o's shape chain onto p (see value.set_proto); on OOM o is left unchanged.
 fn object_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1 or !args[0].is(.object)) return object_return_self(args);
-    const obj = args[0].as(Object);
-    const new_proto: ?*Object = if (args.len >= 2 and args[1].is(.object))
-        args[1].as(Object)
-    else if (args.len >= 2 and args[1].is(.nul))
+    const o = common.arg_at(args, 0);
+    // RequireObjectCoercible(O): null/undefined throw before anything else is examined.
+    if (o.is(.undef) or o.is(.nul)) {
+        host.throw_error(.type_error, "Object.setPrototypeOf called on null or undefined");
+        return Value.undef;
+    }
+    // The prototype must be an object or null (checked before the O-is-object early return, per
+    // spec order); any other value - including an absent argument (undefined) - is a TypeError.
+    const p = common.arg_at(args, 1);
+    const new_proto: ?*Object = if (p.is(.object))
+        p.as(Object)
+    else if (p.is(.nul))
         null
-    else
-        return object_return_self(args); // a non-object, non-null prototype is a no-op
-    value.set_proto(host.heap, obj, new_proto) catch {};
+    else {
+        host.throw_error(.type_error, "Object prototype may only be an Object or null");
+        return Value.undef;
+    };
+    if (!o.is(.object)) return object_return_self(args); // a coercible primitive O is a no-op
+    value.set_proto(host.heap, o.as(Object), new_proto) catch {};
     return object_return_self(args);
 }
 
@@ -571,8 +605,14 @@ fn object_copy_indexed_into(host: *Host, target: *Object, src: Value) gc.Error!v
 fn object_assign(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    if (args.len < 1 or !args[0].is(.object)) return object_return_self(args);
-    const target = args[0].as(Object);
+    const t = common.arg_at(args, 0);
+    // ToObject(target): null/undefined throw; a primitive target boxes (passed through here).
+    if (t.is(.undef) or t.is(.nul)) {
+        host.throw_error(.type_error, "Object.assign target is null or undefined");
+        return Value.undef;
+    }
+    if (!t.is(.object)) return object_return_self(args);
+    const target = t.as(Object);
     var si: u32 = 1;
     while (si < args.len) : (si += 1) {
         const src = args[si];
@@ -585,9 +625,38 @@ fn object_assign(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return object_return_self(args);
 }
 
+// ValidateAndApplyPropertyDescriptor for the DATA-property subset: may `dd` be applied to
+// `obj`'s `key`? A brand-new key needs an extensible object. Redefining a NON-configurable key
+// is rejected when the descriptor would turn configurable on, change enumerable, turn a
+// non-writable key writable, or (while non-writable) change the stored value; a configurable key
+// accepts any data redefinition. Mirrors the spec's rejection set so defineProperty/
+// defineProperties throw a TypeError instead of silently diverging. Pure (reads, never mutates).
+fn descriptor_allowed(obj: *const Object, key: u32, dd: common.DataDescriptor) bool {
+    const existing = obj.shape.find_slot_flags(key) orelse return obj.extensible;
+    if (existing.flags & value.attr_configurable != 0) return true; // configurable: any data change
+    // The key is non-configurable: only spec-compatible refinements survive.
+    if (dd.present & value.attr_configurable != 0 and dd.flags & value.attr_configurable != 0)
+        return false; // cannot make a non-configurable key configurable
+    if (dd.present & value.attr_enumerable != 0 and
+        (dd.flags & value.attr_enumerable) != (existing.flags & value.attr_enumerable))
+        return false; // cannot flip enumerable on a non-configurable key
+    if (existing.flags & value.attr_writable == 0) {
+        if (dd.present & value.attr_writable != 0 and dd.flags & value.attr_writable != 0)
+            return false; // cannot make a non-writable, non-configurable key writable
+        assert(existing.slot < obj.slots.len);
+        if (dd.has_value and !same_value(dd.value, obj.slots[existing.slot]))
+            return false; // cannot change the value of a non-writable, non-configurable key
+    }
+    return true;
+}
+
 // Read each own enumerable property of the descriptor map `descs` as a data property descriptor
 // and define it on `target` with its attribute flags (an omitted attribute defaults to false).
-// For Object.create's second argument and Object.defineProperties.
+// For Object.create's second argument and Object.defineProperties. An incompatible redefinition
+// stages a TypeError and stops. A descriptor value read here is NOT object-checked: an accessor
+// descriptor on the map (a getter that the spec would invoke to yield the real descriptor object)
+// is unmodelled and reads as a plain `undefined` data slot, so a "must be an object" guard would
+// wrongly reject it - the map path stays lenient and reads an empty descriptor instead.
 fn object_define_from(host: *Host, target: *Object, descs: *const Object) gc.Error!void {
     const n = descs.shape.prop_count;
     if (n == 0) return;
@@ -598,16 +667,17 @@ fn object_define_from(host: *Host, target: *Object, descs: *const Object) gc.Err
     for (scratch[0..count]) |a| {
         const slot = descs.shape.find_slot(a).?;
         const dd = common.read_data_descriptor(host.heap, descs.slots[slot]);
-        if (!try common.apply_descriptor(host.heap, target, a, dd)) {
-            host.throw_error(.type_error, "Cannot define property: object is not extensible");
+        if (!descriptor_allowed(target, a, dd)) {
+            host.throw_error(.type_error, "Cannot define property");
             return;
         }
+        _ = try common.apply_descriptor(host.heap, target, a, dd);
     }
 }
 
 /// Object.create(proto[, props]): a fresh object whose prototype is proto (an object or
 /// null), with props applied as data descriptors best-effort. A non-object, non-null proto
-/// yields undefined (the spec's TypeError, which this subset cannot throw from a native).
+/// is a TypeError (staged in the native throw channel).
 fn object_create(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -615,8 +685,10 @@ fn object_create(ctx: *anyopaque, _: Value, args: []const Value) Value {
         args[0].as(Object)
     else if (args.len >= 1 and args[0].is(.nul))
         null
-    else
+    else {
+        host.throw_error(.type_error, "Object prototype may only be an Object or null");
         return Value.undef;
+    };
     const obj = value.new_object(host.heap) catch return Value.undef;
     // A Value-returning native cannot use errdefer (no error propagates out), so each
     // failure drops the half-built object explicitly.
@@ -634,6 +706,16 @@ fn object_create(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(obj);
 }
 
+// Is `v` a primitive (the values ToObject rejects with a TypeError)? Everything else - a plain
+// object, an array, a function (closure/native), a promise, or another exotic heap object - is an
+// object for the reflection statics, even though only a plain `.object` carries definable slots.
+fn is_primitive(v: Value) bool {
+    return switch (v.kind()) {
+        .undef, .nul, .number, .boolean, .string, .symbol => true,
+        else => false,
+    };
+}
+
 /// Object.defineProperty(o, key, desc): define `key` as a data property from `desc` (its value
 /// plus the writable/enumerable/configurable bits). For a NEW key an unspecified attribute is
 /// false; a REDEFINE keeps each unspecified attribute (and value) as it was. Accessor (get/set)
@@ -641,18 +723,34 @@ fn object_create(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    if (args.len < 3 or !args[0].is(.object) or !args[1].is(.string))
+    const o = common.arg_at(args, 0);
+    // O must be an object: a primitive is the spec TypeError. A non-plain object kind (an array,
+    // a function, ...) is an object too but carries no definable slots here, so it is a no-op.
+    if (!o.is(.object)) {
+        if (is_primitive(o)) {
+            host.throw_error(.type_error, "Object.defineProperty called on non-object");
+            return Value.undef;
+        }
         return object_return_self(args);
-    const obj = args[0].as(Object);
-    assert(obj.slots.len >= obj.shape.prop_count);
-    const key = host.heap.atoms.intern(host.heap.gpa, args[1].as(value.String).bytes) catch
-        return Value.undef;
-    const dd = common.read_data_descriptor(host.heap, args[2]);
-    const ok = common.apply_descriptor(host.heap, obj, key, dd) catch return Value.undef;
-    if (!ok) {
-        host.throw_error(.type_error, "Cannot define property: object is not extensible");
+    }
+    // ToPropertyDescriptor: the descriptor must be an object (an array is one too); a primitive
+    // descriptor is a TypeError.
+    const desc_v = common.arg_at(args, 2);
+    if (is_primitive(desc_v)) {
+        host.throw_error(.type_error, "Property description must be an object");
         return Value.undef;
     }
+    const obj = o.as(Object);
+    assert(obj.slots.len >= obj.shape.prop_count);
+    // ToPropertyKey: coerce a non-string key (number/boolean/...) to its string form.
+    const name = value.to_string(host.arena, common.arg_at(args, 1)) catch return Value.undef;
+    const key = host.heap.atoms.intern(host.heap.gpa, name) catch return Value.undef;
+    const dd = common.read_data_descriptor(host.heap, desc_v);
+    if (!descriptor_allowed(obj, key, dd)) {
+        host.throw_error(.type_error, "Cannot redefine property");
+        return Value.undef;
+    }
+    _ = common.apply_descriptor(host.heap, obj, key, dd) catch return Value.undef;
     return object_return_self(args);
 }
 
@@ -681,9 +779,22 @@ fn object_descriptor_of(host: *Host, v: Value, flags: u8) gc.Error!Value {
 /// undefined when the key is not an own property.
 fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 2 or !args[0].is(.object) or !args[1].is(.string)) return Value.undef;
-    const obj = args[0].as(Object);
-    const key = host.heap.atoms.lookup(args[1].as(value.String).bytes) orelse return Value.undef;
+    const o = common.arg_at(args, 0);
+    if (o.is(.nul)) {
+        host.throw_error(.type_error, "Object.getOwnPropertyDescriptor called on null");
+        return Value.undef;
+    }
+    // An `undefined` receiver is the spec ToObject TypeError, but it is ALSO how this subset
+    // spells top-level `this` (no global object exists, so `this` is undefined). Reporting "no
+    // such own property" (undefined) rather than throwing keeps
+    // Object.getOwnPropertyDescriptor(this, k) working at top level; once a global object lands,
+    // this should rejoin the null branch and throw. A primitive likewise boxes to a wrapper with
+    // no readable own DATA property here (string index slots are unmodelled): undefined.
+    if (!o.is(.object)) return Value.undef;
+    const obj = o.as(Object);
+    // ToPropertyKey: coerce a non-string key to its string form before the lookup.
+    const name = value.to_string(host.arena, common.arg_at(args, 1)) catch return Value.undef;
+    const key = host.heap.atoms.lookup(name) orelse return Value.undef;
     const sf = obj.shape.find_slot_flags(key) orelse return Value.undef;
     assert(sf.slot < obj.slots.len);
     return object_descriptor_of(host, obj.slots[sf.slot], sf.flags) catch Value.undef;
@@ -695,11 +806,16 @@ fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Val
 /// fresh empty object.
 fn object_get_own_descriptors(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1 or !args[0].is(.object)) {
+    const a0 = common.arg_at(args, 0);
+    if (a0.is(.undef) or a0.is(.nul)) {
+        host.throw_error(.type_error, "Object.getOwnPropertyDescriptors called on null or undefined");
+        return Value.undef;
+    }
+    if (!a0.is(.object)) {
         const empty = value.new_object(host.heap) catch return Value.undef;
         return Value.ref(empty);
     }
-    const obj = args[0].as(Object);
+    const obj = a0.as(Object);
     const out = value.new_object(host.heap) catch return Value.undef;
     const n = obj.shape.prop_count;
     if (n == 0) {
@@ -737,11 +853,18 @@ fn object_get_own_descriptors(ctx: *anyopaque, _: Value, args: []const Value) Va
 /// adversarial computed key must not grow the atom table.
 fn object_has_own_static(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 2 or !args[0].is(.object) or !args[1].is(.string))
+    const o = common.arg_at(args, 0);
+    // ToObject(O): null/undefined throw; a primitive boxes to a wrapper with no own key here.
+    if (o.is(.undef) or o.is(.nul)) {
+        host.throw_error(.type_error, "Object.hasOwn called on null or undefined");
+        return Value.undef;
+    }
+    if (!o.is(.object)) return Value.from_bool(false);
+    // ToPropertyKey: coerce a non-string key (looked up, never interned).
+    const name = value.to_string(host.arena, common.arg_at(args, 1)) catch
         return Value.from_bool(false);
-    const key = host.heap.atoms.lookup(args[1].as(value.String).bytes) orelse
-        return Value.from_bool(false);
-    return Value.from_bool(args[0].as(Object).shape.find_slot(key) != null);
+    const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
+    return Value.from_bool(o.as(Object).shape.find_slot(key) != null);
 }
 
 /// Object.preventExtensions(o): mark `o` non-extensible so its set_prop add path rejects every
@@ -894,9 +1017,24 @@ fn object_from_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
 /// descriptor (only the `value` is honored - attributes are not modelled), then return o.
 fn object_define_properties(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 2 or !args[0].is(.object)) return object_return_self(args);
-    if (args[1].is(.object)) {
-        object_define_from(host, args[0].as(Object), args[1].as(Object)) catch return Value.undef;
+    const o = common.arg_at(args, 0);
+    // O must be an object: a primitive is the spec TypeError; another object kind (array,
+    // function, ...) has no definable slots here, so it is a no-op.
+    if (!o.is(.object)) {
+        if (is_primitive(o)) {
+            host.throw_error(.type_error, "Object.defineProperties called on non-object");
+            return Value.undef;
+        }
+        return object_return_self(args);
+    }
+    // ToObject(Properties): null/undefined throw; a non-object, non-null map has no own keys.
+    const props = common.arg_at(args, 1);
+    if (props.is(.undef) or props.is(.nul)) {
+        host.throw_error(.type_error, "Cannot convert undefined or null to object");
+        return Value.undef;
+    }
+    if (props.is(.object)) {
+        object_define_from(host, o.as(Object), props.as(Object)) catch return Value.undef;
     }
     return object_return_self(args);
 }
@@ -1174,4 +1312,53 @@ test "property attributes: the defineProperty/freeze/seal battery matches the or
             "o.y=7;JSON.stringify(o)", "{\"y\":7}" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object statics throw a catchable TypeError where the spec demands one (both backends)" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // Each snippet must raise a TypeError the VM re-raises as a catchable JS exception (the
+    // host.throw_error channel). The wrapper records whether the staged throw is an `instanceof
+    // TypeError`, so the completion is "true" iff the right error reached the catch on BOTH
+    // backends byte-for-byte. A non-throwing native would leave ok false and fail the case.
+    const W = struct {
+        fn wrap(comptime body: []const u8) []const u8 {
+            return "var ok=false;try{" ++ body ++
+                ";}catch(e){ok=(e instanceof TypeError);}String(ok)";
+        }
+    };
+    const throwers = [_][]const u8{
+        W.wrap("Object.keys(null)"),
+        W.wrap("Object.keys(undefined)"),
+        W.wrap("Object.values(null)"),
+        W.wrap("Object.entries(undefined)"),
+        W.wrap("Object.getOwnPropertyNames(null)"),
+        W.wrap("Object.getOwnPropertyDescriptors(undefined)"),
+        W.wrap("Object.getPrototypeOf(null)"),
+        W.wrap("Object.getOwnPropertyDescriptor(null,'x')"),
+        W.wrap("Object.assign(null,{a:1})"),
+        W.wrap("Object.create(5)"), // a primitive prototype
+        W.wrap("Object.defineProperty(5,'x',{value:1})"), // a primitive target
+        W.wrap("Object.defineProperty({},'x',5)"), // a primitive descriptor
+        W.wrap("Object.defineProperties(5,{})"), // a primitive target
+        W.wrap("Object.setPrototypeOf(null,{})"), // null receiver (RequireObjectCoercible)
+        W.wrap("Object.setPrototypeOf({},1)"), // a non-object, non-null prototype
+        W.wrap("Object.setPrototypeOf({})"), // a missing (undefined) prototype
+        // a non-configurable, non-writable data key cannot be redefined with a new value.
+        W.wrap("var o={};Object.defineProperty(o,'x',{value:1});" ++
+            "Object.defineProperty(o,'x',{value:2})"),
+    };
+    for (throwers) |src| try engine_mod.expect_str_method(ta, src, "true");
+
+    // Cases that must NOT throw: a redefine that changes nothing, key coercion to a string, and a
+    // primitive receiver that ToObject merely coerces (keys/values of a number -> empty).
+    const ok_cases = [_][2][]const u8{
+        .{ "var o={};Object.defineProperty(o,'x',{value:1});" ++
+            "Object.defineProperty(o,'x',{value:1});String(o.x)", "1" },
+        // a NUMBER key coerces to its string form for the lookup ("1" own property).
+        .{ "String(Object.getOwnPropertyDescriptor({\"1\":7},1).value)", "7" },
+        .{ "String(Object.keys(42).length)", "0" }, // a primitive coerces, does not throw
+        .{ "var o={a:1};String(Object.hasOwn(o,'a'))+String(Object.hasOwn(o,'b'))", "truefalse" },
+    };
+    for (ok_cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
