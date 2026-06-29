@@ -1011,10 +1011,15 @@ pub const VmReg = struct {
             .r_type_of => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                // typeof_name is a static string; new_string copies it onto the heap so the
-                // result is a refcounted String. The name reads reg[a] before the write, so a
-                // dst aliasing reg[a] is safe (the fresh String is independent of it).
-                const s = try value.new_string(self.heap, self.reg[base + i.a].typeof_name());
+                // A callable host object (a constructor like Array, or a bound function) is a
+                // function for typeof, though its kind is .object. The name is a static string;
+                // new_string copies it onto the heap so the result is a refcounted String. The
+                // read of reg[a] precedes the write, so a dst aliasing reg[a] is safe.
+                const a = self.reg[base + i.a];
+                const callable_obj = a.is(.object) and
+                    value.object_call_handler(a.as(value.Object), &self.heap.atoms) != null;
+                const name = if (callable_obj) "function" else a.typeof_name();
+                const s = try value.new_string(self.heap, name);
                 self.write(base + i.dst, Value.ref(s));
                 ip += 1;
                 continue :dispatch code[ip].op;

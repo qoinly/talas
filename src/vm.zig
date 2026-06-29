@@ -711,9 +711,14 @@ pub const Vm = struct {
             .type_of => {
                 const a = self.pop();
                 defer gc.drop(self.heap, a);
-                // typeof_name is a static string; copy it onto the heap so the result
-                // is a refcounted String like any other (it may be stored).
-                const s = try value.new_string(self.heap, a.typeof_name());
+                // A callable host object (a constructor like Array, or a bound function) is a
+                // function for typeof, though its kind is .object.
+                const callable_obj = a.is(.object) and
+                    value.object_call_handler(a.as(value.Object), &self.heap.atoms) != null;
+                const name = if (callable_obj) "function" else a.typeof_name();
+                // The name is a static string; copy it onto the heap so the result is a
+                // refcounted String like any other (it may be stored).
+                const s = try value.new_string(self.heap, name);
                 self.push(Value.ref(s));
                 inst = self.step(frame);
                 continue :dispatch inst.op;
