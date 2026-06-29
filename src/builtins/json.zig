@@ -94,19 +94,59 @@ fn throw_syntax_error(host: *Host, msg: []const u8) void {
     host.pending_error = built; // OWNED ref transfers to the channel
 }
 
+// ToPrimitive(obj, string) for a heap OBJECT receiver: probe toString then valueOf (the string
+// hint order), invoking the first callable one through the host's VM re-entry and returning its
+// result when it is a primitive. A non-primitive (or non-callable) result falls through to the
+// next method; if neither yields a primitive the value is undefined (the spec's TypeError, which
+// this path cannot raise). A method that THROWS is swallowed at the re-entry boundary, reading as
+// undefined.
+fn to_primitive_string(host: *Host, obj_val: Value) Value {
+    const obj = obj_val.as(Object);
+    const names = value.to_primitive_methods(.string); // {"toString", "valueOf"}
+    for (names) |name| {
+        const key = host.heap.atoms.lookup(name) orelse continue;
+        const method = value.get_method(host.heap, obj, key);
+        if (!value.is_callable(method, &host.heap.atoms)) continue;
+        const r = host.call_with_this(method, obj_val, &.{}) catch Value.undef;
+        if (!r.is(.object) and !r.is(.array)) return r; // a primitive result wins
+        gc.drop(host.heap, r); // a non-primitive: release it and try the next method
+    }
+    return Value.undef;
+}
+
+// ToString(text) for JSON.parse's argument, into arena bytes valid for the call: a string passes
+// through; an object goes through ToPrimitive(string) (which may run a user toString/valueOf) and
+// the resulting primitive is ToString'd; a symbol (here or as a ToPrimitive result) is the spec's
+// ToString TypeError, raised natively (returns null). Every other primitive uses value.to_string.
+fn parse_text(host: *Host, a: Value) ?[]const u8 {
+    if (a.is(.string)) return a.as(value.String).bytes;
+    if (a.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
+        return null;
+    }
+    if (a.is(.object)) {
+        const prim = to_primitive_string(host, a);
+        defer gc.drop(host.heap, prim);
+        if (prim.is(.symbol)) {
+            host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
+            return null;
+        }
+        return value.to_string(host.arena, prim) catch null;
+    }
+    return value.to_string(host.arena, a) catch null;
+}
+
 /// JSON.parse(text): the value tree of the JSON text, via the audited json.parse. The argument
 /// is coerced to a string first (so `JSON.parse(-0)` reads "0" -> 0, `JSON.parse(null)` reads
-/// "null" -> null), matching the spec's ToString(text). Malformed text is a SyntaxError (now
-/// raised natively); a resource bound (nesting/object/atom/shape limits) or an OOM stays an
-/// undefined result, never a fabricated SyntaxError, so the determinism bounds hold.
+/// "null" -> null), matching the spec's ToString(text); a Symbol argument is the ToString
+/// TypeError. Malformed text is a SyntaxError (now raised natively); a resource bound
+/// (nesting/object/atom/shape limits) or an OOM stays an undefined result, never a fabricated
+/// SyntaxError, so the determinism bounds hold.
 pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
     const a: Value = if (args.len > 0) args[0] else Value.undef;
-    const text = if (a.is(.string))
-        a.as(value.String).bytes
-    else
-        value.to_string(host.arena, a) catch return Value.undef;
+    const text = parse_text(host, a) orelse return Value.undef;
     return json.parse(host.heap, host.arena, text) catch |err| switch (err) {
         error.InvalidJson => {
             throw_syntax_error(host, "Unexpected token in JSON");

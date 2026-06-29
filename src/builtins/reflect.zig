@@ -203,8 +203,47 @@ fn reflect_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value
     const key = host.heap.atoms.intern(host.heap.gpa, args[1].as(value.String).bytes) catch
         return Value.from_bool(false);
     const dd = common.read_data_descriptor(host.heap, args[2]);
+    // Reflect.defineProperty RETURNS the boolean success (where Object.defineProperty THROWS):
+    // a redefinition the data-property model forbids (a new key on a non-extensible object, or an
+    // incompatible change to a non-configurable key) yields false rather than mutating.
+    if (!descriptor_allowed(obj, key, dd)) return Value.from_bool(false);
     const ok = common.apply_descriptor(host.heap, obj, key, dd) catch return Value.from_bool(false);
     return Value.from_bool(ok);
+}
+
+// SameValue for the non-writable redefinition check: NaN equals NaN and +0 differs from -0,
+// unlike strict equality. Mirrors Object's same_value so the two reflective surfaces agree.
+fn same_value(a: Value, b: Value) bool {
+    if (a.is(.number) and b.is(.number)) {
+        const x = a.as_number();
+        const y = b.as_number();
+        if (std.math.isNan(x) and std.math.isNan(y)) return true;
+        if (x == 0 and y == 0) return std.math.signbit(x) == std.math.signbit(y);
+        return x == y;
+    }
+    return value.strict_equal(a, b);
+}
+
+// ValidateAndApplyPropertyDescriptor for the DATA-property subset: may `dd` be applied to `obj`'s
+// `key`? A brand-new key needs an extensible object; a non-configurable key rejects turning
+// configurable on, flipping enumerable, turning a non-writable key writable, or (while
+// non-writable) changing the stored value. Mirrors Object's descriptor_allowed. Pure.
+fn descriptor_allowed(obj: *const Object, key: u32, dd: common.DataDescriptor) bool {
+    const existing = obj.shape.find_slot_flags(key) orelse return obj.extensible;
+    if (existing.flags & value.attr_configurable != 0) return true;
+    if (dd.present & value.attr_configurable != 0 and dd.flags & value.attr_configurable != 0)
+        return false;
+    if (dd.present & value.attr_enumerable != 0 and
+        (dd.flags & value.attr_enumerable) != (existing.flags & value.attr_enumerable))
+        return false;
+    if (existing.flags & value.attr_writable == 0) {
+        if (dd.present & value.attr_writable != 0 and dd.flags & value.attr_writable != 0)
+            return false;
+        assert(existing.slot < obj.slots.len);
+        if (dd.has_value and !same_value(dd.value, obj.slots[existing.slot]))
+            return false;
+    }
+    return true;
 }
 
 // A fresh data-property descriptor {value, writable, enumerable, configurable} for `v` with the
