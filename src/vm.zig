@@ -1674,6 +1674,19 @@ pub const Vm = struct {
         const key = self.pop();
         defer gc.drop(self.heap, key);
         defer gc.drop(self.heap, obj);
+        // An array is an object for `in`: an integer index in range, the exotic `length`, or an
+        // inherited Array.prototype member is present.
+        if (obj.is(.array)) {
+            const items = obj.as(value.Array).items;
+            if (value.to_array_index(key)) |idx| {
+                return self.push(Value.from_bool(idx < items.len));
+            }
+            const atom_id = (try self.key_atom_lookup(key)) orelse {
+                return self.push(Value.from_bool(false));
+            };
+            if (self.is_length(atom_id)) return self.push(Value.from_bool(true));
+            return self.push(Value.from_bool(self.proto_lookup(.array, atom_id) != null));
+        }
         if (!obj.is(.object)) {
             self.err_message = "Cannot use 'in' operator on a non-object";
             return error.TypeError;

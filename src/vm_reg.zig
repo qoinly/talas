@@ -1284,6 +1284,15 @@ pub const VmReg = struct {
     // object's property, so a lookup miss is false directly. Both operands are borrowed (they
     // stay in their registers), so this never drops them. Mirrors the stack VM's exec_in.
     fn op_in(self: *VmReg, key: Value, obj: Value) Error!Value {
+        // An array is an object for `in`: an integer index in range, the exotic `length`, or an
+        // inherited Array.prototype member is present.
+        if (obj.is(.array)) {
+            const items = obj.as(value.Array).items;
+            if (value.to_array_index(key)) |idx| return Value.from_bool(idx < items.len);
+            const a = (try self.key_atom_lookup(key)) orelse return Value.from_bool(false);
+            if (self.is_length(a)) return Value.from_bool(true);
+            return Value.from_bool(self.proto_lookup(.array, a) != null);
+        }
         if (!obj.is(.object)) {
             self.err_message = "Cannot use 'in' operator on a non-object";
             return error.TypeError;
