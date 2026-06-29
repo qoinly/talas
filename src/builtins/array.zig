@@ -1597,6 +1597,38 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         },
         // A comparator that sorts numerically still sorts in place (the existing path).
         .{ "[5,3,8,1].sort(function(a,b){return a-b}).join(\",\")", "1,3,5,8" },
+        // Generic (array-like) receivers via `.call`: a plain {length, "i"} object snapshots
+        // into a real array the method then drives, identical on both backends.
+        .{
+            "Array.prototype.map.call({length:2,\"0\":\"a\",\"1\":\"b\"}," ++
+                "function(v){return v+\"!\"}).join(\",\")",
+            "a!,b!",
+        },
+        .{
+            "Array.prototype.filter.call({length:3,\"0\":1,\"1\":2,\"2\":3}," ++
+                "function(v){return v>1}).join(\",\")",
+            "2,3",
+        },
+        .{
+            "String(Array.prototype.reduce.call({length:3,\"0\":1,\"1\":2,\"2\":3}," ++
+                "function(a,b){return a+b},0))",
+            "6",
+        },
+        .{ "Array.prototype.join.call({length:3,\"0\":1,\"1\":2,\"2\":3},\"-\")", "1-2-3" },
+        .{ "String(Array.prototype.indexOf.call({length:2,\"0\":\"x\",\"1\":\"y\"},\"y\"))", "1" },
+        .{ "String(Array.prototype.includes.call({length:1,\"0\":7},7))", "true" },
+        .{ "Array.prototype.concat.call({length:1,\"0\":1},[2,3]).join(\",\")", "1,2,3" },
+        .{
+            "String(Array.prototype.some.call({length:2,\"0\":3,\"1\":4}," ++
+                "function(v){return v===this.t},{t:4}))",
+            "true",
+        },
+        // A string receiver spreads its bytes as one-char elements (the array-like-of-chars view).
+        .{ "Array.prototype.slice.call(\"hello\",1,3).join(\",\")", "e,l" },
+        // A primitive receiver has no indices (ToObject-then-empty), so slice yields an empty
+        // array rather than throwing the spec's null/undefined TypeError (deferred: a native
+        // cannot throw here).
+        .{ "String(Array.prototype.slice.call(true).length)", "0" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
