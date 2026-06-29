@@ -158,6 +158,87 @@ fn nullish_throws(host: *Host, this: Value) bool {
     return false;
 }
 
+// ---- re-entrant coercion (ToPrimitive via a user valueOf/toString) ----
+//
+// The index/length/element arguments the spec coerces with ToInteger/ToLength/ToString now
+// re-enter an object argument's user valueOf/toString through the active VM, exactly as the
+// operators' ToPrimitive does, so `arr.slice(0, {valueOf(){return 2}})` and the
+// "object with no primitive valueOf/toString -> TypeError" cases behave to spec. A user method
+// that THROWS is a LIMITATION: host.call_with_this (a callback re-entry) SWALLOWS a closure's
+// thrown value, so the exact value cannot be re-raised; a generic TypeError is staged instead
+// (the operation still faults, just not with the user's value - a deferred core item, the
+// preserve_throw re-entry is not exposed to a built-in). A NATIVE throw rides up intact (it
+// leaves the host channel set, re-raised when this native returns).
+
+// OrdinaryToPrimitive on an OBJECT, re-entering its user valueOf/toString. `hint` orders the
+// probe (number: valueOf then toString; string the reverse); the first CALLABLE method whose
+// result is a primitive wins (returned OWNED). Null when the coercion FAILS: a method threw (a
+// native throw left the host channel set and re-raises when this native returns; a closure throw
+// was swallowed, so a generic TypeError is staged), neither method yielded a primitive (a staged
+// "convert to primitive" TypeError), or OOM (no throw staged - the caller's default degrades).
+// `v` MUST be an object.
+fn to_primitive(host: *Host, v: Value, hint: value.ToPrimitiveHint) ?Value {
+    assert(v.is(.object));
+    const obj = v.as(Object);
+    for (value.to_primitive_methods(hint)) |name| {
+        const key = host.heap.atoms.intern(host.heap.gpa, name) catch return null;
+        const method = value.get_method(host.heap, obj, key);
+        if (!value.is_callable(method, &host.heap.atoms)) continue;
+        const r = host.call_with_this(method, v, &.{}) catch {
+            // A native throw left the channel set (re-raised on return); a swallowed closure
+            // throw left it clear, so stage a generic TypeError so the operation still faults.
+            if (host.pending_error.is(.undef))
+                host.throw_error(.type_error, "Cannot convert object to primitive value");
+            return null;
+        };
+        if (value.is_primitive(r)) return r; // owned
+        gc.drop(host.heap, r); // an object result: try the next probe method
+    }
+    host.throw_error(.type_error, "Cannot convert object to primitive value");
+    return null;
+}
+
+// ToIntegerOrInfinity on an ARGUMENT (an index / count / length), re-entrant: a symbol is the
+// spec's ToNumber TypeError; an object coerces through ToPrimitive(number) then ToInteger. Null
+// (the caller returns its no-arg default and the VM re-raises any staged throw) on a thrown /
+// staged coercion. A non-object, non-symbol uses the shared ToInteger directly.
+fn arg_to_integer(host: *Host, v: Value) ?f64 {
+    if (v.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
+        return null;
+    }
+    if (!v.is(.object)) return common.str_to_integer(v);
+    const prim = to_primitive(host, v, .number) orelse return null;
+    defer gc.drop(host.heap, prim);
+    if (prim.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
+        return null;
+    }
+    return common.str_to_integer(prim);
+}
+
+// ToString on an ARGUMENT / element, re-entrant: a symbol is the spec's ToString TypeError; an
+// object coerces through ToPrimitive(string) then ToString. The result is arena scratch (the
+// caller copies it into a heap string before the arena is reused). Null on a thrown / staged
+// coercion or OOM. A non-object, non-symbol uses value.to_string directly.
+fn arg_to_string(host: *Host, v: Value) ?[]const u8 {
+    if (v.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
+        return null;
+    }
+    if (!v.is(.object)) return value.to_string(host.arena, v) catch null;
+    const prim = to_primitive(host, v, .string) orelse return null;
+    defer gc.drop(host.heap, prim); // owned primitive: released once the bytes are copied out
+    if (prim.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
+        return null;
+    }
+    const s = value.to_string(host.arena, prim) catch return null;
+    // `s` borrows prim's String bytes when prim is a string; copy them before the deferred drop
+    // can free the cell. A non-string prim already produced fresh arena bytes (drop is harmless).
+    return if (prim.is(.string)) (host.arena.dupe(u8, s) catch null) else s;
+}
+
 // ---- mutators (push/pop and friends) ----
 
 fn array_push(ctx: *anyopaque, this: Value, args: []const Value) Value {
@@ -275,10 +356,13 @@ fn array_fill(ctx: *anyopaque, this: Value, args: []const Value) Value {
         return Value.undef;
     }
     const arr = this.as(Array);
-    const len = arr.items.len;
     const v = common.arg_at(args, 0);
-    const start = if (args.len >= 2) clamp_index(common.str_to_integer(args[1]), len) else 0;
-    const end = if (args.len >= 3) clamp_index(common.str_to_integer(args[2]), len) else len;
+    // Coerce both indices BEFORE reading length: a user valueOf may re-enter and mutate the array.
+    const start_n: f64 = if (args.len >= 2) (arg_to_integer(host, args[1]) orelse return Value.undef) else 0;
+    const end_n: f64 = if (args.len >= 3) (arg_to_integer(host, args[2]) orelse return Value.undef) else 0;
+    const len = arr.items.len;
+    const start = clamp_index(start_n, len);
+    const end = if (args.len >= 3) clamp_index(end_n, len) else len;
     var k = start;
     while (k < end) : (k += 1) {
         assert(k < limits.array_len_max);
@@ -295,20 +379,33 @@ fn array_fill(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // is clamped to [0, len - start]. Returns the [start, count) the operation removes.
 const Span = struct { start: usize, count: usize };
 
-fn splice_span(args: []const Value, len: usize) Span {
-    const start = if (args.len >= 1) clamp_index(common.str_to_integer(args[0]), len) else 0;
+// `start_rel` and `delete_count` are the ALREADY-COERCED args (null when the arg was absent), so
+// the re-entrant ToInteger fires at the call site - before any element is touched and against the
+// post-coercion length the caller reads. start_rel == null means no args (delete nothing);
+// delete_count == null with a start means delete to the end.
+fn splice_span(start_rel: ?f64, delete_count: ?f64, len: usize) Span {
+    const start = if (start_rel) |s| clamp_index(s, len) else 0;
     assert(start <= len);
-    const count = if (args.len == 0)
+    const count = if (start_rel == null)
         0
-    else if (args.len == 1)
+    else if (delete_count == null)
         len - start
     else blk: {
-        const dc = common.str_to_integer(args[1]);
+        const dc = delete_count.?;
         if (dc <= 0) break :blk 0;
         const room: f64 = @floatFromInt(len - start);
         break :blk if (dc >= room) len - start else @as(usize, @intFromFloat(dc));
     };
     assert(start + count <= len);
+    return .{ .start = start, .count = count };
+}
+
+// Coerce splice's start + deleteCount (each may re-enter a user valueOf) into the optional pair
+// splice_span takes. Null result means a coercion threw (the caller returns its default and the
+// VM re-raises). Read the receiver length only AFTER this returns.
+fn splice_args(host: *Host, args: []const Value) ?struct { start: ?f64, count: ?f64 } {
+    const start: ?f64 = if (args.len >= 1) (arg_to_integer(host, args[0]) orelse return null) else null;
+    const count: ?f64 = if (args.len >= 2) (arg_to_integer(host, args[1]) orelse return null) else null;
     return .{ .start = start, .count = count };
 }
 
@@ -324,8 +421,10 @@ fn array_splice(ctx: *anyopaque, this: Value, args: []const Value) Value {
         return Value.undef;
     }
     const arr = this.as(Array);
+    // Coerce start + deleteCount BEFORE reading length (a user valueOf may re-enter and mutate).
+    const sa = splice_args(host, args) orelse return Value.undef;
     const len = arr.items.len;
-    const span = splice_span(args, len);
+    const span = splice_span(sa.start, sa.count, len);
     const insert: []const Value = if (args.len > 2) args[2..] else &.{};
     const new_len = len - span.count + insert.len;
     if (new_len > limits.array_len_max) return Value.undef;
@@ -363,8 +462,9 @@ fn array_at(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
+    // Coerce the index BEFORE reading length: a user valueOf may re-enter and mutate the array.
+    const rel = arg_to_integer(host, common.arg_at(args, 0)) orelse return Value.undef;
     const len = arr.items.len;
-    const rel = common.str_to_integer(common.arg_at(args, 0));
     const flen: f64 = @floatFromInt(len);
     const idx_f = if (rel < 0) flen + rel else rel;
     if (idx_f < 0 or idx_f >= flen) return Value.undef;
@@ -378,9 +478,16 @@ fn array_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const recv = array_receiver(host, this) orelse return Value.num(-1);
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
-    const len = arr.items.len;
     const search = common.arg_at(args, 0);
-    var k = if (args.len >= 2) clamp_index(common.str_to_integer(args[1]), len) else 0;
+    // Spec: a length of 0 returns -1 BEFORE ToInteger(fromIndex) - the fromIndex coercion (which
+    // may re-enter a user valueOf) must not run on an empty array.
+    if (arr.items.len == 0) return Value.num(-1);
+    var k: usize = 0;
+    if (args.len >= 2) {
+        const n = arg_to_integer(host, args[1]) orelse return Value.num(-1);
+        k = clamp_index(n, arr.items.len); // a re-entrant coercion may have resized the array
+    }
+    const len = arr.items.len;
     while (k < len) : (k += 1) {
         assert(k < limits.array_len_max);
         if (value.strict_equal(arr.items[k], search)) return Value.num(@floatFromInt(k));
@@ -393,13 +500,16 @@ fn array_last_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value 
     const recv = array_receiver(host, this) orelse return Value.num(-1);
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
-    const len = arr.items.len;
-    if (len == 0) return Value.num(-1);
+    if (arr.items.len == 0) return Value.num(-1);
     const search = common.arg_at(args, 0);
+    // Coerce fromIndex BEFORE reading length: a user valueOf may re-enter and mutate the array.
+    var from_arg: ?f64 = null;
+    if (args.len >= 2) from_arg = arg_to_integer(host, args[1]) orelse return Value.num(-1);
+    const len = arr.items.len;
+    if (len == 0) return Value.num(-1); // a re-entrant coercion may have emptied it
     // Default start is the last index; a negative fromIndex counts from the end.
     var k: isize = @intCast(len - 1);
-    if (args.len >= 2) {
-        const n = common.str_to_integer(args[1]);
+    if (from_arg) |n| {
         const flen: f64 = @floatFromInt(len);
         const from = if (n < 0) flen + n else @min(n, flen - 1);
         if (from < 0) return Value.num(-1);
@@ -418,9 +528,16 @@ fn array_includes(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const recv = array_receiver(host, this) orelse return Value.from_bool(false);
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
-    const len = arr.items.len;
     const search = common.arg_at(args, 0);
-    var k = if (args.len >= 2) clamp_index(common.str_to_integer(args[1]), len) else 0;
+    // Spec: a length of 0 returns false BEFORE ToInteger(fromIndex) - the fromIndex coercion
+    // (which may re-enter a user valueOf) must not run on an empty array.
+    if (arr.items.len == 0) return Value.from_bool(false);
+    var k: usize = 0;
+    if (args.len >= 2) {
+        const n = arg_to_integer(host, args[1]) orelse return Value.from_bool(false);
+        k = clamp_index(n, arr.items.len); // a re-entrant coercion may have resized the array
+    }
+    const len = arr.items.len;
     while (k < len) : (k += 1) {
         assert(k < limits.array_len_max);
         if (same_value_zero(arr.items[k], search)) return Value.from_bool(true);
@@ -435,17 +552,25 @@ fn array_join(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
+    // Coerce the separator first (a user toString re-enters; its arena bytes stay live for the
+    // tick). Then capture length once (the spec's len) and re-read each element, since an
+    // element's own re-entrant coercion may resize the backing store. The buffer lives in gpa
+    // (not the arena) so the interleaved re-entrant arena allocations cannot bloat or dangle it.
     const sep: []const u8 = if (args.len >= 1 and !args[0].is(.undef))
-        value.to_string(host.arena, args[0]) catch return Value.undef
+        (arg_to_string(host, args[0]) orelse return Value.undef)
     else
         ",";
+    const len = arr.items.len;
     var buf: std.ArrayList(u8) = .empty;
-    for (arr.items, 0..) |elem, i| {
+    defer buf.deinit(host.heap.gpa);
+    var i: usize = 0;
+    while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
-        if (i > 0) buf.appendSlice(host.arena, sep) catch return Value.undef;
+        if (i > 0) buf.appendSlice(host.heap.gpa, sep) catch return Value.undef;
+        const elem = elem_at(arr, i);
         if (elem.is(.undef) or elem.is(.nul)) continue; // null/undefined join as ""
-        const s = value.to_string(host.arena, elem) catch return Value.undef;
-        buf.appendSlice(host.arena, s) catch return Value.undef;
+        const s = arg_to_string(host, elem) orelse return Value.undef;
+        buf.appendSlice(host.heap.gpa, s) catch return Value.undef;
     }
     const out = value.new_string(host.heap, buf.items) catch return Value.undef;
     return Value.ref(out);
@@ -468,13 +593,17 @@ fn array_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value 
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
+    const len = arr.items.len; // captured once; each element re-read in case a coercion resizes
     var buf: std.ArrayList(u8) = .empty;
-    for (arr.items, 0..) |elem, i| {
+    defer buf.deinit(host.heap.gpa);
+    var i: usize = 0;
+    while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
-        if (i > 0) buf.appendSlice(host.arena, ",") catch return Value.undef;
+        if (i > 0) buf.appendSlice(host.heap.gpa, ",") catch return Value.undef;
+        const elem = elem_at(arr, i);
         if (elem.is(.undef) or elem.is(.nul)) continue;
-        const s = value.to_string(host.arena, elem) catch return Value.undef;
-        buf.appendSlice(host.arena, s) catch return Value.undef;
+        const s = arg_to_string(host, elem) orelse return Value.undef;
+        buf.appendSlice(host.heap.gpa, s) catch return Value.undef;
     }
     const out = value.new_string(host.heap, buf.items) catch return Value.undef;
     return Value.ref(out);
@@ -487,12 +616,13 @@ fn array_slice(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
+    // Coerce both indices BEFORE reading length: a user valueOf may re-enter and mutate the array.
+    const have_end = args.len >= 2 and !args[1].is(.undef);
+    const start_n: f64 = if (args.len >= 1) (arg_to_integer(host, args[0]) orelse return Value.undef) else 0;
+    const end_n: f64 = if (have_end) (arg_to_integer(host, args[1]) orelse return Value.undef) else 0;
     const len = arr.items.len;
-    const start = if (args.len >= 1) clamp_index(common.str_to_integer(args[0]), len) else 0;
-    const end = if (args.len >= 2 and !args[1].is(.undef))
-        clamp_index(common.str_to_integer(args[1]), len)
-    else
-        len;
+    const start = clamp_index(start_n, len);
+    const end = if (have_end) clamp_index(end_n, len) else len;
     const count = if (end > start) end - start else 0;
     if (count == 0) return empty_array(host.heap);
     const out = host.heap.gpa.alloc(Value, count) catch return Value.undef;
@@ -568,7 +698,7 @@ fn array_flat(ctx: *anyopaque, this: Value, args: []const Value) Value {
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
     const depth: u32 = if (args.len == 0) 1 else blk: {
-        const n = common.str_to_integer(args[0]);
+        const n = arg_to_integer(host, args[0]) orelse return Value.undef;
         if (n <= 0) break :blk 0;
         const fmax: f64 = @floatFromInt(flat_depth_max);
         break :blk if (n >= fmax) flat_depth_max else @intFromFloat(n);
@@ -985,13 +1115,15 @@ fn array_copy_within(ctx: *anyopaque, this: Value, args: []const Value) Value {
         return Value.undef;
     }
     const arr = this.as(Array);
+    // Coerce all indices BEFORE reading length (a user valueOf may re-enter and mutate the array).
+    const have_end = args.len >= 3 and !args[2].is(.undef);
+    const to_n = arg_to_integer(host, common.arg_at(args, 0)) orelse return Value.undef;
+    const from_n: f64 = if (args.len >= 2) (arg_to_integer(host, args[1]) orelse return Value.undef) else 0;
+    const final_n: f64 = if (have_end) (arg_to_integer(host, args[2]) orelse return Value.undef) else 0;
     const len = arr.items.len;
-    const to = clamp_index(common.str_to_integer(common.arg_at(args, 0)), len);
-    const from = if (args.len >= 2) clamp_index(common.str_to_integer(args[1]), len) else 0;
-    const final = if (args.len >= 3 and !args[2].is(.undef))
-        clamp_index(common.str_to_integer(args[2]), len)
-    else
-        len;
+    const to = clamp_index(to_n, len);
+    const from = clamp_index(from_n, len);
+    const final = if (have_end) clamp_index(final_n, len) else len;
     const span = if (final > from) final - from else 0;
     const count = @min(span, len - to);
     if (count == 0) {
@@ -1288,8 +1420,9 @@ fn array_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
+    // Coerce the index BEFORE reading length: a user valueOf may re-enter and mutate the array.
+    const rel = arg_to_integer(host, common.arg_at(args, 0)) orelse return Value.undef;
     const len = arr.items.len;
-    const rel = common.str_to_integer(common.arg_at(args, 0));
     const flen: f64 = @floatFromInt(len);
     const idx_f = if (rel < 0) flen + rel else rel;
     if (idx_f < 0 or idx_f >= flen) {
@@ -1343,8 +1476,10 @@ fn array_to_spliced(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
+    // Coerce start + deleteCount BEFORE reading length (a user valueOf may re-enter and mutate).
+    const sa = splice_args(host, args) orelse return Value.undef;
     const len = arr.items.len;
-    const span = splice_span(args, len);
+    const span = splice_span(sa.start, sa.count, len);
     const insert: []const Value = if (args.len > 2) args[2..] else &.{};
     const new_len = len - span.count + insert.len;
     if (new_len > limits.array_len_max) return Value.undef;
@@ -1459,7 +1594,9 @@ fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value)) bool {
     }
     if (src.is(.object)) {
         const o = src.as(Object);
-        const len_f = value.to_number(o.get_named(&host.heap.atoms, "length"));
+        // ToLength(Get(O,"length")) - re-entrant: an object length coerces through valueOf/toString
+        // (a symbol or no-primitive length is the spec's TypeError, staged on the host channel).
+        const len_f = arg_to_integer(host, o.get_named(&host.heap.atoms, "length")) orelse return false;
         if (!(len_f >= 1)) return true; // NaN/<=0 -> an empty result (ToLength clamps to 0)
         const fmax: f64 = @floatFromInt(limits.array_len_max);
         const length: usize = if (len_f >= fmax) limits.array_len_max else @intFromFloat(len_f);
@@ -1487,9 +1624,18 @@ fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value)) bool {
 fn js_array_from(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const src = common.arg_at(args, 0);
-    if (src.is(.undef) or src.is(.nul)) return Value.undef; // spec: a TypeError
+    if (src.is(.undef) or src.is(.nul)) {
+        host.throw_error(.type_error, "Array.from called on null or undefined");
+        return Value.undef;
+    }
     const map_fn = common.arg_at(args, 1);
     const has_map = args.len >= 2 and !map_fn.is(.undef);
+    // Spec step 3: a non-undefined mapfn that is not callable (a symbol, a plain object, ...) is a
+    // TypeError, raised before the source is gathered.
+    if (has_map and !is_callable(host, map_fn)) {
+        host.throw_error(.type_error, "Array.from mapper is not a function");
+        return Value.undef;
+    }
     const this_arg = common.arg_at(args, 2);
     var list: std.ArrayList(Value) = .empty;
     if (!from_gather(host, src, &list)) {
@@ -1734,6 +1880,39 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         // A non-nullish primitive receiver has no indices (ToObject-then-empty), so slice yields
         // an empty array; only a null/undefined receiver throws (covered in the throws battery).
         .{ "String(Array.prototype.slice.call(true).length)", "0" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Array: object index/length/element arguments re-enter valueOf/toString, byte-identical on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // An index / length / element argument the spec coerces with ToInteger/ToLength/ToString now
+    // re-enters the object's user valueOf/toString through the active VM. Every case ends in a
+    // STRING completion both backends must produce byte-identically while the heap returns to the
+    // registered baseline (the leak oracle).
+    const cases = [_][2][]const u8{
+        // A fromIndex / start / end object argument coerces via valueOf.
+        .{ "String([0,1,2].indexOf(0,{valueOf:function(){return 1}}))", "-1" },
+        .{ "[0,1,2,3,4].slice(0,{valueOf:function(){return 2}}).join(\",\")", "0,1" },
+        .{ "[1,2,3,4].splice({valueOf:function(){return 1}},{valueOf:function(){return 2}}).join(\",\")", "2,3" },
+        .{ "String([1,2,3].at({valueOf:function(){return -1}}))", "3" },
+        .{ "[0,0,0,0].fill(9,{valueOf:function(){return 1}},{valueOf:function(){return 3}}).join(\",\")", "0,9,9,0" },
+        // join / toString coerce an object element through its user toString.
+        .{ "[1,{toString:function(){return \"X\"}},3].join(\"-\")", "1-X-3" },
+        .{ "[{toString:function(){return \"a\"}}].toString()", "a" },
+        // An array-like receiver's length coerces via valueOf (ToLength).
+        .{ "Array.prototype.join.call({length:{valueOf:function(){return 2}},\"0\":\"p\",\"1\":\"q\"},\",\")", "p,q" },
+        // ToInteger of an object whose valueOf+toString yield non-primitives is a TypeError.
+        .{ "var r='no'; try { [1,2,3].slice({valueOf:function(){return {}},toString:function(){return {}}}) } catch(e){ r=e.name } r", "TypeError" },
+        // A Symbol index / length / depth argument is the spec ToNumber TypeError.
+        .{ "var r='no'; try { [1,2].copyWithin(0,Symbol()) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { [1,2].flat(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
+        // Array.from: a null source / non-callable mapper is the spec TypeError.
+        .{ "var r='no'; try { Array.from(null) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { Array.from([], Symbol()) } catch(e){ r=e.name } r", "TypeError" },
+        // Array.from maps an array-like whose length coerces via valueOf.
+        .{ "Array.from({length:{valueOf:function(){return 2}},\"0\":\"a\",\"1\":\"b\"}).join(\",\")", "a,b" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
