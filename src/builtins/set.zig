@@ -57,6 +57,17 @@ fn data_array(host: *Host, this: Value) ?*Array {
     return if (v.is(.array)) v.as(Array) else null;
 }
 
+// The elements Array of a Set instance, or a staged TypeError: the spec's RequireInternalSlot,
+// so a Set.prototype method called on a non-Set `this` (a primitive, a plain object, a Map, or
+// Set.prototype itself) is a TypeError rather than a silent undefined. The caller threads the
+// null through `orelse return Value.undef` after the throw is staged.
+fn data_array_or_throw(host: *Host, this: Value) ?*Array {
+    return data_array(host, this) orelse {
+        host.throw_error(.type_error, "Set.prototype method called on an incompatible receiver");
+        return null;
+    };
+}
+
 // The index of `key` in `arr` under SameValueZero, or null if absent. A bounded linear scan.
 fn index_of(arr: *const Array, key: Value) ?usize {
     for (arr.items, 0..) |elem, i| {
@@ -104,7 +115,7 @@ fn arr_clear(heap: *gc.Heap, arr: *Array) void {
 // throw).
 fn set_add(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const arr = data_array(host, this) orelse return Value.undef;
+    const arr = data_array_or_throw(host, this) orelse return Value.undef;
     const key = normalize_key(arg_at(args, 0));
     if (index_of(arr, key) == null) arr_push(host.heap, arr, key) catch return Value.undef;
     gc.dup(this); // the returned receiver is owned by the caller
@@ -114,14 +125,14 @@ fn set_add(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // Set.prototype.has(value): whether `value` is an element (SameValueZero).
 fn set_has(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const arr = data_array(host, this) orelse return Value.from_bool(false);
+    const arr = data_array_or_throw(host, this) orelse return Value.undef;
     return Value.from_bool(index_of(arr, arg_at(args, 0)) != null);
 }
 
 // Set.prototype.delete(value): remove `value` if present, returning whether it was there.
 fn set_delete(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const arr = data_array(host, this) orelse return Value.from_bool(false);
+    const arr = data_array_or_throw(host, this) orelse return Value.undef;
     if (index_of(arr, arg_at(args, 0))) |i| {
         assert(i < arr.items.len);
         arr_remove(host.heap, arr, i);
@@ -133,7 +144,7 @@ fn set_delete(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // Set.prototype.clear(): remove every element. Returns undefined.
 fn set_clear(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const arr = data_array(host, this) orelse return Value.undef;
+    const arr = data_array_or_throw(host, this) orelse return Value.undef;
     arr_clear(host.heap, arr);
     return Value.undef;
 }
@@ -142,7 +153,7 @@ fn set_clear(ctx: *anyopaque, this: Value, _: []const Value) Value {
 // `set.size()` rather than read `set.size`.
 fn set_size(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const arr = data_array(host, this) orelse return Value.undef;
+    const arr = data_array_or_throw(host, this) orelse return Value.undef;
     assert(arr.items.len <= limits.array_len_max);
     return Value.num(@floatFromInt(arr.items.len));
 }
@@ -155,9 +166,12 @@ fn set_size(ctx: *anyopaque, this: Value, _: []const Value) Value {
 // the second callback argument repeats the first.
 fn set_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const arr = data_array(host, this) orelse return Value.undef;
-    if (args.len < 1) return Value.undef;
-    const cb = args[0];
+    const arr = data_array_or_throw(host, this) orelse return Value.undef;
+    const cb = arg_at(args, 0);
+    if (!value.is_callable(cb, &host.heap.atoms)) {
+        host.throw_error(.type_error, "Set.prototype.forEach callback is not callable");
+        return Value.undef;
+    }
     const this_arg = arg_at(args, 1);
     var i: usize = 0;
     while (i < arr.items.len) : (i += 1) {

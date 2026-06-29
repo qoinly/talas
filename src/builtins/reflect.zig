@@ -58,9 +58,25 @@ fn reflect_get(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.undef;
 }
 
-// Reflect.set(target, key, value): the ordinary [[Set]] of an own data property; returns the
-// boolean success. A non-object target is a TypeError (now raised natively); a non-string key
-// is false (no symbol keys here).
+// The [[Writable]] of `key` as `obj` resolves it - its own slot, else the first holder on the
+// prototype chain, else (no such property anywhere) the default true. The data-property half of
+// OrdinarySet's ownDesc lookup; accessor descriptors are unmodelled, so every resolved key reads
+// as a data property.
+fn resolved_writable(heap: *gc.Heap, obj: *const Object, key: u32) bool {
+    if (obj.shape.find_slot_flags(key)) |sf| return sf.flags & value.attr_writable != 0;
+    if (value.object_proto_lookup(heap, obj, key)) |hit| {
+        if (hit.holder.shape.find_slot_flags(key)) |hsf| return hsf.flags & value.attr_writable != 0;
+    }
+    return true;
+}
+
+// Reflect.set(target, key, value[, receiver]): the ordinary [[Set]] of a data property, returning
+// the boolean success. A non-object target is a TypeError (raised natively); a non-string key is
+// false (no symbol keys here). OrdinarySetWithOwnDescriptor for the data subset: a non-writable
+// resolved property on the target is rejected; otherwise the write lands on the RECEIVER (the 4th
+// argument, defaulting to the target) - a non-object receiver, an existing non-writable own
+// property on it, or a new key on a non-extensible receiver each reject (false). Accessor (setter)
+// descriptors are out of subset.
 fn reflect_set(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -69,13 +85,25 @@ fn reflect_set(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     }
     if (args.len < 3 or !args[1].is(.string)) return Value.from_bool(false);
-    const obj = args[0].as(Object);
-    assert(obj.slots.len >= obj.shape.prop_count);
+    const target = args[0].as(Object);
+    assert(target.slots.len >= target.shape.prop_count);
     const key = host.heap.atoms.intern(host.heap.gpa, args[1].as(value.String).bytes) catch
         return Value.from_bool(false);
+    // The target's resolved data descriptor: a non-writable property cannot be set.
+    if (!resolved_writable(host.heap, target, key)) return Value.from_bool(false);
+    // The receiver (4th arg, else the target itself) takes the write; it must be an object.
+    const receiver = if (args.len > 3) args[3] else args[0];
+    if (!receiver.is(.object)) return Value.from_bool(false);
+    const recv = receiver.as(Object);
+    if (recv.shape.find_slot_flags(key)) |esf| {
+        // An existing own property on the receiver: a non-writable one rejects the write.
+        if (esf.flags & value.attr_writable == 0) return Value.from_bool(false);
+    } else if (!recv.extensible) {
+        return Value.from_bool(false); // CreateDataProperty on a non-extensible receiver fails
+    }
     const v = args[2];
-    gc.dup(v); // obj's slot owns its own ref; set transfers it in
-    obj.set(host.heap, key, v) catch {
+    gc.dup(v); // recv's slot owns its own ref; set transfers it in
+    recv.set(host.heap, key, v) catch {
         gc.drop(host.heap, v); // set failed before moving v in: release our ref
         return Value.from_bool(false);
     };
@@ -203,8 +231,139 @@ fn reflect_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value
     const key = host.heap.atoms.intern(host.heap.gpa, args[1].as(value.String).bytes) catch
         return Value.from_bool(false);
     const dd = common.read_data_descriptor(host.heap, args[2]);
+    // Reflect.defineProperty RETURNS the boolean success (where Object.defineProperty THROWS):
+    // a redefinition the data-property model forbids (a new key on a non-extensible object, or an
+    // incompatible change to a non-configurable key) yields false rather than mutating.
+    if (!descriptor_allowed(obj, key, dd)) return Value.from_bool(false);
     const ok = common.apply_descriptor(host.heap, obj, key, dd) catch return Value.from_bool(false);
     return Value.from_bool(ok);
+}
+
+// SameValue for the non-writable redefinition check: NaN equals NaN and +0 differs from -0,
+// unlike strict equality. Mirrors Object's same_value so the two reflective surfaces agree.
+fn same_value(a: Value, b: Value) bool {
+    if (a.is(.number) and b.is(.number)) {
+        const x = a.as_number();
+        const y = b.as_number();
+        if (std.math.isNan(x) and std.math.isNan(y)) return true;
+        if (x == 0 and y == 0) return std.math.signbit(x) == std.math.signbit(y);
+        return x == y;
+    }
+    return value.strict_equal(a, b);
+}
+
+// ValidateAndApplyPropertyDescriptor for the DATA-property subset: may `dd` be applied to `obj`'s
+// `key`? A brand-new key needs an extensible object; a non-configurable key rejects turning
+// configurable on, flipping enumerable, turning a non-writable key writable, or (while
+// non-writable) changing the stored value. Mirrors Object's descriptor_allowed. Pure.
+fn descriptor_allowed(obj: *const Object, key: u32, dd: common.DataDescriptor) bool {
+    const existing = obj.shape.find_slot_flags(key) orelse return obj.extensible;
+    if (existing.flags & value.attr_configurable != 0) return true;
+    if (dd.present & value.attr_configurable != 0 and dd.flags & value.attr_configurable != 0)
+        return false;
+    if (dd.present & value.attr_enumerable != 0 and
+        (dd.flags & value.attr_enumerable) != (existing.flags & value.attr_enumerable))
+        return false;
+    if (existing.flags & value.attr_writable == 0) {
+        if (dd.present & value.attr_writable != 0 and dd.flags & value.attr_writable != 0)
+            return false;
+        assert(existing.slot < obj.slots.len);
+        if (dd.has_value and !same_value(dd.value, obj.slots[existing.slot]))
+            return false;
+    }
+    return true;
+}
+
+// A fresh data-property descriptor {value, writable, enumerable, configurable} for `v` with the
+// three attribute bits read from `flags`, in the spec's FromPropertyDescriptor key order (so
+// Object.getOwnPropertyNames(desc) reads value,writable,enumerable,configurable). Returns ref 1;
+// errdefer unwinds on any allocation failure. Mirrors Object's object_descriptor_of so the two
+// reflective surfaces report a key's attributes identically.
+fn descriptor_of(host: *Host, v: Value, flags: u8) gc.Error!Value {
+    const desc = try value.new_object(host.heap);
+    errdefer gc.drop(host.heap, Value.ref(desc));
+    gc.dup(v); // the descriptor's `value` slot owns its own ref
+    desc.set_named(host.heap, "value", v) catch |e| {
+        gc.drop(host.heap, v); // set failed before moving v in: release our ref
+        return e;
+    };
+    try desc.set_named(host.heap, "writable", Value.from_bool(flags & value.attr_writable != 0));
+    try desc.set_named(host.heap, "enumerable", Value.from_bool(flags & value.attr_enumerable != 0));
+    try desc.set_named(host.heap, "configurable", Value.from_bool(flags & value.attr_configurable != 0));
+    return Value.ref(desc);
+}
+
+// Reflect.getOwnPropertyDescriptor(target, key): for an own data property, a fresh descriptor
+// {value, writable, enumerable, configurable} reporting the key's real attribute bits; undefined
+// when the key is not an own property. A non-object target is a TypeError (raised natively). Only
+// own (not inherited) keys, like the spec's [[GetOwnProperty]].
+fn reflect_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    if (args.len < 1 or !args[0].is(.object)) {
+        host.throw_error(.type_error, "Reflect.getOwnPropertyDescriptor called on non-object");
+        return Value.undef;
+    }
+    const obj = args[0].as(Object);
+    assert(obj.slots.len >= obj.shape.prop_count);
+    const key = read_key(host, common.arg_at(args, 1)) orelse return Value.undef;
+    const sf = obj.shape.find_slot_flags(key) orelse return Value.undef;
+    assert(sf.slot < obj.slots.len);
+    return descriptor_of(host, obj.slots[sf.slot], sf.flags) catch Value.undef;
+}
+
+// Reflect.apply(target, thisArgument, argumentsList): invoke target's [[Call]] with the given
+// `this` and the argumentsList spread as the arguments, returning the call result (owned). A
+// non-callable target, or an argumentsList that is not an array (the subset's only array-like),
+// is a TypeError (raised natively).
+fn reflect_apply(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const target = common.arg_at(args, 0);
+    if (!value.is_callable(target, &host.heap.atoms)) {
+        host.throw_error(.type_error, "Reflect.apply target is not callable");
+        return Value.undef;
+    }
+    const this_arg = common.arg_at(args, 1);
+    const list = common.arg_at(args, 2);
+    if (!list.is(.array)) {
+        host.throw_error(.type_error, "Reflect.apply argumentsList is not array-like");
+        return Value.undef;
+    }
+    const items = list.as(value.Array).items;
+    if (items.len > limits.call_args_max) {
+        host.throw_error(.range_error, "Reflect.apply argument count exceeds the limit");
+        return Value.undef;
+    }
+    return host.call_with_this(target, this_arg, items) catch Value.undef;
+}
+
+// Reflect.isExtensible(target): the target's extensibility bit. A non-object target is a TypeError
+// (raised natively); an array is always extensible in this model.
+fn reflect_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const target = common.arg_at(args, 0);
+    if (target.is(.array)) return Value.from_bool(true);
+    if (!target.is(.object)) {
+        host.throw_error(.type_error, "Reflect.isExtensible called on non-object");
+        return Value.undef;
+    }
+    return Value.from_bool(target.as(Object).extensible);
+}
+
+// Reflect.preventExtensions(target): mark the target non-extensible (its set path then rejects a
+// new key) and return true. A non-object target is a TypeError (raised natively).
+fn reflect_prevent_extensions(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const target = common.arg_at(args, 0);
+    if (!target.is(.object)) {
+        host.throw_error(.type_error, "Reflect.preventExtensions called on non-object");
+        return Value.undef;
+    }
+    target.as(Object).extensible = false;
+    return Value.from_bool(true);
 }
 
 /// Builds the `Reflect` namespace object on the GC heap, like Math/JSON: native functions
@@ -219,7 +378,11 @@ pub fn build_reflect(heap: *gc.Heap) gc.Error!*Object {
     try o.set_named(heap, "getPrototypeOf", Value.from_native(&reflect_get_proto));
     try o.set_named(heap, "setPrototypeOf", Value.from_native(&reflect_set_proto));
     try o.set_named(heap, "defineProperty", Value.from_native(&reflect_define_property));
-    assert(o.shape.prop_count == 7);
+    try o.set_named(heap, "getOwnPropertyDescriptor", Value.from_native(&reflect_get_own_descriptor));
+    try o.set_named(heap, "apply", Value.from_native(&reflect_apply));
+    try o.set_named(heap, "isExtensible", Value.from_native(&reflect_is_extensible));
+    try o.set_named(heap, "preventExtensions", Value.from_native(&reflect_prevent_extensions));
+    assert(o.shape.prop_count == 11);
     return o;
 }
 
