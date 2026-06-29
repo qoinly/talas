@@ -33,6 +33,9 @@ const function_b = @import("builtins/function.zig");
 const error_b = @import("builtins/error.zig");
 const set_b = @import("builtins/set.zig");
 const map_b = @import("builtins/map.zig");
+const weakmap_b = @import("builtins/weakmap.zig");
+const weakset_b = @import("builtins/weakset.zig");
+const weakref_b = @import("builtins/weakref.zig");
 const globals_b = @import("builtins/globals.zig");
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
@@ -2217,6 +2220,27 @@ pub fn register_map(engine: *Engine) !void {
     try map_b.register_map(&engine.globals, &engine.heap);
 }
 
+/// Registers the `WeakMap` global (the constructable `new WeakMap([entries])` and WeakMap.prototype:
+/// set/get/has/delete). A WeakMap instance is a plain object backed by parallel ordered key/value
+/// arrays under reserved keys; a non-object key is a TypeError (strong-ref backing, no GC weakness).
+pub fn register_weakmap(engine: *Engine) !void {
+    try weakmap_b.register_weakmap(&engine.globals, &engine.heap);
+}
+
+/// Registers the `WeakSet` global (the constructable `new WeakSet([iterable])` and WeakSet.prototype:
+/// add/has/delete). A WeakSet instance is a plain object backed by an ordered elements array under a
+/// reserved key; a non-object value is a TypeError (strong-ref backing, no GC weakness).
+pub fn register_weakset(engine: *Engine) !void {
+    try weakset_b.register_weakset(&engine.globals, &engine.heap);
+}
+
+/// Registers the `WeakRef` global (the constructable `new WeakRef(target)` and WeakRef.prototype:
+/// deref). A WeakRef instance is a plain object holding its target under a reserved key; a non-object
+/// target is a TypeError (strong-ref backing, so deref always returns the live target).
+pub fn register_weakref(engine: *Engine) !void {
+    try weakref_b.register_weakref(&engine.globals, &engine.heap);
+}
+
 /// Registers the bare URI globals (encodeURI/decodeURI/encodeURIComponent/decodeURIComponent).
 pub fn register_globals(engine: *Engine) !void {
     try globals_b.register_globals(&engine.globals, &engine.heap);
@@ -2243,6 +2267,9 @@ const std_registrars = .{
     register_error,
     register_set,
     register_map,
+    register_weakmap,
+    register_weakset,
+    register_weakref,
     register_globals,
 };
 
