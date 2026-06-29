@@ -20,16 +20,69 @@ const Globals = host_iface.Globals;
 // Each method borrows `this` (the VM owns and drops the receiver). A method that keeps
 // or returns a reference dups/transfers it; a fresh result is a new owned reference.
 
+// ToObject for the READ paths of the reflection methods: the property-bearing Object behind a
+// value. A plain object is itself; a function (closure) exposes its lazily-built own-property
+// object when one exists (null before its first own write); any other kind - a primitive box, an
+// array's index storage - has no readable named-property Object here.
+fn reflect_object(v: Value) ?*Object {
+    return switch (v.kind()) {
+        .object => v.as(Object),
+        .closure => v.as(value.Closure).props,
+        else => null,
+    };
+}
+
+// ToPrimitive(obj, hint string): invoke the object's user toString then valueOf by re-entering the
+// VM (host.call_with_this), returning the first PRIMITIVE result (OWNED by the caller). An error
+// when neither is callable-and-primitive-yielding, or a probed method itself threw; the thrown
+// value is already released at the call boundary (the VM drops it), so the caller falls back to a
+// default coercion. `obj`'s ref is borrowed (call_with_this dups what it keeps).
+fn to_primitive_string(host: *Host, obj: *Object) !Value {
+    const recv = Value.ref(obj); // BORROWED by call_with_this; not dropped here
+    for (value.to_primitive_methods(.string)) |name| {
+        const k = try host.heap.atoms.intern(host.heap.gpa, name);
+        const method = value.get_method(host.heap, obj, k);
+        if (!value.is_callable(method, &host.heap.atoms)) continue;
+        const r = try host.call_with_this(method, recv, &.{});
+        if (value.is_primitive(r)) return r; // owned
+        gc.drop(host.heap, r); // an object result: try the next method
+    }
+    return error.NotPrimitive;
+}
+
+// ToPropertyKey(arg) reduced to its string name (this subset has no symbol keys). A string passes
+// through; a number/boolean/null/undefined coerces by ToString; an OBJECT key is run through
+// ToPrimitive(string) - its user toString/valueOf invoked via a VM re-entry - then ToString'd. The
+// returned slice lives in host.arena. A re-entry failure falls back to a plain ToString.
+fn to_property_key(host: *Host, key: Value) std.mem.Allocator.Error![]const u8 {
+    if (key.is(.object)) {
+        if (to_primitive_string(host, key.as(Object))) |prim| {
+            defer gc.drop(host.heap, prim);
+            // value.to_string BORROWS a string primitive's bytes; copy into the arena so the
+            // returned slice outlives the drop of `prim` on the deferred line above.
+            const s = try value.to_string(host.arena, prim);
+            return host.arena.dupe(u8, s);
+        } else |_| {}
+    }
+    return value.to_string(host.arena, key);
+}
+
 fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object)) return Value.from_bool(false);
+    // ToObject(this): a null/undefined receiver is the spec TypeError (reachable via
+    // hasOwnProperty.call(undefined, ...)); a primitive boxes to a wrapper with no own key here.
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Object.prototype.hasOwnProperty called on null or undefined");
+        return Value.undef;
+    }
+    const obj = reflect_object(this) orelse return Value.from_bool(false);
     // ToPropertyKey: coerce a non-string key to its string form. lookup (not intern): a
     // never-seen key is a property of no object, and an adversarial computed key must not grow
     // the atom table.
-    const name = value.to_string(host.arena, common.arg_at(args, 0)) catch
+    const name = to_property_key(host, common.arg_at(args, 0)) catch
         return Value.from_bool(false);
     const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
-    return Value.from_bool(this.as(Object).shape.find_slot(key) != null);
+    return Value.from_bool(obj.shape.find_slot(key) != null);
 }
 
 // The `[object Tag]` body of Object.prototype.toString for `this`. The builtin tag is read
@@ -65,6 +118,12 @@ fn object_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
 /// locale machinery this yields the same builtin tag as toString for the receiver.
 fn object_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    // The spec body is `this.toString()`: a null/undefined receiver reads `toString` off
+    // undefined - a TypeError (reachable via toLocaleString.call(undefined)).
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Object.prototype.toLocaleString called on null or undefined");
+        return Value.undef;
+    }
     const s = value.new_string(host.heap, object_tag(host, this)) catch return Value.undef;
     return Value.ref(s);
 }
@@ -74,6 +133,11 @@ fn object_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value
 /// empty object stands in.
 fn object_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    // ToObject(this): null/undefined throw (reachable via valueOf.call(undefined)).
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Object.prototype.valueOf called on null or undefined");
+        return Value.undef;
+    }
     if (this.is(.object) or this.is(.array)) {
         gc.dup(this); // the returned reference is owned by the caller
         return this;
@@ -88,10 +152,17 @@ fn object_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
 /// or `v` is false (no boxing, no chain).
 fn object_is_prototype_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object)) return Value.from_bool(false);
-    const target = this.as(Object);
+    // Spec order: a non-object argument V short-circuits to false BEFORE ToObject(this), so
+    // isPrototypeOf.call(null, primitive) is false (not a throw); only an object V reaches the
+    // ToObject(this) step, where a null/undefined receiver is the TypeError.
     const v = common.arg_at(args, 0);
     if (!v.is(.object)) return Value.from_bool(false);
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Object.prototype.isPrototypeOf called on null or undefined");
+        return Value.undef;
+    }
+    if (!this.is(.object)) return Value.from_bool(false);
+    const target = this.as(Object);
     const intrinsic = host.heap.kind_proto[@intFromEnum(value.Kind.object)];
     var holder = v.as(Object).shape.proto orelse intrinsic orelse return Value.from_bool(false);
     var depth: u32 = 0;
@@ -114,11 +185,16 @@ fn object_is_prototype_of(ctx: *anyopaque, this: Value, args: []const Value) Val
 /// never grows the atom table. A non-object receiver is false.
 fn object_property_is_enumerable(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object)) return Value.from_bool(false);
-    const name = value.to_string(host.arena, common.arg_at(args, 0)) catch
+    // ToObject(this): null/undefined throw (reachable via .call(undefined, key)).
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Object.prototype.propertyIsEnumerable called on null or undefined");
+        return Value.undef;
+    }
+    const obj = reflect_object(this) orelse return Value.from_bool(false);
+    const name = to_property_key(host, common.arg_at(args, 0)) catch
         return Value.from_bool(false);
     const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
-    const sf = this.as(Object).shape.find_slot_flags(key) orelse return Value.from_bool(false);
+    const sf = obj.shape.find_slot_flags(key) orelse return Value.from_bool(false);
     return Value.from_bool(sf.flags & value.attr_enumerable != 0);
 }
 
@@ -664,6 +740,29 @@ fn object_define_from(host: *Host, target: *Object, descs: *const Object) gc.Err
     assert(descs.slots.len >= n);
     const scratch = host.arena.alloc(u32, n) catch return error.OutOfMemory;
     const count = value.own_enum_atoms(descs, scratch);
+    // ToPropertyDescriptor: a primitive descriptor is the spec TypeError (e.g.
+    // `defineProperties(o, {p: null})` or `{p: ''}`). The spec reads each enumerable descriptor via
+    // [[Get]] and throws before any is applied. We can only throw when the map is UNAMBIGUOUSLY a
+    // pure-primitive descriptors object - every enumerable own descriptor a concrete (non-undefined)
+    // primitive - because the engine over-reports enumerable own keys on built-in/boxed objects
+    // (Math's numeric constants, an Error's `stack`, a String wrapper's internal slot + `length`)
+    // that the spec keeps non-enumerable; such a map always carries at least one real OBJECT
+    // descriptor alongside the spurious primitives, so requiring ALL to be primitive screens those
+    // false positives out. An `undefined` slot is an unmodelled accessor descriptor (a getter the
+    // spec would invoke), kept lenient too.
+    var all_primitive = count > 0;
+    for (scratch[0..count]) |a| {
+        const slot = descs.shape.find_slot(a).?;
+        const dv = descs.slots[slot];
+        if (dv.is(.undef) or !is_primitive(dv)) {
+            all_primitive = false;
+            break;
+        }
+    }
+    if (all_primitive) {
+        host.throw_error(.type_error, "Property description must be an object");
+        return;
+    }
     for (scratch[0..count]) |a| {
         const slot = descs.shape.find_slot(a).?;
         const dd = common.read_data_descriptor(host.heap, descs.slots[slot]);
@@ -742,8 +841,8 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     }
     const obj = o.as(Object);
     assert(obj.slots.len >= obj.shape.prop_count);
-    // ToPropertyKey: coerce a non-string key (number/boolean/...) to its string form.
-    const name = value.to_string(host.arena, common.arg_at(args, 1)) catch return Value.undef;
+    // ToPropertyKey: coerce a non-string key (number/boolean/object via toString...) to its form.
+    const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
     const key = host.heap.atoms.intern(host.heap.gpa, name) catch return Value.undef;
     const dd = common.read_data_descriptor(host.heap, desc_v);
     if (!descriptor_allowed(obj, key, dd)) {
@@ -790,10 +889,11 @@ fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Val
     // Object.getOwnPropertyDescriptor(this, k) working at top level; once a global object lands,
     // this should rejoin the null branch and throw. A primitive likewise boxes to a wrapper with
     // no readable own DATA property here (string index slots are unmodelled): undefined.
-    if (!o.is(.object)) return Value.undef;
-    const obj = o.as(Object);
-    // ToPropertyKey: coerce a non-string key to its string form before the lookup.
-    const name = value.to_string(host.arena, common.arg_at(args, 1)) catch return Value.undef;
+    // ToObject for the read: a plain object reads its own slots, a function its own-property
+    // object; a primitive (or undefined top-level `this`) has no readable own data property here.
+    const obj = reflect_object(o) orelse return Value.undef;
+    // ToPropertyKey: coerce a non-string key (object via toString...) to its string form.
+    const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
     const key = host.heap.atoms.lookup(name) orelse return Value.undef;
     const sf = obj.shape.find_slot_flags(key) orelse return Value.undef;
     assert(sf.slot < obj.slots.len);
@@ -859,12 +959,12 @@ fn object_has_own_static(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Object.hasOwn called on null or undefined");
         return Value.undef;
     }
-    if (!o.is(.object)) return Value.from_bool(false);
-    // ToPropertyKey: coerce a non-string key (looked up, never interned).
-    const name = value.to_string(host.arena, common.arg_at(args, 1)) catch
+    const obj = reflect_object(o) orelse return Value.from_bool(false);
+    // ToPropertyKey: coerce a non-string key (object via toString...); looked up, never interned.
+    const name = to_property_key(host, common.arg_at(args, 1)) catch
         return Value.from_bool(false);
     const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
-    return Value.from_bool(o.as(Object).shape.find_slot(key) != null);
+    return Value.from_bool(obj.shape.find_slot(key) != null);
 }
 
 /// Object.preventExtensions(o): mark `o` non-extensible so its set_prop add path rejects every
