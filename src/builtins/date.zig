@@ -332,76 +332,81 @@ fn instance_time(host: *Host, this: Value) ?i64 {
     return @intFromFloat(t);
 }
 
-// getTime / valueOf: the raw stored time value (a number, NaN for an invalid Date), or undefined
-// when `this` is not a Date instance.
+// thisTimeValue or a staged TypeError: the RAW stored time (NaN included) of a Date instance,
+// or null after staging a TypeError when `this` is not a Date (a primitive, or a plain object
+// with no [[DateValue]] slot - e.g. Date.prototype itself). Every Date.prototype method begins
+// with this abstract op; the caller threads null through `orelse return Value.undef` and the VM
+// re-raises the staged error after the native returns.
+fn this_time_or_throw(host: *Host, this: Value) ?f64 {
+    if (date_time_raw(host, this)) |raw| return raw;
+    host.throw_error(.type_error, "Date.prototype method called on a non-Date");
+    return null;
+}
+
+// getTime / valueOf: the raw stored time value (a number, NaN for an invalid Date). A non-Date
+// receiver is a TypeError (thisTimeValue), now raised natively.
 fn date_get_time(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object)) return Value.undef;
-    const v = this.as(Object).get_named(&host.heap.atoms, date_value_key);
-    return if (v.is(.number)) v else Value.undef;
+    const t = this_time_or_throw(host, this) orelse return Value.undef;
+    return Value.num(t);
+}
+
+// A UTC calendar-field getter: thisTimeValue (a TypeError on a non-Date receiver), then NaN for
+// an invalid Date, else the named field of the decomposed time. The one shared body keeps every
+// getter to a single line and routes each through the spec's thisTimeValue throw.
+fn getter_field(host: *Host, this: Value, comptime field_name: []const u8) Value {
+    const raw = this_time_or_throw(host, this) orelse return Value.undef;
+    if (!std.math.isFinite(raw)) return Value.num(std.math.nan(f64));
+    return Value.num(@floatFromInt(@field(decompose(@intFromFloat(raw)), field_name)));
 }
 
 fn date_get_full_year(ctx: *anyopaque, this: Value, _: []const Value) Value {
-    const host: *Host = @ptrCast(@alignCast(ctx));
-    const t = instance_time(host, this) orelse return Value.num(std.math.nan(f64));
-    return Value.num(@floatFromInt(decompose(t).year));
+    return getter_field(@ptrCast(@alignCast(ctx)), this, "year");
 }
 
 fn date_get_month(ctx: *anyopaque, this: Value, _: []const Value) Value {
-    const host: *Host = @ptrCast(@alignCast(ctx));
-    const t = instance_time(host, this) orelse return Value.num(std.math.nan(f64));
-    return Value.num(@floatFromInt(decompose(t).month));
+    return getter_field(@ptrCast(@alignCast(ctx)), this, "month");
 }
 
 fn date_get_date(ctx: *anyopaque, this: Value, _: []const Value) Value {
-    const host: *Host = @ptrCast(@alignCast(ctx));
-    const t = instance_time(host, this) orelse return Value.num(std.math.nan(f64));
-    return Value.num(@floatFromInt(decompose(t).day));
+    return getter_field(@ptrCast(@alignCast(ctx)), this, "day");
 }
 
 fn date_get_day(ctx: *anyopaque, this: Value, _: []const Value) Value {
-    const host: *Host = @ptrCast(@alignCast(ctx));
-    const t = instance_time(host, this) orelse return Value.num(std.math.nan(f64));
-    return Value.num(@floatFromInt(decompose(t).weekday));
+    return getter_field(@ptrCast(@alignCast(ctx)), this, "weekday");
 }
 
 fn date_get_hours(ctx: *anyopaque, this: Value, _: []const Value) Value {
-    const host: *Host = @ptrCast(@alignCast(ctx));
-    const t = instance_time(host, this) orelse return Value.num(std.math.nan(f64));
-    return Value.num(@floatFromInt(decompose(t).hours));
+    return getter_field(@ptrCast(@alignCast(ctx)), this, "hours");
 }
 
 fn date_get_minutes(ctx: *anyopaque, this: Value, _: []const Value) Value {
-    const host: *Host = @ptrCast(@alignCast(ctx));
-    const t = instance_time(host, this) orelse return Value.num(std.math.nan(f64));
-    return Value.num(@floatFromInt(decompose(t).minutes));
+    return getter_field(@ptrCast(@alignCast(ctx)), this, "minutes");
 }
 
 fn date_get_seconds(ctx: *anyopaque, this: Value, _: []const Value) Value {
-    const host: *Host = @ptrCast(@alignCast(ctx));
-    const t = instance_time(host, this) orelse return Value.num(std.math.nan(f64));
-    return Value.num(@floatFromInt(decompose(t).seconds));
+    return getter_field(@ptrCast(@alignCast(ctx)), this, "seconds");
 }
 
 fn date_get_millis(ctx: *anyopaque, this: Value, _: []const Value) Value {
-    const host: *Host = @ptrCast(@alignCast(ctx));
-    const t = instance_time(host, this) orelse return Value.num(std.math.nan(f64));
-    return Value.num(@floatFromInt(decompose(t).millis));
+    return getter_field(@ptrCast(@alignCast(ctx)), this, "millis");
 }
 
 // getTimezoneOffset: the engine has no local time zone, so the offset is 0 (NaN for an invalid
-// Date).
+// Date). A non-Date receiver is a TypeError (thisTimeValue), now raised natively.
 fn date_get_tz_offset(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    _ = instance_time(host, this) orelse return Value.num(std.math.nan(f64));
+    const raw = this_time_or_throw(host, this) orelse return Value.undef;
+    if (!std.math.isFinite(raw)) return Value.num(std.math.nan(f64));
     return Value.num(0);
 }
 
-// setTime(ms): store TimeClip(ms) as the instance's time and return it. A non-Date receiver is
-// undefined (a spec TypeError this subset cannot throw).
+// setTime(ms): store TimeClip(ms) as the instance's time and return it. thisTimeValue validates
+// the receiver FIRST (a non-Date is a TypeError, now raised natively), before coercing the
+// argument - so the validation precedes any input coercion.
 fn date_set_time(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object)) return Value.undef;
+    _ = this_time_or_throw(host, this) orelse return Value.undef;
     const t = time_clip(value.to_number(arg_at(args, 0)));
     this.as(Object).set_named(host.heap, date_value_key, Value.num(t)) catch return Value.undef;
     return Value.num(t);
@@ -448,10 +453,10 @@ fn setter_invalid(host: *Host, this: Value) Value {
 
 // setFullYear(year[, month[, date]]) / setUTCFullYear (no local zone, so identical): replace the
 // year (and optionally month/date), keeping the time-of-day, and revive an invalid Date from the
-// epoch. A non-Date receiver is undefined (a spec TypeError this subset cannot throw).
+// epoch. A non-Date receiver is a TypeError (thisTimeValue), now raised natively.
 fn date_set_full_year(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object)) return Value.undef;
+    if (this_time_or_throw(host, this) == null) return Value.undef;
     const f = setter_fields(host, this, true) orelse return setter_invalid(host, this);
     assert(f.month >= 0 and f.month <= 11);
     assert(f.day >= 1 and f.day <= 31);
@@ -468,7 +473,7 @@ fn date_set_full_year(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // setMonth(month[, date]): replace the month (and optionally date). An invalid Date stays invalid.
 fn date_set_month(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object)) return Value.undef;
+    if (this_time_or_throw(host, this) == null) return Value.undef;
     const f = setter_fields(host, this, false) orelse return setter_invalid(host, this);
     assert(f.month >= 0 and f.month <= 11);
     assert(f.day >= 1 and f.day <= 31);
@@ -485,7 +490,7 @@ fn date_set_month(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // setDate(date): replace the day of the month. An invalid Date stays invalid.
 fn date_set_date(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object)) return Value.undef;
+    if (this_time_or_throw(host, this) == null) return Value.undef;
     const f = setter_fields(host, this, false) orelse return setter_invalid(host, this);
     assert(f.month >= 0 and f.month <= 11);
     assert(f.hours >= 0 and f.hours <= 23);
@@ -503,7 +508,7 @@ fn date_set_date(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // trailing field defaulting to the current value. An invalid Date stays invalid.
 fn date_set_hours(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object)) return Value.undef;
+    if (this_time_or_throw(host, this) == null) return Value.undef;
     const f = setter_fields(host, this, false) orelse return setter_invalid(host, this);
     assert(f.minutes >= 0 and f.minutes <= 59);
     assert(f.seconds >= 0 and f.seconds <= 59);
@@ -520,7 +525,7 @@ fn date_set_hours(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // setMinutes(min[, sec[, ms]]): replace the minutes (and optionally seconds/ms), keeping hours.
 fn date_set_minutes(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object)) return Value.undef;
+    if (this_time_or_throw(host, this) == null) return Value.undef;
     const f = setter_fields(host, this, false) orelse return setter_invalid(host, this);
     assert(f.hours >= 0 and f.hours <= 23);
     assert(f.seconds >= 0 and f.seconds <= 59);
@@ -537,7 +542,7 @@ fn date_set_minutes(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // setSeconds(sec[, ms]): replace the seconds (and optionally ms), keeping hours and minutes.
 fn date_set_seconds(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object)) return Value.undef;
+    if (this_time_or_throw(host, this) == null) return Value.undef;
     const f = setter_fields(host, this, false) orelse return setter_invalid(host, this);
     assert(f.hours >= 0 and f.hours <= 23);
     assert(f.minutes >= 0 and f.minutes <= 59);
@@ -554,7 +559,7 @@ fn date_set_seconds(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // setMilliseconds(ms): replace the millisecond field, keeping every other field.
 fn date_set_millis(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object)) return Value.undef;
+    if (this_time_or_throw(host, this) == null) return Value.undef;
     const f = setter_fields(host, this, false) orelse return setter_invalid(host, this);
     assert(f.hours >= 0 and f.hours <= 23);
     assert(f.seconds >= 0 and f.seconds <= 59);
@@ -568,19 +573,20 @@ fn date_set_millis(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return store_time(host, this, make_time_value(y, mo, d, h, mi, s, ms));
 }
 
-// getYear() (Annex B): YearFromTime - 1900 for the instance, NaN for an invalid Date. Distinct
-// from getFullYear, which returns the full year.
+// getYear() (Annex B): YearFromTime - 1900 for the instance, NaN for an invalid Date, a TypeError
+// (thisTimeValue) on a non-Date receiver. Distinct from getFullYear, which returns the full year.
 fn date_get_year(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const t = instance_time(host, this) orelse return Value.num(std.math.nan(f64));
-    return Value.num(@floatFromInt(decompose(t).year - 1900));
+    const raw = this_time_or_throw(host, this) orelse return Value.undef;
+    if (!std.math.isFinite(raw)) return Value.num(std.math.nan(f64));
+    return Value.num(@floatFromInt(decompose(@intFromFloat(raw)).year - 1900));
 }
 
 // setYear(year) (Annex B): like setFullYear with one argument, but a year in 0..99 maps to
 // 1900+year. Revives an invalid Date from the epoch; a NaN year argument stores NaN.
 fn date_set_year(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.object)) return Value.undef;
+    if (this_time_or_throw(host, this) == null) return Value.undef;
     const f = setter_fields(host, this, true) orelse return setter_invalid(host, this);
     assert(f.month >= 0 and f.month <= 11);
     assert(f.day >= 1 and f.day <= 31);
@@ -652,7 +658,7 @@ fn string_result(host: *Host, text: []const u8) Value {
 fn date_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const t = instance_time(host, this) orelse {
-        if (date_time_raw(host, this) == null) return Value.undef; // not a Date
+        _ = this_time_or_throw(host, this) orelse return Value.undef; // non-Date -> TypeError
         return string_result(host, "Invalid Date");
     };
     const f = decompose(t);
@@ -670,7 +676,7 @@ fn date_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
 fn date_to_date_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const t = instance_time(host, this) orelse {
-        if (date_time_raw(host, this) == null) return Value.undef;
+        _ = this_time_or_throw(host, this) orelse return Value.undef; // non-Date -> TypeError
         return string_result(host, "Invalid Date");
     };
     const text = format_date_part(host.arena, decompose(t)) catch return Value.undef;
@@ -681,7 +687,7 @@ fn date_to_date_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
 fn date_to_time_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const t = instance_time(host, this) orelse {
-        if (date_time_raw(host, this) == null) return Value.undef;
+        _ = this_time_or_throw(host, this) orelse return Value.undef; // non-Date -> TypeError
         return string_result(host, "Invalid Date");
     };
     const time_part = format_time_part(host.arena, decompose(t)) catch return Value.undef;
@@ -697,7 +703,7 @@ fn date_to_time_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
 fn date_to_utc_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const t = instance_time(host, this) orelse {
-        if (date_time_raw(host, this) == null) return Value.undef;
+        _ = this_time_or_throw(host, this) orelse return Value.undef; // non-Date -> TypeError
         return string_result(host, "Invalid Date");
     };
     const f = decompose(t);
@@ -1061,7 +1067,7 @@ test "Date.prototype: the field SETTERS match the oracle on both backends" {
         .{ "String(new Date(0).getYear())", "70" },
         .{ "var d=new Date(0); d.setYear(99); String(d.getUTCFullYear())", "1999" },
         .{ "var d=new Date(0); d.setYear(2025); String(d.getUTCFullYear())", "2025" },
-        // a non-Date receiver yields undefined (the spec TypeError this subset cannot throw).
+        // setFullYear is not inherited by a number (its proto is Number.prototype, not Date).
         .{ "String((5).setFullYear)", "undefined" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
@@ -1087,6 +1093,41 @@ test "Date.prototype: the human-readable string forms match the oracle on both b
         .{ "new Date(Number.NaN).toUTCString()", "Invalid Date" },
         // toLocale* alias the plain forms (no Intl in subset).
         .{ "new Date(0).toLocaleDateString()", "Thu Jan 01 1970" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Date.prototype: thisTimeValue throws a TypeError on a non-Date receiver on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // Every Date.prototype method begins with thisTimeValue: a primitive receiver, or a plain
+    // object / Date.prototype itself (no [[DateValue]] slot), is a TypeError. Each is caught and
+    // its `name` taken (a string completion), so both backends agree byte-for-byte and the heap
+    // returns to baseline. An INVALID (NaN) Date is still a Date, so its getters yield NaN and its
+    // string forms yield "Invalid Date" (no throw) - the throw is reserved for a foreign `this`.
+    const cases = [_][2][]const u8{
+        // getters reached through the first-class native via .call on a primitive `this`.
+        .{ "var r=''; try { Date.prototype.getTime.call(0) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Date.prototype.getFullYear.call(null) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Date.prototype.getUTCHours.call(\"x\") } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Date.prototype.getTimezoneOffset.call(true) } catch(e){ r = e.name } r", "TypeError" },
+        // a plain object and Date.prototype itself have no [[DateValue]] slot.
+        .{ "var r=''; try { Date.prototype.getTime.call({}) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Date.prototype.getTime() } catch(e){ r = e.name } r", "TypeError" },
+        // setters validate the receiver before any input coercion.
+        .{ "var r=''; try { Date.prototype.setTime.call(0, 1) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Date.prototype.setFullYear.call(undefined, 2000) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Date.prototype.setMonth.call({}, 5) } catch(e){ r = e.name } r", "TypeError" },
+        // the string forms throw on a non-Date too (thisTimeValue precedes formatting).
+        .{ "var r=''; try { Date.prototype.toString.call(0) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Date.prototype.toUTCString.call({}) } catch(e){ r = e.name } r", "TypeError" },
+        // a genuine instance, not just a name match.
+        .{ "var r=false; try { Date.prototype.getTime.call(0) } catch(e){ r = e instanceof TypeError } String(r)", "true" },
+        // an invalid (NaN) Date is STILL a Date: its getters yield NaN, its toString "Invalid Date".
+        .{ "String(new Date(Number.NaN).getUTCFullYear())", "NaN" },
+        .{ "new Date(Number.NaN).toString()", "Invalid Date" },
+        // a valid receiver still works (the throw path does not shadow the success path).
+        .{ "String(new Date(0).getUTCFullYear())", "1970" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
