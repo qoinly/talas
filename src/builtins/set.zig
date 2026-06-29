@@ -20,6 +20,7 @@ const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -32,16 +33,6 @@ const arg_at = common.arg_at;
 // The elements Array lives under this reserved key (a leading NUL the lexer cannot produce, so it
 // reads as no ordinary property), like Date's time-value key and the call/construct handler keys.
 const set_data_key = "\x00set";
-
-// SameValueZero: strict equality, except NaN matches NaN, so a stored NaN is found again (strict
-// `===` would miss it). +0 and -0 already compare equal under strict_equal's number `==`.
-fn same_value_zero(a: Value, b: Value) bool {
-    if (value.strict_equal(a, b)) return true;
-    if (a.is(.number) and b.is(.number)) {
-        return std.math.isNan(a.as_number()) and std.math.isNan(b.as_number());
-    }
-    return false;
-}
 
 // The spec stores -0 as +0 (so a later has(+0) finds it and forEach yields +0). Any other value
 // passes through unchanged. The result is borrowed (an immediate or the caller's value).
@@ -68,11 +59,12 @@ fn data_array_or_throw(host: *Host, this: Value) ?*Array {
     };
 }
 
-// The index of `key` in `arr` under SameValueZero, or null if absent. A bounded linear scan.
+// The index of `key` in `arr` under SameValueZero (the shared sec.7.2.11 abstract op: NaN matches
+// NaN, +0 and -0 are equal), or null if absent. A bounded linear scan.
 fn index_of(arr: *const Array, key: Value) ?usize {
     for (arr.items, 0..) |elem, i| {
         assert(i < limits.array_len_max);
-        if (same_value_zero(elem, key)) return i;
+        if (abstract_ops.same_value_zero(elem, key)) return i;
     }
     return null;
 }

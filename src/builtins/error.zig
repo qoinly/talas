@@ -16,6 +16,7 @@ const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -48,51 +49,30 @@ fn has_in_chain(host: *Host, obj: *Object, name: []const u8) bool {
     return value.object_proto_lookup(host.heap, obj, key) != null;
 }
 
-// OrdinaryToPrimitive on an OBJECT, re-entering its user valueOf/toString through the active VM
-// (host.call_with_this), so an Error's name/message (or a constructor's message argument) coerces
-// to spec. `hint` orders the probe; the first callable method whose result is a primitive wins
-// (returned OWNED). Null when the coercion FAILS (a method threw - the native channel stays set and
-// re-raises when this native returns; or neither method yielded a primitive - a staged TypeError;
-// or OOM). `v` MUST be an object.
-fn to_primitive(host: *Host, v: Value, hint: value.ToPrimitiveHint) ?Value {
-    assert(v.is(.object));
-    const obj = v.as(Object);
-    for (value.to_primitive_methods(hint)) |name| {
-        const key = host.heap.atoms.intern(host.heap.gpa, name) catch return null;
-        const method = value.get_method(host.heap, obj, key);
-        if (!value.is_callable(method, &host.heap.atoms)) continue;
-        const r = host.call_with_this(method, v, &.{}) catch {
-            if (host.pending_error.is(.undef))
-                host.throw_error(.type_error, "Cannot convert object to primitive value");
-            return null;
-        };
-        if (value.is_primitive(r)) return r; // owned
-        gc.drop(host.heap, r); // an object result: try the next probe method
-    }
-    host.throw_error(.type_error, "Cannot convert object to primitive value");
-    return null;
-}
-
 // ToString on a value the spec coerces with ToString (the Error message, the toString name/message):
-// a symbol is the spec's TypeError; an object re-enters its user toString/valueOf via
-// ToPrimitive(string); any other value coerces into arena scratch. Returns null on a thrown / staged
-// coercion (the caller propagates its default and the VM re-raises) or on OOM. The bytes are arena
-// scratch - copy them onto the heap before the next coercion can reset the arena.
+// routed through the shared sec.7.1.17 abstract op, so an object re-enters its user toString/valueOf
+// in spec order and a throwing one PROPAGATES (the old local ToPrimitive raised a generic TypeError
+// instead of the real thrown value). A symbol is the spec's ToString TypeError, guarded explicitly
+// (the abstract op renders a symbol as text until F4). Returns null on a thrown / staged coercion
+// (the caller propagates its default and the VM re-raises) or on OOM. The returned bytes are arena
+// scratch (copied off the owned coercion string), valid for the rest of the native call - the arena
+// spans the whole tick, so they survive a later coercion's VM re-entry.
 fn coerce_to_string(host: *Host, v: Value) ?[]const u8 {
     if (v.is(.symbol)) {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
         return null;
     }
-    if (!v.is(.object)) return value.to_string(host.arena, v) catch null;
-    const prim = to_primitive(host, v, .string) orelse return null;
-    defer gc.drop(host.heap, prim); // owned primitive: released once the bytes are copied out
-    if (prim.is(.symbol)) {
-        host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
+    const str = abstract_ops.to_string(host, v) catch |e| {
+        // A non-coercible object (no callable toString/valueOf) is the spec's ToPrimitive
+        // TypeError; the VM returns error.TypeError, which the host's stage_thrown (it bridges only
+        // a user error.Thrown) does NOT put on the native channel, so stage it here. A user throw
+        // is already staged; an OOM / resource bound degrades to undefined (no fabricated throw).
+        if (e == error.TypeError and host.pending_error.is(.undef))
+            host.throw_error(.type_error, "Cannot convert object to primitive value");
         return null;
-    }
-    const s = value.to_string(host.arena, prim) catch return null;
-    // `s` borrows prim's String bytes when prim is a string; copy them before the deferred drop.
-    return if (prim.is(.string)) (host.arena.dupe(u8, s) catch null) else s;
+    };
+    defer gc.drop(host.heap, str); // owned coercion string: released once the bytes are copied out
+    return host.arena.dupe(u8, str.as(value.String).bytes) catch null;
 }
 
 // Error.prototype.toString: "name", "message", or "name: message" (name defaults to "Error",

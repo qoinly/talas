@@ -17,6 +17,7 @@ const value = @import("../value.zig");
 const gc = @import("../gc.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Host = host_iface.Host;
@@ -86,12 +87,22 @@ fn encode_into(
     assert(out.items.len >= text.len);
 }
 
-// Shared encoder body: coerce arg 0 to a string, encode, mint a String. On OOM, undefined.
+// Shared encoder body: ToString(arg 0) via the shared sec.7.1.17 abstract op (so an object
+// argument runs its user toString/valueOf in spec order and a throwing one PROPAGATES, where the
+// old direct value.to_string rendered "[object Object]"), encode, mint a String. On a staged
+// throw or OOM the channel/return degrade to undefined and the VM re-raises any staged error.
 fn do_encode(ctx: *anyopaque, args: []const Value, full_uri: bool) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const text = value.to_string(host.arena, arg_at(args, 0)) catch return Value.undef;
+    const str = abstract_ops.to_string(host, arg_at(args, 0)) catch |e| {
+        // A non-coercible object is the spec's ToPrimitive TypeError; stage it (the host bridges
+        // only a user error.Thrown). OOM / a resource bound degrades to undefined.
+        if (e == error.TypeError and host.pending_error.is(.undef))
+            host.throw_error(.type_error, "Cannot convert object to primitive value");
+        return Value.undef;
+    };
+    defer gc.drop(host.heap, str); // the owned coercion string; its bytes copy into `out` below
     var out: std.ArrayList(u8) = .empty;
-    encode_into(&out, host.arena, text, full_uri) catch return Value.undef;
+    encode_into(&out, host.arena, str.as(value.String).bytes, full_uri) catch return Value.undef;
     const s = value.new_string(host.heap, out.items) catch return Value.undef;
     return Value.ref(s);
 }
@@ -132,12 +143,22 @@ fn decode_into(
     return true;
 }
 
-// Shared decoder body: coerce arg 0 to a string, decode, mint a String. Malformed -> undefined.
+// Shared decoder body: ToString(arg 0) via the shared sec.7.1.17 abstract op (an object runs its
+// user toString/valueOf in spec order, a throwing one propagates), decode, mint a String. A
+// malformed escape -> undefined (a URIError in the spec a native cannot throw here).
 fn do_decode(ctx: *anyopaque, args: []const Value, keep_reserved: bool) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const text = value.to_string(host.arena, arg_at(args, 0)) catch return Value.undef;
+    const str = abstract_ops.to_string(host, arg_at(args, 0)) catch |e| {
+        // A non-coercible object is the spec's ToPrimitive TypeError; stage it (the host bridges
+        // only a user error.Thrown). OOM / a resource bound degrades to undefined.
+        if (e == error.TypeError and host.pending_error.is(.undef))
+            host.throw_error(.type_error, "Cannot convert object to primitive value");
+        return Value.undef;
+    };
+    defer gc.drop(host.heap, str); // the owned coercion string; decode_into reads its bytes below
     var out: std.ArrayList(u8) = .empty;
-    const ok = decode_into(&out, host.arena, text, keep_reserved) catch return Value.undef;
+    const ok = decode_into(&out, host.arena, str.as(value.String).bytes, keep_reserved) catch
+        return Value.undef;
     if (!ok) return Value.undef; // a URIError in the spec; a native cannot throw here
     const s = value.new_string(host.heap, out.items) catch return Value.undef;
     return Value.ref(s);
