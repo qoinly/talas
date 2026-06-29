@@ -80,3 +80,64 @@ pub fn to_index(host: *Host, v: Value) !f64 {
     }
     return n;
 }
+
+// ---- section 7.2: testing and comparison operations ----
+
+/// 7.2.1 RequireObjectCoercible(argument): a TypeError for null or undefined, otherwise a no-op
+/// (the value is usable as a property bag). The error is staged on the host.
+pub fn require_object_coercible(host: *Host, v: Value) !void {
+    if (v.is(.nul) or v.is(.undef)) {
+        host.throw_error(.type_error, "Cannot convert null or undefined to an object");
+        return error.Thrown;
+    }
+}
+
+/// 7.2.3 IsCallable(argument): a function (native or closure) or a callable host object.
+pub fn is_callable(host: *Host, v: Value) bool {
+    return value.is_callable(v, &host.heap.atoms);
+}
+
+/// 7.2.4 IsConstructor(argument): a value with a [[Construct]] internal method - a plain closure
+/// (a generator/async function has none), or a host object carrying a construct handler. A bare
+/// native is callable but not a constructor.
+pub fn is_constructor(host: *Host, v: Value) bool {
+    return switch (v.kind()) {
+        .closure => !v.as(value.Closure).proto.is_async and !v.as(value.Closure).proto.is_generator,
+        .object => value.object_construct_handler(v.as(value.Object), &host.heap.atoms) != null,
+        else => false,
+    };
+}
+
+/// 7.2.10 SameValue(x, y): the === relation, except NaN equals NaN and +0 is distinct from -0.
+pub fn same_value(a: Value, b: Value) bool {
+    if (a.is(.number) and b.is(.number)) {
+        const x = a.as_number();
+        const y = b.as_number();
+        if (std.math.isNan(x) and std.math.isNan(y)) return true;
+        // +0 == -0 numerically, so split on the sign bit when both are zero.
+        if (x == 0 and y == 0) return std.math.signbit(x) == std.math.signbit(y);
+        return x == y;
+    }
+    return value.strict_equal(a, b);
+}
+
+/// 7.2.11 SameValueZero(x, y): SameValue but +0 and -0 are equal (used by Array includes/Map/Set).
+pub fn same_value_zero(a: Value, b: Value) bool {
+    if (value.strict_equal(a, b)) return true;
+    if (a.is(.number) and b.is(.number)) {
+        return std.math.isNan(a.as_number()) and std.math.isNan(b.as_number());
+    }
+    return false;
+}
+
+/// 7.2.16 IsStrictlyEqual(x, y): the === relation.
+pub fn is_strictly_equal(a: Value, b: Value) bool {
+    return value.strict_equal(a, b);
+}
+
+/// 7.2.15 IsLooselyEqual(x, y): the == relation, via the shared value.abstract_equal. (That path
+/// coerces an object operand WITHOUT a user valueOf/toString - the re-entrant == is the VM
+/// operator; `arena` holds any scratch coercion string.)
+pub fn is_loosely_equal(arena: std.mem.Allocator, a: Value, b: Value) !bool {
+    return value.abstract_equal(arena, a, b);
+}

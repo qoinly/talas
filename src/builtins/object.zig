@@ -10,6 +10,7 @@ const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -1265,15 +1266,7 @@ fn object_is_frozen(ctx: *anyopaque, _: Value, args: []const Value) Value {
 
 // SameValue(a, b): like `===`, except NaN equals NaN and +0 does NOT equal -0. Pure.
 fn same_value(a: Value, b: Value) bool {
-    if (a.is(.number) and b.is(.number)) {
-        const x = a.as_number();
-        const y = b.as_number();
-        if (std.math.isNan(x) and std.math.isNan(y)) return true;
-        // Distinguish +0 from -0 by sign bit (x == y is true for them, so guard on it).
-        if (x == 0 and y == 0) return std.math.signbit(x) == std.math.signbit(y);
-        return x == y;
-    }
-    return value.strict_equal(a, b);
+    return abstract_ops.same_value(a, b); // sec.7.2.10, the shared definition
 }
 
 /// Object.is(a, b): the SameValue comparison (=== plus NaN===NaN and +0!==-0).

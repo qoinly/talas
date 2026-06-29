@@ -21,6 +21,7 @@ const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -115,14 +116,10 @@ fn clamp_index(rel: f64, len: usize) usize {
     return if (rel > flen) len else @intFromFloat(rel);
 }
 
-// SameValueZero: strict equality, except NaN matches NaN (so includes() finds a NaN that
-// indexOf's `===` would miss).
+// SameValueZero (sec.7.2.11), the shared definition: strict equality, except NaN matches NaN (so
+// includes() finds a NaN that indexOf's `===` would miss).
 fn same_value_zero(a: Value, b: Value) bool {
-    if (value.strict_equal(a, b)) return true;
-    if (a.is(.number) and b.is(.number)) {
-        return std.math.isNan(a.as_number()) and std.math.isNan(b.as_number());
-    }
-    return false;
+    return abstract_ops.same_value_zero(a, b);
 }
 
 // Is `v` invocable: a native, a closure, or a callable host object (a bound function or the
