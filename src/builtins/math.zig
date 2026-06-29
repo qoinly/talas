@@ -12,10 +12,45 @@ const Value = value.Value;
 const Object = value.Object;
 const Globals = host_iface.Globals;
 
+const Host = host_iface.Host;
+
 // The argument to a 1-ary Math native, coerced through JS ToNumber; a missing
 // argument is undefined, which ToNumber maps to NaN.
 fn math_arg(args: []const Value, i: usize) f64 {
     return value.to_number(if (i < args.len) args[i] else Value.undef);
+}
+
+// ToPrimitive(obj, number) for a heap OBJECT receiver: probe valueOf then toString (the number
+// hint order), invoking the first callable one through the host's VM re-entry and returning its
+// result when it is a primitive. A non-primitive (or non-callable) result falls through to the
+// next method; if neither yields a primitive the value is undefined (the spec's TypeError, which
+// this Value-returning coercion cannot raise). A method that THROWS is swallowed by the call
+// boundary (this subset cannot re-raise a callback throw), so it reads as undefined too.
+fn to_primitive_number(host: *Host, obj_val: Value) Value {
+    const obj = obj_val.as(Object);
+    const names = value.to_primitive_methods(.number); // {"valueOf", "toString"}
+    for (names) |name| {
+        const key = host.heap.atoms.lookup(name) orelse continue;
+        const method = value.get_method(host.heap, obj, key);
+        if (!value.is_callable(method, &host.heap.atoms)) continue;
+        const r = host.call_with_this(method, obj_val, &.{}) catch Value.undef;
+        if (!r.is(.object) and !r.is(.array)) return r; // a primitive result wins
+        gc.drop(host.heap, r); // a non-primitive: release it and try the next method
+    }
+    return Value.undef;
+}
+
+// ECMAScript ToNumber with the object case modelled: a heap OBJECT first goes through
+// ToPrimitive(number) (which may run a user valueOf/toString), then the resulting primitive is
+// ToNumber'd. Every other kind (including an array, whose distinct layout has no Object slots)
+// routes straight to value.to_number. The owned ToPrimitive result is released after it is read.
+fn coerce_number(host: *Host, v: Value) f64 {
+    if (v.is(.object)) {
+        const prim = to_primitive_number(host, v);
+        defer gc.drop(host.heap, prim);
+        return value.to_number(prim);
+    }
+    return value.to_number(v);
 }
 
 fn math_floor(_: *anyopaque, _: Value, args: []const Value) Value {
@@ -25,9 +60,14 @@ fn math_ceil(_: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(@ceil(math_arg(args, 0)));
 }
 fn math_round(_: *anyopaque, _: Value, args: []const Value) Value {
-    // JS rounds a .5 toward +Infinity (floor(x + 0.5)), unlike @round which rounds
-    // half away from zero.
-    return Value.num(@floor(math_arg(args, 0) + 0.5));
+    // JS rounds a .5 toward +Infinity (floor(x + 0.5)), unlike @round which rounds half away
+    // from zero. The signed-zero / small-negative edges are special-cased per spec: NaN, the
+    // infinities, and +/-0 pass through unchanged (so Math.round(-0) stays -0), and an x in
+    // (-0.5, 0) rounds to -0 (floor(x + 0.5) would yield +0, losing the sign).
+    const x = math_arg(args, 0);
+    if (std.math.isNan(x) or std.math.isInf(x) or x == 0) return Value.num(x);
+    if (x < 0 and x >= -0.5) return Value.num(-0.0);
+    return Value.num(@floor(x + 0.5));
 }
 fn math_abs(_: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(@abs(math_arg(args, 0)));
@@ -188,25 +228,36 @@ fn math_hypot(_: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(max * @sqrt(sum));
 }
 
-// Math.min()/max() are variadic; with no argument they are +/-Infinity, and any
-// NaN argument makes the result NaN.
-fn math_min(_: *anyopaque, _: Value, args: []const Value) Value {
+// Math.min()/max() are variadic; with no argument they are +/-Infinity, and any NaN argument
+// makes the result NaN. Per spec EVERY argument is ToNumber-coerced FIRST (in order, so a user
+// valueOf runs even after a NaN is seen), then the extremum is folded - a coercion abruptly
+// completing is out of subset (a callback throw is swallowed at the re-entry boundary). The
+// signed zero is honored: min treats -0 as below +0, max treats +0 as above -0.
+fn math_min(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
+    var coerced: [limits.call_args_max]f64 = undefined;
+    for (args, 0..) |a, i| coerced[i] = coerce_number(host, a);
     var m: f64 = std.math.inf(f64);
-    for (args) |a| {
-        const x = value.to_number(a);
+    for (coerced[0..args.len]) |x| {
         if (std.math.isNan(x)) return Value.num(std.math.nan(f64));
-        if (x < m) m = x;
+        if (x == 0 and m == 0) {
+            if (std.math.signbit(x)) m = x; // a -0 wins over a +0 lowest
+        } else if (x < m) m = x;
     }
     return Value.num(m);
 }
-fn math_max(_: *anyopaque, _: Value, args: []const Value) Value {
+fn math_max(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
+    var coerced: [limits.call_args_max]f64 = undefined;
+    for (args, 0..) |a, i| coerced[i] = coerce_number(host, a);
     var m: f64 = -std.math.inf(f64);
-    for (args) |a| {
-        const x = value.to_number(a);
+    for (coerced[0..args.len]) |x| {
         if (std.math.isNan(x)) return Value.num(std.math.nan(f64));
-        if (x > m) m = x;
+        if (x == 0 and m == 0) {
+            if (!std.math.signbit(x)) m = x; // a +0 wins over a -0 highest
+        } else if (x > m) m = x;
     }
     return Value.num(m);
 }

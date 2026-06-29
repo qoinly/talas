@@ -58,6 +58,18 @@ fn data_array(host: *Host, this: Value, key: []const u8) ?*Array {
     return if (v.is(.array)) v.as(Array) else null;
 }
 
+// The keys Array of a Map instance, or a staged TypeError: the spec's RequireInternalSlot, so a
+// Map.prototype method on a non-Map `this` (a primitive, a plain object, a Set, or Map.prototype
+// itself) is a TypeError rather than a silent undefined. The values Array is a sibling slot set
+// in lockstep, so a present keys slot guarantees a present values slot. The caller threads the
+// null through `orelse return Value.undef` after the throw is staged.
+fn keys_or_throw(host: *Host, this: Value) ?*Array {
+    return data_array(host, this, map_keys_key) orelse {
+        host.throw_error(.type_error, "Map.prototype method called on an incompatible receiver");
+        return null;
+    };
+}
+
 // The index of `key` in `arr` under SameValueZero, or null if absent. A bounded linear scan.
 fn index_of(arr: *const Array, key: Value) ?usize {
     for (arr.items, 0..) |elem, i| {
@@ -126,7 +138,7 @@ fn map_put(heap: *gc.Heap, ka: *Array, va: *Array, key: Value, val: Value) gc.Er
 // receiver is undefined (a spec TypeError this subset cannot throw).
 fn map_set(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const ka = data_array(host, this, map_keys_key) orelse return Value.undef;
+    const ka = keys_or_throw(host, this) orelse return Value.undef;
     const va = data_array(host, this, map_vals_key) orelse return Value.undef;
     const key = normalize_key(arg_at(args, 0));
     map_put(host.heap, ka, va, key, arg_at(args, 1)) catch return Value.undef;
@@ -138,7 +150,7 @@ fn map_set(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // returned value is dup'd (owned by the caller).
 fn map_get(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const ka = data_array(host, this, map_keys_key) orelse return Value.undef;
+    const ka = keys_or_throw(host, this) orelse return Value.undef;
     const va = data_array(host, this, map_vals_key) orelse return Value.undef;
     if (index_of(ka, arg_at(args, 0))) |i| {
         assert(i < va.items.len);
@@ -151,7 +163,7 @@ fn map_get(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // Map.prototype.has(key): whether an entry with `key` exists (SameValueZero).
 fn map_has(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const ka = data_array(host, this, map_keys_key) orelse return Value.from_bool(false);
+    const ka = keys_or_throw(host, this) orelse return Value.undef;
     return Value.from_bool(index_of(ka, arg_at(args, 0)) != null);
 }
 
@@ -159,8 +171,8 @@ fn map_has(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // parallel arrays drop their index-i slot, preserving the invariant.
 fn map_delete(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const ka = data_array(host, this, map_keys_key) orelse return Value.from_bool(false);
-    const va = data_array(host, this, map_vals_key) orelse return Value.from_bool(false);
+    const ka = keys_or_throw(host, this) orelse return Value.undef;
+    const va = data_array(host, this, map_vals_key) orelse return Value.undef;
     if (index_of(ka, arg_at(args, 0))) |i| {
         assert(i < va.items.len);
         arr_remove(host.heap, ka, i);
@@ -173,7 +185,7 @@ fn map_delete(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // Map.prototype.clear(): remove every entry. Returns undefined.
 fn map_clear(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const ka = data_array(host, this, map_keys_key) orelse return Value.undef;
+    const ka = keys_or_throw(host, this) orelse return Value.undef;
     const va = data_array(host, this, map_vals_key) orelse return Value.undef;
     arr_clear(host.heap, ka);
     arr_clear(host.heap, va);
@@ -184,7 +196,7 @@ fn map_clear(ctx: *anyopaque, this: Value, _: []const Value) Value {
 // `map.size()` rather than read `map.size`.
 fn map_size(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const ka = data_array(host, this, map_keys_key) orelse return Value.undef;
+    const ka = keys_or_throw(host, this) orelse return Value.undef;
     assert(ka.items.len <= limits.array_len_max);
     return Value.num(@floatFromInt(ka.items.len));
 }
@@ -195,10 +207,13 @@ fn map_size(ctx: *anyopaque, this: Value, _: []const Value) Value {
 // callback that THROWS stops iteration (the held key/value refs are released).
 fn map_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const ka = data_array(host, this, map_keys_key) orelse return Value.undef;
+    const ka = keys_or_throw(host, this) orelse return Value.undef;
     const va = data_array(host, this, map_vals_key) orelse return Value.undef;
-    if (args.len < 1) return Value.undef;
-    const cb = args[0];
+    const cb = arg_at(args, 0);
+    if (!value.is_callable(cb, &host.heap.atoms)) {
+        host.throw_error(.type_error, "Map.prototype.forEach callback is not callable");
+        return Value.undef;
+    }
     const this_arg = arg_at(args, 1);
     var i: usize = 0;
     while (i < ka.items.len) : (i += 1) {

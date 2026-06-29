@@ -207,6 +207,98 @@ fn reflect_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value
     return Value.from_bool(ok);
 }
 
+// A fresh data-property descriptor {value, writable, enumerable, configurable} for `v` with the
+// three attribute bits read from `flags`, in the spec's FromPropertyDescriptor key order (so
+// Object.getOwnPropertyNames(desc) reads value,writable,enumerable,configurable). Returns ref 1;
+// errdefer unwinds on any allocation failure. Mirrors Object's object_descriptor_of so the two
+// reflective surfaces report a key's attributes identically.
+fn descriptor_of(host: *Host, v: Value, flags: u8) gc.Error!Value {
+    const desc = try value.new_object(host.heap);
+    errdefer gc.drop(host.heap, Value.ref(desc));
+    gc.dup(v); // the descriptor's `value` slot owns its own ref
+    desc.set_named(host.heap, "value", v) catch |e| {
+        gc.drop(host.heap, v); // set failed before moving v in: release our ref
+        return e;
+    };
+    try desc.set_named(host.heap, "writable", Value.from_bool(flags & value.attr_writable != 0));
+    try desc.set_named(host.heap, "enumerable", Value.from_bool(flags & value.attr_enumerable != 0));
+    try desc.set_named(host.heap, "configurable", Value.from_bool(flags & value.attr_configurable != 0));
+    return Value.ref(desc);
+}
+
+// Reflect.getOwnPropertyDescriptor(target, key): for an own data property, a fresh descriptor
+// {value, writable, enumerable, configurable} reporting the key's real attribute bits; undefined
+// when the key is not an own property. A non-object target is a TypeError (raised natively). Only
+// own (not inherited) keys, like the spec's [[GetOwnProperty]].
+fn reflect_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    if (args.len < 1 or !args[0].is(.object)) {
+        host.throw_error(.type_error, "Reflect.getOwnPropertyDescriptor called on non-object");
+        return Value.undef;
+    }
+    const obj = args[0].as(Object);
+    assert(obj.slots.len >= obj.shape.prop_count);
+    const key = read_key(host, common.arg_at(args, 1)) orelse return Value.undef;
+    const sf = obj.shape.find_slot_flags(key) orelse return Value.undef;
+    assert(sf.slot < obj.slots.len);
+    return descriptor_of(host, obj.slots[sf.slot], sf.flags) catch Value.undef;
+}
+
+// Reflect.apply(target, thisArgument, argumentsList): invoke target's [[Call]] with the given
+// `this` and the argumentsList spread as the arguments, returning the call result (owned). A
+// non-callable target, or an argumentsList that is not an array (the subset's only array-like),
+// is a TypeError (raised natively).
+fn reflect_apply(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const target = common.arg_at(args, 0);
+    if (!value.is_callable(target, &host.heap.atoms)) {
+        host.throw_error(.type_error, "Reflect.apply target is not callable");
+        return Value.undef;
+    }
+    const this_arg = common.arg_at(args, 1);
+    const list = common.arg_at(args, 2);
+    if (!list.is(.array)) {
+        host.throw_error(.type_error, "Reflect.apply argumentsList is not array-like");
+        return Value.undef;
+    }
+    const items = list.as(value.Array).items;
+    if (items.len > limits.call_args_max) {
+        host.throw_error(.range_error, "Reflect.apply argument count exceeds the limit");
+        return Value.undef;
+    }
+    return host.call_with_this(target, this_arg, items) catch Value.undef;
+}
+
+// Reflect.isExtensible(target): the target's extensibility bit. A non-object target is a TypeError
+// (raised natively); an array is always extensible in this model.
+fn reflect_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const target = common.arg_at(args, 0);
+    if (target.is(.array)) return Value.from_bool(true);
+    if (!target.is(.object)) {
+        host.throw_error(.type_error, "Reflect.isExtensible called on non-object");
+        return Value.undef;
+    }
+    return Value.from_bool(target.as(Object).extensible);
+}
+
+// Reflect.preventExtensions(target): mark the target non-extensible (its set path then rejects a
+// new key) and return true. A non-object target is a TypeError (raised natively).
+fn reflect_prevent_extensions(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const target = common.arg_at(args, 0);
+    if (!target.is(.object)) {
+        host.throw_error(.type_error, "Reflect.preventExtensions called on non-object");
+        return Value.undef;
+    }
+    target.as(Object).extensible = false;
+    return Value.from_bool(true);
+}
+
 /// Builds the `Reflect` namespace object on the GC heap, like Math/JSON: native functions
 /// under named properties, no prototype model and not callable.
 pub fn build_reflect(heap: *gc.Heap) gc.Error!*Object {
@@ -219,7 +311,11 @@ pub fn build_reflect(heap: *gc.Heap) gc.Error!*Object {
     try o.set_named(heap, "getPrototypeOf", Value.from_native(&reflect_get_proto));
     try o.set_named(heap, "setPrototypeOf", Value.from_native(&reflect_set_proto));
     try o.set_named(heap, "defineProperty", Value.from_native(&reflect_define_property));
-    assert(o.shape.prop_count == 7);
+    try o.set_named(heap, "getOwnPropertyDescriptor", Value.from_native(&reflect_get_own_descriptor));
+    try o.set_named(heap, "apply", Value.from_native(&reflect_apply));
+    try o.set_named(heap, "isExtensible", Value.from_native(&reflect_is_extensible));
+    try o.set_named(heap, "preventExtensions", Value.from_native(&reflect_prevent_extensions));
+    assert(o.shape.prop_count == 11);
     return o;
 }
 
