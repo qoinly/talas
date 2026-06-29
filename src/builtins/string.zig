@@ -105,6 +105,17 @@ fn to_primitive(host: *Host, v: Value, hint: value.ToPrimitiveHint) ?Value {
     return null;
 }
 
+// ToPrimitive on an ARRAY argument: an array carries no own valueOf/toString in this engine, so
+// ToPrimitive(array, <hint>) reduces to ToString(array) - the comma join (value.to_string). Returns
+// that join as a fresh OWNED heap String (the caller drops it), so the existing primitive coercions
+// can ToNumber/ToString it uniformly. Null on OOM.
+fn array_as_string(host: *Host, v: Value) ?Value {
+    assert(v.is(.array));
+    const joined = value.to_string(host.arena, v) catch return null;
+    const s = value.new_string(host.heap, joined) catch return null;
+    return Value.ref(s);
+}
+
 // ToString on an ARGUMENT the spec coerces with ToString (a search string, a replacement, a
 // separator, a fill, ...): a symbol is the spec's TypeError (ToString of a Symbol); an object
 // re-enters its user toString/valueOf via ToPrimitive(string); any other value coerces into arena
@@ -138,6 +149,11 @@ fn arg_integer(host: *Host, v: Value) ?f64 {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
         return null;
     }
+    if (v.is(.array)) { // an array's ToPrimitive(number) reduces to ToString (its comma join)
+        const prim = array_as_string(host, v) orelse return null;
+        defer gc.drop(host.heap, prim);
+        return str_to_integer(prim);
+    }
     if (!v.is(.object)) return str_to_integer(v);
     const prim = to_primitive(host, v, .number) orelse return null;
     defer gc.drop(host.heap, prim);
@@ -156,6 +172,11 @@ fn arg_number(host: *Host, v: Value) ?f64 {
     if (v.is(.symbol)) {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
         return null;
+    }
+    if (v.is(.array)) { // an array's ToPrimitive(number) reduces to ToString (its comma join)
+        const prim = array_as_string(host, v) orelse return null;
+        defer gc.drop(host.heap, prim);
+        return value.to_number(prim);
     }
     if (!v.is(.object)) return value.to_number(v);
     const prim = to_primitive(host, v, .number) orelse return null;
@@ -1351,6 +1372,9 @@ test "String: object arguments + receivers re-enter valueOf/toString, byte-ident
     const cases = [_][2][]const u8{
         // A search/position object argument coerces via toString / valueOf.
         .{ "String(\"abcabc\".indexOf({toString:function(){return \"c\"}}))", "2" },
+        // An ARRAY position argument coerces via its comma join (ToPrimitive -> ToString -> ToInteger).
+        .{ "String(\"aaaa\".indexOf(\"aa\", [\"1\"]))", "1" }, // ["1"] -> "1" -> 1
+        .{ "String(\"aaaa\".indexOf(\"aa\", [\"2\"]))", "2" },
         .{ "\"abcdef\".slice({valueOf:function(){return 1}}, {valueOf:function(){return 3}})", "bc" },
         .{ "String(\"abcdef\".charAt({valueOf:function(){return 2}}))", "c" },
         .{ "String(\"abcde\".includes(\"d\", {valueOf:function(){return 4}}))", "false" },

@@ -57,6 +57,13 @@ fn this_number_or_throw(host: *Host, this: Value) ?f64 {
 // is staged natively (the spec's "Cannot convert object to primitive value"). The discarded
 // non-primitive result is released, so the coercion leaves the heap balanced.
 fn to_primitive_number(host: *Host, v: Value) ?Value {
+    if (v.is(.array)) {
+        // An array carries no own valueOf/toString here, so ToPrimitive(array, number) reduces to
+        // ToString(array) - the comma join. Hand it back as a fresh OWNED string the caller drops.
+        const joined = value.to_string(host.arena, v) catch return null;
+        const s = value.new_string(host.heap, joined) catch return null;
+        return Value.ref(s);
+    }
     if (!v.is(.object)) {
         gc.dup(v);
         return v;
@@ -638,10 +645,15 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "(9.99).toPrecision(2)", "10" }, // rounding bumps e: 9.99 -> 1.0e1 -> "10"
         .{ "(-12.34).toPrecision(3)", "-12.3" },
         .{ "(5).toPrecision()", "5" }, // absent precision is ToString
+        .{ "(123.456).toPrecision([2])", "1.2e+2" }, // an array arg coerces via its join ("2" -> 2)
         // Number(x) as a plain function: ToNumber coercion; no argument is +0.
         .{ "String(Number(\"42\"))", "42" },
         .{ "String(Number(true))", "1" },
         .{ "String(Number())", "0" },
+        // An array coerces through ToPrimitive -> ToString (comma join) -> ToNumber.
+        .{ "String(Number([5]))", "5" },
+        .{ "String(Number([]))", "0" }, // [] -> "" -> 0
+        .{ "String(Number([1,2]))", "NaN" }, // "1,2" is not a numeric string
         .{ "String(Number(\"  3.5  \"))", "3.5" }, // ToNumber trims and parses
         // The bare numeric value-property globals (spec 19.1).
         .{ "String(Infinity > 0)", "true" },
