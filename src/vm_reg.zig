@@ -472,6 +472,79 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            // Box a captured-and-assigned param at frame entry: wrap reg[dst] in a fresh cell so
+            // every closure that captures the param shares one mutable binding. The value's ref
+            // moves into the cell (no drop), so the register keeps exactly one ref (now the cell).
+            .r_make_cell => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const slot = base + i.dst;
+                const c = try value.new_cell(self.heap, self.reg[slot]);
+                self.reg[slot] = Value.ref(c);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            // A boxed `var x = e` declaration: MOVE the value out of reg[a] into a fresh cell and
+            // store it in reg[dst], dropping any prior cell there (a loop re-entry).
+            .r_init_cell => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const v = self.reg[base + i.a];
+                self.reg[base + i.a] = Value.undef; // R8: move the value out before boxing
+                const c = value.new_cell(self.heap, v) catch |e| {
+                    gc.drop(self.heap, v);
+                    return e;
+                };
+                self.write(base + i.dst, Value.ref(c));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            // Read a boxed local: deref the cell in reg[a] and dup the held value into reg[dst].
+            .r_load_cell => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const c = self.reg[base + i.a].as(value.Cell);
+                gc.dup(c.value); // R4: the cell keeps its value; the register copy needs its own
+                self.write(base + i.dst, c.value);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            // Write a boxed local: store dup(reg[a]) into the cell held in reg[dst], dropping the
+            // cell's old value, so every holder of the cell sees the write.
+            .r_store_cell => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const c = self.reg[base + i.dst].as(value.Cell);
+                const v = self.reg[base + i.a];
+                gc.dup(v); // the register keeps its ref; the cell takes its own
+                gc.drop(self.heap, c.value);
+                c.value = v;
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            // Read a boxed capture: deref the shared cell the closure captured (a is its index).
+            .r_load_capture_cell => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const c = frame.captures[i.a].as(value.Cell);
+                gc.dup(c.value);
+                self.write(base + i.dst, c.value);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            // Write a boxed capture: mutate the shared cell (a is its index, b the value reg),
+            // visible to the declaring frame and every other capturing closure.
+            .r_store_capture_cell => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const c = frame.captures[i.a].as(value.Cell);
+                const v = self.reg[base + i.b];
+                gc.dup(v);
+                gc.drop(self.heap, c.value);
+                c.value = v;
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_load_self => {
                 const i = code[ip];
                 self.fuel -|= 1;

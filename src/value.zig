@@ -42,6 +42,11 @@ pub const Kind = enum {
     coroutine,
     combinator,
     finalization_registry,
+    // A Cell is a single-slot heap box holding one Value: the shared mutable binding a
+    // closure captures when it reassigns an outer-function local. Like a Shape it is wrapped
+    // in a Value only for the GC's decref/restore walk and the VM's cell load/store - it
+    // never escapes into a user-facing Value.
+    cell,
     // A Shape is GC-managed but never escapes into a user-facing Value; it is wrapped
     // in a Value only for the GC's own decref/restore walk. Last, matching gc.ObjKind.
     shape,
@@ -156,6 +161,7 @@ pub const Value = struct {
             *Coroutine => .coroutine,
             *CombinatorState => .combinator,
             *FinalizationRegistry => .finalization_registry,
+            *Cell => .cell,
             // Wrapped only for the GC's internal decref/restore walk; never escapes
             // into user value code (those Kind switches treat .shape as unreachable).
             *Shape => .shape,
@@ -248,6 +254,7 @@ pub const Value = struct {
             .array, .object, .weak_ref, .promise => "object",
             .coroutine, .combinator, .finalization_registry => "object",
             .native, .closure => "function",
+            .cell => unreachable, // a cell is never a user-facing Value
             .shape => unreachable, // a shape is never a user-facing Value
         };
     }
@@ -270,6 +277,7 @@ pub const Value = struct {
             .symbol => true, // every symbol is truthy
             .array, .object, .native, .closure => true,
             .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
+            .cell => unreachable, // a cell is never a user-facing Value
             .shape => unreachable, // a shape is never a user-facing Value
         };
     }
@@ -577,6 +585,17 @@ pub const Closure = struct {
     proto_shape: ?*Shape = null,
 };
 
+/// A single-slot heap box holding one Value: the shared mutable binding model for a
+/// closure that REASSIGNS a captured outer-function local. The declaring frame's local slot
+/// and every closure that captures the variable hold a ref on the SAME cell, so a write
+/// through any of them is visible to all. `value` is an OWNING edge (the cell's one GC
+/// child), dropped through the collector's children-walk and freed with the cell. A
+/// captured-but-never-assigned variable needs no cell - it stays a by-value snapshot.
+pub const Cell = struct {
+    header: gc.GCHeader align(header_align),
+    value: Value = Value.undef,
+};
+
 pub const PromiseState = enum { pending, fulfilled, rejected };
 
 /// One reaction parked on a promise. A then() reaction runs its handlers and
@@ -689,6 +708,7 @@ pub const WeakRef = struct {
             .coroutine => Value.ref(gc.parent_of(Coroutine, target)),
             .combinator => Value.ref(gc.parent_of(CombinatorState, target)),
             .finalization_registry => Value.ref(gc.parent_of(FinalizationRegistry, target)),
+            .cell => unreachable, // a cell is never a weak-reference target
             .shape => unreachable, // a shape is never a weak-reference target
         };
     }
@@ -866,6 +886,17 @@ pub fn new_closure(
     if (program) |p| p.retain();
     assert(clo.header.ref_count == 1);
     return clo;
+}
+
+/// A fresh single-slot cell (refcount 1) owning `initial` - the caller TRANSFERS one ref on
+/// `initial` into the cell. The boxed-local prologue wraps a captured-and-assigned local (or
+/// param) here; the declaring frame's slot then holds the cell, and every capturing closure
+/// shares it, so a write through any holder is seen by all.
+pub fn new_cell(heap: *gc.Heap, initial: Value) gc.Error!*Cell {
+    const c = try heap.create(Cell, .cell);
+    c.value = initial;
+    assert(c.header.ref_count == 1);
+    return c;
 }
 
 /// The resolved prototype holder for a property miss: the object carrying the key and
@@ -1366,6 +1397,7 @@ pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]c
         .combinator => "[object Object]",
         .finalization_registry => "[object FinalizationRegistry]",
         .native, .closure => "function",
+        .cell => unreachable, // a cell is never a user-facing Value
         .shape => unreachable, // a shape is never a user-facing Value
     };
 }
@@ -1419,6 +1451,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
         // The GC kinds compare by reference identity: the same header pointer.
         .array, .object, .closure, .weak_ref => a.header() == b.header(),
         .promise, .coroutine, .combinator, .finalization_registry => a.header() == b.header(),
+        .cell => unreachable, // a cell is never a user-facing Value
         .shape => unreachable, // a shape is never a user-facing Value
     };
 }
@@ -1478,6 +1511,7 @@ pub fn is_object_like(k: Kind) bool {
         .undef, .nul, .boolean, .number, .string, .symbol => false,
         .native, .object, .array, .closure => true,
         .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
+        .cell => unreachable, // a cell is never a user-facing Value
         .shape => unreachable, // a shape is never a user-facing Value
     };
 }
@@ -1559,6 +1593,7 @@ pub fn to_number(v: Value) f64 {
         .symbol => std.math.nan(f64),
         .undef, .native, .array, .object, .closure => std.math.nan(f64),
         .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => std.math.nan(f64),
+        .cell => unreachable, // a cell is never a user-facing Value
         .shape => unreachable, // a shape is never a user-facing Value
     };
 }

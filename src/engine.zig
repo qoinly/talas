@@ -2678,6 +2678,92 @@ test "register backend: destructuring matches the stack oracle and is leak-clean
     }
 }
 
+test "register backend: mutable closure captures match the stack oracle and are leak-clean" {
+    const ta = std.testing.allocator;
+    // MUTABLE-CAPTURE battery: a closure that REASSIGNS a captured outer-function local boxes
+    // the binding into a shared heap cell, so the declaring frame and every closure see one
+    // mutable variable. Each script runs the stack oracle (run_script) AND the register backend
+    // (run_register); the completions must be byte-identical, via expect_fn_num.
+    const Case = struct { src: []const u8, want: f64 };
+    const counter = "function mk(){var c=0; return function(){c=c+1; return c;};}";
+    const self_cycle = "function mk(){var self; self=function(){return self;}; return self;}";
+    const cases = [_]Case{
+        // The canonical counter: f()+f()+f() -> 1+2+3 = 6 (one shared mutable binding).
+        .{ .src = counter ++ " var f=mk(); f()+f()+f()", .want = 6 },
+        // A captured-and-assigned PARAM is boxed at frame entry.
+        .{
+            .src = "function mk(c){return function(){c=c+1; return c;};}" ++
+                " var f=mk(10); f()+f()",
+            .want = 23,
+        },
+        // A getter closure and a setter closure SHARE the same binding.
+        .{
+            .src = "function mk(){var c=0; var g=function(){return c;};" ++
+                " var s=function(v){c=v;}; s(5); return g();} mk()",
+            .want = 5,
+        },
+        // A counter factory: each mk() call mints a FRESH cell (independent counters).
+        .{ .src = counter ++ " var a=mk(); var b=mk(); a()+a()+b()", .want = 4 },
+        // An outer read sees a closure's write through the shared cell.
+        .{
+            .src = "function f(){var c=1; var g=function(){c=c+10;};" ++
+                " g(); g(); return c;} f()",
+            .want = 21,
+        },
+        // The classic loop: each iteration's closure captures the SAME `var i` binding, so all
+        // read the final value (var semantics: one binding, not per-iteration).
+        .{
+            .src = "function mk(){var s=0; var fns=[]; for(var i=0;i<3;i=i+1)" ++
+                "{fns.push(function(){return i;});} s=fns[0]()+fns[1]()+fns[2](); return s;} mk()",
+            .want = 9,
+        },
+        // A captured-but-NEVER-assigned local stays a by-value snapshot (the fast path).
+        .{ .src = "function mk(){var c=7; return function(){return c;};} mk()()", .want = 7 },
+        // Postfix ++ on a captured binding: 0,1,2 -> 3.
+        .{
+            .src = "function mk(){var c=0; return function(){return c++;};}" ++
+                " var f=mk(); f()+f()+f()",
+            .want = 3,
+        },
+        // NESTED-NESTED (3 levels): a grandchild closure mutates a grandparent's local through a
+        // transitive cell capture.
+        .{
+            .src = "function a(){var x=0; return function(){" ++
+                "return function(){x=x+1; return x;};};} var f=a()(); f()+f()",
+            .want = 3,
+        },
+        // A mix of a boxed (mutated) capture and a by-value capture in one closure.
+        .{
+            .src = "function mk(){var c=0; var k=100;" ++
+                " return function(){c=c+1; return c+k;};} var f=mk(); f()+f()",
+            .want = 203,
+        },
+        // A cell CYCLE: the boxed `self` cell holds the closure that captures it. Refcounting
+        // alone cannot free it; the cycle collector reclaims it at deinit (the leak oracle).
+        .{ .src = self_cycle ++ " var f=mk(); (f()===f)?1:0", .want = 1 },
+    };
+    for (cases) |c| try expect_fn_num(ta, c.src, c.want);
+    // Steady-state leak oracle: a second register run of a closure-bearing script returns to the
+    // same live-object count (the cell refs balance - frame + closures own them, pop_frame and
+    // the closure drop release them, and any cycle is collected at a run boundary).
+    const leak_cases = [_][]const u8{
+        counter ++ " var f=mk(); f()+f()+f()",
+        "function mk(c){return function(){c=c+1; return c;};} var f=mk(10); f()+f()",
+        self_cycle ++ " var f=mk(); (f()===f)?1:0",
+    };
+    for (leak_cases) |src| {
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try register_std(&reg);
+        try reg.run_register(src);
+        gc.collect(&reg.heap);
+        const after_first = reg.gc_object_count();
+        try reg.run_register(src);
+        gc.collect(&reg.heap);
+        try std.testing.expectEqual(after_first, reg.gc_object_count());
+    }
+}
+
 test "register backend: numeric scripts match the stack oracle" {
     const ta = std.testing.allocator;
     // A battery of FUNCTION-FREE NUMERIC scripts: arithmetic + precedence, var/assign,

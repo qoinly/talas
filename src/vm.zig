@@ -447,6 +447,65 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            // Box a captured-and-assigned param at frame entry: wrap the slot's value in a
+            // fresh cell so every closure that captures the param shares one mutable binding.
+            // The value's ref transfers into the cell, so the slot keeps owning exactly one ref.
+            .make_cell => {
+                const slot = frame.locals_base + inst.operand;
+                const c = try value.new_cell(self.heap, self.locals[slot]);
+                self.locals[slot] = Value.ref(c);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            // A boxed `var x = e` declaration: pop the value, drop any prior cell (a loop re-
+            // entry), and store a fresh cell owning the value into the slot.
+            .init_cell => {
+                const v = self.pop();
+                const slot = frame.locals_base + inst.operand;
+                const c = value.new_cell(self.heap, v) catch |e| {
+                    gc.drop(self.heap, v);
+                    return e;
+                };
+                gc.drop(self.heap, self.locals[slot]);
+                self.locals[slot] = Value.ref(c);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            // Read a boxed local: deref the cell and dup the held value onto the stack.
+            .load_cell => {
+                const c = self.locals[frame.locals_base + inst.operand].as(value.Cell);
+                gc.dup(c.value);
+                self.push(c.value);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            // Write a boxed local: drop the cell's old value and store the popped one in place,
+            // so every holder of the cell (this frame + every capturing closure) sees the write.
+            .store_cell => {
+                const v = self.pop();
+                const c = self.locals[frame.locals_base + inst.operand].as(value.Cell);
+                gc.drop(self.heap, c.value);
+                c.value = v;
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            // Read a boxed capture: deref the shared cell the closure captured.
+            .load_capture_cell => {
+                const c = frame.captures[inst.operand].as(value.Cell);
+                gc.dup(c.value);
+                self.push(c.value);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            // Write a boxed capture: mutate the shared cell, visible to the declaring frame.
+            .store_capture_cell => {
+                const v = self.pop();
+                const c = frame.captures[inst.operand].as(value.Cell);
+                gc.drop(self.heap, c.value);
+                c.value = v;
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .load_self => {
                 // A named function expression's self-name: the running closure. The frame
                 // keeps its closure ref, so the stack copy needs its own dup. Only emitted

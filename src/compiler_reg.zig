@@ -27,6 +27,10 @@ const value = @import("value.zig");
 const limits = @import("limits.zig");
 const atom = @import("atom.zig");
 const vm_reg = @import("vm_reg.zig");
+// The capture-and-assign boxing pre-pass is shared with the stack compiler so both backends
+// box the SAME locals (a captured-and-assigned variable becomes a shared cell), keeping the two
+// backends observationally identical.
+const box_pass = @import("compiler.zig");
 
 const RInst = bc.RInst;
 const ROp = bc.ROp;
@@ -56,10 +60,19 @@ pub const Error = error{
     OutOfMemory,
 };
 
-// A name resolves to a frame local, a capture of an enclosing-function local (one level
-// out), the running closure (a named function expression's own name, loaded via
-// r_load_self), or a global. Mirrors compiler.zig's Resolution.
+// A name resolves to a frame local, a capture of an enclosing-function local (any number of
+// levels out, via a transitive capture chain), the running closure (a named function
+// expression's own name, loaded via r_load_self), or a global. Mirrors compiler.zig's Resolution.
 const Resolution = union(enum) { local: u32, capture: u32, self, global };
+
+// What a capture reads from the enclosing function: one of its LOCAL registers, or one of its
+// own CAPTURES (a transitive capture). Mirrors compiler.zig's CaptureSrc.
+const CaptureSrc = union(enum) { local: u32, capture: u32 };
+
+// One capture slot of a function. `is_cell` records whether the source is a shared heap cell (a
+// captured-and-assigned binding), so the body emits the cell-deref load/store. Mirrors
+// compiler.zig's Capture.
+const Capture = struct { src: CaptureSrc, is_cell: bool };
 
 // The slot-reservation key for a BARE `catch {}` (no binding). The unwind always delivers the
 // thrown value into a register, so a bare catch still needs a slot; this leading-space name can
@@ -113,6 +126,8 @@ fn a_is_reg(op: ROp) bool {
         .r_const, .r_make_string, .r_load_global, .r_load_global_or_undef => false,
         .r_make_object, .r_jump => false,
         .r_make_closure, .r_load_capture => false,
+        // The cell-capture ops carry the capture index in `a`, not a register.
+        .r_load_capture_cell, .r_store_capture_cell => false,
         // r_push_handler's a is the catch_pc code target; r_throw's a stays the value register.
         .r_push_handler => false,
         else => true,
@@ -164,6 +179,13 @@ const RegCompiler = struct {
     prop_ic: std.ArrayList(bc.PropCache) = .empty,
     locals: std.ArrayList([]const u8) = .empty,
     local_const: std.ArrayList(bool) = .empty,
+    // Parallel to `locals`: whether each slot is BOXED (its register holds a shared heap cell
+    // because the name is captured-and-assigned). A boxed slot's reads/writes go through cell
+    // ops; a capture of it captures the cell, so all holders share one binding.
+    local_boxed: std.ArrayList(bool) = .empty,
+    // The names the boxing pre-pass marked for a cell (set once at function entry, before any
+    // local is reserved); declare_local consults it to set local_boxed.
+    boxed_names: []const []const u8 = &.{},
     // Parallel to `locals`: whether each slot is VISIBLE to name resolution. Params start
     // visible; a var slot the entry pre-scan reserves starts invisible and is flipped visible
     // at its own declaration, so a use BEFORE the declaration resolves past it to a global -
@@ -177,8 +199,9 @@ const RegCompiler = struct {
     const_globals: std.ArrayList([]const u8) = .empty,
     // Nested function prototypes; r_make_closure's `a` indexes this.
     protos: std.ArrayList(bc.FnProto) = .empty,
-    // The enclosing-function local slots this function captures; r_make_closure gathers them.
-    captures: std.ArrayList(u32) = .empty,
+    // The capture sources this function captures (a local or a transitive capture, plus a cell
+    // flag); make_closure_for gathers them.
+    captures: std.ArrayList(Capture) = .empty,
     // Only a generator body may yield, only an async body may await; the compiler rejects
     // each elsewhere.
     in_generator: bool = false,
@@ -309,14 +332,18 @@ const RegCompiler = struct {
         return false;
     }
 
-    fn add_capture(self: *RegCompiler, enclosing_slot: u32) Error!u32 {
-        for (self.captures.items, 0..) |slot, i| {
-            if (slot == enclosing_slot) return @intCast(i);
+    fn add_capture(self: *RegCompiler, src: CaptureSrc, is_cell: bool) Error!u32 {
+        for (self.captures.items, 0..) |cap, i| {
+            if (std.meta.eql(cap.src, src)) return @intCast(i);
         }
         if (self.captures.items.len >= limits.capture_max) return error.TooManyCaptures;
         const index: u32 = @intCast(self.captures.items.len);
-        try self.captures.append(self.arena, enclosing_slot);
+        try self.captures.append(self.arena, .{ .src = src, .is_cell = is_cell });
         return index;
+    }
+
+    fn capture_is_cell(self: *const RegCompiler, index: u32) bool {
+        return self.captures.items[index].is_cell;
     }
 
     fn add_proto(self: *RegCompiler, proto: bc.FnProto) Error!u32 {
@@ -384,6 +411,11 @@ const RegCompiler = struct {
         self.free_reg = self.local_count();
     }
 
+    fn is_boxed_name(self: *const RegCompiler, name: []const u8) bool {
+        for (self.boxed_names) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
+    }
+
     fn declare_local(
         self: *RegCompiler,
         name: []const u8,
@@ -396,8 +428,10 @@ const RegCompiler = struct {
         try self.locals.append(self.arena, name);
         try self.local_const.append(self.arena, is_const);
         try self.local_visible.append(self.arena, visible);
+        try self.local_boxed.append(self.arena, self.is_boxed_name(name));
         assert(self.local_const.items.len == self.locals.items.len);
         assert(self.local_visible.items.len == self.locals.items.len);
+        assert(self.local_boxed.items.len == self.locals.items.len);
         return slot;
     }
 
@@ -532,12 +566,24 @@ const RegCompiler = struct {
         // A named function expression's own name binds AFTER its params/body locals (which
         // shadow it) but before any enclosing scope, and loads the running closure.
         if (self.self_name) |sn| if (std.mem.eql(u8, sn, name)) return .self;
-        if (self.enclosing) |enc| {
-            if (enc.resolve_local(name)) |enc_slot| {
-                return .{ .capture = try self.add_capture(enc_slot) };
-            }
-        }
+        if (try self.capture_upvalue(name)) |index| return .{ .capture = index };
         return .global;
+    }
+
+    // Resolve `name` as a capture of some enclosing function, recording a capture here (and,
+    // transitively, in every intervening function) so a deeply nested closure can reach an outer
+    // local. Returns the capture index in THIS function, or null when no enclosing function
+    // declares it (a global). The is_cell flag flows down the chain. Mirrors compiler.zig.
+    fn capture_upvalue(self: *RegCompiler, name: []const u8) Error!?u32 {
+        const enc = self.enclosing orelse return null;
+        if (enc.resolve_local(name)) |slot| {
+            return try self.add_capture(.{ .local = slot }, enc.local_boxed.items[slot]);
+        }
+        if (try enc.capture_upvalue(name)) |enc_cap| {
+            const is_cell = enc.captures.items[enc_cap].is_cell;
+            return try self.add_capture(.{ .capture = enc_cap }, is_cell);
+        }
+        return null;
     }
 
     // Whether expr `e` may store into the named-local register `slot` - the aliasing guard.
@@ -582,14 +628,18 @@ const RegCompiler = struct {
     ) Error!u32 {
         if (e.* == .ident) {
             if (self.resolve_local(e.ident)) |slot| {
-                if (protect) |p| {
-                    if (self.may_write_local(p, slot, 0)) {
-                        const t = try self.reserve_reg();
-                        try self.emit(.r_mov, t, slot, 0);
-                        return t;
+                // A boxed local's register holds a cell, not the value: never borrow it; fall
+                // through to materialize the deref'd value into a fresh temp.
+                if (!self.local_boxed.items[slot]) {
+                    if (protect) |p| {
+                        if (self.may_write_local(p, slot, 0)) {
+                            const t = try self.reserve_reg();
+                            try self.emit(.r_mov, t, slot, 0);
+                            return t;
+                        }
                     }
+                    return slot; // borrow, no code
                 }
-                return slot; // borrow, no code
             }
         }
         const t = try self.reserve_reg();
@@ -611,9 +661,18 @@ const RegCompiler = struct {
             .null_ => try self.emit(.r_null, dst, 0, 0),
             .undefined_ => try self.emit(.r_undef, dst, 0, 0),
             .ident => |name| switch (try self.resolve(name)) {
-                // A self-mov (dst == slot) is a no-op DUP, so it is skipped.
-                .local => |slot| if (slot != dst) try self.emit(.r_mov, dst, slot, 0),
-                .capture => |idx| try self.emit(.r_load_capture, dst, idx, 0),
+                // A boxed local derefs its cell; a plain local is a register move (a self-mov,
+                // dst == slot, is a no-op DUP, so it is skipped).
+                .local => |slot| if (self.local_boxed.items[slot])
+                    try self.emit(.r_load_cell, dst, slot, 0)
+                else if (slot != dst)
+                    try self.emit(.r_mov, dst, slot, 0),
+                .capture => |idx| try self.emit(
+                    if (self.capture_is_cell(idx)) .r_load_capture_cell else .r_load_capture,
+                    dst,
+                    idx,
+                    0,
+                ),
                 .self => try self.emit(.r_load_self, dst, 0, 0),
                 .global => {
                     const c = try self.add_constant(.{ .bytes = name });
@@ -940,8 +999,30 @@ const RegCompiler = struct {
         switch (try self.resolve(a.name)) {
             .local => |slot| {
                 if (self.local_const.items[slot]) return error.AssignToConst;
-                try self.compile_expr_to(a.value, slot, depth + 1);
-                if (dst) |dd| if (dd != slot) try self.emit(.r_mov, dd, slot, 0);
+                if (self.local_boxed.items[slot]) {
+                    // A boxed local mutates its shared cell: compute the value into a temp, store
+                    // it into the cell, and leave it in dst as the expression's result.
+                    const save = self.free_reg;
+                    const t = try self.reserve_reg();
+                    try self.compile_expr_to(a.value, t, depth + 1);
+                    try self.emit(.r_store_cell, slot, t, 0);
+                    if (dst) |dd| if (dd != t) try self.emit(.r_mov, dd, t, 0);
+                    self.free_to(save);
+                } else {
+                    try self.compile_expr_to(a.value, slot, depth + 1);
+                    if (dst) |dd| if (dd != slot) try self.emit(.r_mov, dd, slot, 0);
+                }
+            },
+            // A captured-and-assigned binding is a shared cell: mutate it, visible to the
+            // declaring frame. A by-value capture (never boxed) stays an illegal target.
+            .capture => |idx| {
+                if (!self.capture_is_cell(idx)) return error.AssignToNonLocal;
+                const save = self.free_reg;
+                const t = try self.reserve_reg();
+                try self.compile_expr_to(a.value, t, depth + 1);
+                try self.emit(.r_store_capture_cell, 0, idx, t); // captures[idx] = dup(t)
+                if (dst) |dd| if (dd != t) try self.emit(.r_mov, dd, t, 0);
+                self.free_to(save);
             },
             .global => {
                 if (self.is_const_global(a.name)) return error.AssignToConst;
@@ -953,8 +1034,8 @@ const RegCompiler = struct {
                 try self.emit(.r_store_global, try self.add_constant(.{ .bytes = a.name }), t, 0);
                 if (dst == null) self.shrink_after(t);
             },
-            // A captured local or the function's own name is not an assignable target here.
-            .capture, .self => return error.AssignToNonLocal,
+            // The function's own name is not an assignable target.
+            .self => return error.AssignToNonLocal,
         }
     }
 
@@ -966,6 +1047,23 @@ const RegCompiler = struct {
         switch (try self.resolve(u.target)) {
             .local => |slot| {
                 if (self.local_const.items[slot]) return error.AssignToConst;
+                if (self.local_boxed.items[slot]) {
+                    // A boxed local: deref the cell into a scratch, step it, and store it back.
+                    const save = self.free_reg;
+                    if (dst) |dd| {
+                        if (dd == self.free_reg) _ = try self.reserve_reg();
+                    }
+                    const cur = try self.reserve_reg();
+                    try self.emit(.r_load_cell, cur, slot, 0);
+                    if (dst) |dd| if (!u.prefix) try self.emit(.r_mov, dd, cur, 0); // OLD value
+                    const k = try self.reserve_reg();
+                    try self.emit(.r_const, k, try self.add_constant(.{ .number = delta }), 0);
+                    try self.emit(.r_sub, cur, cur, k);
+                    try self.emit(.r_store_cell, slot, cur, 0);
+                    if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // NEW value
+                    self.free_to(save);
+                    return;
+                }
                 const save = self.free_reg;
                 // If dst sits at the watermark (an unreserved result slot), claim it first so
                 // the delta scratch lands STRICTLY above it - otherwise the scratch would
@@ -982,6 +1080,23 @@ const RegCompiler = struct {
                 } else {
                     try self.emit(.r_sub, slot, slot, k);
                 }
+                self.free_to(save);
+            },
+            // ++/-- on a captured-and-assigned binding mutates the shared cell.
+            .capture => |idx| {
+                if (!self.capture_is_cell(idx)) return error.AssignToNonLocal;
+                const save = self.free_reg;
+                if (dst) |dd| {
+                    if (dd == self.free_reg) _ = try self.reserve_reg();
+                }
+                const cur = try self.reserve_reg();
+                try self.emit(.r_load_capture_cell, cur, idx, 0);
+                if (dst) |dd| if (!u.prefix) try self.emit(.r_mov, dd, cur, 0); // OLD value
+                const k = try self.reserve_reg();
+                try self.emit(.r_const, k, try self.add_constant(.{ .number = delta }), 0);
+                try self.emit(.r_sub, cur, cur, k);
+                try self.emit(.r_store_capture_cell, 0, idx, cur);
+                if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // NEW value
                 self.free_to(save);
             },
             .global => {
@@ -1003,8 +1118,8 @@ const RegCompiler = struct {
                 try self.emit(.r_store_global, name_c, cur, 0);
                 self.free_to(save);
             },
-            // A captured local or the function's own name is not an assignable target here.
-            .capture, .self => return error.AssignToNonLocal,
+            // The function's own name is not an assignable target.
+            .self => return error.AssignToNonLocal,
         }
     }
 
@@ -1072,11 +1187,19 @@ const RegCompiler = struct {
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
+        // Determine which params/locals are captured-and-assigned (boxed) before reserving any.
+        switch (arrow.body) {
+            .expr => |e| sub.boxed_names =
+                try box_pass.analyze_boxed(self.arena, arrow.params, &.{}, e),
+            .block => |stmts| sub.boxed_names =
+                try box_pass.analyze_boxed(self.arena, arrow.params, stmts, null),
+        }
         // Params are pinned low VISIBLE registers; free_reg == reg_count == param_count now.
         for (arrow.params) |param| {
             _ = try sub.declare_local(param, false, true);
             _ = try sub.reserve_reg();
         }
+        try sub.box_params_prologue(@intCast(arrow.params.len)); // box captured params at entry
         switch (arrow.body) {
             .expr => |e| {
                 // An expression body declares no var, so there is nothing to pre-reserve.
@@ -1124,10 +1247,12 @@ const RegCompiler = struct {
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
+        sub.boxed_names = try box_pass.analyze_boxed(self.arena, func.params, func.body, null);
         for (func.params) |param| {
             _ = try sub.declare_local(param, false, true);
             _ = try sub.reserve_reg();
         }
+        try sub.box_params_prologue(@intCast(func.params.len)); // box captured params at entry
         try sub.prescan_vars(func.body, depth + 1); // pin every body var + fn slot above temps
         try sub.hoist_fn_decls(func.body, depth + 1); // build hoisted closures into their slots
         for (func.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
@@ -1194,8 +1319,17 @@ const RegCompiler = struct {
             assert(slot < self.local_count());
             // Build the closure while the name is still INVISIBLE, so a forward reference to a
             // not-yet-built sibling resolves to a global (the oracle's sequential hoist order),
-            // THEN flip the slot visible (the hoisted function is callable in the body).
-            try self.compile_func(func, slot, depth + 1);
+            // THEN flip the slot visible (the hoisted function is callable in the body). A boxed
+            // function name boxes its closure into a fresh cell.
+            if (self.local_boxed.items[slot]) {
+                const save = self.free_reg;
+                const t = try self.reserve_reg();
+                try self.compile_func(func, t, depth + 1);
+                try self.emit(.r_init_cell, slot, t, 0);
+                self.free_to(save);
+            } else {
+                try self.compile_func(func, slot, depth + 1);
+            }
             self.local_visible.items[slot] = true;
         }
     }
@@ -1223,12 +1357,27 @@ const RegCompiler = struct {
         const save = self.free_reg;
         if (dst == self.free_reg) _ = try self.reserve_reg(); // claim dst below the gather block
         const cap_base = self.free_reg;
-        for (sub.captures.items) |enclosing_slot| {
+        for (sub.captures.items) |cap| {
             const r = try self.reserve_reg();
-            try self.emit(.r_mov, r, enclosing_slot, 0); // DUP the enclosing local
+            switch (cap.src) {
+                // DUP the enclosing local (a boxed one's register holds the shared cell).
+                .local => |slot| try self.emit(.r_mov, r, slot, 0),
+                // A transitive capture: DUP the enclosing's own capture (a cell or value).
+                .capture => |idx| try self.emit(.r_load_capture, r, idx, 0),
+            }
         }
         try self.emit(.r_make_closure, dst, proto_index, cap_base);
         self.free_to(save);
+    }
+
+    // The boxed-param prologue: wrap each captured-and-assigned param's register in a fresh cell
+    // at frame entry (params arrive as plain values), BEFORE the body or any closure that
+    // captures them. A non-param boxed local is boxed at its declaration (r_init_cell) instead.
+    fn box_params_prologue(self: *RegCompiler, param_count: u32) Error!void {
+        var i: u32 = 0;
+        while (i < param_count) : (i += 1) {
+            if (self.local_boxed.items[i]) try self.emit(.r_make_cell, i, 0, 0);
+        }
     }
 
     fn compile_stmt(self: *RegCompiler, stmt: ast.Stmt, depth: u32) Error!void {
@@ -1350,6 +1499,11 @@ const RegCompiler = struct {
         self.patch_handler_pc(push_idx); // catch_pc = the catch entry
         // A named binding is visible from the catch entry onward; a bare catch stays invisible.
         if (t.catch_binding != null) self.local_visible.items[catch_slot] = true;
+        // A boxed catch binding: the unwind wrote the thrown value into the catch register; box
+        // it into a fresh cell so a closure that captures-and-assigns it shares one binding.
+        if (t.catch_binding != null and self.local_boxed.items[catch_slot]) {
+            try self.emit(.r_make_cell, catch_slot, 0, 0);
+        }
         for (catch_block) |s| try self.compile_stmt(s, depth + 1);
         self.patch_jump_uncond(end_jump);
     }
@@ -1381,7 +1535,20 @@ const RegCompiler = struct {
         const slot = self.find_local_any(decl.name).?;
         assert(slot < self.local_count());
         assert(self.free_reg >= self.local_count()); // stmt_reset put the watermark above the vars
-        if (decl.value) |expr| {
+        if (self.local_boxed.items[slot]) {
+            // A boxed (captured-and-assigned) local: compute the value into a temp while the
+            // name is still invisible, then box it into a fresh cell (dropping any prior cell, a
+            // loop re-entry). The temp moves into the cell, so the slot owns exactly the cell.
+            const save = self.free_reg;
+            const t = try self.reserve_reg();
+            if (decl.value) |expr| {
+                try self.compile_expr_to(expr, t, depth + 1);
+            } else {
+                try self.emit(.r_undef, t, 0, 0);
+            }
+            try self.emit(.r_init_cell, slot, t, 0);
+            self.free_to(save);
+        } else if (decl.value) |expr| {
             try self.compile_expr_to(expr, slot, depth + 1);
         } else {
             // Clear a stale lazy-freed temp that may occupy this slot mid-run.

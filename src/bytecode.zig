@@ -19,6 +19,15 @@ pub const Op = enum(u8) {
     load_local, // operand: slot -> push locals[base + operand]
     store_local, // operand: slot -> locals[base + operand] = pop
     load_capture, // operand: capture index -> push captures[operand]
+    // Boxed-local (shared-cell) ops, emitted only for a captured-and-assigned variable. The
+    // declaring frame's slot (or a capturing closure's capture) holds a single-slot heap Cell;
+    // every holder shares it, so a write through any is seen by all.
+    make_cell, // operand: slot -> locals[slot] = new_cell(locals[slot]) (box a param at entry)
+    init_cell, // operand: slot -> v = pop; drop old locals[slot]; locals[slot] = new_cell(v)
+    load_cell, // operand: slot -> push dup(locals[slot].cell.value)
+    store_cell, // operand: slot -> v = pop; drop cell.value; locals[slot].cell.value = v
+    load_capture_cell, // operand: capture index -> push dup(captures[operand].cell.value)
+    store_capture_cell, // operand: capture index -> v = pop; drop+set captures[operand].cell.value
     load_self, // push a dup of the currently-executing closure (a named function's self-name)
     load_global, // operand: constant index of name -> push global(name)
     load_global_or_undef, // operand: name constant -> push global(name), or undefined if unbound
@@ -97,6 +106,14 @@ pub const ROp = enum(u8) {
     // Data movement.
     r_mov, // reg[dst] = dup(reg[a])          (dups a live source: R4)
     r_load_capture, // reg[dst] = dup(captures[a])     (dups a live capture: R4)
+    // Boxed-local (shared-cell) ops, emitted only for a captured-and-assigned variable. A
+    // boxed local's register holds a single-slot heap Cell shared with every capturing closure.
+    r_make_cell, // reg[dst] = new_cell(MOVE reg[dst])         (box a param at frame entry)
+    r_init_cell, // reg[dst] = new_cell(MOVE reg[a]); drops old reg[dst]   (a boxed var decl)
+    r_load_cell, // reg[dst] = dup(reg[a].cell.value)          (R4: read a boxed local)
+    r_store_cell, // reg[dst].cell.value = dup(reg[a])    (write a boxed local; dst holds the cell)
+    r_load_capture_cell, // reg[dst] = dup(captures[a].cell.value)   (read a boxed capture)
+    r_store_capture_cell, // captures[a].cell.value = dup(reg[b])    (write a boxed capture)
     r_load_self, // reg[dst] = dup(the currently-executing closure)   (a named function's self-name)
     // Globals (via the chunk's global_ic, keyed on the name-constant index).
     r_load_global, // reg[dst] = dup(global via global_ic[a])           (R4)

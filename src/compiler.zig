@@ -35,6 +35,271 @@ pub const Error = error{
     OutOfMemory,
 };
 
+// A small arena-backed set of names (compared by bytes), for the boxing pre-pass below.
+const NameSet = struct {
+    items: std.ArrayList([]const u8) = .empty,
+
+    fn has(self: *const NameSet, name: []const u8) bool {
+        for (self.items.items) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
+    }
+
+    fn add(self: *NameSet, arena: std.mem.Allocator, name: []const u8) Error!void {
+        if (self.has(name)) return;
+        try self.items.append(arena, name);
+    }
+};
+
+// The capture-and-assign pre-pass. For one function it answers: which of the function's own
+// locals are BOTH captured by a nested function AND assigned somewhere (its own body or a
+// nested closure)? Such a local needs a shared heap cell so the declaring frame and every
+// closure see one mutable binding; a captured-but-never-assigned local stays a by-value
+// snapshot (the fast path). Shadowing is tracked at function granularity (var scoping): a name
+// a nested function redeclares does not reach this function. Both backends call analyze_boxed,
+// so they box identically.
+const BoxScan = struct {
+    arena: std.mem.Allocator,
+    own: NameSet = .{}, // this function's own local names (params + hoisted var/fn/catch)
+    captured: NameSet = .{}, // own names referenced inside a nested function
+    assigned: NameSet = .{}, // own names assigned (=, ++/--) in this function or a nested one
+    // Names shadowed by the nested functions currently on the walk path (var scoping), and
+    // whether the walk is inside at least one nested function. Both are saved/restored across a
+    // nested-function descent (enter_nested).
+    shadow: NameSet = .{},
+    in_nested: bool = false,
+
+    fn on_ref(self: *BoxScan, name: []const u8) Error!void {
+        if (self.in_nested and self.own.has(name) and !self.shadow.has(name)) {
+            try self.captured.add(self.arena, name);
+        }
+    }
+
+    fn on_assign(self: *BoxScan, name: []const u8) Error!void {
+        if (!self.own.has(name) or self.shadow.has(name)) return;
+        try self.assigned.add(self.arena, name);
+        // A write inside a closure also captures the variable (the closure references it).
+        if (self.in_nested) try self.captured.add(self.arena, name);
+    }
+
+    fn walk_stmts(self: *BoxScan, stmts: []const ast.Stmt, d: u32) Error!void {
+        if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |s| try self.walk_stmt(s, d);
+    }
+
+    fn walk_stmt(self: *BoxScan, stmt: ast.Stmt, d: u32) Error!void {
+        if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (stmt) {
+            // The initializer is a normal expression; the declaration itself is not a
+            // reassignment (an immutable capture stays by-value), so it is not on_assign'd.
+            .var_decl => |decl| if (decl.value) |v| try self.walk_expr(v, d + 1),
+            .expr => |e| try self.walk_expr(e, d + 1),
+            .block => |stmts| try self.walk_stmts(stmts, d + 1),
+            .while_ => |w| {
+                try self.walk_expr(w.cond, d + 1);
+                try self.walk_stmt(w.body.*, d + 1);
+            },
+            .do_while => |dw| {
+                try self.walk_stmt(dw.body.*, d + 1);
+                try self.walk_expr(dw.cond, d + 1);
+            },
+            .for_ => |f| {
+                if (f.init) |i| try self.walk_stmt(i.*, d + 1);
+                if (f.cond) |c| try self.walk_expr(c, d + 1);
+                if (f.update) |u| try self.walk_expr(u, d + 1);
+                try self.walk_stmt(f.body.*, d + 1);
+            },
+            .if_ => |i| {
+                try self.walk_expr(i.cond, d + 1);
+                try self.walk_stmt(i.then.*, d + 1);
+                if (i.else_) |e| try self.walk_stmt(e.*, d + 1);
+            },
+            .return_ => |v| if (v) |e| try self.walk_expr(e, d + 1),
+            .fn_decl => |func| try self.enter_nested(func.params, func.body, null, d + 1),
+            .throw_ => |e| try self.walk_expr(e, d + 1),
+            .try_ => |t| {
+                try self.walk_stmts(t.block, d + 1);
+                if (t.catch_block) |cb| try self.walk_stmts(cb, d + 1);
+                if (t.finally_block) |fb| try self.walk_stmts(fb, d + 1);
+            },
+            .switch_ => |sw| {
+                try self.walk_expr(sw.disc, d + 1);
+                for (sw.cases) |case| {
+                    if (case.test_) |t| try self.walk_expr(t, d + 1);
+                    try self.walk_stmts(case.body, d + 1);
+                }
+            },
+            .break_, .continue_ => {},
+        }
+    }
+
+    fn walk_expr(self: *BoxScan, expr: *const ast.Expr, d: u32) Error!void {
+        if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (expr.*) {
+            .number, .string, .boolean, .null_, .undefined_, .this_ => {},
+            .ident => |name| try self.on_ref(name),
+            .array => |elems| for (elems) |e| try self.walk_expr(e, d + 1),
+            .object => |props| for (props) |p| try self.walk_expr(p.value, d + 1),
+            .arrow => |a| switch (a.body) {
+                .expr => |e| try self.enter_nested(a.params, &.{}, e, d + 1),
+                .block => |stmts| try self.enter_nested(a.params, stmts, null, d + 1),
+            },
+            .assign => |a| {
+                try self.walk_expr(a.value, d + 1);
+                try self.on_assign(a.name);
+            },
+            .set_prop => |sp| {
+                try self.walk_expr(sp.object, d + 1);
+                try self.walk_expr(sp.value, d + 1);
+            },
+            .unary => |u| try self.walk_expr(u.operand, d + 1),
+            .member => |m| try self.walk_expr(m.object, d + 1),
+            .index => |x| {
+                try self.walk_expr(x.object, d + 1);
+                try self.walk_expr(x.key, d + 1);
+            },
+            .call => |c| {
+                try self.walk_expr(c.callee, d + 1);
+                for (c.args) |a| try self.walk_expr(a, d + 1);
+            },
+            .binary => |b| {
+                try self.walk_expr(b.left, d + 1);
+                try self.walk_expr(b.right, d + 1);
+            },
+            .ternary => |t| {
+                try self.walk_expr(t.cond, d + 1);
+                try self.walk_expr(t.then_, d + 1);
+                try self.walk_expr(t.else_, d + 1);
+            },
+            .update => |u| try self.on_assign(u.target),
+            .func => |func| try self.enter_nested(func.params, func.body, null, d + 1),
+            .yield_ => |e| try self.walk_expr(e, d + 1),
+            .await_ => |e| try self.walk_expr(e, d + 1),
+            .sequence => |exprs| for (exprs) |e| try self.walk_expr(e, d + 1),
+            .array_rest => |ar| try self.walk_expr(ar.source, d + 1),
+            .obj_rest => |src| try self.walk_expr(src, d + 1),
+            .destructure_assign => |da| {
+                try self.walk_expr(da.value, d + 1);
+                try self.walk_pattern(da.pattern, d + 1);
+            },
+            .new_ => |n| {
+                try self.walk_expr(n.callee, d + 1);
+                for (n.args) |a| try self.walk_expr(a, d + 1);
+            },
+        }
+    }
+
+    // A destructuring-assignment pattern's identifier leaves are assignment targets.
+    fn walk_pattern(self: *BoxScan, pat: *const ast.Pattern, d: u32) Error!void {
+        if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (pat.*) {
+            .array => |elems| for (elems) |el| {
+                if (el.default) |df| try self.walk_expr(df, d + 1);
+                if (el.target) |t| try self.walk_target(t, d + 1);
+            },
+            .object => |op| {
+                for (op.props) |p| {
+                    if (p.default) |df| try self.walk_expr(df, d + 1);
+                    try self.walk_target(p.target, d + 1);
+                }
+                if (op.rest) |r| try self.walk_target(r, d + 1);
+            },
+        }
+    }
+
+    fn walk_target(self: *BoxScan, t: ast.Pattern.Target, d: u32) Error!void {
+        switch (t) {
+            .ident => |name| try self.on_assign(name),
+            .member => |m| try self.walk_expr(m.object, d + 1),
+            .nested => |p| try self.walk_pattern(p, d + 1),
+        }
+    }
+
+    // Descend into a nested function: its own names shadow this function's for its whole body
+    // (var scoping). Push them onto `shadow`, set in_nested, walk, then restore both.
+    fn enter_nested(
+        self: *BoxScan,
+        params: []const []const u8,
+        body: []const ast.Stmt,
+        body_expr: ?*const ast.Expr,
+        d: u32,
+    ) Error!void {
+        if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+        const snap = self.shadow.items.items.len;
+        const was_nested = self.in_nested;
+        self.in_nested = true;
+        for (params) |p| try self.shadow.add(self.arena, p);
+        try collect_own(self.arena, body, &self.shadow, d + 1);
+        try self.walk_stmts(body, d + 1);
+        if (body_expr) |e| try self.walk_expr(e, d + 1);
+        self.in_nested = was_nested;
+        self.shadow.items.shrinkRetainingCapacity(snap);
+    }
+};
+
+// Collect into `out` the names a scope declares as its own locals (var / function declaration /
+// catch binding), walking blocks/loops/if/try/switch but NOT crossing a nested function body
+// (a separate scope). Used both for a function's own-name set and a nested function's shadow set.
+fn collect_own(
+    arena: std.mem.Allocator,
+    stmts: []const ast.Stmt,
+    out: *NameSet,
+    d: u32,
+) Error!void {
+    if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+    for (stmts) |stmt| switch (stmt) {
+        .var_decl => |decl| try out.add(arena, decl.name),
+        .fn_decl => |func| try out.add(arena, func.name.?),
+        .block => |s| try collect_own(arena, s, out, d + 1),
+        .while_ => |w| try collect_own_stmt(arena, w.body.*, out, d + 1),
+        .do_while => |dw| try collect_own_stmt(arena, dw.body.*, out, d + 1),
+        .for_ => |f| {
+            if (f.init) |i| try collect_own_stmt(arena, i.*, out, d + 1);
+            try collect_own_stmt(arena, f.body.*, out, d + 1);
+        },
+        .if_ => |i| {
+            try collect_own_stmt(arena, i.then.*, out, d + 1);
+            if (i.else_) |e| try collect_own_stmt(arena, e.*, out, d + 1);
+        },
+        .try_ => |t| {
+            if (t.catch_binding) |b| try out.add(arena, b);
+            try collect_own(arena, t.block, out, d + 1);
+            if (t.catch_block) |cb| try collect_own(arena, cb, out, d + 1);
+            if (t.finally_block) |fb| try collect_own(arena, fb, out, d + 1);
+        },
+        .switch_ => |sw| for (sw.cases) |case| try collect_own(arena, case.body, out, d + 1),
+        .expr, .return_, .throw_, .break_, .continue_ => {},
+    };
+}
+
+fn collect_own_stmt(arena: std.mem.Allocator, stmt: ast.Stmt, out: *NameSet, d: u32) Error!void {
+    if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+    var one = [_]ast.Stmt{stmt};
+    try collect_own(arena, &one, out, d);
+}
+
+/// Compute which of a function's own local names need a shared heap cell: those CAPTURED by a
+/// nested function AND ASSIGNED somewhere (in the function or a nested closure). A captured-but-
+/// never-assigned name stays a by-value snapshot (the fast path). `body_expr` is the single
+/// expression of an arrow's expression body (null for a block body). Both compilers call this so
+/// the two backends box identically. The result is arena-allocated.
+pub fn analyze_boxed(
+    arena: std.mem.Allocator,
+    params: []const []const u8,
+    body: []const ast.Stmt,
+    body_expr: ?*const ast.Expr,
+) Error![]const []const u8 {
+    var scan = BoxScan{ .arena = arena };
+    for (params) |p| try scan.own.add(arena, p);
+    try collect_own(arena, body, &scan.own, 0);
+    try scan.walk_stmts(body, 0);
+    if (body_expr) |e| try scan.walk_expr(e, 0);
+    var boxed: std.ArrayList([]const u8) = .empty;
+    for (scan.own.items.items) |name| {
+        if (scan.captured.has(name) and scan.assigned.has(name)) try boxed.append(arena, name);
+    }
+    return boxed.items;
+}
+
 fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
     return switch (op) {
         .add => .add,
@@ -64,6 +329,16 @@ fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
 // global.
 const Resolution = union(enum) { local: u32, capture: u32, self, global };
 
+// What a capture reads from the enclosing function: one of its LOCAL slots, or one of its own
+// CAPTURES (a transitive capture, so a grandchild closure can reach a grandparent's local). The
+// enclosing function pushes the source at make_closure time; the new closure copies it in.
+const CaptureSrc = union(enum) { local: u32, capture: u32 };
+
+// One capture slot of a function. `is_cell` records whether the source is a shared heap cell (a
+// captured-and-assigned binding) so the body emits the cell-deref load/store; a by-value capture
+// is a plain snapshot.
+const Capture = struct { src: CaptureSrc, is_cell: bool };
+
 const Compiler = struct {
     arena: std.mem.Allocator,
     // The engine's atom table + its durable allocator: property-name keys are
@@ -91,9 +366,16 @@ const Compiler = struct {
     // store_local to it). Top-level `const` names live in const_globals on the root
     // compiler instead (a global has no slot); a nested scope reaches them via root().
     local_const: std.ArrayList(bool) = .empty,
+    // Parallel to `locals`: whether each slot is BOXED (holds a shared heap cell because the
+    // name is captured-and-assigned). A boxed slot's reads/writes go through cell ops; a capture
+    // of it captures the cell, so the declaring frame and every closure share one binding.
+    local_boxed: std.ArrayList(bool) = .empty,
+    // The names this function's boxing pre-pass marked for a cell (computed once at function
+    // entry, before any local is declared); declare_local consults it to set local_boxed.
+    boxed_names: []const []const u8 = &.{},
     const_globals: std.ArrayList([]const u8) = .empty,
     protos: std.ArrayList(bc.FnProto) = .empty,
-    captures: std.ArrayList(u32) = .empty,
+    captures: std.ArrayList(Capture) = .empty,
     // Only a generator body may yield, only an async body may await; the compiler
     // rejects each elsewhere.
     in_generator: bool = false,
@@ -185,13 +467,20 @@ const Compiler = struct {
         return index;
     }
 
+    fn is_boxed_name(self: *const Compiler, name: []const u8) bool {
+        for (self.boxed_names) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
+    }
+
     fn declare_local(self: *Compiler, name: []const u8, is_const: bool) Error!u32 {
         assert(name.len > 0);
         if (self.locals.items.len >= limits.local_slot_max) return error.TooManyLocals;
         const slot: u32 = @intCast(self.locals.items.len);
         try self.locals.append(self.arena, name);
         try self.local_const.append(self.arena, is_const);
+        try self.local_boxed.append(self.arena, self.is_boxed_name(name));
         assert(self.local_const.items.len == self.locals.items.len);
+        assert(self.local_boxed.items.len == self.locals.items.len);
         return slot;
     }
 
@@ -220,30 +509,47 @@ const Compiler = struct {
         return null;
     }
 
-    // Resolves to a local, a capture of an enclosing local (one level out), or a
-    // global. Capturing records the enclosing slot so the outer function pushes
-    // its value when the closure is created.
+    // Resolves to a local, a capture of an enclosing local (any number of levels out, via a
+    // transitive capture chain), the running closure's self-name, or a global. Capturing records
+    // the source so the outer function pushes its value (or its shared cell) at closure creation.
     fn resolve(self: *Compiler, name: []const u8) Error!Resolution {
         if (self.resolve_local(name)) |slot| return .{ .local = slot };
         // A named function expression's own name binds AFTER its params/body locals (which
         // shadow it) but before any enclosing scope, and loads the running closure.
         if (self.self_name) |sn| if (std.mem.eql(u8, sn, name)) return .self;
-        if (self.enclosing) |enc| {
-            if (enc.resolve_local(name)) |enc_slot| {
-                return .{ .capture = try self.add_capture(enc_slot) };
-            }
-        }
+        if (try self.capture_upvalue(name)) |index| return .{ .capture = index };
         return .global;
     }
 
-    fn add_capture(self: *Compiler, enclosing_slot: u32) Error!u32 {
-        for (self.captures.items, 0..) |slot, i| {
-            if (slot == enclosing_slot) return @intCast(i);
+    // Resolve `name` as a capture of some enclosing function, recording a capture in this
+    // function (and, transitively, in every intervening one) so a deeply nested closure can
+    // reach an outer local. Returns the capture index in THIS function, or null if no enclosing
+    // function declares the name (then it is a global). The is_cell flag flows down the chain so
+    // a boxed (cell) binding stays a cell at every level.
+    fn capture_upvalue(self: *Compiler, name: []const u8) Error!?u32 {
+        const enc = self.enclosing orelse return null;
+        if (enc.resolve_local(name)) |slot| {
+            return try self.add_capture(.{ .local = slot }, enc.local_boxed.items[slot]);
+        }
+        if (try enc.capture_upvalue(name)) |enc_cap| {
+            const is_cell = enc.captures.items[enc_cap].is_cell;
+            return try self.add_capture(.{ .capture = enc_cap }, is_cell);
+        }
+        return null;
+    }
+
+    fn add_capture(self: *Compiler, src: CaptureSrc, is_cell: bool) Error!u32 {
+        for (self.captures.items, 0..) |cap, i| {
+            if (std.meta.eql(cap.src, src)) return @intCast(i);
         }
         if (self.captures.items.len >= limits.capture_max) return error.TooManyCaptures;
         const index: u32 = @intCast(self.captures.items.len);
-        try self.captures.append(self.arena, enclosing_slot);
+        try self.captures.append(self.arena, .{ .src = src, .is_cell = is_cell });
         return index;
+    }
+
+    fn capture_is_cell(self: *const Compiler, index: u32) bool {
+        return self.captures.items[index].is_cell;
     }
 
     fn add_proto(self: *Compiler, proto: bc.FnProto) Error!u32 {
@@ -292,7 +598,13 @@ const Compiler = struct {
                     try self.emit(.store_global, try self.add_constant(.{ .bytes = decl.name }));
                 } else {
                     const slot = try self.declare_local(decl.name, decl.is_const);
-                    try self.emit(.store_local, slot);
+                    // A boxed (captured-and-assigned) local stores into a fresh cell; a plain
+                    // local stores the value directly.
+                    if (self.local_boxed.items[slot]) {
+                        try self.emit(.init_cell, slot);
+                    } else {
+                        try self.emit(.store_local, slot);
+                    }
                 }
             },
             .expr => |expr| try self.compile_discard(expr, 0),
@@ -408,7 +720,8 @@ const Compiler = struct {
         self.patch_jump(push_idx); // catch_pc = the catch entry
         if (t.catch_binding) |name| {
             const slot = self.resolve_local(name) orelse try self.declare_local(name, false);
-            try self.emit(.store_local, slot);
+            // A boxed catch binding boxes the thrown value into a fresh cell.
+            try self.emit(if (self.local_boxed.items[slot]) .init_cell else .store_local, slot);
         } else {
             try self.emit(.pop, 0);
         }
@@ -549,12 +862,23 @@ const Compiler = struct {
         switch (try self.resolve(u.target)) {
             .local => |slot| {
                 if (self.local_const.items[slot]) return error.AssignToConst;
-                try self.emit(.load_local, slot);
+                const boxed = self.local_boxed.items[slot];
+                try self.emit(if (boxed) .load_cell else .load_local, slot);
                 if (!u.prefix) try self.emit(.dup, 0);
                 try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
                 try self.emit(.sub, 0);
                 if (u.prefix) try self.emit(.dup, 0);
-                try self.emit(.store_local, slot);
+                try self.emit(if (boxed) .store_cell else .store_local, slot);
+            },
+            // ++/-- on a captured-and-assigned binding mutates the shared cell.
+            .capture => |index| {
+                if (!self.capture_is_cell(index)) return error.AssignToNonLocal;
+                try self.emit(.load_capture_cell, index);
+                if (!u.prefix) try self.emit(.dup, 0);
+                try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
+                try self.emit(.sub, 0);
+                if (u.prefix) try self.emit(.dup, 0);
+                try self.emit(.store_capture_cell, index);
             },
             .global => {
                 if (self.is_const_global(u.target)) return error.AssignToConst;
@@ -565,8 +889,8 @@ const Compiler = struct {
                 if (u.prefix) try self.emit(.dup, 0);
                 try self.emit(.store_global, try self.add_constant(.{ .bytes = u.target }));
             },
-            // A captured local or the function's own name is not an assignable target here.
-            .capture, .self => return error.AssignToNonLocal,
+            // The function's own name is not an assignable target.
+            .self => return error.AssignToNonLocal,
         }
     }
 
@@ -606,15 +930,24 @@ const Compiler = struct {
             .local => |slot| {
                 if (self.local_const.items[slot]) return error.AssignToConst;
                 if (keep) try self.emit(.dup, 0);
-                try self.emit(.store_local, slot);
+                // A boxed local mutates its shared cell in place; a plain local stores directly.
+                const op: bc.Op = if (self.local_boxed.items[slot]) .store_cell else .store_local;
+                try self.emit(op, slot);
+            },
+            // A captured-and-assigned binding is a shared cell: the write mutates it, visible to
+            // the declaring frame. A by-value capture (never boxed) stays an illegal target.
+            .capture => |index| {
+                if (!self.capture_is_cell(index)) return error.AssignToNonLocal;
+                if (keep) try self.emit(.dup, 0);
+                try self.emit(.store_capture_cell, index);
             },
             .global => {
                 if (self.is_const_global(a.name)) return error.AssignToConst;
                 if (keep) try self.emit(.dup, 0);
                 try self.emit(.store_global, try self.add_constant(.{ .bytes = a.name }));
             },
-            // A captured local or the function's own name is not an assignable target here.
-            .capture, .self => return error.AssignToNonLocal,
+            // The function's own name is not an assignable target.
+            .self => return error.AssignToNonLocal,
         }
     }
 
@@ -640,8 +973,14 @@ const Compiler = struct {
             .null_ => try self.emit(.push_null, 0),
             .undefined_ => try self.emit(.push_undef, 0),
             .ident => |name| switch (try self.resolve(name)) {
-                .local => |slot| try self.emit(.load_local, slot),
-                .capture => |index| try self.emit(.load_capture, index),
+                .local => |slot| try self.emit(
+                    if (self.local_boxed.items[slot]) .load_cell else .load_local,
+                    slot,
+                ),
+                .capture => |index| try self.emit(
+                    if (self.capture_is_cell(index)) .load_capture_cell else .load_capture,
+                    index,
+                ),
                 .self => try self.emit(.load_self, 0),
                 .global => try self.emit(.load_global, try self.add_constant(.{ .bytes = name })),
             },
@@ -823,6 +1162,27 @@ const Compiler = struct {
         }
     }
 
+    // The boxed-param prologue: wrap each captured-and-assigned param's slot in a fresh cell at
+    // frame entry (params arrive as plain values), BEFORE the body or any closure that captures
+    // them. A non-param boxed local is boxed at its declaration (init_cell) instead.
+    fn box_params_prologue(self: *Compiler, param_count: u32) Error!void {
+        var i: u32 = 0;
+        while (i < param_count) : (i += 1) {
+            if (self.local_boxed.items[i]) try self.emit(.make_cell, i);
+        }
+    }
+
+    // Push each of `sub`'s captures so the following make_closure copies them into the new
+    // closure: a local source loads the enclosing local (a boxed one's slot holds the shared
+    // cell); a capture source loads the enclosing's own capture (a transitive capture). The RAW
+    // value is pushed (never a cell-deref) so the new closure shares the same cell.
+    fn emit_capture_gather(self: *Compiler, sub: *const Compiler) Error!void {
+        for (sub.captures.items) |cap| switch (cap.src) {
+            .local => |slot| try self.emit(.load_local, slot),
+            .capture => |index| try self.emit(.load_capture, index),
+        };
+    }
+
     fn compile_arrow(self: *Compiler, arrow: ast.Expr.Arrow, depth: u32) Error!void {
         var sub = Compiler{
             .arena = self.arena,
@@ -833,7 +1193,15 @@ const Compiler = struct {
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
+        // Determine which params/locals are captured-and-assigned (boxed) before declaring any.
+        switch (arrow.body) {
+            .expr => |e| sub.boxed_names =
+                try analyze_boxed(self.arena, arrow.params, &.{}, e),
+            .block => |stmts| sub.boxed_names =
+                try analyze_boxed(self.arena, arrow.params, stmts, null),
+        }
         for (arrow.params) |param| _ = try sub.declare_local(param, false);
+        try sub.box_params_prologue(@intCast(arrow.params.len)); // box captured params at entry
         switch (arrow.body) {
             .expr => |e| try sub.compile_expr(e, depth + 1),
             .block => |stmts| {
@@ -849,9 +1217,9 @@ const Compiler = struct {
             .capture_count = @intCast(sub.captures.items.len),
         };
         const proto_index = try self.add_proto(proto);
-        // The enclosing function pushes each captured local; make_closure then
-        // pops them into the new closure.
-        for (sub.captures.items) |enclosing_slot| try self.emit(.load_local, enclosing_slot);
+        // The enclosing function pushes each capture source; make_closure then pops them into
+        // the new closure (a boxed source pushes the shared cell, so the closure shares it).
+        try self.emit_capture_gather(&sub);
         try self.emit(.make_closure, proto_index);
     }
 
@@ -878,7 +1246,9 @@ const Compiler = struct {
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
+        sub.boxed_names = try analyze_boxed(self.arena, func.params, func.body, null);
         for (func.params) |param| _ = try sub.declare_local(param, false);
+        try sub.box_params_prologue(@intCast(func.params.len)); // box captured params at entry
         try sub.hoist_fn_decls(func.body, depth + 1); // bind hoisted declarations first
         for (func.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
         // Falling off the end returns undefined.
@@ -892,7 +1262,7 @@ const Compiler = struct {
             .is_async = func.is_async,
         };
         const proto_index = try self.add_proto(proto);
-        for (sub.captures.items) |enclosing_slot| try self.emit(.load_local, enclosing_slot);
+        try self.emit_capture_gather(&sub);
         try self.emit(.make_closure, proto_index);
     }
 
@@ -948,7 +1318,8 @@ const Compiler = struct {
             try self.emit(.store_global, try self.add_constant(.{ .bytes = name }));
         } else {
             const slot = try self.declare_local(name, false);
-            try self.emit(.store_local, slot);
+            // A boxed function-declaration name boxes its closure into a fresh cell.
+            try self.emit(if (self.local_boxed.items[slot]) .init_cell else .store_local, slot);
         }
     }
 };
