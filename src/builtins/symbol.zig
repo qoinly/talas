@@ -192,6 +192,22 @@ test "Symbol: well-known values and prototype methods match the oracle on both b
         // valueOf returns the primitive itself; Symbol.for gives a stable identity to compare.
         .{ "String(Symbol.for(\"k\").valueOf() === Symbol.for(\"k\"))", "true" },
         .{ "String(Symbol.prototype.constructor === Symbol)", "true" },
+        // Symbol(desc) factory edges: an absent/undefined description renders "Symbol()" and has
+        // no description; a non-string description is coerced to a string.
+        .{ "Symbol().toString()", "Symbol()" },
+        .{ "Symbol(undefined).toString()", "Symbol()" },
+        .{ "typeof Symbol().description()", "undefined" },
+        .{ "Symbol(123).toString()", "Symbol(123)" },
+        // distinct Symbol() calls are never equal; the registry gives Symbol.for a stable identity.
+        .{ "String(Symbol(\"a\") === Symbol(\"a\"))", "false" },
+        .{ "String(Symbol.for(\"a\") === Symbol.for(\"a\"))", "true" },
+        .{ "String(Symbol.for(1) === Symbol.for(\"1\"))", "true" }, // the key is coerced to a string
+        // keyFor returns the registry key for a registered symbol, undefined otherwise.
+        .{ "Symbol.keyFor(Symbol.for(\"kf\"))", "kf" },
+        .{ "String(Symbol.keyFor(Symbol(\"x\")))", "undefined" }, // not a registry symbol
+        // generic receivers via Function.prototype.call on the now-first-class native methods.
+        .{ "Symbol.prototype.toString.call(Symbol(\"d\"))", "Symbol(d)" },
+        .{ "typeof Symbol.prototype.valueOf.call(Symbol(\"x\"))", "symbol" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
