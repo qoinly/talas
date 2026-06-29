@@ -141,3 +141,41 @@ pub fn is_strictly_equal(a: Value, b: Value) bool {
 pub fn is_loosely_equal(arena: std.mem.Allocator, a: Value, b: Value) !bool {
     return value.abstract_equal(arena, a, b);
 }
+
+// ---- section 7.3: operations on objects ----
+
+/// 7.3.2 Get(O, P): the property read at the resolved key `atom` (own slot, prototype chain, or an
+/// accessor getter), returning an OWNED value; a getter's thrown value propagates.
+pub fn get(host: *Host, obj: Value, atom: u32) !Value {
+    return host.get_property(obj, atom);
+}
+
+/// 7.3.11 GetMethod(O, P): Get(O, P), where undefined or null yields no method (undefined), a
+/// present non-callable is a TypeError, and a callable is the method (OWNED).
+pub fn get_method(host: *Host, obj: Value, atom: u32) !Value {
+    const m = try host.get_property(obj, atom);
+    if (m.is(.undef) or m.is(.nul)) {
+        gc.drop(host.heap, m);
+        return Value.undef;
+    }
+    if (!value.is_callable(m, &host.heap.atoms)) {
+        gc.drop(host.heap, m);
+        host.throw_error(.type_error, "property is not a function");
+        return error.Thrown;
+    }
+    return m;
+}
+
+/// 7.3.20 LengthOfArrayLike(O): ToLength(Get(O, "length")).
+pub fn length_of_array_like(host: *Host, obj: Value) !f64 {
+    const len_atom = try host.heap.atoms.intern(host.heap.gpa, "length");
+    const len = try host.get_property(obj, len_atom);
+    defer gc.drop(host.heap, len);
+    return to_length(host, len);
+}
+
+/// 7.3.14 Call(F, thisArgument, argumentsList): F.[[Call]] with an explicit `this`. A non-callable
+/// F surfaces as the backend's not-callable error; the result is OWNED.
+pub fn call(host: *Host, f: Value, this_arg: Value, args: []const Value) !Value {
+    return host.call_with_this(f, this_arg, args);
+}

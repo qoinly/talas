@@ -1293,7 +1293,7 @@ pub const Vm = struct {
 
     // OrdinaryGet for a computed key (no inline cache): mirrors exec_get_prop's per-kind
     // resolution and returns an owned value.
-    fn get_property(self: *Vm, obj: Value, atom: u32) Error!Value {
+    pub fn get_property(self: *Vm, obj: Value, atom: u32) Error!Value {
         switch (obj.kind()) {
             .object => {
                 const o = obj.as(value.Object);

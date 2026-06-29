@@ -241,6 +241,20 @@ pub const Host = struct {
         }
     }
 
+    /// OrdinaryGet(O, P) routed to the active backend's kind-aware property read: own slot, the
+    /// prototype chain, and accessor getters (which re-enter, with a thrown getter value bridged
+    /// onto the native channel). `atom` is the resolved property key; the result is OWNED.
+    pub fn get_property(self: *Host, obj: Value, atom: u32) !Value {
+        const r = if (self.vm_reg) |vr|
+            vr.get_property(obj, atom)
+        else
+            self.vm.get_property(obj, atom);
+        if (r) |val| return val else |e| {
+            self.stage_thrown(e);
+            return e;
+        }
+    }
+
     /// Move a propagating user throw (left in the active backend's pending_exception by a coercion
     /// re-entry that ran a user valueOf/toString) onto the native throw channel, so a native that
     /// swallows the Zig error while coercing an argument still re-raises the real value when it

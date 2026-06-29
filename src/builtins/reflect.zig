@@ -14,6 +14,7 @@ const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -40,22 +41,11 @@ fn reflect_get(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     }
     if (args.len < 2) return Value.undef;
-    const obj = args[0].as(Object);
-    assert(obj.slots.len >= obj.shape.prop_count);
     const key = read_key(host, args[1]) orelse return Value.undef;
-    if (obj.shape.find_slot(key)) |slot| {
-        assert(slot < obj.slots.len);
-        const v = obj.slots[slot];
-        gc.dup(v); // the returned reference is owned by the caller
-        return v;
-    }
-    if (value.object_proto_lookup(host.heap, obj, key)) |hit| {
-        assert(hit.slot < hit.holder.slots.len);
-        const v = hit.holder.slots[hit.slot];
-        gc.dup(v);
-        return v;
-    }
-    return Value.undef;
+    // OrdinaryGet via the shared sec.7.3.2 abstract op: own slot, prototype chain, and accessor
+    // getters - which the direct slot read here previously skipped, returning the raw accessor
+    // slot instead of invoking the getter. A throwing getter now propagates.
+    return abstract_ops.get(host, args[0], key) catch return Value.undef;
 }
 
 // The [[Writable]] of `key` as `obj` resolves it - its own slot, else the first holder on the
