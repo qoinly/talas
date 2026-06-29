@@ -1943,7 +1943,7 @@ pub const Vm = struct {
     // reverse); the first CALLABLE method whose result is a primitive wins. Neither yielding a
     // primitive raises a TypeError. A method that throws propagates with the thrown value intact
     // (the re-entry preserves it). The returned primitive is OWNED by the caller.
-    noinline fn to_primitive(self: *Vm, v: Value, hint: value.ToPrimitiveHint) Error!Value {
+    pub noinline fn to_primitive(self: *Vm, v: Value, hint: value.ToPrimitiveHint) Error!Value {
         // Only a true primitive is already done; every object-like kind (object, array, a
         // function, ...) coerces through valueOf/toString, looked up kind-aware via get_property
         // (so an array reaches Array.prototype.toString, a function Function.prototype.toString).

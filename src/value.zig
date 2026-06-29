@@ -1710,6 +1710,19 @@ fn string_to_number(bytes: []const u8) f64 {
     // plausible-looking string NaNs the way JS does. The full StringNumericLiteral
     // grammar (hex p-exponents, 0b/0o, the exotic whitespace set) stays best-effort.
     if (std.mem.indexOfScalar(u8, trimmed, '_') != null) return std.math.nan(f64);
+    // 0b/0o binary and octal integer literals (a hex 0x literal is already accepted by
+    // parseFloat). No sign is permitted on these forms; an empty or invalid digit run NaNs.
+    if (trimmed.len > 2 and trimmed[0] == '0') {
+        const radix: u8 = switch (trimmed[1]) {
+            'b', 'B' => 2,
+            'o', 'O' => 8,
+            else => 0,
+        };
+        if (radix != 0) {
+            const i = std.fmt.parseInt(u64, trimmed[2..], radix) catch return std.math.nan(f64);
+            return @floatFromInt(i);
+        }
+    }
     const n = std.fmt.parseFloat(f64, trimmed) catch return std.math.nan(f64);
     if (!std.math.isFinite(n) and !is_infinity_word(trimmed)) return std.math.nan(f64);
     return n;

@@ -7,6 +7,7 @@ const value = @import("../value.zig");
 const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -26,31 +27,12 @@ fn math_arg(args: []const Value, i: usize) f64 {
 // next method; if neither yields a primitive the value is undefined (the spec's TypeError, which
 // this Value-returning coercion cannot raise). A method that THROWS is swallowed by the call
 // boundary (this subset cannot re-raise a callback throw), so it reads as undefined too.
-fn to_primitive_number(host: *Host, obj_val: Value) Value {
-    const obj = obj_val.as(Object);
-    const names = value.to_primitive_methods(.number); // {"valueOf", "toString"}
-    for (names) |name| {
-        const key = host.heap.atoms.lookup(name) orelse continue;
-        const method = value.get_method(host.heap, obj, key);
-        if (!value.is_callable(method, &host.heap.atoms)) continue;
-        const r = host.call_with_this(method, obj_val, &.{}) catch Value.undef;
-        if (!r.is(.object) and !r.is(.array)) return r; // a primitive result wins
-        gc.drop(host.heap, r); // a non-primitive: release it and try the next method
-    }
-    return Value.undef;
-}
-
-// ECMAScript ToNumber with the object case modelled: a heap OBJECT first goes through
-// ToPrimitive(number) (which may run a user valueOf/toString), then the resulting primitive is
-// ToNumber'd. Every other kind (including an array, whose distinct layout has no Object slots)
-// routes straight to value.to_number. The owned ToPrimitive result is released after it is read.
+// ECMAScript ToNumber via the shared sec.7.1.4 abstract operation: an object OR array routes
+// through ToPrimitive (running a user valueOf/toString in spec order), then the primitive is
+// converted. A thrown coercion stages its value on the host - this returns NaN, and the calling
+// native sees the pending throw after it returns and propagates it (instead of swallowing it).
 fn coerce_number(host: *Host, v: Value) f64 {
-    if (v.is(.object)) {
-        const prim = to_primitive_number(host, v);
-        defer gc.drop(host.heap, prim);
-        return value.to_number(prim);
-    }
-    return value.to_number(v);
+    return abstract_ops.to_number(host, v) catch std.math.nan(f64);
 }
 
 fn math_floor(_: *anyopaque, _: Value, args: []const Value) Value {

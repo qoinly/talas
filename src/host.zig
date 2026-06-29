@@ -225,6 +225,15 @@ pub const Host = struct {
         if (self.vm_reg) |vr| return vr.call_with_this(callee, this_val, args);
         return self.vm.call_with_this(callee, this_val, args);
     }
+
+    /// ToPrimitive(v, hint) routed to the active backend's re-entrant coercion: it runs a user
+    /// valueOf/toString in spec order and PRESERVES a thrown value (a throwing valueOf propagates
+    /// its value, not a generic error). The returned primitive is OWNED by the caller. This is the
+    /// substrate the sec.7.1 abstract operations are built on.
+    pub fn to_primitive(self: *Host, v: Value, hint: value.ToPrimitiveHint) !Value {
+        if (self.vm_reg) |vr| return vr.to_primitive(v, hint);
+        return self.vm.to_primitive(v, hint);
+    }
 };
 
 // ---- the built-in registration surface ----
