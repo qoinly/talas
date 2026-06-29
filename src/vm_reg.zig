@@ -2114,6 +2114,14 @@ pub const VmReg = struct {
                 }
                 return Value.undef;
             },
+            // A promise resolves then/catch/finally through its kind prototype (Promise.prototype),
+            // like the other non-object kinds; a missing property reads undefined.
+            .promise => {
+                if (self.proto_lookup(.promise, ic.atom)) |hit| {
+                    return dup_value(hit.holder.slots[hit.slot]);
+                }
+                return Value.undef;
+            },
             // A function reads `prototype` (auto-vivified) or one of its own statics; an
             // absent static is undefined. The result is borrowed from the closure's props,
             // so dup_value hands back an owned copy.

@@ -1097,6 +1097,9 @@ fn instance_start_proto(heap: *gc.Heap, x: Value) ?*Object {
         .object => x.as(Object).shape.proto orelse heap.kind_proto[@intFromEnum(Kind.object)],
         .array => heap.kind_proto[@intFromEnum(Kind.array)],
         .native, .closure => heap.kind_proto[@intFromEnum(Kind.closure)],
+        // A promise begins its instanceof walk at Promise.prototype (kind_proto[.promise]), so
+        // `p instanceof Promise` resolves; null when the Promise built-in was not registered.
+        .promise => heap.kind_proto[@intFromEnum(Kind.promise)],
         else => null,
     };
 }
