@@ -426,18 +426,9 @@ const Lexer = struct {
 
     fn read_string(self: *Lexer, quote: u8) Error!Token {
         assert(quote == '"' or quote == '\'');
+        assert(self.pos < self.len);
         self.pos += 1;
-        if (self.scan_only) {
-            while (self.pos < self.len) {
-                const c = self.source[self.pos];
-                if (c == quote) {
-                    self.pos += 1;
-                    return .{ .kind = .string };
-                }
-                self.pos += if (c == '\\' and self.pos + 1 < self.len) 2 else 1;
-            }
-            return error.UnexpectedEof;
-        }
+        if (self.scan_only) return self.scan_string(quote);
         var buf: std.ArrayList(u8) = .empty;
         while (self.pos < self.len) {
             const c = self.source[self.pos];
@@ -445,10 +436,8 @@ const Lexer = struct {
                 self.pos += 1;
                 return .{ .kind = .string, .text = buf.items };
             }
-            if (c == '\\' and self.pos + 1 < self.len) {
-                self.pos += 1;
-                try buf.append(self.arena, decode_escape(self.source[self.pos]));
-                self.pos += 1;
+            if (c == '\\') {
+                try self.read_escape(&buf);
                 continue;
             }
             try buf.append(self.arena, c);
@@ -457,13 +446,161 @@ const Lexer = struct {
         return error.UnexpectedEof;
     }
 
-    fn decode_escape(e: u8) u8 {
-        return switch (e) {
-            'n' => '\n',
-            't' => '\t',
-            'r' => '\r',
-            else => e,
+    // The span-pass scan: walk to the closing quote without decoding or allocating.
+    // A backslash always escapes the next byte (so `\"` is not a close), matching the
+    // decode path's boundary exactly; an unclosed string is UnexpectedEof (the
+    // highlighter renders that as an in-progress span, not a syntax error).
+    fn scan_string(self: *Lexer, quote: u8) Error!Token {
+        assert(quote == '"' or quote == '\'');
+        assert(self.scan_only);
+        while (self.pos < self.len) {
+            const c = self.source[self.pos];
+            if (c == quote) {
+                self.pos += 1;
+                return .{ .kind = .string };
+            }
+            self.pos += if (c == '\\' and self.pos + 1 < self.len) 2 else 1;
+        }
+        return error.UnexpectedEof;
+    }
+
+    // Decode the escape sequence at self.pos (which points AT the backslash),
+    // appending its decoded UTF-8 bytes to `buf` and advancing past the sequence.
+    // A spec-invalid escape (bad \x / \u / out-of-range code point) is a syntax error
+    // (UnexpectedChar); a source that ends mid-escape is UnexpectedEof (incomplete).
+    fn read_escape(self: *Lexer, buf: *std.ArrayList(u8)) Error!void {
+        assert(self.source[self.pos] == '\\');
+        assert(self.pos < self.len);
+        self.pos += 1; // consume the backslash
+        if (self.pos >= self.len) return error.UnexpectedEof; // dangling backslash
+        const e = self.source[self.pos];
+        self.pos += 1; // consume the escape char (single-char/marker escapes are done)
+        switch (e) {
+            'n' => try buf.append(self.arena, '\n'),
+            't' => try buf.append(self.arena, '\t'),
+            'r' => try buf.append(self.arena, '\r'),
+            'b' => try buf.append(self.arena, 0x08), // backspace
+            'f' => try buf.append(self.arena, 0x0c), // form feed
+            'v' => try buf.append(self.arena, 0x0b), // vertical tab
+            '0' => {
+                // `\0` is NUL only when it is not the start of a legacy octal escape
+                // (i.e. not followed by a decimal digit). Followed by a digit it is
+                // legacy octal, which - being mode-dependent - is left as the prior
+                // pass-through ('0') rather than decoded or hard-rejected here.
+                if (self.pos < self.len and std.ascii.isDigit(self.source[self.pos])) {
+                    try buf.append(self.arena, '0');
+                } else {
+                    try buf.append(self.arena, 0x00);
+                }
+            },
+            'x' => {
+                const cp = try self.read_fixed_hex(2);
+                assert(cp <= 0xff);
+                try append_codepoint(self.arena, buf, cp);
+            },
+            'u' => try self.read_unicode_escape(buf),
+            '\n' => {}, // LineContinuation: backslash + LF -> nothing
+            '\r' => {
+                // LineContinuation: backslash + CR (or CRLF) -> nothing; swallow a
+                // trailing LF so CRLF counts as one line terminator.
+                if (self.pos < self.len and self.source[self.pos] == '\n') self.pos += 1;
+            },
+            else => {
+                // The Unicode line terminators U+2028 / U+2029 (UTF-8 E2 80 A8/A9) also
+                // form a LineContinuation: backslash + terminator -> nothing.
+                if (e == 0xe2 and self.pos + 1 < self.len and
+                    self.source[self.pos] == 0x80 and
+                    (self.source[self.pos + 1] == 0xa8 or self.source[self.pos + 1] == 0xa9))
+                {
+                    self.pos += 2; // consume the two trailing bytes of the terminator
+                } else {
+                    // NonEscapeCharacter (incl. `\\` `\'` `\"`): the char itself. A
+                    // multi-byte UTF-8 char keeps its continuation bytes as ordinary
+                    // content, copied unchanged on the following loop iterations.
+                    try buf.append(self.arena, e);
+                }
+            },
+        }
+    }
+
+    // Decode a `\u` escape whose backslash and `u` are already consumed: either the
+    // braced `\u{H..H}` form (1+ hex, code point <= 0x10FFFF) or `\uHHHH` (4 hex).
+    fn read_unicode_escape(self: *Lexer, buf: *std.ArrayList(u8)) Error!void {
+        assert(self.source[self.pos - 1] == 'u');
+        assert(self.pos <= self.len);
+        if (self.pos < self.len and self.source[self.pos] == '{') {
+            self.pos += 1; // consume the '{'
+            const cp = try self.read_braced_hex();
+            assert(cp <= 0x10ffff);
+            return append_codepoint(self.arena, buf, cp);
+        }
+        const cp = try self.read_fixed_hex(4);
+        assert(cp <= 0xffff);
+        return append_codepoint(self.arena, buf, cp);
+    }
+
+    // Read exactly `n` hex digits (n is 2 for `\xHH`, 4 for `\uHHHH`) into a value.
+    // Too-few digits before the close quote is a syntax error; running off the end of
+    // the source mid-escape is UnexpectedEof.
+    fn read_fixed_hex(self: *Lexer, n: u32) Error!u32 {
+        assert(n == 2 or n == 4);
+        var value: u32 = 0;
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            if (self.pos >= self.len) return error.UnexpectedEof;
+            const d = hex_value(self.source[self.pos]) orelse return error.UnexpectedChar;
+            value = value * 16 + d;
+            self.pos += 1;
+        }
+        assert(i == n);
+        assert(value <= 0xffff);
+        return value;
+    }
+
+    // Read the `H..H}` tail of a `\u{...}` escape (the `{` already consumed): 1+ hex
+    // digits then `}`, value <= 0x10FFFF. Empty braces, a non-hex byte, or an
+    // out-of-range value is a syntax error; an unterminated tail is UnexpectedEof.
+    fn read_braced_hex(self: *Lexer) Error!u32 {
+        assert(self.source[self.pos - 1] == '{');
+        var value: u32 = 0;
+        var digits: u32 = 0;
+        while (self.pos < self.len) {
+            const c = self.source[self.pos];
+            if (c == '}') {
+                self.pos += 1;
+                if (digits == 0) return error.UnexpectedChar; // `\u{}` is invalid
+                assert(value <= 0x10ffff);
+                return value;
+            }
+            const d = hex_value(c) orelse return error.UnexpectedChar;
+            value = value * 16 + d;
+            digits += 1;
+            if (value > 0x10ffff) return error.UnexpectedChar; // code point out of range
+            self.pos += 1;
+        }
+        assert(self.pos >= self.len);
+        return error.UnexpectedEof; // ran out before the closing `}`
+    }
+
+    fn hex_value(c: u8) ?u4 {
+        return switch (c) {
+            '0'...'9' => @intCast(c - '0'),
+            'a'...'f' => @intCast(c - 'a' + 10),
+            'A'...'F' => @intCast(c - 'A' + 10),
+            else => null,
         };
+    }
+
+    // Append the WTF-8 encoding of code point `cp` to `buf`. WTF-8 (not strict UTF-8)
+    // so a lone surrogate from `\uD800` encodes to its 3-byte form instead of erroring -
+    // `"\uD800"` is a valid string literal. The <= 0x10FFFF bound (asserted) is the
+    // only thing wtf8Encode rejects, so the encode itself cannot fail here.
+    fn append_codepoint(arena: std.mem.Allocator, buf: *std.ArrayList(u8), cp: u32) Error!void {
+        assert(cp <= 0x10ffff);
+        var tmp: [4]u8 = undefined;
+        const n = std.unicode.wtf8Encode(@intCast(cp), &tmp) catch unreachable;
+        assert(n >= 1 and n <= 4);
+        try buf.appendSlice(arena, tmp[0..n]);
     }
 };
 
@@ -587,6 +724,102 @@ test "tokenize decodes string escapes" {
     const tokens = try tokenize(arena.allocator(), "\"a\\nb\"");
     try std.testing.expectEqual(TokenKind.string, tokens[0].kind);
     try std.testing.expectEqualStrings("a\nb", tokens[0].text);
+}
+
+// Decode every single-character escape plus the escaped quotes/backslash. `\0`
+// here is followed by `\`, so it is NUL (not the legacy-octal form).
+test "tokenize decodes the single-char and quote escapes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src = "\"\\b\\t\\n\\v\\f\\r\\0\\\\\\'\\\"\"";
+    const tokens = try tokenize(arena.allocator(), src);
+    try std.testing.expectEqual(TokenKind.string, tokens[0].kind);
+    try std.testing.expectEqualStrings("\x08\t\n\x0b\x0c\r\x00\\'\"", tokens[0].text);
+}
+
+// `\0` is NUL only when not followed by a digit; `\01` keeps the legacy pass-through.
+test "tokenize decodes the null escape and leaves legacy octal alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nul = try tokenize(a, "\"\\0\"");
+    try std.testing.expectEqualStrings("\x00", nul[0].text);
+    const octal = try tokenize(a, "\"\\01\"");
+    try std.testing.expectEqualStrings("01", octal[0].text);
+}
+
+// `\xHH` decodes to the code point (UTF-8 encoded): \x41 -> 'A', \xff -> U+00FF.
+test "tokenize decodes hex escapes as UTF-8 code points" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const tokens = try tokenize(arena.allocator(), "\"\\x41\\xff\"");
+    try std.testing.expectEqualStrings("A\u{ff}", tokens[0].text);
+}
+
+// `\uHHHH` (4 hex) and the braced `\u{...}` form both encode the code point as UTF-8.
+test "tokenize decodes unicode escapes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bmp = try tokenize(a, "\"\\u00e9\"");
+    try std.testing.expectEqualStrings("\u{e9}", bmp[0].text);
+    const braced = try tokenize(a, "\"\\u{41}\"");
+    try std.testing.expectEqualStrings("A", braced[0].text);
+    const astral = try tokenize(a, "\"\\u{1F600}\"");
+    try std.testing.expectEqualStrings("\u{1f600}", astral[0].text);
+}
+
+// A lone surrogate is a valid string literal; it encodes to its 3-byte WTF-8 form
+// instead of erroring (`"\uD800"` must not be a syntax error).
+test "tokenize encodes a lone surrogate as WTF-8" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const tokens = try tokenize(arena.allocator(), "\"\\uD800\"");
+    try std.testing.expectEqualStrings("\xed\xa0\x80", tokens[0].text);
+}
+
+// A backslash before a line terminator (LF, CRLF, or U+2028) is a LineContinuation:
+// it and the terminator decode to nothing.
+test "tokenize folds away line continuations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lf = try tokenize(a, "\"a\\\nb\"");
+    try std.testing.expectEqualStrings("ab", lf[0].text);
+    const crlf = try tokenize(a, "\"a\\\r\nb\"");
+    try std.testing.expectEqualStrings("ab", crlf[0].text);
+    const ls = try tokenize(a, "\"a\\\u{2028}b\"");
+    try std.testing.expectEqualStrings("ab", ls[0].text);
+}
+
+// A NonEscapeCharacter (a backslash before an ordinary char) decodes to the char.
+test "tokenize passes through non-escape characters" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const tokens = try tokenize(arena.allocator(), "\"\\q\\$\"");
+    try std.testing.expectEqualStrings("q$", tokens[0].text);
+}
+
+// A spec-invalid escape is a lexer syntax error (UnexpectedChar): a non-hex digit
+// after \x or \u, too-few hex digits, an empty or out-of-range \u{...}.
+test "tokenize rejects invalid hex and unicode escapes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "\"\\xG1\""));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "\"\\x1\""));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "\"\\uZ123\""));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "\"\\u{}\""));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "\"\\u{110000}\""));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "\"\\u{41\""));
+}
+
+// A source that ends on a backslash is incomplete (UnexpectedEof), like an open
+// string, so the REPL asks for more rather than reporting a syntax error.
+test "a dangling backslash at end of source is UnexpectedEof" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.UnexpectedEof, tokenize(arena.allocator(), "\"\\"));
 }
 
 test "tokenize maps brackets" {
