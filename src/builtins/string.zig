@@ -709,6 +709,111 @@ fn string_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(obj);
 }
 
+// Annex B B.2.3 CreateHTML: wrap the receiver string in an HTML element, optionally carrying a
+// single attribute whose value is ToString'd with each '"' escaped to &quot;. The receiver is
+// RequireObjectCoercible + ToString via this_string (a null/undefined receiver is a TypeError in
+// the spec, which a native cannot raise, so it renders "null"/"undefined"); an empty `attribute`
+// omits the attribute clause. The whole document is assembled in arena scratch, then copied to a
+// fresh owned heap string.
+fn string_create_html(
+    host: *Host,
+    this: Value,
+    tag: []const u8,
+    attribute: []const u8,
+    value_arg: Value,
+) Value {
+    const s = this_string(host, this) orelse return Value.undef;
+    var buf: std.ArrayList(u8) = .empty;
+    buf.append(host.arena, '<') catch return Value.undef;
+    buf.appendSlice(host.arena, tag) catch return Value.undef;
+    if (attribute.len != 0) {
+        const v = value.to_string(host.arena, value_arg) catch return Value.undef;
+        buf.append(host.arena, ' ') catch return Value.undef;
+        buf.appendSlice(host.arena, attribute) catch return Value.undef;
+        buf.appendSlice(host.arena, "=\"") catch return Value.undef;
+        // Escape the attribute value's double quotes so the rendered attribute stays well-formed.
+        for (v) |c| {
+            if (c == '"')
+                buf.appendSlice(host.arena, "&quot;") catch return Value.undef
+            else
+                buf.append(host.arena, c) catch return Value.undef;
+        }
+        buf.append(host.arena, '"') catch return Value.undef;
+    }
+    buf.append(host.arena, '>') catch return Value.undef;
+    buf.appendSlice(host.arena, s) catch return Value.undef;
+    buf.appendSlice(host.arena, "</") catch return Value.undef;
+    buf.appendSlice(host.arena, tag) catch return Value.undef;
+    buf.append(host.arena, '>') catch return Value.undef;
+    const out = value.new_string(host.heap, buf.items) catch return Value.undef;
+    return Value.ref(out);
+}
+
+fn string_anchor(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return string_create_html(host, this, "a", "name", arg_at(args, 0));
+}
+
+fn string_link(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return string_create_html(host, this, "a", "href", arg_at(args, 0));
+}
+
+fn string_fontcolor(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return string_create_html(host, this, "font", "color", arg_at(args, 0));
+}
+
+fn string_fontsize(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return string_create_html(host, this, "font", "size", arg_at(args, 0));
+}
+
+fn string_big(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return string_create_html(host, this, "big", "", Value.undef);
+}
+
+fn string_blink(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return string_create_html(host, this, "blink", "", Value.undef);
+}
+
+fn string_bold(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return string_create_html(host, this, "b", "", Value.undef);
+}
+
+fn string_fixed(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return string_create_html(host, this, "tt", "", Value.undef);
+}
+
+fn string_italics(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return string_create_html(host, this, "i", "", Value.undef);
+}
+
+fn string_small(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return string_create_html(host, this, "small", "", Value.undef);
+}
+
+fn string_strike(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return string_create_html(host, this, "strike", "", Value.undef);
+}
+
+fn string_sub_html(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return string_create_html(host, this, "sub", "", Value.undef);
+}
+
+fn string_sup(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return string_create_html(host, this, "sup", "", Value.undef);
+}
+
 pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
@@ -729,6 +834,11 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "trim", Value.from_native(&string_trim));
     try p.set_named(heap, "trimStart", Value.from_native(&string_trim_start));
     try p.set_named(heap, "trimEnd", Value.from_native(&string_trim_end));
+    // trimLeft/trimRight (Annex B) ARE the trimStart/trimEnd function objects: a native value is
+    // identified by its function pointer (value.same_value), so registering the same native here
+    // makes `String.prototype.trimLeft === String.prototype.trimStart` hold, as the spec requires.
+    try p.set_named(heap, "trimLeft", Value.from_native(&string_trim_start));
+    try p.set_named(heap, "trimRight", Value.from_native(&string_trim_end));
     try p.set_named(heap, "repeat", Value.from_native(&string_repeat));
     try p.set_named(heap, "concat", Value.from_native(&string_concat));
     try p.set_named(heap, "padStart", Value.from_native(&string_pad_start));
@@ -745,6 +855,20 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "localeCompare", Value.from_native(&string_locale_compare));
     try p.set_named(heap, "toString", Value.from_native(&string_value_of));
     try p.set_named(heap, "valueOf", Value.from_native(&string_value_of));
+    // Annex B B.2.3 HTML wrapper methods: each returns a string of HTML wrapping the receiver.
+    try p.set_named(heap, "anchor", Value.from_native(&string_anchor));
+    try p.set_named(heap, "link", Value.from_native(&string_link));
+    try p.set_named(heap, "fontcolor", Value.from_native(&string_fontcolor));
+    try p.set_named(heap, "fontsize", Value.from_native(&string_fontsize));
+    try p.set_named(heap, "big", Value.from_native(&string_big));
+    try p.set_named(heap, "blink", Value.from_native(&string_blink));
+    try p.set_named(heap, "bold", Value.from_native(&string_bold));
+    try p.set_named(heap, "fixed", Value.from_native(&string_fixed));
+    try p.set_named(heap, "italics", Value.from_native(&string_italics));
+    try p.set_named(heap, "small", Value.from_native(&string_small));
+    try p.set_named(heap, "strike", Value.from_native(&string_strike));
+    try p.set_named(heap, "sub", Value.from_native(&string_sub_html));
+    try p.set_named(heap, "sup", Value.from_native(&string_sup));
     // String.prototype is itself a String exotic with [[StringData]] "", so a bare
     // String.prototype.toString() / charAt(0) resolves through this_string to "".
     const empty = try value.new_string(heap, "");
@@ -752,7 +876,7 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
         gc.drop(heap, Value.ref(empty));
         return err;
     };
-    assert(p.shape.prop_count == 33);
+    assert(p.shape.prop_count == 48);
     return p;
 }
 
@@ -930,6 +1054,45 @@ test "String.prototype: replace/replaceAll/split/normalize match the oracle on b
         .{ "String(new String(\"x\").constructor === String)", "true" }, // the back-link
         .{ "String(\"abc\".constructor === String)", "true" }, // resolved via the proto chain
         .{ "String(String.length)", "1" }, // the constructor's arity
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "String.prototype: Annex B trim aliases + HTML wrappers match the oracle on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // The Annex B surface: trimLeft/trimRight are the SAME function objects as trimStart/trimEnd
+    // (a native is identified by its function pointer), and the CreateHTML wrappers fold the
+    // receiver into a single HTML element. Every case ends in a primitive string, runs on both
+    // backends byte-identically, and returns the heap to the registered baseline.
+    const cases = [_][2][]const u8{
+        // trimLeft/trimRight: behavior of, and identity with, trimStart/trimEnd.
+        .{ "\"  hi  \".trimLeft()", "hi  " },
+        .{ "\"  hi  \".trimRight()", "  hi" },
+        .{ "String(String.prototype.trimLeft === String.prototype.trimStart)", "true" },
+        .{ "String(String.prototype.trimRight === String.prototype.trimEnd)", "true" },
+        // CreateHTML, no attribute: the element name per Annex B (bold -> b, fixed -> tt, etc).
+        .{ "\"_\".bold()", "<b>_</b>" },
+        .{ "\"<\".bold()", "<b><</b>" }, // the receiver is NOT escaped, only the attribute value
+        .{ "\"x\".italics()", "<i>x</i>" },
+        .{ "\"x\".fixed()", "<tt>x</tt>" },
+        .{ "\"x\".big()", "<big>x</big>" },
+        .{ "\"x\".blink()", "<blink>x</blink>" },
+        .{ "\"x\".small()", "<small>x</small>" },
+        .{ "\"x\".strike()", "<strike>x</strike>" },
+        .{ "\"x\".sub()", "<sub>x</sub>" },
+        .{ "\"x\".sup()", "<sup>x</sup>" },
+        // CreateHTML, with an attribute: the value is ToString'd into the quoted attribute.
+        .{ "\"hi\".anchor(\"nm\")", "<a name=\"nm\">hi</a>" },
+        .{ "\"hi\".link(\"url\")", "<a href=\"url\">hi</a>" },
+        .{ "\"hi\".fontcolor(\"red\")", "<font color=\"red\">hi</font>" },
+        .{ "\"hi\".fontsize(3)", "<font size=\"3\">hi</font>" }, // a number argument coerces
+        // The attribute value's double quotes escape to &quot; (the single-quoted JS string
+        // carries a literal double quote into the attribute).
+        .{ "\"x\".anchor('q\"r')", "<a name=\"q&quot;r\">x</a>" },
+        // CreateHTML coerces a generic receiver: borrowed onto a Number/Boolean prototype.
+        .{ "Number.prototype.bd = String.prototype.bold; (42).bd()", "<b>42</b>" },
+        .{ "Boolean.prototype.it = String.prototype.italics; (true).it()", "<i>true</i>" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
