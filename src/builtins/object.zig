@@ -347,8 +347,7 @@ fn object_order_keys(host: *Host, atoms: []u32) void {
 // `enumerable_only`, non-enumerable keys are dropped (Object.keys); otherwise every own key is
 // reported (Object.getOwnPropertyNames). A non-object yields an empty array.
 fn object_own_keys(host: *Host, arg: Value, enumerable_only: bool) Value {
-    if (!arg.is(.object)) return object_empty_array(host.heap);
-    const obj = arg.as(Object);
+    const obj = reflect_object(arg) orelse return object_empty_array(host.heap);
     const n = obj.shape.prop_count;
     if (n == 0) return object_empty_array(host.heap);
     assert(n <= limits.property_count_max);
@@ -376,8 +375,9 @@ fn object_own_keys(host: *Host, arg: Value, enumerable_only: bool) Value {
 // in order, plus a trailing "length" when `with_length` - getOwnPropertyNames reports the
 // non-enumerable length, keys does not. Any other value yields an empty array.
 fn object_string_keys(host: *Host, arg: Value, with_length: bool) Value {
-    // getOwnPropertyNames (with_length) reports every own key; keys reports enumerable only.
-    if (arg.is(.object)) return object_own_keys(host, arg, !with_length);
+    // getOwnPropertyNames (with_length) reports every own key; keys reports enumerable only. A
+    // plain object or a function (its own-property object) takes the named-key path.
+    if (reflect_object(arg) != null) return object_own_keys(host, arg, !with_length);
     const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
     if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
     const n: u32 = @intCast(indexed);
@@ -433,7 +433,7 @@ fn object_values(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Object.values called on null or undefined");
         return Value.undef;
     }
-    if (!arg.is(.object)) {
+    const obj = reflect_object(arg) orelse {
         const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
         if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
         const n: u32 = @intCast(indexed);
@@ -447,8 +447,7 @@ fn object_values(ctx: *anyopaque, _: Value, args: []const Value) Value {
             built += 1;
         }
         return object_array_of(host.heap, items);
-    }
-    const obj = arg.as(Object);
+    };
     const n = obj.shape.prop_count;
     if (n == 0) return object_empty_array(host.heap);
     assert(n <= limits.property_count_max);
@@ -525,7 +524,7 @@ fn object_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Object.entries called on null or undefined");
         return Value.undef;
     }
-    if (!arg.is(.object)) {
+    const obj = reflect_object(arg) orelse {
         const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
         if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
         const n: u32 = @intCast(indexed);
@@ -539,8 +538,7 @@ fn object_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
             built += 1;
         }
         return object_array_of(host.heap, items);
-    }
-    const obj = arg.as(Object);
+    };
     const n = obj.shape.prop_count;
     if (n == 0) return object_empty_array(host.heap);
     assert(n <= limits.property_count_max);
@@ -581,7 +579,15 @@ fn object_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
         .object => blk: {
             const obj = a.as(Object);
             assert(obj.slots.len >= obj.shape.prop_count);
-            break :blk obj.shape.proto orelse kp[@intFromEnum(value.Kind.object)];
+            if (obj.shape.proto) |p| break :blk p;
+            // No explicit [[Prototype]] link. The intrinsic Object.prototype is itself the top of
+            // every chain (its [[Prototype]] is null); a callable host object - a constructor like
+            // Object/Array/Date, or a bound function - inherits Function.prototype; any other plain
+            // object inherits the intrinsic Object.prototype.
+            if (obj == kp[@intFromEnum(value.Kind.object)]) break :blk null;
+            if (value.object_call_handler(obj, &host.heap.atoms) != null)
+                break :blk kp[@intFromEnum(value.Kind.closure)];
+            break :blk kp[@intFromEnum(value.Kind.object)];
         },
         .array => kp[@intFromEnum(value.Kind.array)],
         .string => kp[@intFromEnum(value.Kind.string)],
@@ -981,6 +987,9 @@ fn object_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
     const a = common.arg_at(args, 0);
     if (a.is(.array)) return Value.from_bool(true); // arrays carry no extensible bit here
+    // A function carries no extensible bit either (preventExtensions cannot mark it), so it reads
+    // as extensible - its default state.
+    if (a.is(.closure)) return Value.from_bool(true);
     if (!a.is(.object)) return Value.from_bool(false);
     return Value.from_bool(a.as(Object).extensible);
 }
@@ -1086,15 +1095,29 @@ fn object_is(ctx: *anyopaque, _: Value, args: []const Value) Value {
 /// neither of which a Value-returning native can do in this subset).
 fn object_from_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1 or !args[0].is(.array)) return Value.undef;
-    const entries = args[0].as(value.Array);
+    const arg = common.arg_at(args, 0);
+    // GetIterator(iterable): a null/undefined source throws (so does `fromEntries()` with no arg).
+    if (arg.is(.undef) or arg.is(.nul)) {
+        host.throw_error(.type_error, "Object.fromEntries called on null or undefined");
+        return Value.undef;
+    }
+    if (!arg.is(.array)) return Value.undef; // a non-array iterable (Set/Map) is out of subset
+    const entries = arg.as(value.Array);
     const obj = value.new_object(host.heap) catch return Value.undef;
     for (entries.items) |pair| {
-        if (!pair.is(.array)) continue; // a non-pair entry is skipped (spec: a TypeError)
+        // Each iterated entry must be an object; a primitive entry (e.g. fromEntries(['ab'])) is
+        // the spec TypeError. A non-array object entry needs index [[Get]] this subset lacks, so it
+        // is skipped rather than mis-read.
+        if (is_primitive(pair)) {
+            host.throw_error(.type_error, "Object.fromEntries iterator value is not an object");
+            gc.drop(host.heap, Value.ref(obj));
+            return Value.undef;
+        }
+        if (!pair.is(.array)) continue;
         const p = pair.as(value.Array);
         const keyv = if (p.items.len >= 1) p.items[0] else Value.undef;
         const valv = if (p.items.len >= 2) p.items[1] else Value.undef;
-        const name = value.to_string(host.arena, keyv) catch {
+        const name = to_property_key(host, keyv) catch {
             gc.drop(host.heap, Value.ref(obj));
             return Value.undef;
         };
