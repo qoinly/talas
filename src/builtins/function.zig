@@ -218,9 +218,15 @@ fn function_bind(ctx: *anyopaque, this: Value, args: []const Value) Value {
 }
 
 // Function.prototype.toString: the native-function rendering (no source is retained for a
-// script function in this subset, so every function reports the [native code] form).
-fn function_to_string(ctx: *anyopaque, _: Value, _: []const Value) Value {
+// script function in this subset, so every function reports the [native code] form). It is NOT
+// generic - a non-callable `this` (a primitive, or a plain object with no [[Call]]) is a TypeError,
+// now raised natively.
+fn function_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!is_callable(host, this)) {
+        host.throw_error(.type_error, "Function.prototype.toString called on a non-callable");
+        return Value.undef;
+    }
     const s = value.new_string(host.heap, "function () { [native code] }") catch return Value.undef;
     return Value.ref(s);
 }
@@ -347,6 +353,13 @@ test "Function.prototype call/apply/bind spec throws surface as catchable errors
         .{ "var r=0; try { r = Math.max.apply(null, [4, 2]) } catch(e){ r = -1 } String(r)", "4" },
         .{ "var r=0; try { r = Math.max.call(null, 7, 3) } catch(e){ r = -1 } String(r)", "7" },
         .{ "var r=0; try { r = Math.max.bind(null, 7, 3)() } catch(e){ r = -1 } String(r)", "7" },
+        // Function.prototype.toString is NOT generic: a non-callable `this` is a TypeError.
+        .{ "var r=''; try { Function.prototype.toString.call(undefined) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Function.prototype.toString.call(null) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Function.prototype.toString.call({}) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=false; try { Function.prototype.toString.call(5) } catch(e){ r = e instanceof TypeError } String(r)", "true" },
+        // a callable receiver still renders (a native here; the throw path does not shadow it).
+        .{ "var r=''; try { r = typeof Math.max.toString() } catch(e){ r = e.name } r", "string" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
