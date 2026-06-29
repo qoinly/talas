@@ -910,6 +910,69 @@ pub fn instance_of_chain(x: Value, proto: *const Object) bool {
     return false;
 }
 
+/// Does object `o` have property `atom`, own OR inherited through its prototype chain (the
+/// `in` operator's HasProperty)? Single-sourced so both VMs answer identically. Pure +
+/// allocator-free: own membership is a shape walk, inheritance the shared proto lookup.
+pub fn has_property(heap: *gc.Heap, o: *const Object, key: u32) bool {
+    if (o.shape.find_slot(key) != null) return true;
+    return object_proto_lookup(heap, o, key) != null;
+}
+
+/// Remove own property `atom` from `obj`, returning whether it is now absent (always true in
+/// this subset: every own property is configurable, and an already-absent key is a no-op
+/// success). REAL removal: the object transitions to a freshly built shape carrying every
+/// OTHER key in insertion order (shared via the shape-hash when an equal layout already
+/// exists), and the removed slot's value ref is dropped exactly once. Leak-safe: on error
+/// `obj` is left exactly as it was (the new slot buffer holds only copied bit-patterns, whose
+/// real refs still live in obj.slots, so discarding it drops nothing); on success the old
+/// (possibly shared) shape is released, the compacted slot buffer replaces the old one, and
+/// the heap byte total is adjusted for the shrink.
+pub fn delete_key(heap: *gc.Heap, obj: *Object, key: u32) gc.Error!bool {
+    const old_slot = obj.shape.find_slot(key) orelse return true; // absent: nothing to remove
+    const n = obj.shape.prop_count;
+    assert(n > 0);
+    assert(old_slot < n);
+    // Snapshot the current key layout in slot order before the shape is rebuilt.
+    const keys = try heap.gpa.alloc(u32, n);
+    defer heap.gpa.free(keys);
+    _ = own_atoms(obj, keys);
+    // The compacted slot buffer: one fewer entry, the surviving values re-laid in key order.
+    const new_slots: []Value = if (n > 1) try heap.gpa.alloc(Value, n - 1) else &.{};
+    errdefer if (n > 1) heap.gpa.free(new_slots);
+    // Build the new shape chain from a fresh proto-root, preserving every key but `key`.
+    var tip = try proto_root(heap, obj.shape.proto); // ref 1, owns its proto edge
+    errdefer gc.drop(heap, Value.ref(tip));
+    var dst: u32 = 0;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        if (keys[i] == key) continue;
+        const child = try get_or_create_child(heap, tip, keys[i], 0);
+        gc.drop(heap, Value.ref(tip)); // the child owns tip as its parent now
+        tip = child;
+        assert(dst < n - 1);
+        new_slots[dst] = obj.slots[i]; // copy the surviving value; the ref transfers on commit
+        dst += 1;
+    }
+    assert(dst == n - 1);
+    assert(tip.prop_count == n - 1);
+    // Commit (no further failure point): drop the removed value once, release the old shape +
+    // slot buffer, and install the rebuilt shape and compacted slots.
+    const removed = obj.slots[old_slot];
+    const old_len = obj.slots.len;
+    gc.drop(heap, removed);
+    gc.drop(heap, Value.ref(obj.shape)); // release the old (possibly shared) shape
+    heap.gpa.free(obj.slots); // a plain free moves the surviving refs to new_slots, not a drop
+    obj.shape = tip; // transfers tip's ref to the object
+    obj.slots = new_slots;
+    // Adjust the GC-heap byte total for the slot-buffer shrink (old freed, new charged).
+    const freed = old_len * @sizeOf(Value);
+    assert(heap.bytes_allocated >= freed);
+    heap.bytes_allocated -= freed;
+    heap.account_alloc((n - 1) * @sizeOf(Value));
+    assert(obj.slots.len >= obj.shape.prop_count);
+    return true;
+}
+
 /// Resolve `atom` along an OBJECT receiver's prototype chain: start at the receiver's
 /// own prototype (`o.shape.proto`), walk the `.shape.proto` links, then fall through to
 /// the intrinsic Object.prototype once. Bounded by proto_chain_max. Returns the holder
@@ -1074,14 +1137,78 @@ pub fn strict_equal(a: Value, b: Value) bool {
     };
 }
 
-/// Ordering for `<` `>` `<=` `>=`. Defined only for number/number and
-/// string/string; anything else returns null (callers treat null as false).
+/// JS `==` / `!=` (Abstract Equality), the single source both VMs call so the result
+/// is byte-identical. Same-type pairs defer to strict_equal; null and undefined are
+/// loosely equal to each other and to nothing else; a number/string pair compares as
+/// numbers (ToNumber the string); a boolean operand is ToNumber'd then re-compared; a
+/// symbol equals only the same symbol (via the same-type strict path); an object vs a
+/// primitive compares ToPrimitive(object) against the primitive, and object vs object
+/// stays reference identity. ToPrimitive is best-effort: it uses to_string WITHOUT
+/// invoking a user valueOf/toString (out of subset), so a plain object yields
+/// "[object Object]" and an array its joined elements. The scratch string lives in
+/// `arena` (reset per run), so this allocates only on the object-vs-primitive path.
+pub fn abstract_equal(arena: std.mem.Allocator, a: Value, b: Value) std.mem.Allocator.Error!bool {
+    const ka = a.kind();
+    const kb = b.kind();
+    if (ka == kb) return strict_equal(a, b);
+
+    const a_nullish = ka == .undef or ka == .nul;
+    const b_nullish = kb == .undef or kb == .nul;
+    // null/undefined are loosely equal to each other; a nullish operand equals nothing else.
+    if (a_nullish or b_nullish) return a_nullish and b_nullish;
+
+    // A number/string pair compares numerically: ToNumber the string operand.
+    if (ka == .number and kb == .string) return a.as_number() == to_number(b);
+    if (ka == .string and kb == .number) return to_number(a) == b.as_number();
+
+    // A boolean operand becomes its ToNumber (1/0), then the comparison re-runs.
+    if (ka == .boolean) return abstract_equal(arena, Value.num(to_number(a)), b);
+    if (kb == .boolean) return abstract_equal(arena, a, Value.num(to_number(b)));
+
+    // Exactly one side is object-like here (same-kind, nullish, number/string, and
+    // boolean pairs are all resolved): compare its best-effort primitive string against
+    // the other primitive (a number, string, or symbol).
+    if (is_object_like(ka) != is_object_like(kb)) {
+        const obj = if (is_object_like(ka)) a else b;
+        const prim = if (is_object_like(ka)) b else a;
+        const s = try to_string(arena, obj);
+        return switch (prim.kind()) {
+            .string => std.mem.eql(u8, s, prim.as(String).bytes),
+            .number => string_to_number(s) == prim.as_number(),
+            // A symbol never equals an object's string primitive.
+            .symbol => false,
+            else => unreachable, // boolean/nullish were resolved above
+        };
+    }
+
+    // Two distinct object kinds (or a symbol vs a number/string) are never loosely equal.
+    return false;
+}
+
+/// Whether `k` is an object-like (ToPrimitive-able) kind: every reference kind plus a
+/// native function. The primitives (undefined/null/boolean/number/string/symbol) are not.
+fn is_object_like(k: Kind) bool {
+    return switch (k) {
+        .undef, .nul, .boolean, .number, .string, .symbol => false,
+        .native, .object, .array, .closure => true,
+        .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
+        .shape => unreachable, // a shape is never a user-facing Value
+    };
+}
+
+/// Ordering for `<` `>` `<=` `>=` (Abstract Relational Comparison). If BOTH operands are
+/// strings they compare lexicographically by code unit; otherwise both are ToNumber'd and
+/// compared numerically. A NaN operand makes every comparison undefined, returned as null
+/// (callers read null as false), so `<= / >=` derive from the single three-way order with
+/// the same NaN rule rather than negating `>` / `<`.
 pub fn compare(a: Value, b: Value) ?std.math.Order {
-    if (a.is(.number) and b.is(.number)) return std.math.order(a.as_number(), b.as_number());
     if (a.is(.string) and b.is(.string)) {
         return std.mem.order(u8, a.as(String).bytes, b.as(String).bytes);
     }
-    return null;
+    const an = to_number(a);
+    const bn = to_number(b);
+    if (std.math.isNan(an) or std.math.isNan(bn)) return null;
+    return std.math.order(an, bn);
 }
 
 /// JS ToNumber, used by the numeric operators (`-` `*` `/` `%` and unary minus,
@@ -1138,6 +1265,44 @@ test "to_string formats integral and fractional numbers" {
     const frac = try to_string(ta, Value.num(3.5));
     defer ta.free(frac);
     try std.testing.expectEqualStrings("3.5", frac);
+}
+
+test "abstract_equal follows the JS == coercion rules" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var one = String{ .header = test_header(.string), .bytes = "1" };
+    var empty = String{ .header = test_header(.string), .bytes = "" };
+    const s1 = Value.ref(&one);
+    const es = Value.ref(&empty);
+    // null and undefined are loosely equal to each other and to nothing else.
+    try std.testing.expect(try abstract_equal(a, Value.nul, Value.undef));
+    try std.testing.expect(try abstract_equal(a, Value.undef, Value.nul));
+    try std.testing.expect(!try abstract_equal(a, Value.nul, Value.num(0)));
+    try std.testing.expect(!try abstract_equal(a, Value.nul, Value.from_bool(false)));
+    // number vs string compares as numbers; boolean operands become 1/0.
+    try std.testing.expect(try abstract_equal(a, Value.num(1), s1));
+    try std.testing.expect(try abstract_equal(a, s1, Value.num(1)));
+    try std.testing.expect(try abstract_equal(a, Value.from_bool(true), Value.num(1)));
+    try std.testing.expect(try abstract_equal(a, Value.from_bool(false), Value.num(0)));
+    try std.testing.expect(try abstract_equal(a, Value.num(0), es));
+    // NaN is never equal (same-type defers to strict_equal, where NaN != NaN).
+    const nan = Value.num(std.math.nan(f64));
+    try std.testing.expect(!try abstract_equal(a, nan, nan));
+}
+
+test "compare coerces relational operands like JS" {
+    var two = String{ .header = test_header(.string), .bytes = "2" };
+    var nine = String{ .header = test_header(.string), .bytes = "9" };
+    var ten = String{ .header = test_header(.string), .bytes = "10" };
+    // A number/string pair is compared numerically: 1 < "2".
+    try std.testing.expectEqual(std.math.Order.lt, compare(Value.num(1), Value.ref(&two)).?);
+    try std.testing.expectEqual(std.math.Order.gt, compare(Value.ref(&two), Value.num(1)).?);
+    // Two strings compare lexicographically by code unit: "10" < "9".
+    try std.testing.expectEqual(std.math.Order.lt, compare(Value.ref(&ten), Value.ref(&nine)).?);
+    try std.testing.expectEqual(std.math.Order.gt, compare(Value.num(10), Value.num(9)).?);
+    // A NaN operand makes the comparison undefined (null -> the caller reads false).
+    try std.testing.expect(compare(Value.num(std.math.nan(f64)), Value.num(1)) == null);
 }
 
 test "is_truthy follows JS truthiness" {

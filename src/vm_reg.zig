@@ -433,6 +433,14 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_load_global_or_undef => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // typeof's non-throwing load: a DUP'd binding (R4), or undefined if unbound.
+                self.write(base + i.dst, self.load_global_or_undef(frame.chunk, i.a));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_store_global => {
                 const i = code[ip];
                 const ch = frame.chunk;
@@ -676,6 +684,15 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_exp => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const an = value.to_number(self.reg[base + i.a]); // R3: read both before write
+                const bn = value.to_number(self.reg[base + i.b]);
+                self.write(base + i.dst, Value.num(std.math.pow(f64, an, bn))); // IEEE pow
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_neg => {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -727,6 +744,28 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_abstract_eq => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // Abstract equality via the shared helper; the object-vs-primitive case
+                // builds a scratch primitive in the arena (R3: read both before the write).
+                const a = self.reg[base + i.a];
+                const b = self.reg[base + i.b];
+                const eq = try value.abstract_equal(self.arena, a, b);
+                self.write(base + i.dst, Value.from_bool(eq));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_abstract_ne => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const a = self.reg[base + i.a];
+                const b = self.reg[base + i.b];
+                const eq = try value.abstract_equal(self.arena, a, b);
+                self.write(base + i.dst, Value.from_bool(!eq));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_instanceof => {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -734,6 +773,42 @@ pub const VmReg = struct {
                 // boolean result write drops dst, so a dst aliasing either operand is safe.
                 const result = try self.op_instanceof(self.reg[base + i.a], self.reg[base + i.b]);
                 self.write(base + i.dst, result);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_in => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // R3: key=reg[a], obj=reg[b] are read before the boolean result write drops dst.
+                const result = try self.op_in(self.reg[base + i.a], self.reg[base + i.b]);
+                self.write(base + i.dst, result);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_delete_prop => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // The object stays in reg[a] (borrowed); the deletion mutates the object before
+                // the boolean result write, so a dst aliasing the object register is safe.
+                const atom_id = frame.chunk.prop_ic[i.b].atom;
+                const obj = self.reg[base + i.a];
+                if (obj.is(.object)) {
+                    _ = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
+                }
+                self.write(base + i.dst, Value.from_bool(true));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_delete_index => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const obj = self.reg[base + i.a];
+                if (obj.is(.object)) {
+                    if (try self.key_atom_lookup(self.reg[base + i.b])) |atom_id| {
+                        _ = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
+                    }
+                }
+                self.write(base + i.dst, Value.from_bool(true));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -985,6 +1060,28 @@ pub const VmReg = struct {
         }
         const proto = try value.closure_prototype(self.heap, ctor.as(Closure));
         return Value.from_bool(value.instance_of_chain(x, proto));
+    }
+
+    // `key in obj`: HasProperty (own OR inherited). The RHS must be an object (else TypeError);
+    // the LHS coerces to a property key, resolved WITHOUT interning - a never-interned key is no
+    // object's property, so a lookup miss is false directly. Both operands are borrowed (they
+    // stay in their registers), so this never drops them. Mirrors the stack VM's exec_in.
+    fn op_in(self: *VmReg, key: Value, obj: Value) Error!Value {
+        if (!obj.is(.object)) {
+            self.err_message = "Cannot use 'in' operator on a non-object";
+            return error.TypeError;
+        }
+        const atom_id = (try self.key_atom_lookup(key)) orelse return Value.from_bool(false);
+        return Value.from_bool(value.has_property(self.heap, obj.as(value.Object), atom_id));
+    }
+
+    // The interned atom for a property key, or null if it was never interned (so it is the
+    // property of nothing). A string key reads its bytes directly (allocation-free); any other
+    // key coerces to a string in the scratch arena first. Mirrors the stack VM's helper.
+    fn key_atom_lookup(self: *VmReg, key: Value) Error!?u32 {
+        if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
+        const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
+        return self.heap.atoms.lookup(s);
     }
 
     // Enters a closure frame: MOVE each arg into a param slot (extras dropped), then blank
@@ -1502,6 +1599,22 @@ pub const VmReg = struct {
         return v;
     }
 
+    // `typeof x` on an unresolved global: the binding's value (DUP'd, R4), or undefined when
+    // no global of that name exists - unlike load_global, an unbound name never throws. A miss
+    // leaves the IC unresolved so a later definition still binds.
+    fn load_global_or_undef(self: *VmReg, chunk: *const bc.Chunk, name_index: u16) Value {
+        assert(name_index < chunk.global_ic.len);
+        var slot = chunk.global_ic[name_index];
+        if (slot == bc.global_ic_unresolved) {
+            const name = self.const_name(chunk, name_index);
+            slot = self.globals.slot(name) orelse return Value.undef;
+            chunk.global_ic[name_index] = slot;
+        }
+        const v = self.globals.at(slot);
+        gc.dup(v); // R4: the registry keeps its ref; the register copy needs its own
+        return v;
+    }
+
     // Concatenate two values as strings, returning a fresh OWNED heap String. The result is
     // built in the scratch arena then copied onto the heap, so it outlives the arena reset (a
     // global or array may keep it). Mirrors the stack VM's exec_add_concat.
@@ -1700,8 +1813,9 @@ pub const VmReg = struct {
     }
 };
 
-// Ordering for `< > <= >=`. value.compare is number/number or string/string only; anything
-// else is null, which reads as false (matching the stack VM's exec_compare).
+// Ordering for `< > <= >=`. value.compare orders two strings lexicographically, else coerces
+// both via ToNumber and orders numerically; a NaN operand yields null, which reads as false
+// (matching the stack VM's exec_compare).
 const Cmp = enum { lt, gt, le, ge };
 inline fn order_op(va: Value, vb: Value, comptime op: Cmp) Value {
     const result = if (value.compare(va, vb)) |order| switch (op) {

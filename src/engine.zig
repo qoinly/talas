@@ -716,6 +716,7 @@ fn error_what(e: RunError) []const u8 {
         error.YieldOutsideGenerator => "yield outside a generator function",
         error.AwaitOutsideAsync => "await outside an async function",
         error.IllegalBreak => "break outside a loop or switch",
+        error.IllegalContinue => "continue outside a loop",
         error.TryAcrossYield => "yield or await inside a try region is not supported",
         error.Unimplemented => "construct is not supported yet",
         error.CodeTooLong => "function body is too long",
@@ -2673,6 +2674,151 @@ test "register backend: numeric scripts match the stack oracle" {
     }
 }
 
+test "register backend: abstract equality, relational coercion, and typeof are byte-identical" {
+    const ta = std.testing.allocator;
+    // Each entry pairs a script with the boolean/string completion both backends must reach.
+    // `==`/`!=` are abstract equality (distinct from `===`/`!==`); `<` `>` `<=` `>=` coerce
+    // their operands; `typeof` of an unresolvable identifier is "undefined" (it does not throw).
+    const Case = struct { src: []const u8, want_bool: ?bool = null, want_str: ?[]const u8 = null };
+    const cases = [_]Case{
+        .{ .src = "null == undefined", .want_bool = true },
+        .{ .src = "undefined == null", .want_bool = true },
+        .{ .src = "null == 0", .want_bool = false },
+        .{ .src = "1 == \"1\"", .want_bool = true },
+        .{ .src = "\"1\" == 1", .want_bool = true },
+        .{ .src = "true == 1", .want_bool = true },
+        .{ .src = "false == 0", .want_bool = true },
+        .{ .src = "0 == \"\"", .want_bool = true },
+        .{ .src = "null == false", .want_bool = false },
+        .{ .src = "(0/0) == (0/0)", .want_bool = false }, // NaN == NaN
+        .{ .src = "1 === \"1\"", .want_bool = false }, // strict is unchanged
+        .{ .src = "1 !== \"1\"", .want_bool = true },
+        .{ .src = "null != undefined", .want_bool = false },
+        .{ .src = "1 < \"2\"", .want_bool = true },
+        .{ .src = "\"2\" > 1", .want_bool = true },
+        .{ .src = "\"10\" < \"9\"", .want_bool = true }, // string lexicographic
+        .{ .src = "10 < 9", .want_bool = false },
+        .{ .src = "(0/0) < 1", .want_bool = false }, // NaN < 1
+        .{ .src = "1 <= 1", .want_bool = true },
+        .{ .src = "(0/0) <= 1", .want_bool = false }, // NaN <= 1 (not !(NaN > 1))
+        .{ .src = "typeof undeclaredX", .want_str = "undefined" },
+        .{ .src = "typeof \"s\"", .want_str = "string" },
+        .{ .src = "var d = 1; typeof d", .want_str = "number" },
+    };
+    for (cases) |c| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try oracle.run_script(c.src);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try reg.run_register(c.src);
+        expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+            std.debug.print("register/oracle mismatch on: {s}\n", .{c.src});
+            return err;
+        };
+        if (c.want_bool) |w| {
+            try std.testing.expectEqual(w, oracle.completion().as_bool());
+        }
+        if (c.want_str) |w| {
+            try std.testing.expectEqualStrings(w, oracle.completion().as(value.String).bytes);
+        }
+    }
+}
+
+test "register backend: comma, in, delete, void, exponent, continue, do-while are byte-identical" {
+    const ta = std.testing.allocator;
+    // The CORE operator/statement batch. Each script runs on the stack oracle (run_script) and
+    // the register backend (run_register); the completions must be byte-identical, and a second
+    // register run returns to the same live-object count (the leak oracle). register_std supplies
+    // the intrinsic Object.prototype so an inherited `in` ("toString") resolves on both backends.
+    const Case = struct { src: []const u8, num: ?f64 = null, b: ?bool = null, undef: bool = false };
+    const cases = [_]Case{
+        // Comma / sequence operator: evaluate left-to-right, the last operand is the value.
+        .{ .src = "var x = (1, 2, 3); x", .num = 3 },
+        .{ .src = "var a = 0; var b = (a = 5, a + 1); b", .num = 6 }, // effects then value
+        .{ .src = "var r = 0; for (i = 0, j = 10; i < 3; i++) { r += i; } r", .num = 3 },
+        // `in`: own and inherited membership; a missing key is false.
+        .{ .src = "var o = {a:1}; \"a\" in o", .b = true },
+        .{ .src = "var o = {a:1}; \"b\" in o", .b = false },
+        .{ .src = "var o = {a:1}; \"toString\" in o", .b = true }, // inherited
+        // `delete`: removes the own key (then `in` is false), is true even when absent, and a
+        // bare binding is false.
+        .{ .src = "var o = {a:1}; delete o.a", .b = true },
+        .{ .src = "var o = {a:1}; delete o.a; \"a\" in o", .b = false },
+        .{ .src = "var o = {a:1}; delete o.z", .b = true }, // an absent key still reports deleted
+        .{ .src = "var o = {a:1,b:2,c:3}; delete o.b; o.a + o.c", .num = 4 }, // survivors intact
+        .{ .src = "var o = {a:1}; delete o[\"a\"]; \"a\" in o", .b = false }, // computed key
+        .{ .src = "var x = 1; delete x", .b = false }, // a binding cannot be deleted
+        // `void`: evaluate the operand, yield undefined.
+        .{ .src = "void 0", .undef = true },
+        .{ .src = "void \"x\"", .undef = true },
+        .{ .src = "var a = 0; void (a = 7); a", .num = 7 }, // the operand's effect still happens
+        // `**`: IEEE exponentiation, right-associative.
+        .{ .src = "2 ** 10", .num = 1024 },
+        .{ .src = "2 ** 3 ** 2", .num = 512 }, // 2 ** (3 ** 2)
+        .{ .src = "(2 ** 3) ** 2", .num = 64 },
+        .{ .src = "2 ** 0.5 === Math.sqrt(2)", .b = true },
+        .{ .src = "9 ** 0", .num = 1 },
+        // `continue` inside a loop skips the rest of the body.
+        .{ .src = "var s=0;for(var i=0;i<5;i++){if(i==2)continue;s+=i;}s", .num = 8 },
+        .{ .src = "var s=0;var i=0;while(i<5){i++;if(i==3)continue;s+=i;}s", .num = 12 },
+        // `do { } while ( )`: the body runs once, then while the cond holds; break/continue
+        // target it.
+        .{ .src = "var i = 0; do { i++; } while (i < 3); i", .num = 3 },
+        .{ .src = "var i = 0; do { i++; } while (false); i", .num = 1 }, // body runs once
+        .{ .src = "var n = 0; do { n++; if (n == 2) break; } while (n < 9); n", .num = 2 },
+        .{ .src = "var s=0;var i=0;do{i++;if(i==2)continue;s+=i;}while(i<4);s", .num = 8 },
+        // continue inside a switch targets the enclosing LOOP (a switch is not a continue
+        // target), while break inside the switch targets the switch.
+        .{
+            .src = "var s=0;for(var i=0;i<4;i++){switch(i){case 1:continue;default:s+=i;}}s",
+            .num = 5,
+        },
+    };
+    for (cases) |c| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try register_std(&oracle);
+        try oracle.run_script(c.src);
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try register_std(&reg);
+        try reg.run_register(c.src);
+        expect_same_completion(oracle.completion(), reg.completion()) catch |err| {
+            std.debug.print("register/oracle mismatch on script: {s}\n", .{c.src});
+            return err;
+        };
+        if (c.num) |w| try std.testing.expectEqual(w, oracle.completion().as_number());
+        if (c.b) |w| try std.testing.expectEqual(w, oracle.completion().as_bool());
+        if (c.undef) try std.testing.expect(oracle.completion().is(.undef));
+        // Steady-state leak oracle: a second run returns to the same live-object count.
+        const after_first = reg.gc_object_count();
+        try reg.run_register(c.src);
+        try std.testing.expectEqual(after_first, reg.gc_object_count());
+    }
+}
+
+test "register backend: continue outside a loop errors identically on both backends" {
+    const ta = std.testing.allocator;
+    // A `continue` with no enclosing loop is a compile-time IllegalContinue on both backends; a
+    // `continue` in a switch that has no enclosing loop is illegal too (a switch is not a continue
+    // target). A loop-enclosed switch-continue is legal (it targets the loop) and is exercised
+    // in the byte-identical battery above.
+    const bad = [_][]const u8{
+        "continue;",
+        "switch (1) { case 1: continue; }",
+        "if (true) continue;",
+    };
+    for (bad) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try std.testing.expectError(error.IllegalContinue, oracle.run_script(src));
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try std.testing.expectError(error.IllegalContinue, reg.run_register(src));
+    }
+}
+
 test "register backend: function declarations and expressions match the stack oracle" {
     const ta = std.testing.allocator;
     // PLAIN `function` forms (declarations + expressions): hoisting (callable before the
@@ -2983,7 +3129,6 @@ test "register backend: use-before-declaration errors identically (no var hoisti
     // body var), but keeps that slot INVISIBLE to name resolution until the declaration, so the
     // forward reference still misses it - identical to the stack oracle.
     const forward = [_][]const u8{
-        "typeof x; var x = 5;", // typeof a not-yet-declared var: x is not defined
         "y; var y = 1;", // a bare forward reference
         "var a = b; var b = 2;", // an initializer forward-references a later var
         "if (1) { c; } var c = 3;", // a forward reference from inside a block
@@ -2997,6 +3142,16 @@ test "register backend: use-before-declaration errors identically (no var hoisti
         defer reg.deinit();
         try std.testing.expectError(error.ReferenceError, reg.run_register(src));
     }
+    // `typeof x` on an unresolvable identifier does NOT throw - typeof of an unresolvable
+    // reference is "undefined" - so it diverges from a bare forward reference, on both backends.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try oracle.run_script("typeof undeclaredX;");
+    try std.testing.expectEqualStrings("undefined", oracle.completion().as(value.String).bytes);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try reg.run_register("typeof undeclaredX;");
+    try std.testing.expectEqualStrings("undefined", reg.completion().as(value.String).bytes);
 }
 
 test "register backend: var x = x resolves x to the outer/global (declare-after-compile)" {

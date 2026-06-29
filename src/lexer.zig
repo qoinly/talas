@@ -50,9 +50,15 @@ pub const TokenKind = enum {
     kw_case,
     kw_default,
     kw_break,
+    kw_continue,
+    kw_do,
+    kw_in,
+    kw_delete,
+    kw_void,
     plus,
     minus,
     star,
+    star_star, // ** (exponent)
     slash,
     percent,
     plus_eq,
@@ -69,8 +75,10 @@ pub const TokenKind = enum {
     gt,
     le,
     ge,
-    eq,
-    ne,
+    eq, // == (abstract equality)
+    ne, // != (abstract inequality)
+    strict_eq, // === (strict equality)
+    strict_ne, // !== (strict inequality)
     assign,
     arrow,
     dot,
@@ -87,12 +95,12 @@ pub const TokenKind = enum {
     eof,
 };
 
-/// Whether `kind` is a reserved-word token (the contiguous kw_var..kw_break range). A
+/// Whether `kind` is a reserved-word token (the contiguous kw_var..kw_void range). A
 /// reserved word is not an identifier, but it IS a valid property name after `.` (so
 /// `Symbol.for` / `o.default` parse), where the parser consults this.
 pub fn is_keyword(kind: TokenKind) bool {
     return @intFromEnum(kind) >= @intFromEnum(TokenKind.kw_var) and
-        @intFromEnum(kind) <= @intFromEnum(TokenKind.kw_break);
+        @intFromEnum(kind) <= @intFromEnum(TokenKind.kw_void);
 }
 
 pub const Token = struct {
@@ -148,7 +156,7 @@ const Lexer = struct {
             // and its doubled `++`/`--`. The others only take a trailing `=`.
             '+' => return self.read_plus_minus('+', .plus, .plus_eq, .plus_plus),
             '-' => return self.read_plus_minus('-', .minus, .minus_eq, .minus_minus),
-            '*' => return self.read_op_eq(.star, .star_eq),
+            '*' => return self.read_star(),
             // A `//` comment was already consumed by skip_trivia, so a `/` here
             // is the division operator (or `/=`).
             '/' => return self.read_op_eq(.slash, .slash_eq),
@@ -207,10 +215,11 @@ const Lexer = struct {
             return .{ .kind = .arrow };
         }
         if (next1 == '=') {
-            // == and === both map to strict equality in this subset.
+            // `===` is strict equality; `==` is abstract equality (a distinct token/op).
             const next2 = if (self.pos + 2 < self.len) self.source[self.pos + 2] else 0;
-            self.pos += if (next2 == '=') 3 else 2;
-            return .{ .kind = .eq };
+            const strict = next2 == '=';
+            self.pos += if (strict) 3 else 2;
+            return .{ .kind = if (strict) .strict_eq else .eq };
         }
         self.pos += 1;
         return .{ .kind = .assign };
@@ -219,12 +228,30 @@ const Lexer = struct {
     fn read_bang(self: *Lexer) Token {
         assert(self.source[self.pos] == '!');
         if (self.pos + 1 < self.len and self.source[self.pos + 1] == '=') {
+            // `!==` is strict inequality; `!=` is abstract inequality (a distinct token/op).
             const next2 = if (self.pos + 2 < self.len) self.source[self.pos + 2] else 0;
-            self.pos += if (next2 == '=') 3 else 2;
-            return .{ .kind = .ne };
+            const strict = next2 == '=';
+            self.pos += if (strict) 3 else 2;
+            return .{ .kind = if (strict) .strict_ne else .ne };
         }
         self.pos += 1;
         return .{ .kind = .bang };
+    }
+
+    // `*`: the bare operator, the `**` exponent, or the `*=` compound form. `**` is matched
+    // before `*=`, so `**` never reads as two `*` tokens.
+    fn read_star(self: *Lexer) Token {
+        const next1 = if (self.pos + 1 < self.len) self.source[self.pos + 1] else 0;
+        if (next1 == '*') {
+            self.pos += 2;
+            return .{ .kind = .star_star };
+        }
+        if (next1 == '=') {
+            self.pos += 2;
+            return .{ .kind = .star_eq };
+        }
+        self.pos += 1;
+        return .{ .kind = .star };
     }
 
     fn read_op_eq(self: *Lexer, single: TokenKind, with_eq: TokenKind) Token {
@@ -288,7 +315,14 @@ const Lexer = struct {
     fn keyword_kind(text: []const u8) TokenKind {
         const eql = std.mem.eql;
         return switch (text.len) {
-            2 => if (eql(u8, text, "if")) .kw_if else .ident,
+            2 => if (eql(u8, text, "if"))
+                .kw_if
+            else if (eql(u8, text, "in"))
+                .kw_in
+            else if (eql(u8, text, "do"))
+                .kw_do
+            else
+                .ident,
             3 => if (eql(u8, text, "var"))
                 .kw_var
             else if (eql(u8, text, "for"))
@@ -312,6 +346,7 @@ const Lexer = struct {
                     .ident,
                 'n' => if (eql(u8, text, "null")) .kw_null else .ident,
                 'c' => if (eql(u8, text, "case")) .kw_case else .ident,
+                'v' => if (eql(u8, text, "void")) .kw_void else .ident,
                 else => .ident,
             },
             // Length-5 keywords; dispatch on the first byte so a non-keyword
@@ -341,6 +376,7 @@ const Lexer = struct {
                 't' => if (eql(u8, text, "typeof")) .kw_typeof else .ident,
                 'r' => if (eql(u8, text, "return")) .kw_return else .ident,
                 's' => if (eql(u8, text, "switch")) .kw_switch else .ident,
+                'd' => if (eql(u8, text, "delete")) .kw_delete else .ident,
                 else => .ident,
             },
             7 => switch (text[0]) {
@@ -348,7 +384,12 @@ const Lexer = struct {
                 'f' => if (eql(u8, text, "finally")) .kw_finally else .ident,
                 else => .ident,
             },
-            8 => if (eql(u8, text, "function")) .kw_function else .ident,
+            8 => if (eql(u8, text, "function"))
+                .kw_function
+            else if (eql(u8, text, "continue"))
+                .kw_continue
+            else
+                .ident,
             9 => if (eql(u8, text, "undefined")) .kw_undefined else .ident,
             10 => if (eql(u8, text, "instanceof")) .kw_instanceof else .ident,
             else => .ident,

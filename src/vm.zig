@@ -396,6 +396,11 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .load_global_or_undef => {
+                self.exec_load_global_or_undef(frame.chunk, inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .store_global => {
                 try self.exec_store_global(frame.chunk, inst.operand);
                 inst = self.step(frame);
@@ -482,6 +487,11 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .exp => {
+                self.exec_exp();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .neg => {
                 self.exec_neg();
                 inst = self.step(frame);
@@ -517,8 +527,33 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .abstract_eq => {
+                try self.exec_abstract_equal(false);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .abstract_ne => {
+                try self.exec_abstract_equal(true);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .instance_of => {
                 try self.exec_instanceof();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .in_op => {
+                try self.exec_in();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .delete_prop => {
+                try self.exec_delete_prop(frame.chunk, inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .delete_index => {
+                try self.exec_delete_index();
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -676,6 +711,24 @@ pub const Vm = struct {
                 self.err_message =
                     std.fmt.allocPrint(self.arena, "{s} is not defined", .{name}) catch null;
                 return error.ReferenceError;
+            };
+            chunk.global_ic[name_index] = slot;
+        }
+        const v = self.host.globals.at(slot);
+        gc.dup(v);
+        self.push(v);
+    }
+
+    // `typeof x` on an unresolved global: push the binding's value, or undefined when no
+    // global of that name exists - unlike exec_load_global, an unbound name never throws. A
+    // miss leaves the IC unresolved so a later definition still binds.
+    fn exec_load_global_or_undef(self: *Vm, chunk: *const bc.Chunk, name_index: u32) void {
+        var slot = chunk.global_ic[name_index];
+        if (slot == bc.global_ic_unresolved) {
+            const name = const_name(chunk, name_index);
+            slot = self.host.globals.slot(name) orelse {
+                self.push(Value.undef);
+                return;
             };
             chunk.global_ic[name_index] = slot;
         }
@@ -1166,6 +1219,64 @@ pub const Vm = struct {
         return Value.from_bool(value.instance_of_chain(x, proto));
     }
 
+    // `key in obj`: HasProperty (own OR inherited). The RHS must be an object (a non-object is
+    // a TypeError); the LHS coerces to a property key. The key is resolved to its atom WITHOUT
+    // interning: a key that was never interned cannot be any object's property, so a lookup
+    // miss is `false` directly - non-allocating for a string key, scratch-only otherwise.
+    fn exec_in(self: *Vm) Error!void {
+        const obj = self.pop();
+        const key = self.pop();
+        defer gc.drop(self.heap, key);
+        defer gc.drop(self.heap, obj);
+        if (!obj.is(.object)) {
+            self.err_message = "Cannot use 'in' operator on a non-object";
+            return error.TypeError;
+        }
+        const atom_id = (try self.key_atom_lookup(key)) orelse {
+            return self.push(Value.from_bool(false));
+        };
+        const present = value.has_property(self.heap, obj.as(value.Object), atom_id);
+        self.push(Value.from_bool(present));
+    }
+
+    // The interned atom for a property key, or null if the key was never interned (so it is the
+    // property of nothing). A string key reads its bytes directly; any other key coerces to a
+    // string in the scratch arena first. Allocation-free for a string key.
+    fn key_atom_lookup(self: *Vm, key: Value) Error!?u32 {
+        if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
+        const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
+        return self.heap.atoms.lookup(s);
+    }
+
+    // `delete obj.atom`: remove the own property and push true (true even when absent, since
+    // every own property in this subset is configurable). A non-object receiver has no own
+    // properties, so the delete is a vacuous success.
+    fn exec_delete_prop(self: *Vm, chunk: *const bc.Chunk, site: u32) Error!void {
+        assert(site < chunk.prop_ic.len);
+        const atom_id = chunk.prop_ic[site].atom;
+        const obj = self.pop();
+        defer gc.drop(self.heap, obj);
+        if (obj.is(.object)) {
+            _ = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
+        }
+        self.push(Value.from_bool(true));
+    }
+
+    // `delete obj[key]`: resolve the key to its atom and remove the own property, pushing true.
+    // A key that was never interned (so it is no object's property) is a vacuous success.
+    fn exec_delete_index(self: *Vm) Error!void {
+        const key = self.pop();
+        const obj = self.pop();
+        defer gc.drop(self.heap, key);
+        defer gc.drop(self.heap, obj);
+        if (obj.is(.object)) {
+            if (try self.key_atom_lookup(key)) |atom_id| {
+                _ = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
+            }
+        }
+        self.push(Value.from_bool(true));
+    }
+
     fn drop_slice(self: *Vm, values: []const Value) void {
         for (values) |v| gc.drop(self.heap, v);
     }
@@ -1553,6 +1664,17 @@ pub const Vm = struct {
         self.push(Value.num(-value.to_number(a)));
     }
 
+    // `a ** b`: IEEE exponentiation. Both operands coerce through ToNumber; the result is a
+    // number immediate (no allocation), so this never fails. std.math.pow follows IEEE 754
+    // (2 ** 10 = 1024, 2 ** 0.5 = sqrt 2, and the NaN/Infinity edge cases).
+    fn exec_exp(self: *Vm) void {
+        const b = self.pop();
+        const a = self.pop();
+        defer gc.drop(self.heap, a);
+        defer gc.drop(self.heap, b);
+        self.push(Value.num(std.math.pow(f64, value.to_number(a), value.to_number(b))));
+    }
+
     fn exec_equal(self: *Vm, negate: bool) void {
         const b = self.pop();
         const a = self.pop();
@@ -1560,6 +1682,17 @@ pub const Vm = struct {
         self.push(Value.from_bool(if (negate) !equal else equal));
         gc.drop(self.heap, a);
         gc.drop(self.heap, b);
+    }
+
+    // `==` / `!=`: abstract equality via the shared value helper (the object-vs-primitive
+    // case builds a scratch primitive in the arena, so this can fail on OOM).
+    fn exec_abstract_equal(self: *Vm, negate: bool) Error!void {
+        const b = self.pop();
+        const a = self.pop();
+        defer gc.drop(self.heap, a);
+        defer gc.drop(self.heap, b);
+        const equal = try value.abstract_equal(self.arena, a, b);
+        self.push(Value.from_bool(if (negate) !equal else equal));
     }
 
     inline fn exec_compare(self: *Vm, op: bc.Op) void {

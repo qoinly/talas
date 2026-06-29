@@ -22,6 +22,8 @@ pub const Error = error{
     AwaitOutsideAsync,
     // A `break` with no enclosing loop or switch to exit.
     IllegalBreak,
+    // A `continue` with no enclosing loop to jump to.
+    IllegalContinue,
     // A `yield`/`await` inside a try region, which the handler model does not span.
     TryAcrossYield,
     // A node the parser builds but the compiler has no codegen for (a try with a finally
@@ -44,9 +46,14 @@ fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
         .gt => .gt,
         .le => .le,
         .ge => .ge,
-        .eq => .eq,
-        .ne => .ne,
+        // `==`/`!=` are abstract equality; `===`/`!==` keep the fast strict op.
+        .eq => .abstract_eq,
+        .ne => .abstract_ne,
+        .strict_eq => .eq,
+        .strict_ne => .ne,
         .instanceof => .instance_of,
+        .in_ => .in_op,
+        .exp => .exp,
         // Short-circuit ops compile to jumps, handled before this map, so they never reach it.
         .or_, .and_ => unreachable,
     };
@@ -100,11 +107,26 @@ const Compiler = struct {
     // yield/await inside an open try region is rejected: the coroutine save/restore does not
     // carry the handler stack, so an fp-keyed handler cannot span a suspension.
     try_depth: u32 = 0,
-    // The break-target stack: each pending forward jump emitted by a `break`, to be patched
-    // to the end of the nearest enclosing switch. break_depth counts the enclosing breakable
-    // regions; a `break` outside one (break_depth == 0) is a syntax error.
+    // The break-target stack: each pending forward jump emitted by a `break`, to be patched to
+    // the end of the nearest enclosing loop or switch. break_depth counts the enclosing
+    // breakable regions; a `break` outside one (break_depth == 0) is a syntax error.
     break_sites: std.ArrayList(u32) = .empty,
     break_depth: u32 = 0,
+    // The continue-target stack: each pending jump emitted by a `continue`, patched to the
+    // nearest enclosing LOOP's continue target (a for-update, or a while/do-while cond test) -
+    // a switch is not a continue target, so it leaves these untouched. continue_depth counts
+    // the enclosing loops; a `continue` outside one is a syntax error.
+    continue_sites: std.ArrayList(u32) = .empty,
+    continue_depth: u32 = 0,
+    // The count of enclosing switch discriminants currently live on the VALUE STACK (each
+    // switch leaves its discriminant pushed until its trailing pop). loop_switch_depth captures
+    // this at the innermost enclosing loop's entry. A `continue` jumps to that loop's continue
+    // target, skipping the trailing pop of every switch it crosses, so it must first pop one
+    // discriminant per crossed switch (switch_depth - loop_switch_depth) to keep the stack
+    // balanced. The register backend holds the discriminant in a register, not on a stack, so
+    // it needs no such compensation.
+    switch_depth: u32 = 0,
+    loop_switch_depth: u32 = 0,
 
     fn emit(self: *Compiler, op: bc.Op, operand: u32) Error!void {
         if (self.code.items.len >= limits.code_len_max) return error.CodeTooLong;
@@ -121,6 +143,14 @@ const Compiler = struct {
     fn patch_jump(self: *Compiler, index: u32) void {
         assert(index < self.code.items.len);
         self.code.items[index].operand = @intCast(self.code.items.len);
+    }
+
+    // Patch a jump to a KNOWN target ip (a backward continue target, e.g. a while loop's cond
+    // test), rather than to the current end like patch_jump.
+    fn patch_jump_to(self: *Compiler, index: u32, target: u32) void {
+        assert(index < self.code.items.len);
+        assert(target <= self.code.items.len);
+        self.code.items[index].operand = target;
     }
 
     // Intern a compile-time property-name key to its stable atom (the get_prop
@@ -270,6 +300,7 @@ const Compiler = struct {
                 for (stmts) |s| try self.compile_stmt(s, depth + 1);
             },
             .while_ => |w| try self.compile_while(w, depth),
+            .do_while => |dw| try self.compile_do_while(dw, depth),
             .for_ => |f| try self.compile_for(f, depth),
             .if_ => |i| try self.compile_if(i, depth),
             .return_ => |val| {
@@ -290,10 +321,22 @@ const Compiler = struct {
             .switch_ => |sw| try self.compile_switch(sw, depth),
             .break_ => {
                 // A break outside any switch/loop is a syntax error; else emit a forward jump
-                // (target patched to the enclosing switch's end) and record it.
+                // (target patched to the enclosing region's end) and record it.
                 if (self.break_depth == 0) return error.IllegalBreak;
                 const j = try self.emit_jump(.jump);
                 try self.break_sites.append(self.arena, j);
+            },
+            .continue_ => {
+                // A continue outside any loop is a syntax error; else pop the discriminant of
+                // every switch it crosses on the way out (those pushes would otherwise leak on
+                // the value stack), then emit a jump recorded for the nearest enclosing loop to
+                // patch to its continue target.
+                if (self.continue_depth == 0) return error.IllegalContinue;
+                assert(self.switch_depth >= self.loop_switch_depth);
+                var crossed = self.switch_depth - self.loop_switch_depth;
+                while (crossed > 0) : (crossed -= 1) try self.emit(.pop, 0);
+                const j = try self.emit_jump(.jump);
+                try self.continue_sites.append(self.arena, j);
             },
         }
     }
@@ -328,11 +371,15 @@ const Compiler = struct {
         const default_jump = try self.emit_jump(.jump);
         const break_base = self.break_sites.items.len;
         self.break_depth += 1;
+        // The discriminant is live on the value stack across every case body; a continue in a
+        // body must pop it on the way out to the enclosing loop.
+        self.switch_depth += 1;
         for (sw.cases, 0..) |case, i| {
             if (case.test_ != null) self.patch_jump(body_targets[i]);
             if (sw.default_index) |d| if (d == i) self.patch_jump(default_jump);
             for (case.body) |s| try self.compile_stmt(s, depth + 1);
         }
+        self.switch_depth -= 1;
         self.break_depth -= 1;
         if (sw.default_index == null) self.patch_jump(default_jump);
         // Patch every break emitted in this switch's bodies to here (the pop), then forget
@@ -396,13 +443,69 @@ const Compiler = struct {
         }
     }
 
+    // Enter a loop's break/continue region: record the site-stack bases and bump both depths.
+    // The matching exit_loop patches this loop's break sites to the loop end and its continue
+    // sites to `continue_target`, then trims both back. break/continue inside the body append
+    // to these stacks; a nested loop/switch claims its own base, so each region patches only
+    // its own sites (LIFO).
+    const LoopRegion = struct { break_base: usize, continue_base: usize, switch_save: u32 };
+
+    fn enter_loop(self: *Compiler) LoopRegion {
+        const region: LoopRegion = .{
+            .break_base = self.break_sites.items.len,
+            .continue_base = self.continue_sites.items.len,
+            .switch_save = self.loop_switch_depth,
+        };
+        self.break_depth += 1;
+        self.continue_depth += 1;
+        // A continue inside this loop measures crossed switches from HERE (no switch of an
+        // OUTER loop is between this loop and a continue in it).
+        self.loop_switch_depth = self.switch_depth;
+        return region;
+    }
+
+    // Patch this loop's continue sites to `continue_target` and its break sites to the current
+    // end (the loop exit), then trim both stacks and drop the depths. Called after the back-edge
+    // is emitted, so the loop end is where break should land.
+    fn exit_loop(self: *Compiler, region: LoopRegion, continue_target: u32) void {
+        self.break_depth -= 1;
+        self.continue_depth -= 1;
+        self.loop_switch_depth = region.switch_save;
+        for (self.continue_sites.items[region.continue_base..]) |j| {
+            self.patch_jump_to(j, continue_target);
+        }
+        self.continue_sites.shrinkRetainingCapacity(region.continue_base);
+        for (self.break_sites.items[region.break_base..]) |j| self.patch_jump(j);
+        self.break_sites.shrinkRetainingCapacity(region.break_base);
+        assert(self.continue_sites.items.len == region.continue_base);
+        assert(self.break_sites.items.len == region.break_base);
+    }
+
     fn compile_while(self: *Compiler, w: ast.Stmt.While, depth: u32) Error!void {
         const loop_start: u32 = @intCast(self.code.items.len);
         try self.compile_expr(w.cond, 0);
         const exit = try self.emit_jump(.jump_if_false);
+        const region = self.enter_loop();
         try self.compile_stmt(w.body.*, depth + 1);
         try self.emit(.jump, loop_start);
         self.patch_jump(exit);
+        // continue re-tests the condition: its target is the loop's cond test (loop_start).
+        self.exit_loop(region, loop_start);
+    }
+
+    // `do { body } while (cond)`: the body runs once, then a conditional back-edge repeats it
+    // while cond stays truthy. continue jumps to the cond test (continue_target).
+    fn compile_do_while(self: *Compiler, dw: ast.Stmt.DoWhile, depth: u32) Error!void {
+        const loop_start: u32 = @intCast(self.code.items.len);
+        const region = self.enter_loop();
+        try self.compile_stmt(dw.body.*, depth + 1);
+        const continue_target: u32 = @intCast(self.code.items.len);
+        try self.compile_expr(dw.cond, 0);
+        // cond false: fall through to the exit; cond true: take the back-edge to the body.
+        const exit = try self.emit_jump(.jump_if_false);
+        try self.emit(.jump, loop_start);
+        self.patch_jump(exit);
+        self.exit_loop(region, continue_target);
     }
 
     fn compile_for(self: *Compiler, f: ast.Stmt.For, depth: u32) Error!void {
@@ -413,10 +516,15 @@ const Compiler = struct {
             try self.compile_expr(cond, 0);
             exit = try self.emit_jump(.jump_if_false);
         }
+        const region = self.enter_loop();
         try self.compile_stmt(f.body.*, depth + 1);
+        // continue runs the update then re-tests: its target is the update (or the back-edge
+        // when there is no update).
+        const continue_target: u32 = @intCast(self.code.items.len);
         if (f.update) |update| try self.compile_discard(update, 0);
         try self.emit(.jump, loop_start);
         if (exit) |e| self.patch_jump(e);
+        self.exit_loop(region, continue_target);
     }
 
     fn compile_if(self: *Compiler, i: ast.Stmt.If, depth: u32) Error!void {
@@ -459,6 +567,31 @@ const Compiler = struct {
             },
             // A captured local or the function's own name is not an assignable target here.
             .capture, .self => return error.AssignToNonLocal,
+        }
+    }
+
+    // `delete operand`. A property reference removes the own key and yields true; a bare
+    // identifier is a binding (not deletable) and yields false WITHOUT evaluating it; any other
+    // operand is not a reference, so it is evaluated for effect, discarded, and yields true.
+    fn compile_delete(self: *Compiler, operand: *const ast.Expr, depth: u32) Error!void {
+        switch (operand.*) {
+            .member => |m| {
+                try self.compile_expr(m.object, depth + 1);
+                // The operand is a property-IC site (its .atom carries the key), matching
+                // get_prop/set_prop, so the VM reads the atom from chunk.prop_ic[site].
+                try self.emit(.delete_prop, try self.add_prop_site(m.name));
+            },
+            .index => |idx| {
+                try self.compile_expr(idx.object, depth + 1);
+                try self.compile_expr(idx.key, depth + 1);
+                try self.emit(.delete_index, 0);
+            },
+            .ident => try self.emit(.push_false, 0), // a binding cannot be deleted
+            else => {
+                try self.compile_expr(operand, depth + 1);
+                try self.emit(.pop, 0);
+                try self.emit(.push_true, 0);
+            },
         }
     }
 
@@ -577,11 +710,33 @@ const Compiler = struct {
             },
             .assign => |a| try self.compile_assign(a, depth, true),
             .unary => |u| {
+                // `typeof x` on a bare identifier that resolves to a (possibly missing)
+                // global must yield "undefined", not throw: load it without the throwing
+                // load_global. Every other operand (and typeof of a local/capture) compiles
+                // normally - those always resolve to a real binding.
+                if (u.op == .typeof_ and u.operand.* == .ident) {
+                    if (std.meta.activeTag(try self.resolve(u.operand.ident)) == .global) {
+                        const c = try self.add_constant(.{ .bytes = u.operand.ident });
+                        try self.emit(.load_global_or_undef, c);
+                        try self.emit(.type_of, 0);
+                        return;
+                    }
+                }
+                // `delete` and `void` are not plain "evaluate then apply" unaries.
+                if (u.op == .delete_) return self.compile_delete(u.operand, depth);
+                if (u.op == .void_) {
+                    // Evaluate the operand for effect, drop it, and yield undefined.
+                    try self.compile_expr(u.operand, depth + 1);
+                    try self.emit(.pop, 0);
+                    try self.emit(.push_undef, 0);
+                    return;
+                }
                 try self.compile_expr(u.operand, depth + 1);
                 switch (u.op) {
                     .not => try self.emit(.not, 0),
                     .neg => try self.emit(.neg, 0),
                     .typeof_ => try self.emit(.type_of, 0),
+                    .delete_, .void_ => unreachable, // handled above
                 }
             },
             .binary => |b| switch (b.op) {
@@ -600,8 +755,25 @@ const Compiler = struct {
                     try self.compile_expr(b.right, depth + 1);
                     self.patch_jump(jump);
                 },
-                // instanceof evaluates left (x) then right (ctor), like the other binaries.
-                .add, .sub, .mul, .div, .mod, .lt, .gt, .le, .ge, .eq, .ne, .instanceof => {
+                // Every other binary (incl. instanceof: left=x, right=ctor) evaluates left
+                // then right, then applies the op; binary_op_code maps it to the bytecode.
+                .add,
+                .sub,
+                .mul,
+                .div,
+                .mod,
+                .lt,
+                .gt,
+                .le,
+                .ge,
+                .eq,
+                .ne,
+                .strict_eq,
+                .strict_ne,
+                .instanceof,
+                .in_,
+                .exp,
+                => {
                     try self.compile_expr(b.left, depth + 1);
                     try self.compile_expr(b.right, depth + 1);
                     try self.emit(binary_op_code(b.op), 0);
@@ -619,6 +791,13 @@ const Compiler = struct {
                 self.patch_jump(end_jump);
             },
             .update => |u| try self.compile_update(u),
+            .sequence => |exprs| {
+                // Evaluate each operand left-to-right; all but the last are discarded, the last
+                // is the sequence's value.
+                assert(exprs.len >= 2);
+                for (exprs[0 .. exprs.len - 1]) |e| try self.compile_discard(e, depth + 1);
+                try self.compile_expr(exprs[exprs.len - 1], depth + 1);
+            },
             .this_ => try self.emit(.load_this, 0),
             // new evaluates the callee, then each arg, then constructs: callee before args.
             .new_ => |n| {
@@ -722,6 +901,7 @@ const Compiler = struct {
             .fn_decl => |func| try self.emit_fn_decl(func.*, depth),
             .block => |stmts| try self.hoist_fn_decls(stmts, depth + 1),
             .while_ => |w| try self.hoist_fn_stmt(w.body.*, depth + 1),
+            .do_while => |dw| try self.hoist_fn_stmt(dw.body.*, depth + 1),
             .for_ => |f| {
                 if (f.init) |init_stmt| try self.hoist_fn_stmt(init_stmt.*, depth + 1);
                 try self.hoist_fn_stmt(f.body.*, depth + 1);
@@ -739,8 +919,9 @@ const Compiler = struct {
             },
             .switch_ => |sw| for (sw.cases) |case| try self.hoist_fn_decls(case.body, depth + 1),
             // A var, an expression statement (incl. a nested function expression, its own
-            // scope), a return, a throw, and a break declare no function in THIS scope.
-            .var_decl, .expr, .return_, .throw_, .break_ => {},
+            // scope), a return, a throw, a break, and a continue declare no function in THIS
+            // scope.
+            .var_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
         }
     }
 
