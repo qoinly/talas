@@ -787,18 +787,35 @@ fn object_assign(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Object.assign target is null or undefined");
         return Value.undef;
     }
-    if (!t.is(.object)) return object_return_self(args);
-    const target = t.as(Object);
+    // ToObject(target): a primitive target boxes into its wrapper; assign copies into the box and
+    // returns IT (a fresh owned object), not the original primitive.
+    if (!t.is(.object)) {
+        const box = box_primitive(host, ctx, t);
+        if (!box.is(.object)) return box; // a fresh plain object (undefined/null wrapper) or OOM
+        assign_sources(host, box.as(Object), args) catch {
+            gc.drop(host.heap, box);
+            return Value.undef;
+        };
+        return box; // owned, transferred to the caller
+    }
+    assign_sources(host, t.as(Object), args) catch return Value.undef;
+    return object_return_self(args);
+}
+
+// Copy every source (args[1..]) into `target` per Object.assign: an object source copies its own
+// enumerable keys, an array/string source its indices (ToObject of the primitive), every other
+// source is skipped. A non-writable target key or a non-extensible add stages a TypeError and
+// surfaces as an error (the stop signal); on OOM the partial copy stands.
+fn assign_sources(host: *Host, target: *Object, args: []const Value) gc.Error!void {
     var si: u32 = 1;
     while (si < args.len) : (si += 1) {
         const src = args[si];
         if (src.is(.object)) {
-            object_copy_into(host, target, src.as(Object)) catch return Value.undef;
+            try object_copy_into(host, target, src.as(Object));
         } else if (object_indexed_len(src) != null) {
-            object_copy_indexed_into(host, target, src) catch return Value.undef;
+            try object_copy_indexed_into(host, target, src);
         }
     }
-    return object_return_self(args);
 }
 
 // ValidateAndApplyPropertyDescriptor for the DATA-property subset: may `dd` be applied to
@@ -1287,11 +1304,30 @@ fn box_ctor_name(k: value.Kind) ?[]const u8 {
     };
 }
 
+// ToObject(v) for a value that is NOT already object-like: box a boolean/number/string primitive
+// into its wrapper by invoking the registered Boolean/Number/String [[Construct]] handler (so the
+// box has the right brand, prototype, and valueOf), else (undefined/null, or an unregistered
+// wrapper) a fresh plain object. The returned value is OWNED (ref 1), or undefined on OOM. `ctx` is
+// the *Host pointer the wrapper constructor expects.
+fn box_primitive(host: *Host, ctx: *anyopaque, v: Value) Value {
+    if (box_ctor_name(v.kind())) |name| {
+        if (host.global(name)) |ctor| if (ctor.is(.object)) {
+            if (value.object_construct_handler(ctor.as(Object), &host.heap.atoms)) |handler| {
+                // The wrapper constructor borrows the primitive and returns a fresh box (ref 1).
+                const arg = [_]Value{v};
+                const box = handler(ctx, Value.undef, &arg);
+                if (!box.is(.undef)) return box;
+            }
+        };
+    }
+    const obj = value.new_object(host.heap) catch return Value.undef;
+    return Value.ref(obj);
+}
+
 /// The callable `Object(x)` handler (ToObject): an object-like argument (object/array/function/...)
-/// passes through (a new owned ref); a boolean/number/string primitive boxes into its wrapper via
-/// the registered Boolean/Number/String constructor (so the result has the right brand, prototype,
-/// and valueOf); undefined/null (and a primitive whose wrapper is not registered) yield a fresh
-/// empty object. Shared by `Object(x)` and `new Object(x)`.
+/// passes through (a new owned ref); a boolean/number/string primitive boxes into its wrapper;
+/// undefined/null (and a primitive whose wrapper is not registered) yield a fresh empty object.
+/// Shared by `Object(x)` and `new Object(x)`.
 fn js_object(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const a = common.arg_at(args, 0);
@@ -1299,17 +1335,7 @@ fn js_object(ctx: *anyopaque, _: Value, args: []const Value) Value {
         gc.dup(a); // an existing object is returned unchanged; the ref is owned by the caller
         return a;
     }
-    if (box_ctor_name(a.kind())) |name| {
-        if (host.global(name)) |ctor| if (ctor.is(.object)) {
-            if (value.object_construct_handler(ctor.as(Object), &host.heap.atoms)) |handler| {
-                // The wrapper constructor borrows the primitive and returns a fresh box (ref 1).
-                const box = handler(ctx, Value.undef, args[0..1]);
-                if (!box.is(.undef)) return box;
-            }
-        };
-    }
-    const obj = value.new_object(host.heap) catch return Value.undef;
-    return Value.ref(obj);
+    return box_primitive(host, ctx, a);
 }
 
 /// Builds the `Object` constructor object on the GC heap: the static reflection methods as
