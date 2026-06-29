@@ -108,12 +108,30 @@ fn object_tag(host: *Host, this: Value) []const u8 {
         .boolean => "[object Boolean]",
         .string => "[object String]",
         .closure, .native => "[object Function]",
-        .object => if (value.object_call_handler(this.as(Object), &host.heap.atoms) != null)
-            "[object Function]"
-        else
-            "[object Object]",
+        .object => object_brand_tag(host, this.as(Object)),
         else => "[object Object]", // symbol/promise/... box to a plain object tag here
     };
+}
+
+// Whether `o` carries a reserved internal slot named `key` (a NUL-prefixed brand a built-in stores
+// on its instances). Looked up, never interned: if the brand was never minted no instance has it.
+fn has_internal_slot(host: *Host, o: *const Object, key: []const u8) bool {
+    const a = host.heap.atoms.lookup(key) orelse return false;
+    return o.shape.find_slot(a) != null;
+}
+
+// The builtinTag of a plain-object receiver for Object.prototype.toString, per the spec's [[Class]]
+// detection by internal slot: a callable host object is Function; a boxed primitive or a Date
+// reports its brand via the reserved data slot the wrapper carries (the Boolean/Number/String
+// wrappers and Date set one). [[ErrorData]] and [[RegExpMatcher]] carry no detectable slot here, so
+// an Error/RegExp falls through to the default Object tag.
+fn object_brand_tag(host: *Host, o: *const Object) []const u8 {
+    if (value.object_call_handler(o, &host.heap.atoms) != null) return "[object Function]";
+    if (has_internal_slot(host, o, "\x00boolean_data")) return "[object Boolean]";
+    if (has_internal_slot(host, o, "\x00number_data")) return "[object Number]";
+    if (has_internal_slot(host, o, "\x00string_data")) return "[object String]";
+    if (has_internal_slot(host, o, "\x00date")) return "[object Date]";
+    return "[object Object]";
 }
 
 fn object_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
