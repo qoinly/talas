@@ -60,14 +60,18 @@ fn math_ceil(_: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(@ceil(math_arg(args, 0)));
 }
 fn math_round(_: *anyopaque, _: Value, args: []const Value) Value {
-    // JS rounds a .5 toward +Infinity (floor(x + 0.5)), unlike @round which rounds half away
-    // from zero. The signed-zero / small-negative edges are special-cased per spec: NaN, the
-    // infinities, and +/-0 pass through unchanged (so Math.round(-0) stays -0), and an x in
-    // (-0.5, 0) rounds to -0 (floor(x + 0.5) would yield +0, losing the sign).
+    // JS rounds to the closest integer with ties going toward +Infinity. The naive `floor(x+0.5)`
+    // is WRONG at the precision edges: for x just below 0.5 the sum rounds up to 1.0 (round-half-
+    // to-even on the add), and for a large integral x the +0.5 perturbs it - so compute the
+    // fraction against `floor(x)` directly instead. NaN, the infinities, and +/-0 pass through
+    // unchanged (Math.round(-0) stays -0); an already-integral x returns itself; an x in (-0.5, 0)
+    // rounds to -0 (the general fold would yield +0, losing the sign).
     const x = math_arg(args, 0);
     if (std.math.isNan(x) or std.math.isInf(x) or x == 0) return Value.num(x);
+    if (@floor(x) == x) return Value.num(x);
     if (x < 0 and x >= -0.5) return Value.num(-0.0);
-    return Value.num(@floor(x + 0.5));
+    const lower = @floor(x);
+    return Value.num(if (x - lower >= 0.5) lower + 1 else lower);
 }
 fn math_abs(_: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(@abs(math_arg(args, 0)));

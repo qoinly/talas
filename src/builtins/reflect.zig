@@ -58,9 +58,25 @@ fn reflect_get(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.undef;
 }
 
-// Reflect.set(target, key, value): the ordinary [[Set]] of an own data property; returns the
-// boolean success. A non-object target is a TypeError (now raised natively); a non-string key
-// is false (no symbol keys here).
+// The [[Writable]] of `key` as `obj` resolves it - its own slot, else the first holder on the
+// prototype chain, else (no such property anywhere) the default true. The data-property half of
+// OrdinarySet's ownDesc lookup; accessor descriptors are unmodelled, so every resolved key reads
+// as a data property.
+fn resolved_writable(heap: *gc.Heap, obj: *const Object, key: u32) bool {
+    if (obj.shape.find_slot_flags(key)) |sf| return sf.flags & value.attr_writable != 0;
+    if (value.object_proto_lookup(heap, obj, key)) |hit| {
+        if (hit.holder.shape.find_slot_flags(key)) |hsf| return hsf.flags & value.attr_writable != 0;
+    }
+    return true;
+}
+
+// Reflect.set(target, key, value[, receiver]): the ordinary [[Set]] of a data property, returning
+// the boolean success. A non-object target is a TypeError (raised natively); a non-string key is
+// false (no symbol keys here). OrdinarySetWithOwnDescriptor for the data subset: a non-writable
+// resolved property on the target is rejected; otherwise the write lands on the RECEIVER (the 4th
+// argument, defaulting to the target) - a non-object receiver, an existing non-writable own
+// property on it, or a new key on a non-extensible receiver each reject (false). Accessor (setter)
+// descriptors are out of subset.
 fn reflect_set(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -69,13 +85,25 @@ fn reflect_set(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     }
     if (args.len < 3 or !args[1].is(.string)) return Value.from_bool(false);
-    const obj = args[0].as(Object);
-    assert(obj.slots.len >= obj.shape.prop_count);
+    const target = args[0].as(Object);
+    assert(target.slots.len >= target.shape.prop_count);
     const key = host.heap.atoms.intern(host.heap.gpa, args[1].as(value.String).bytes) catch
         return Value.from_bool(false);
+    // The target's resolved data descriptor: a non-writable property cannot be set.
+    if (!resolved_writable(host.heap, target, key)) return Value.from_bool(false);
+    // The receiver (4th arg, else the target itself) takes the write; it must be an object.
+    const receiver = if (args.len > 3) args[3] else args[0];
+    if (!receiver.is(.object)) return Value.from_bool(false);
+    const recv = receiver.as(Object);
+    if (recv.shape.find_slot_flags(key)) |esf| {
+        // An existing own property on the receiver: a non-writable one rejects the write.
+        if (esf.flags & value.attr_writable == 0) return Value.from_bool(false);
+    } else if (!recv.extensible) {
+        return Value.from_bool(false); // CreateDataProperty on a non-extensible receiver fails
+    }
     const v = args[2];
-    gc.dup(v); // obj's slot owns its own ref; set transfers it in
-    obj.set(host.heap, key, v) catch {
+    gc.dup(v); // recv's slot owns its own ref; set transfers it in
+    recv.set(host.heap, key, v) catch {
         gc.drop(host.heap, v); // set failed before moving v in: release our ref
         return Value.from_bool(false);
     };
