@@ -1624,9 +1624,18 @@ fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value)) bool {
 fn js_array_from(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const src = common.arg_at(args, 0);
-    if (src.is(.undef) or src.is(.nul)) return Value.undef; // spec: a TypeError
+    if (src.is(.undef) or src.is(.nul)) {
+        host.throw_error(.type_error, "Array.from called on null or undefined");
+        return Value.undef;
+    }
     const map_fn = common.arg_at(args, 1);
     const has_map = args.len >= 2 and !map_fn.is(.undef);
+    // Spec step 3: a non-undefined mapfn that is not callable (a symbol, a plain object, ...) is a
+    // TypeError, raised before the source is gathered.
+    if (has_map and !is_callable(host, map_fn)) {
+        host.throw_error(.type_error, "Array.from mapper is not a function");
+        return Value.undef;
+    }
     const this_arg = common.arg_at(args, 2);
     var list: std.ArrayList(Value) = .empty;
     if (!from_gather(host, src, &list)) {
