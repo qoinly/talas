@@ -1944,14 +1944,17 @@ pub const Vm = struct {
     // primitive raises a TypeError. A method that throws propagates with the thrown value intact
     // (the re-entry preserves it). The returned primitive is OWNED by the caller.
     noinline fn to_primitive(self: *Vm, v: Value, hint: value.ToPrimitiveHint) Error!Value {
-        if (!v.is(.object)) {
+        // Only a true primitive is already done; every object-like kind (object, array, a
+        // function, ...) coerces through valueOf/toString, looked up kind-aware via get_property
+        // (so an array reaches Array.prototype.toString, a function Function.prototype.toString).
+        if (value.is_primitive(v)) {
             gc.dup(v);
             return v;
         }
-        const obj = v.as(value.Object);
         for (value.to_primitive_methods(hint)) |name| {
             const key = try self.heap.atoms.intern(self.heap.gpa, name);
-            const method = value.get_method(self.heap, obj, key);
+            const method = try self.get_property(v, key);
+            defer gc.drop(self.heap, method);
             if (!value.is_callable(method, &self.heap.atoms)) continue;
             const r = try self.call_with_this_impl(method, v, &.{}, true);
             if (value.is_primitive(r)) return r; // owned
@@ -2184,7 +2187,7 @@ pub const Vm = struct {
         const a = self.pop();
         defer gc.drop(self.heap, a);
         defer gc.drop(self.heap, b);
-        const nums = if (a.is(.object) or b.is(.object))
+        const nums = if (!value.is_primitive(a) or !value.is_primitive(b))
             try self.coerce_nums(a, b)
         else
             Nums2{ .a = value.to_number(a), .b = value.to_number(b) };
@@ -2215,7 +2218,7 @@ pub const Vm = struct {
     fn exec_neg(self: *Vm) Error!void {
         const a = self.pop();
         defer gc.drop(self.heap, a);
-        if (a.is(.object)) {
+        if (!value.is_primitive(a)) {
             const pa = try self.to_primitive(a, .number);
             defer gc.drop(self.heap, pa);
             self.push(Value.num(-value.to_number(pa)));
@@ -2232,7 +2235,7 @@ pub const Vm = struct {
         const a = self.pop();
         defer gc.drop(self.heap, a);
         defer gc.drop(self.heap, b);
-        const nums = if (a.is(.object) or b.is(.object))
+        const nums = if (!value.is_primitive(a) or !value.is_primitive(b))
             try self.coerce_nums(a, b)
         else
             Nums2{ .a = value.to_number(a), .b = value.to_number(b) };
@@ -2282,7 +2285,9 @@ pub const Vm = struct {
         const a = self.pop();
         defer gc.drop(self.heap, a);
         defer gc.drop(self.heap, b);
-        if (a.is(.object) or b.is(.object)) return self.exec_compare_slow(a, b, op);
+        if (!value.is_primitive(a) or !value.is_primitive(b)) {
+            return self.exec_compare_slow(a, b, op);
+        }
         self.push(order_result(a, b, op));
     }
 

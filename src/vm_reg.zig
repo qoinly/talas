@@ -866,7 +866,7 @@ pub const VmReg = struct {
                 self.fuel -|= 1;
                 const va = self.reg[base + i.a];
                 const vb = self.reg[base + i.b];
-                if (va.is(.object) or vb.is(.object)) {
+                if (!value.is_primitive(va) or !value.is_primitive(vb)) {
                     self.write(base + i.dst, try self.r_order_slow(va, vb, .lt));
                 } else {
                     self.write(base + i.dst, order_op(va, vb, .lt));
@@ -1816,14 +1816,17 @@ pub const VmReg = struct {
     // primitive raises a TypeError. A method that throws propagates with the thrown value intact
     // (the re-entry preserves it). The returned primitive is OWNED by the caller.
     noinline fn to_primitive(self: *VmReg, v: Value, hint: value.ToPrimitiveHint) Error!Value {
-        if (!v.is(.object)) {
+        // Only a true primitive is already done; every object-like kind (object, array, a
+        // function, ...) coerces through valueOf/toString, looked up kind-aware via get_property
+        // (so an array reaches Array.prototype.toString, a function Function.prototype.toString).
+        if (value.is_primitive(v)) {
             gc.dup(v);
             return v;
         }
-        const obj = v.as(value.Object);
         for (value.to_primitive_methods(hint)) |name| {
             const key = try self.heap.atoms.intern(self.heap.gpa, name);
-            const method = value.get_method(self.heap, obj, key);
+            const method = try self.get_property(v, key);
+            defer gc.drop(self.heap, method);
             if (!value.is_callable(method, &self.heap.atoms)) continue;
             const r = try self.call_with_this_impl(method, v, &.{}, true);
             if (value.is_primitive(r)) return r; // owned
@@ -1863,7 +1866,7 @@ pub const VmReg = struct {
     // register dispatch arm is a single write) so its object branch never bloats the hot loop.
     const ArithKind = enum { sub, mul, div, mod, exp };
     noinline fn r_arith(self: *VmReg, va: Value, vb: Value, comptime op: ArithKind) Error!Value {
-        const nums = if (va.is(.object) or vb.is(.object))
+        const nums = if (!value.is_primitive(va) or !value.is_primitive(vb))
             try self.coerce_nums(va, vb)
         else
             Nums2{ .a = value.to_number(va), .b = value.to_number(vb) };
@@ -1880,7 +1883,7 @@ pub const VmReg = struct {
 
     // Unary `-`: ToPrimitive(number) an object operand, then negate. Out-of-line like r_arith.
     noinline fn r_neg_value(self: *VmReg, va: Value) Error!Value {
-        if (va.is(.object)) {
+        if (!value.is_primitive(va)) {
             const pa = try self.to_primitive(va, .number);
             defer gc.drop(self.heap, pa);
             return Value.num(-value.to_number(pa));
@@ -1892,7 +1895,9 @@ pub const VmReg = struct {
     // before the shared ordering. Out-of-line so the dispatch arm stays a single write. r_lt keeps
     // its primitive fast path inline (it is the benchmarked relational op) and calls r_order_slow.
     noinline fn r_order(self: *VmReg, va: Value, vb: Value, comptime op: Cmp) Error!Value {
-        if (va.is(.object) or vb.is(.object)) return self.r_order_slow(va, vb, op);
+        if (!value.is_primitive(va) or !value.is_primitive(vb)) {
+            return self.r_order_slow(va, vb, op);
+        }
         return order_op(va, vb, op);
     }
 
