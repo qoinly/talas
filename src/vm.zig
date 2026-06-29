@@ -543,52 +543,52 @@ pub const Vm = struct {
                 continue :dispatch inst.op;
             },
             .sub => {
-                self.exec_arith(.sub);
+                try self.exec_arith(.sub);
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
             .mul => {
-                self.exec_arith(.mul);
+                try self.exec_arith(.mul);
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
             .div => {
-                self.exec_arith(.div);
+                try self.exec_arith(.div);
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
             .mod => {
-                self.exec_arith(.mod);
+                try self.exec_arith(.mod);
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
             .exp => {
-                self.exec_exp();
+                try self.exec_exp();
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
             .neg => {
-                self.exec_neg();
+                try self.exec_neg();
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
             .lt => {
-                self.exec_compare(.lt);
+                try self.exec_compare(.lt);
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
             .gt => {
-                self.exec_compare(.gt);
+                try self.exec_compare(.gt);
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
             .le => {
-                self.exec_compare(.le);
+                try self.exec_compare(.le);
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
             .ge => {
-                self.exec_compare(.ge);
+                try self.exec_compare(.ge);
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -1538,6 +1538,22 @@ pub const Vm = struct {
         this_val: Value,
         args: []const Value,
     ) Error!Value {
+        return self.call_with_this_impl(callee, this_val, args, false);
+    }
+
+    // The re-entry shared by call_with_this and the ToPrimitive coercion. `preserve_throw`
+    // (comptime) selects how an uncaught throw surfaces: a callback re-entry (false) SWALLOWS it
+    // - a native callback that threw cannot re-raise in this subset, so the staged value is
+    // dropped and the boundary returns error.Thrown clean; a coercion re-entry (true) PRESERVES
+    // it - the thrown value rides up in pending_exception (a closure throw) or is drained from
+    // the host channel (a native throw), so the operator's dispatch loop catches the real value.
+    fn call_with_this_impl(
+        self: *Vm,
+        callee: Value,
+        this_val: Value,
+        args: []const Value,
+        comptime preserve_throw: bool,
+    ) Error!Value {
         if (self.native_depth >= limits.call_depth_max) return error.CallDepthExceeded;
         self.native_depth += 1;
         defer self.native_depth -= 1;
@@ -1547,7 +1563,7 @@ pub const Vm = struct {
                 const r = callee.as_native()(ctx, this_val, args);
                 if (!self.host.pending_error.is(.undef)) {
                     gc.drop(self.heap, r);
-                    return error.Thrown;
+                    return if (preserve_throw) self.raise_pending() else error.Thrown;
                 }
                 return r;
             },
@@ -1574,7 +1590,9 @@ pub const Vm = struct {
                     return err;
                 };
                 self.run_until(base_fp) catch |err| {
-                    self.drop_pending_exception();
+                    // A coercion re-entry KEEPS pending_exception so the operator's handler stack
+                    // catches the user's thrown value; a callback re-entry drops it (swallowed).
+                    if (!preserve_throw) self.drop_pending_exception();
                     while (self.sp > base_sp) gc.drop(self.heap, self.pop());
                     while (self.fp > base_fp) self.pop_frame();
                     return err;
@@ -1591,12 +1609,36 @@ pub const Vm = struct {
                 const r = handler(ctx, callee, args); // the object is its own this (reads slots)
                 if (!self.host.pending_error.is(.undef)) {
                     gc.drop(self.heap, r);
-                    return error.Thrown;
+                    return if (preserve_throw) self.raise_pending() else error.Thrown;
                 }
                 return r;
             },
             else => return error.NotCallable,
         }
+    }
+
+    // ECMAScript OrdinaryToPrimitive: coerce `v` to a primitive, invoking the object's user
+    // valueOf/toString. A non-object is returned unchanged (dup'd, so the result is OWNED on every
+    // path). For an object, `hint` orders the probe (number: valueOf then toString; string the
+    // reverse); the first CALLABLE method whose result is a primitive wins. Neither yielding a
+    // primitive raises a TypeError. A method that throws propagates with the thrown value intact
+    // (the re-entry preserves it). The returned primitive is OWNED by the caller.
+    noinline fn to_primitive(self: *Vm, v: Value, hint: value.ToPrimitiveHint) Error!Value {
+        if (!v.is(.object)) {
+            gc.dup(v);
+            return v;
+        }
+        const obj = v.as(value.Object);
+        for (value.to_primitive_methods(hint)) |name| {
+            const key = try self.heap.atoms.intern(self.heap.gpa, name);
+            const method = value.get_method(self.heap, obj, key);
+            if (!value.is_callable(method, &self.heap.atoms)) continue;
+            const r = try self.call_with_this_impl(method, v, &.{}, true);
+            if (value.is_primitive(r)) return r; // owned
+            gc.drop(self.heap, r); // an object result: try the next method
+        }
+        self.err_message = "Cannot convert object to primitive value";
+        return error.TypeError;
     }
 
     pub const ResumeOutcome = struct { value: Value, done: bool };
@@ -1787,7 +1829,20 @@ pub const Vm = struct {
             self.push(Value.num(a.as_number() + b.as_number()));
             return;
         }
-        return self.exec_add_concat(a, b);
+        return self.exec_add_slow(a, b);
+    }
+
+    // The cold `+` path: ToPrimitive(number) any object operand (re-entering a user
+    // valueOf/toString), then the ECMAScript Addition - if EITHER coerced operand is a string
+    // concatenate, else add numerically. `a`/`b` are borrowed (exec_add owns and drops them);
+    // each ToPrimitive result is owned and dropped here.
+    noinline fn exec_add_slow(self: *Vm, a: Value, b: Value) Error!void {
+        const pa = try self.to_primitive(a, .number);
+        defer gc.drop(self.heap, pa);
+        const pb = try self.to_primitive(b, .number);
+        defer gc.drop(self.heap, pb);
+        if (pa.is(.string) or pb.is(.string)) return self.exec_add_concat(pa, pb);
+        self.push(Value.num(value.to_number(pa) + value.to_number(pb)));
     }
 
     fn exec_add_concat(self: *Vm, a: Value, b: Value) Error!void {
@@ -1800,43 +1855,68 @@ pub const Vm = struct {
         self.push(Value.ref(s));
     }
 
-    // The numeric binary operators (sub/mul/div/mod). Unlike add they never
-    // concatenate: both operands coerce through JS ToNumber, so the result is
-    // always a number (an immediate - no allocation, no heap value to manage).
-    inline fn exec_arith(self: *Vm, op: bc.Op) void {
+    // The numeric binary operators (sub/mul/div/mod). Unlike add they never concatenate: both
+    // operands coerce to a number, so the result is always a number (an immediate - no
+    // allocation). The primitive fast path reads ToNumber directly; an object operand first goes
+    // through ToPrimitive(number) (a re-entrant valueOf/toString call), so this can throw.
+    inline fn exec_arith(self: *Vm, op: bc.Op) Error!void {
         const b = self.pop();
         const a = self.pop();
         defer gc.drop(self.heap, a);
         defer gc.drop(self.heap, b);
-        const an = value.to_number(a);
-        const bn = value.to_number(b);
+        const nums = if (a.is(.object) or b.is(.object))
+            try self.coerce_nums(a, b)
+        else
+            Nums2{ .a = value.to_number(a), .b = value.to_number(b) };
         const result = switch (op) {
-            .sub => an - bn,
-            .mul => an * bn,
-            .div => an / bn, // IEEE: x/0 is +/-Infinity, 0/0 is NaN (no trap on f64)
+            .sub => nums.a - nums.b,
+            .mul => nums.a * nums.b,
+            .div => nums.a / nums.b, // IEEE: x/0 is +/-Infinity, 0/0 is NaN (no trap on f64)
             // JS `%` is the truncated remainder (sign of the dividend); the zero
             // divisor is guarded to NaN so no build traps on the remainder.
-            .mod => if (bn == 0) std.math.nan(f64) else @rem(an, bn),
+            .mod => if (nums.b == 0) std.math.nan(f64) else @rem(nums.a, nums.b),
             else => unreachable,
         };
         self.push(Value.num(result));
     }
 
-    fn exec_neg(self: *Vm) void {
+    // A pair of ToNumber'd operands after ToPrimitive(number): the shared coercion the numeric
+    // operators (arith/exp/neg) drive when an operand is an object. Each ToPrimitive result is
+    // owned and dropped before the numbers are returned.
+    const Nums2 = struct { a: f64, b: f64 };
+    noinline fn coerce_nums(self: *Vm, a: Value, b: Value) Error!Nums2 {
+        const pa = try self.to_primitive(a, .number);
+        defer gc.drop(self.heap, pa);
+        const pb = try self.to_primitive(b, .number);
+        defer gc.drop(self.heap, pb);
+        return .{ .a = value.to_number(pa), .b = value.to_number(pb) };
+    }
+
+    fn exec_neg(self: *Vm) Error!void {
         const a = self.pop();
         defer gc.drop(self.heap, a);
+        if (a.is(.object)) {
+            const pa = try self.to_primitive(a, .number);
+            defer gc.drop(self.heap, pa);
+            self.push(Value.num(-value.to_number(pa)));
+            return;
+        }
         self.push(Value.num(-value.to_number(a)));
     }
 
-    // `a ** b`: IEEE exponentiation. Both operands coerce through ToNumber; the result is a
-    // number immediate (no allocation), so this never fails. std.math.pow follows IEEE 754
+    // `a ** b`: IEEE exponentiation. Both operands coerce to a number (ToPrimitive(number) an
+    // object operand first); the result is a number immediate. std.math.pow follows IEEE 754
     // (2 ** 10 = 1024, 2 ** 0.5 = sqrt 2, and the NaN/Infinity edge cases).
-    fn exec_exp(self: *Vm) void {
+    fn exec_exp(self: *Vm) Error!void {
         const b = self.pop();
         const a = self.pop();
         defer gc.drop(self.heap, a);
         defer gc.drop(self.heap, b);
-        self.push(Value.num(std.math.pow(f64, value.to_number(a), value.to_number(b))));
+        const nums = if (a.is(.object) or b.is(.object))
+            try self.coerce_nums(a, b)
+        else
+            Nums2{ .a = value.to_number(a), .b = value.to_number(b) };
+        self.push(Value.num(std.math.pow(f64, nums.a, nums.b)));
     }
 
     fn exec_equal(self: *Vm, negate: bool) void {
@@ -1848,32 +1928,65 @@ pub const Vm = struct {
         gc.drop(self.heap, b);
     }
 
-    // `==` / `!=`: abstract equality via the shared value helper (the object-vs-primitive
-    // case builds a scratch primitive in the arena, so this can fail on OOM).
+    // `==` / `!=`: abstract equality. An object-vs-primitive pair ToPrimitive(number)s the object
+    // (a re-entrant valueOf/toString call) then compares the primitives; object-vs-object stays
+    // reference identity and primitive-vs-primitive uses the shared helper (whose object-vs-
+    // primitive arm now only serves the non-`.object` reference kinds - arrays, functions).
     fn exec_abstract_equal(self: *Vm, negate: bool) Error!void {
         const b = self.pop();
         const a = self.pop();
         defer gc.drop(self.heap, a);
         defer gc.drop(self.heap, b);
-        const equal = try value.abstract_equal(self.arena, a, b);
+        const equal = try self.abstract_equal_coerced(a, b);
         self.push(Value.from_bool(if (negate) !equal else equal));
     }
 
-    inline fn exec_compare(self: *Vm, op: bc.Op) void {
+    noinline fn abstract_equal_coerced(self: *Vm, a: Value, b: Value) Error!bool {
+        if (a.is(.object) and value.is_coercible_primitive(b)) {
+            const pa = try self.to_primitive(a, .number);
+            defer gc.drop(self.heap, pa);
+            return value.abstract_equal(self.arena, pa, b);
+        }
+        if (b.is(.object) and value.is_coercible_primitive(a)) {
+            const pb = try self.to_primitive(b, .number);
+            defer gc.drop(self.heap, pb);
+            return value.abstract_equal(self.arena, a, pb);
+        }
+        return value.abstract_equal(self.arena, a, b);
+    }
+
+    // `<` `>` `<=` `>=`. An object operand is ToPrimitive(number)'d (a re-entrant call) before
+    // the shared string-or-number ordering; the primitive fast path is unchanged.
+    inline fn exec_compare(self: *Vm, op: bc.Op) Error!void {
         const b = self.pop();
         const a = self.pop();
         defer gc.drop(self.heap, a);
         defer gc.drop(self.heap, b);
-        const result = if (value.compare(a, b)) |order| switch (op) {
-            .lt => order == .lt,
-            .gt => order == .gt,
-            .le => order != .gt,
-            .ge => order != .lt,
-            else => unreachable,
-        } else false;
-        self.push(Value.from_bool(result));
+        if (a.is(.object) or b.is(.object)) return self.exec_compare_slow(a, b, op);
+        self.push(order_result(a, b, op));
+    }
+
+    noinline fn exec_compare_slow(self: *Vm, a: Value, b: Value, op: bc.Op) Error!void {
+        const pa = try self.to_primitive(a, .number);
+        defer gc.drop(self.heap, pa);
+        const pb = try self.to_primitive(b, .number);
+        defer gc.drop(self.heap, pb);
+        self.push(order_result(pa, pb, op));
     }
 };
+
+// The boolean result of a relational op over two primitives. value.compare orders two strings
+// lexicographically, else coerces both via ToNumber; a NaN operand yields null, read as false.
+fn order_result(a: Value, b: Value, op: bc.Op) Value {
+    const result = if (value.compare(a, b)) |order| switch (op) {
+        .lt => order == .lt,
+        .gt => order == .gt,
+        .le => order != .gt,
+        .ge => order != .lt,
+        else => unreachable,
+    } else false;
+    return Value.from_bool(result);
+}
 
 // A standalone Vm over a fresh heap, for exercising the coroutine machinery with
 // hand-built generator chunks (generators are not reachable from script).

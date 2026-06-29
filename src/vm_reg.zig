@@ -707,10 +707,10 @@ pub const VmReg = struct {
                 if (va.is(.number) and vb.is(.number)) {
                     self.write(base + i.dst, Value.num(va.as_number() + vb.as_number()));
                 } else {
-                    // R3 heap case: add_concat fully materializes the result String (its own
-                    // heap allocation, bytes copied) BEFORE the write drops dst, so a dst
+                    // R3 heap case: r_add_slow fully materializes its result (a fresh concat
+                    // String or a number immediate) BEFORE the write drops dst, so a dst
                     // aliasing an operand (s = s + s) cannot read freed bytes.
-                    self.write(base + i.dst, try self.add_concat(va, vb));
+                    self.write(base + i.dst, try self.r_add_slow(va, vb));
                 }
                 ip += 1;
                 continue :dispatch code[ip].op;
@@ -718,83 +718,92 @@ pub const VmReg = struct {
             .r_sub => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                const an = value.to_number(self.reg[base + i.a]); // R3: read both before write
-                const bn = value.to_number(self.reg[base + i.b]);
-                self.write(base + i.dst, Value.num(an - bn));
+                const va = self.reg[base + i.a];
+                const vb = self.reg[base + i.b];
+                self.write(base + i.dst, try self.r_arith(va, vb, .sub));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
             .r_mul => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                const an = value.to_number(self.reg[base + i.a]);
-                const bn = value.to_number(self.reg[base + i.b]);
-                self.write(base + i.dst, Value.num(an * bn));
+                const va = self.reg[base + i.a];
+                const vb = self.reg[base + i.b];
+                self.write(base + i.dst, try self.r_arith(va, vb, .mul));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
             .r_div => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                const an = value.to_number(self.reg[base + i.a]);
-                const bn = value.to_number(self.reg[base + i.b]);
-                self.write(base + i.dst, Value.num(an / bn)); // IEEE: x/0 is +/-Infinity
+                const va = self.reg[base + i.a];
+                const vb = self.reg[base + i.b];
+                self.write(base + i.dst, try self.r_arith(va, vb, .div));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
             .r_mod => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                const an = value.to_number(self.reg[base + i.a]);
-                const bn = value.to_number(self.reg[base + i.b]);
-                // JS `%` is the truncated remainder; the zero divisor is guarded to NaN so no
-                // build traps on @rem (matches the stack VM's exec_arith).
-                const r = if (bn == 0) std.math.nan(f64) else @rem(an, bn);
-                self.write(base + i.dst, Value.num(r));
+                const va = self.reg[base + i.a];
+                const vb = self.reg[base + i.b];
+                self.write(base + i.dst, try self.r_arith(va, vb, .mod));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
             .r_exp => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                const an = value.to_number(self.reg[base + i.a]); // R3: read both before write
-                const bn = value.to_number(self.reg[base + i.b]);
-                self.write(base + i.dst, Value.num(std.math.pow(f64, an, bn))); // IEEE pow
+                const va = self.reg[base + i.a];
+                const vb = self.reg[base + i.b];
+                self.write(base + i.dst, try self.r_arith(va, vb, .exp));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
             .r_neg => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                self.write(base + i.dst, Value.num(-value.to_number(self.reg[base + i.a])));
+                self.write(base + i.dst, try self.r_neg_value(self.reg[base + i.a]));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
             .r_lt => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                self.write(base + i.dst, order_op(self.reg[base + i.a], self.reg[base + i.b], .lt));
+                const va = self.reg[base + i.a];
+                const vb = self.reg[base + i.b];
+                if (va.is(.object) or vb.is(.object)) {
+                    self.write(base + i.dst, try self.r_order_slow(va, vb, .lt));
+                } else {
+                    self.write(base + i.dst, order_op(va, vb, .lt));
+                }
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
             .r_gt => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                self.write(base + i.dst, order_op(self.reg[base + i.a], self.reg[base + i.b], .gt));
+                const va = self.reg[base + i.a];
+                const vb = self.reg[base + i.b];
+                self.write(base + i.dst, try self.r_order(va, vb, .gt));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
             .r_le => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                self.write(base + i.dst, order_op(self.reg[base + i.a], self.reg[base + i.b], .le));
+                const va = self.reg[base + i.a];
+                const vb = self.reg[base + i.b];
+                self.write(base + i.dst, try self.r_order(va, vb, .le));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
             .r_ge => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                self.write(base + i.dst, order_op(self.reg[base + i.a], self.reg[base + i.b], .ge));
+                const va = self.reg[base + i.a];
+                const vb = self.reg[base + i.b];
+                self.write(base + i.dst, try self.r_order(va, vb, .ge));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -817,11 +826,12 @@ pub const VmReg = struct {
             .r_abstract_eq => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                // Abstract equality via the shared helper; the object-vs-primitive case
-                // builds a scratch primitive in the arena (R3: read both before the write).
+                // Abstract equality: an object-vs-primitive pair ToPrimitive(number)s the object
+                // (a re-entrant valueOf/toString call); the rest uses the shared helper (R3: read
+                // both before the write).
                 const a = self.reg[base + i.a];
                 const b = self.reg[base + i.b];
-                const eq = try value.abstract_equal(self.arena, a, b);
+                const eq = try self.abstract_equal_coerced(a, b);
                 self.write(base + i.dst, Value.from_bool(eq));
                 ip += 1;
                 continue :dispatch code[ip].op;
@@ -831,7 +841,7 @@ pub const VmReg = struct {
                 self.fuel -|= 1;
                 const a = self.reg[base + i.a];
                 const b = self.reg[base + i.b];
-                const eq = try value.abstract_equal(self.arena, a, b);
+                const eq = try self.abstract_equal_coerced(a, b);
                 self.write(base + i.dst, Value.from_bool(!eq));
                 ip += 1;
                 continue :dispatch code[ip].op;
@@ -1601,6 +1611,22 @@ pub const VmReg = struct {
         this_val: Value,
         args: []const Value,
     ) Error!Value {
+        return self.call_with_this_impl(callee, this_val, args, false);
+    }
+
+    // The re-entry shared by call_with_this and the ToPrimitive coercion. `preserve_throw`
+    // (comptime) selects how an uncaught throw surfaces: a callback re-entry (false) SWALLOWS it
+    // - a native callback that threw cannot re-raise in this subset, so the staged value is
+    // dropped and the boundary returns error.Thrown clean; a coercion re-entry (true) PRESERVES
+    // it - the thrown value rides up in pending_exception (a closure throw) or is drained from
+    // the host channel (a native throw), so the operator's dispatch loop catches the real value.
+    fn call_with_this_impl(
+        self: *VmReg,
+        callee: Value,
+        this_val: Value,
+        args: []const Value,
+        comptime preserve_throw: bool,
+    ) Error!Value {
         if (self.native_depth >= limits.call_depth_max) return error.CallDepthExceeded;
         self.native_depth += 1;
         defer self.native_depth -= 1;
@@ -1610,7 +1636,7 @@ pub const VmReg = struct {
                 const r = callee.as_native()(ctx, this_val, args);
                 if (!self.host.pending_error.is(.undef)) {
                     gc.drop(self.heap, r);
-                    return error.Thrown;
+                    return if (preserve_throw) self.raise_pending() else error.Thrown;
                 }
                 return r;
             },
@@ -1647,7 +1673,9 @@ pub const VmReg = struct {
                     return err;
                 };
                 self.run_until(boundary) catch |err| {
-                    self.drop_pending_exception();
+                    // A coercion re-entry KEEPS pending_exception so the operator's handler stack
+                    // catches the user's thrown value; a callback re-entry drops it (swallowed).
+                    if (!preserve_throw) self.drop_pending_exception();
                     while (self.fp > boundary) self.pop_frame();
                     self.locals_top = sb; // the scratch window was blanked by enter_closure_reg
                     return err;
@@ -1665,12 +1693,127 @@ pub const VmReg = struct {
                 const r = handler(ctx, callee, args); // the object is its own this (reads slots)
                 if (!self.host.pending_error.is(.undef)) {
                     gc.drop(self.heap, r);
-                    return error.Thrown;
+                    return if (preserve_throw) self.raise_pending() else error.Thrown;
                 }
                 return r;
             },
             else => return error.NotCallable,
         }
+    }
+
+    // ECMAScript OrdinaryToPrimitive: coerce `v` to a primitive, invoking the object's user
+    // valueOf/toString. A non-object is returned unchanged (dup'd, so the result is OWNED on every
+    // path). For an object, `hint` orders the probe (number: valueOf then toString; string the
+    // reverse); the first CALLABLE method whose result is a primitive wins. Neither yielding a
+    // primitive raises a TypeError. A method that throws propagates with the thrown value intact
+    // (the re-entry preserves it). The returned primitive is OWNED by the caller.
+    noinline fn to_primitive(self: *VmReg, v: Value, hint: value.ToPrimitiveHint) Error!Value {
+        if (!v.is(.object)) {
+            gc.dup(v);
+            return v;
+        }
+        const obj = v.as(value.Object);
+        for (value.to_primitive_methods(hint)) |name| {
+            const key = try self.heap.atoms.intern(self.heap.gpa, name);
+            const method = value.get_method(self.heap, obj, key);
+            if (!value.is_callable(method, &self.heap.atoms)) continue;
+            const r = try self.call_with_this_impl(method, v, &.{}, true);
+            if (value.is_primitive(r)) return r; // owned
+            gc.drop(self.heap, r); // an object result: try the next method
+        }
+        self.err_message = "Cannot convert object to primitive value";
+        return error.TypeError;
+    }
+
+    // The cold `+` path: ToPrimitive(number) any object operand, then the ECMAScript Addition -
+    // if EITHER coerced operand is a string concatenate, else add numerically. `va`/`vb` are
+    // borrowed register reads; each ToPrimitive result is owned and dropped here. The result is
+    // OWNED (a fresh concat String or a number immediate).
+    noinline fn r_add_slow(self: *VmReg, va: Value, vb: Value) Error!Value {
+        const pa = try self.to_primitive(va, .number);
+        defer gc.drop(self.heap, pa);
+        const pb = try self.to_primitive(vb, .number);
+        defer gc.drop(self.heap, pb);
+        if (pa.is(.string) or pb.is(.string)) return self.add_concat(pa, pb);
+        return Value.num(value.to_number(pa) + value.to_number(pb));
+    }
+
+    // A pair of ToNumber'd operands after ToPrimitive(number): the shared coercion the numeric
+    // operators (arith/exp) drive when an operand is an object. Each ToPrimitive result is owned
+    // and dropped before the numbers are returned.
+    const Nums2 = struct { a: f64, b: f64 };
+    noinline fn coerce_nums(self: *VmReg, va: Value, vb: Value) Error!Nums2 {
+        const pa = try self.to_primitive(va, .number);
+        defer gc.drop(self.heap, pa);
+        const pb = try self.to_primitive(vb, .number);
+        defer gc.drop(self.heap, pb);
+        return .{ .a = value.to_number(pa), .b = value.to_number(pb) };
+    }
+
+    // The numeric binary operators (sub/mul/div/mod/exp). Both operands coerce to a number -
+    // ToPrimitive(number) an object operand first - then the op computes. Kept out-of-line (the
+    // register dispatch arm is a single write) so its object branch never bloats the hot loop.
+    const ArithKind = enum { sub, mul, div, mod, exp };
+    noinline fn r_arith(self: *VmReg, va: Value, vb: Value, comptime op: ArithKind) Error!Value {
+        const nums = if (va.is(.object) or vb.is(.object))
+            try self.coerce_nums(va, vb)
+        else
+            Nums2{ .a = value.to_number(va), .b = value.to_number(vb) };
+        return Value.num(switch (op) {
+            .sub => nums.a - nums.b,
+            .mul => nums.a * nums.b,
+            .div => nums.a / nums.b, // IEEE: x/0 is +/-Infinity, 0/0 is NaN
+            // JS `%` is the truncated remainder; the zero divisor is guarded to NaN so no
+            // build traps on @rem (matches the stack VM's exec_arith).
+            .mod => if (nums.b == 0) std.math.nan(f64) else @rem(nums.a, nums.b),
+            .exp => std.math.pow(f64, nums.a, nums.b), // IEEE pow
+        });
+    }
+
+    // Unary `-`: ToPrimitive(number) an object operand, then negate. Out-of-line like r_arith.
+    noinline fn r_neg_value(self: *VmReg, va: Value) Error!Value {
+        if (va.is(.object)) {
+            const pa = try self.to_primitive(va, .number);
+            defer gc.drop(self.heap, pa);
+            return Value.num(-value.to_number(pa));
+        }
+        return Value.num(-value.to_number(va));
+    }
+
+    // `< > <= >=` for the non-hot relational ops (gt/le/ge): ToPrimitive(number) an object operand
+    // before the shared ordering. Out-of-line so the dispatch arm stays a single write. r_lt keeps
+    // its primitive fast path inline (it is the benchmarked relational op) and calls r_order_slow.
+    noinline fn r_order(self: *VmReg, va: Value, vb: Value, comptime op: Cmp) Error!Value {
+        if (va.is(.object) or vb.is(.object)) return self.r_order_slow(va, vb, op);
+        return order_op(va, vb, op);
+    }
+
+    // The cold relational path (`< > <= >=` with an object operand): ToPrimitive(number) both
+    // (a re-entrant call) before the shared string-or-number ordering. The primitive fast path
+    // stays inline in r_lt's dispatch arm as a direct, non-fallible order_op call.
+    noinline fn r_order_slow(self: *VmReg, va: Value, vb: Value, comptime op: Cmp) Error!Value {
+        const pa = try self.to_primitive(va, .number);
+        defer gc.drop(self.heap, pa);
+        const pb = try self.to_primitive(vb, .number);
+        defer gc.drop(self.heap, pb);
+        return order_op(pa, pb, op);
+    }
+
+    // `==` / `!=` coercion: an object-vs-primitive pair ToPrimitive(number)s the object then
+    // compares the primitives; object-vs-object stays reference identity and primitive-vs-
+    // primitive uses the shared helper. Mirrors the stack VM's abstract_equal_coerced.
+    noinline fn abstract_equal_coerced(self: *VmReg, a: Value, b: Value) Error!bool {
+        if (a.is(.object) and value.is_coercible_primitive(b)) {
+            const pa = try self.to_primitive(a, .number);
+            defer gc.drop(self.heap, pa);
+            return value.abstract_equal(self.arena, pa, b);
+        }
+        if (b.is(.object) and value.is_coercible_primitive(a)) {
+            const pb = try self.to_primitive(b, .number);
+            defer gc.drop(self.heap, pb);
+            return value.abstract_equal(self.arena, a, pb);
+        }
+        return value.abstract_equal(self.arena, a, b);
     }
 
     // Drop the destination's prior occupant, then store the fresh-owned result (R2).
@@ -2509,16 +2652,17 @@ test "vm_reg: a yield drops the dead operand sub-temps above it (no leak)" {
     defer heap.deinit();
     var buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
-    // function*() { yield (obj + obj); } - the concat operands are two objects in temps reg1
+    // function*() { yield (obj === obj); } - the compared operands are two objects in temps reg1
     // and reg2 ABOVE the operand/result temp reg0 (the compiler reserves the operand temp
-    // first, then evaluates its sub-expression into higher temps). r_add borrows them, so they
+    // first, then evaluates its sub-expression into higher temps). r_eq borrows them, so they
     // linger lazily freed above reg0. They are neither saved ([0, 0)) nor yielded (reg0), so
-    // the yield must drop them or they leak across the suspension.
+    // the yield must drop them or they leak across the suspension. (Strict equality is used here,
+    // not `+`, so the bare proto-less objects need no ToPrimitive coercion.)
     const code = [_]RInst{
         .{ .op = .r_make_object, .dst = 1, .a = 0 }, // reg1 = obj1 (a dead temp above reg0)
         .{ .op = .r_make_object, .dst = 2, .a = 0 }, // reg2 = obj2 (a dead temp above reg0)
-        .{ .op = .r_add, .dst = 0, .a = 1, .b = 2 }, // reg0 = obj1 + obj2 (a fresh string)
-        .{ .op = .r_yield, .dst = 0, .a = 0, .b = 0 }, // yield the string; reg1/reg2 are dead
+        .{ .op = .r_eq, .dst = 0, .a = 1, .b = 2 }, // reg0 = (obj1 === obj2) -> false
+        .{ .op = .r_yield, .dst = 0, .a = 0, .b = 0 }, // yield the bool; reg1/reg2 are dead
         .{ .op = .r_undef, .dst = 0 },
         .{ .op = .r_return, .a = 0 },
     };
@@ -2530,8 +2674,8 @@ test "vm_reg: a yield drops the dead operand sub-temps above it (no leak)" {
     var vr = VmReg{ .heap = &heap, .arena = fba.allocator(), .entry_chunk = &dummy };
 
     var r = try vr.resume_coroutine(coro, Value.undef);
-    try testing.expect(!r.done and r.value.is(.string)); // the concat result
-    gc.drop(&heap, r.value); // the test owns the yielded string
+    try testing.expect(!r.done and r.value.is(.boolean) and !r.value.as_bool()); // obj1 !== obj2
+    gc.drop(&heap, r.value); // a boolean is an immediate; the drop is a no-op
     r = try vr.resume_coroutine(coro, Value.undef);
     try testing.expect(r.done);
 
