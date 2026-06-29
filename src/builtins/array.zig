@@ -207,6 +207,14 @@ fn arg_to_integer(host: *Host, v: Value) ?f64 {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
         return null;
     }
+    if (v.is(.array)) {
+        // An array carries no own valueOf/toString here, so ToPrimitive(array, number) reduces to
+        // ToString(array) - the comma join; ToInteger of that (e.g. `indexOf(x, ["1"])` -> 1).
+        const joined = value.to_string(host.arena, v) catch return null;
+        const s = value.new_string(host.heap, joined) catch return null;
+        defer gc.drop(host.heap, Value.ref(s));
+        return common.str_to_integer(Value.ref(s));
+    }
     if (!v.is(.object)) return common.str_to_integer(v);
     const prim = to_primitive(host, v, .number) orelse return null;
     defer gc.drop(host.heap, prim);
@@ -358,11 +366,14 @@ fn array_fill(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const arr = this.as(Array);
     const v = common.arg_at(args, 0);
     // Coerce both indices BEFORE reading length: a user valueOf may re-enter and mutate the array.
+    // An ABSENT or explicitly `undefined` end is the spec's `len` (relativeEnd default), NOT
+    // ToIntegerOrInfinity(undefined)==0 - so `[0,0].fill(1, 0, undefined)` fills to the end.
+    const have_end = args.len >= 3 and !args[2].is(.undef);
     const start_n: f64 = if (args.len >= 2) (arg_to_integer(host, args[1]) orelse return Value.undef) else 0;
-    const end_n: f64 = if (args.len >= 3) (arg_to_integer(host, args[2]) orelse return Value.undef) else 0;
+    const end_n: f64 = if (have_end) (arg_to_integer(host, args[2]) orelse return Value.undef) else 0;
     const len = arr.items.len;
     const start = clamp_index(start_n, len);
-    const end = if (args.len >= 3) clamp_index(end_n, len) else len;
+    const end = if (have_end) clamp_index(end_n, len) else len;
     var k = start;
     while (k < end) : (k += 1) {
         assert(k < limits.array_len_max);
@@ -1898,6 +1909,12 @@ test "Array: object index/length/element arguments re-enter valueOf/toString, by
         .{ "[1,2,3,4].splice({valueOf:function(){return 1}},{valueOf:function(){return 2}}).join(\",\")", "2,3" },
         .{ "String([1,2,3].at({valueOf:function(){return -1}}))", "3" },
         .{ "[0,0,0,0].fill(9,{valueOf:function(){return 1}},{valueOf:function(){return 3}}).join(\",\")", "0,9,9,0" },
+        // fill: an explicitly-undefined `end` is the spec `len` default (relativeEnd), not 0.
+        .{ "[0,0].fill(1,0,undefined).join(\",\")", "1,1" },
+        .{ "[0,0].fill(1,0,null).join(\",\")", "0,0" }, // null end -> ToInteger(null)==0 (not len)
+        // an ARRAY index argument coerces via its comma join (ToPrimitive -> ToString -> ToInteger).
+        .{ "String([0,0,1].indexOf(1,[\"1\"]))", "2" }, // ["1"] -> "1" -> 1; search from index 1
+        .{ "[0,1,2,3].slice([\"1\"],[3]).join(\",\")", "1,2" }, // ["1"]->1, [3]->3
         // join / toString coerce an object element through its user toString.
         .{ "[1,{toString:function(){return \"X\"}},3].join(\"-\")", "1-X-3" },
         .{ "[{toString:function(){return \"a\"}}].toString()", "a" },

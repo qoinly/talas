@@ -57,6 +57,13 @@ fn this_number_or_throw(host: *Host, this: Value) ?f64 {
 // is staged natively (the spec's "Cannot convert object to primitive value"). The discarded
 // non-primitive result is released, so the coercion leaves the heap balanced.
 fn to_primitive_number(host: *Host, v: Value) ?Value {
+    if (v.is(.array)) {
+        // An array carries no own valueOf/toString here, so ToPrimitive(array, number) reduces to
+        // ToString(array) - the comma join. Hand it back as a fresh OWNED string the caller drops.
+        const joined = value.to_string(host.arena, v) catch return null;
+        const s = value.new_string(host.heap, joined) catch return null;
+        return Value.ref(s);
+    }
     if (!v.is(.object)) {
         gc.dup(v);
         return v;
@@ -335,20 +342,24 @@ fn number_to_exponential(ctx: *anyopaque, this: Value, args: []const Value) Valu
     const host: *Host = @ptrCast(@alignCast(ctx));
     const raw_n = this_number_or_throw(host, this) orelse return Value.undef;
     const n = if (raw_n == 0) @as(f64, 0) else raw_n; // -0 prints without a sign (x < 0 is false)
+    // spec step 2: ToIntegerOrInfinity(fractionDigits) runs BEFORE the NaN/Infinity short-circuit,
+    // so a Symbol/abrupt fractionDigits throws even on a NaN or Infinity receiver. The coercion is
+    // hoisted above the finite check (and re-checked there only to skip the digit count).
+    const digits_arg = arg_at(args, 0);
+    const has_digits = !digits_arg.is(.undef);
+    const d = if (has_digits) (to_integer_reenter(host, digits_arg) orelse return Value.undef) else 0;
+    if (has_digits and (d < 0 or d > 100)) { // spec: fractionDigits outside [0, 100] is a RangeError
+        host.throw_error(.range_error, "toExponential() argument must be between 0 and 100");
+        return Value.undef;
+    }
     if (!std.math.isFinite(n)) {
         const text = value.number_to_string(host.arena, n) catch return Value.undef;
         const s = value.new_string(host.heap, text) catch return Value.undef;
         return Value.ref(s);
     }
-    const digits_arg = arg_at(args, 0);
-    const raw = if (digits_arg.is(.undef))
+    const raw = if (!has_digits)
         std.fmt.allocPrint(host.arena, "{e}", .{n}) catch return Value.undef
     else raw: {
-        const d = to_integer_reenter(host, digits_arg) orelse return Value.undef; // object re-enters
-        if (d < 0 or d > 100) { // spec: fractionDigits outside [0, 100] is a RangeError
-            host.throw_error(.range_error, "toExponential() argument must be between 0 and 100");
-            return Value.undef;
-        }
         assert(d >= 0);
         assert(d <= 100);
         const dn: usize = @intFromFloat(d);
@@ -634,10 +645,15 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "(9.99).toPrecision(2)", "10" }, // rounding bumps e: 9.99 -> 1.0e1 -> "10"
         .{ "(-12.34).toPrecision(3)", "-12.3" },
         .{ "(5).toPrecision()", "5" }, // absent precision is ToString
+        .{ "(123.456).toPrecision([2])", "1.2e+2" }, // an array arg coerces via its join ("2" -> 2)
         // Number(x) as a plain function: ToNumber coercion; no argument is +0.
         .{ "String(Number(\"42\"))", "42" },
         .{ "String(Number(true))", "1" },
         .{ "String(Number())", "0" },
+        // An array coerces through ToPrimitive -> ToString (comma join) -> ToNumber.
+        .{ "String(Number([5]))", "5" },
+        .{ "String(Number([]))", "0" }, // [] -> "" -> 0
+        .{ "String(Number([1,2]))", "NaN" }, // "1,2" is not a numeric string
         .{ "String(Number(\"  3.5  \"))", "3.5" }, // ToNumber trims and parses
         // The bare numeric value-property globals (spec 19.1).
         .{ "String(Infinity > 0)", "true" },

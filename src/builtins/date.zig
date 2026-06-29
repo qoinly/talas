@@ -757,16 +757,35 @@ fn date_to_iso_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.ref(s);
 }
 
-// toJSON(): the ISO string for a finite Date, else `null`. Unlike toISOString (which is a
-// RangeError on an invalid Date), toJSON's spec path tests ToPrimitive(this, number)
-// for finiteness FIRST and serializes a non-finite time value as JSON null - so an invalid Date,
-// or a non-Date receiver with no usable time value, serializes to null rather than undefined.
+// toJSON(key): the spec-GENERIC serializer. It ToPrimitive(this, number)s for a non-finite time
+// value (which serializes as JSON null) and otherwise returns Invoke(this, "toISOString") - so it
+// works on ANY object carrying a callable toISOString, not just a Date. A nullish receiver, or one
+// whose toISOString is absent/non-callable, is the spec TypeError.
 fn date_to_json(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const t = instance_time(host, this) orelse return Value.nul;
-    const text = format_iso(host.arena, t) catch return Value.undef;
-    const s = value.new_string(host.heap, text) catch return Value.undef;
-    return Value.ref(s);
+    // 1-2. O = ToObject(this): a nullish receiver is a TypeError before any coercion.
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Date.prototype.toJSON called on null or undefined");
+        return Value.undef;
+    }
+    // 3. tv = ToPrimitive(O, number); 4. a non-finite Number time value serializes as JSON null.
+    const tv = to_primitive_number(host, this) orelse return Value.undef; // a staged coercion throw
+    const non_finite = tv.is(.number) and !std.math.isFinite(tv.as_number());
+    gc.drop(host.heap, tv);
+    if (non_finite) return Value.nul;
+    // 5. return Invoke(O, "toISOString"). A boxed-primitive receiver (this subset does not box) has
+    // no toISOString, so a non-object receiver is the spec's eventual Invoke TypeError.
+    if (!this.is(.object)) {
+        host.throw_error(.type_error, "Date.prototype.toJSON: receiver has no toISOString method");
+        return Value.undef;
+    }
+    const key = host.heap.atoms.intern(host.heap.gpa, "toISOString") catch return Value.undef;
+    const method = value.get_method(host.heap, this.as(Object), key);
+    if (!value.is_callable(method, &host.heap.atoms)) {
+        host.throw_error(.type_error, "Date.prototype.toJSON: toISOString is not callable");
+        return Value.undef;
+    }
+    return host.call_with_this(method, this, &.{}) catch return Value.undef;
 }
 
 // The epoch ms for `new Date(...)`: no args is the host clock; one string parses; one Date copies
@@ -1023,9 +1042,13 @@ test "Date.prototype: instances + getters + toISOString match the oracle on both
         .{ "new Date(0).toISOString()", "1970-01-01T00:00:00.000Z" },
         .{ "new Date(1700000000123).toISOString()", "2023-11-14T22:13:20.123Z" },
         // toJSON mirrors toISOString for a finite Date, but serializes an invalid Date as null
-        // (where toISOString is a RangeError). A non-Date receiver also serializes to null.
+        // (where toISOString is a RangeError).
         .{ "new Date(0).toJSON()", "1970-01-01T00:00:00.000Z" },
         .{ "String(new Date(Number.NaN).toJSON())", "null" },
+        // toJSON is GENERIC: it invokes the receiver's own toISOString (any object, not just Date).
+        .{ "Date.prototype.toJSON.call({toISOString:function(){return \"X\";}})", "X" },
+        .{ "var r=''; try { Date.prototype.toJSON.call(undefined) } catch(e){ r = e.name } r", "TypeError" },
+        .{ "var r=''; try { Date.prototype.toJSON.call({}) } catch(e){ r = e.name } r", "TypeError" },
         .{ "String(typeof new Date(0).toISOString())", "string" },
         // toISOString on an invalid (NaN) Date -> RangeError; on a non-Date receiver -> TypeError.
         .{ "var r=''; try { new Date(Number.NaN).toISOString() } catch(e){ r = e.name } r", "RangeError" },
