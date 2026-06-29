@@ -54,12 +54,22 @@ fn wrapper_bytes(host: *Host, o: *Object) ?[]const u8 {
 // The method receiver as a byte string: RequireObjectCoercible + ToString. A primitive string
 // borrows its own bytes (the common path); a String wrapper unboxes its data slot; any other
 // value is ToString'd into arena scratch, so `String.prototype.slice.call(123)` sees "123".
-// Returns null only on the OOM scratch path (the caller yields its no-receiver default).
-// LIMITATION: null/undefined are a TypeError in the spec (a native cannot raise it) so they
-// coerce to "null"/"undefined"; a plain object with a user toString renders as "[object Object]"
-// since value.to_string does not re-enter a user callback.
+// A null or undefined receiver is the spec's RequireObjectCoercible TypeError, and a symbol is the
+// ToString-of-Symbol TypeError: each is staged on the host throw channel and `null` is returned,
+// so the caller's `orelse` default returns and the VM re-raises the throw as a catchable
+// exception. Returns null on the OOM scratch path too (with the channel clear, degrading to the
+// no-receiver default). A plain object with a user toString renders as "[object Object]" (a
+// LIMITATION: value.to_string does not re-enter a user callback).
 fn this_string(host: *Host, this: Value) ?[]const u8 {
     if (this.is(.string)) return this.as(value.String).bytes;
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "String.prototype method called on null or undefined");
+        return null;
+    }
+    if (this.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
+        return null;
+    }
     if (this.is(.object)) {
         if (wrapper_bytes(host, this.as(Object))) |b| return b;
     }
@@ -255,14 +265,18 @@ fn string_trim_end(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.ref(s);
 }
 
-// String.prototype.repeat. A negative or infinite count is a RangeError in the spec;
-// natives cannot throw, so it returns undefined. The product is bounded by the source
-// cap so a huge count cannot exhaust memory.
+// String.prototype.repeat. A negative or infinite count is the spec's RangeError, staged on the
+// host throw channel (the VM re-raises it). The product is bounded by the source cap so a huge
+// finite count cannot exhaust memory: a finite count whose result would exceed that cap degrades
+// to undefined (an engine limitation - the spec would build the long string, not throw here).
 fn string_repeat(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const bytes = this_string(host, this) orelse return Value.undef;
     const count_f = str_to_integer(arg_at(args, 0));
-    if (count_f < 0 or std.math.isInf(count_f)) return Value.undef;
+    if (count_f < 0 or std.math.isInf(count_f)) {
+        host.throw_error(.range_error, "Invalid count value for String.prototype.repeat");
+        return Value.undef;
+    }
     // An empty receiver repeats to "" for any finite count, decided before the cast so a
     // huge count never reaches @intFromFloat (out-of-range there is illegal behavior).
     if (bytes.len == 0) {
@@ -442,11 +456,21 @@ fn string_to_well_formed(ctx: *anyopaque, this: Value, _: []const Value) Value {
 
 // String.prototype.normalize: the engine is ASCII/byte-oriented and ASCII is already in
 // canonical form under every NFC/NFD/NFKC/NFKD normalization, so this returns a copy of the
-// receiver unchanged. The form argument is accepted and ignored (an invalid form is a
-// RangeError in the spec, which a native cannot throw).
-fn string_normalize(ctx: *anyopaque, this: Value, _: []const Value) Value {
+// receiver unchanged. A form argument other than undefined / "NFC" / "NFD" / "NFKC" / "NFKD" is
+// the spec's RangeError, staged on the host throw channel (the VM re-raises it).
+fn string_normalize(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const bytes = this_string(host, this) orelse return Value.undef;
+    const form_arg = arg_at(args, 0);
+    if (!form_arg.is(.undef)) {
+        const form = value.to_string(host.arena, form_arg) catch return Value.undef;
+        const valid = std.mem.eql(u8, form, "NFC") or std.mem.eql(u8, form, "NFD") or
+            std.mem.eql(u8, form, "NFKC") or std.mem.eql(u8, form, "NFKD");
+        if (!valid) {
+            host.throw_error(.range_error, "The normalization form should be one of NFC, NFD, NFKC, NFKD.");
+            return Value.undef;
+        }
+    }
     const s = value.new_string(host.heap, bytes) catch return Value.undef;
     return Value.ref(s);
 }
@@ -981,12 +1005,12 @@ test "String.prototype: the expanded method battery matches the oracle on both b
         .{ "\"  hi  \".trimEnd()", "  hi" },
         .{ "\"ab\".repeat(3)", "ababab" },
         .{ "\"ab\".repeat(0)", "" },
-        // repeat's adversarial bounds: a huge finite count, a negative count, and a count
-        // whose product overflows the source cap all yield undefined, never a crash. The
+        // repeat's adversarial bounds: a huge FINITE count (and a finite count whose product
+        // overflows the source cap) degrade to undefined, never a crash - an engine limitation,
+        // not the spec RangeError (covered as a throw in the dedicated throws battery below). The
         // huge-count case is the @intFromFloat-out-of-range regression.
         .{ "String(\"ab\".repeat(1000000000000000000000))", "undefined" },
         .{ "String(\"\".repeat(1000000000000000000000))", "" },
-        .{ "String(\"ab\".repeat(-1))", "undefined" },
         .{ "String(\"abcd\".repeat(20000))", "undefined" },
         .{ "\"ab\".concat(\"cd\", \"ef\")", "abcdef" },
         .{ "\"5\".padStart(3, \"0\")", "005" },
@@ -1093,6 +1117,39 @@ test "String.prototype: Annex B trim aliases + HTML wrappers match the oracle on
         // CreateHTML coerces a generic receiver: borrowed onto a Number/Boolean prototype.
         .{ "Number.prototype.bd = String.prototype.bold; (42).bd()", "<b>42</b>" },
         .{ "Boolean.prototype.it = String.prototype.italics; (true).it()", "<i>true</i>" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "String.prototype: the spec throws are catchable Errors, byte-identical on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // Each native that the spec says must throw now stages the matching Error on the host channel;
+    // the VM re-raises it as a catchable JS exception. Every case catches the throw and ends in the
+    // error's `.name` (or a sentinel when no throw fires), a STRING completion both backends must
+    // produce byte-identically while the heap returns to the registered baseline (the leak oracle).
+    const cases = [_][2][]const u8{
+        // RequireObjectCoercible: a null or undefined receiver is a TypeError (reached via .call so
+        // the receiver is genuinely nullish, not the global `this`).
+        .{ "var r='no'; try { String.prototype.toUpperCase.call(null) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { String.prototype.slice.call(undefined) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { String.prototype.indexOf.call(null,'x') } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { String.prototype.charAt.call(undefined,0) } catch(e){ r=e.name } r", "TypeError" },
+        // ToString(Symbol) on the receiver is a TypeError (symbols cannot coerce to a string here).
+        .{ "var r='no'; try { String.prototype.toUpperCase.call(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
+        // repeat: a negative or infinite count is a RangeError.
+        .{ "var r='no'; try { \"ab\".repeat(-1) } catch(e){ r=e.name } r", "RangeError" },
+        .{ "var r='no'; try { \"ab\".repeat(Infinity) } catch(e){ r=e.name } r", "RangeError" },
+        .{ "var r='no'; try { \"ab\".repeat(-1/0) } catch(e){ r=e.name } r", "RangeError" },
+        // a valid count still works (the throw path does not swallow the normal result).
+        .{ "var r='no'; try { r = \"ab\".repeat(2) } catch(e){ r=e.name } r", "abab" },
+        // normalize: a form outside {NFC,NFD,NFKC,NFKD} is a RangeError; a valid form is fine.
+        .{ "var r='no'; try { \"abc\".normalize(\"BAD\") } catch(e){ r=e.name } r", "RangeError" },
+        .{ "var r='no'; try { r = \"abc\".normalize(\"NFC\") } catch(e){ r=e.name } r", "abc" },
+        .{ "var r='no'; try { r = \"abc\".normalize() } catch(e){ r=e.name } r", "abc" },
+        // the thrown value is a real Error subclass, reachable through the prototype chain.
+        .{ "var r='no'; try { \"a\".repeat(-1) } catch(e){ r=String(e instanceof RangeError) } r", "true" },
+        .{ "var r='no'; try { String.prototype.trim.call(null) } catch(e){ r=String(e instanceof TypeError) } r", "true" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

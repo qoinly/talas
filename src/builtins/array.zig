@@ -60,14 +60,21 @@ fn empty_array(heap: *gc.Heap) Value {
 // an array-like object, or a primitive - is MATERIALIZED into a fresh snapshot array
 // (owned == true) the caller drops. The snapshot mirrors Array.from's gather: a string spreads
 // its bytes as one-char strings, an object reads `length` (ToLength) then its 0..length indices,
-// and a primitive (number/boolean/undefined/null) yields an EMPTY array - the spec's
-// ToObject-then-no-indices, since a Value-returning native cannot raise the null/undefined
-// TypeError ToObject would. So `Array.prototype.slice.call(x)` for a non-array `x` reaches the
-// real per-method logic on a faithful index snapshot. Returns null only on OOM.
+// and a non-nullish primitive (number/boolean) yields an EMPTY array - the spec's
+// ToObject-then-no-indices. A null or undefined receiver is the ToObject TypeError the spec
+// raises before any other work: it is staged on the host throw channel and `null` is returned,
+// so the caller's `orelse` default returns and the VM re-raises the throw as a catchable
+// exception. (OOM also returns `null`, but with the channel clear, so it still degrades to
+// undefined.) So `Array.prototype.slice.call(x)` for a non-nullish non-array `x` reaches the real
+// per-method logic on a faithful index snapshot, while a nullish `x` throws as the spec mandates.
 const Recv = struct { val: Value, owned: bool };
 
 fn array_receiver(host: *Host, this: Value) ?Recv {
     if (this.is(.array)) return .{ .val = this, .owned = false };
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Array.prototype method called on null or undefined");
+        return null;
+    }
     var list: std.ArrayList(Value) = .empty;
     // Only a string or an array-like object carries collectable indices; a bare primitive
     // gathers nothing (an empty snapshot). from_gather returns false only on OOM here.
@@ -118,11 +125,47 @@ fn same_value_zero(a: Value, b: Value) bool {
     return false;
 }
 
+// Is `v` invocable: a native, a closure, or a callable host object (a bound function or the
+// Symbol/Object globals, which carry the reserved call handler). Mirrors the call-site checks
+// the two VMs make, so a callback iterator rejects exactly the non-callables they would.
+fn is_callable(host: *Host, v: Value) bool {
+    return switch (v.kind()) {
+        .native, .closure => true,
+        .object => value.object_call_handler(v.as(Object), &host.heap.atoms) != null,
+        else => false,
+    };
+}
+
+// IsCallable on a callback argument: stages a TypeError and returns false when `cb` is not
+// callable (the spec's step-3 check, raised before the array is iterated). The caller then
+// returns its no-callback default and the VM re-raises the staged throw as a catchable exception.
+fn require_callable(host: *Host, cb: Value) bool {
+    if (is_callable(host, cb)) return true;
+    host.throw_error(.type_error, "Array.prototype callback is not a function");
+    return false;
+}
+
+// ToObject for the index-mutator methods that operate on a real array directly (push/pop/sort/...
+// take `this` without going through array_receiver): a null or undefined receiver is the spec's
+// ToObject TypeError, staged on the host throw channel. Returns true when it staged the throw, so
+// the caller returns undefined and the VM re-raises it. Any OTHER non-array receiver is out of this
+// subset and stays a degraded undefined (no throw), matching the prior behavior.
+fn nullish_throws(host: *Host, this: Value) bool {
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Array.prototype method called on null or undefined");
+        return true;
+    }
+    return false;
+}
+
 // ---- mutators (push/pop and friends) ----
 
 fn array_push(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
+    if (!this.is(.array)) {
+        _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
+        return Value.undef;
+    }
     const arr = this.as(Array);
     const old = arr.items.len;
     if (old + args.len > limits.array_len_max) return Value.undef;
@@ -139,7 +182,10 @@ fn array_push(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_pop(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
+    if (!this.is(.array)) {
+        _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
+        return Value.undef;
+    }
     const arr = this.as(Array);
     if (arr.items.len == 0) return Value.undef;
     const n = arr.items.len - 1;
@@ -157,7 +203,10 @@ fn array_pop(ctx: *anyopaque, this: Value, _: []const Value) Value {
 // since the live copy moved down).
 fn array_shift(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
+    if (!this.is(.array)) {
+        _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
+        return Value.undef;
+    }
     const arr = this.as(Array);
     const len = arr.items.len;
     if (len == 0) return Value.undef;
@@ -176,7 +225,10 @@ fn array_shift(ctx: *anyopaque, this: Value, _: []const Value) Value {
 // up by args.len; each prepended arg is dup'd into its new slot.
 fn array_unshift(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
+    if (!this.is(.array)) {
+        _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
+        return Value.undef;
+    }
     const arr = this.as(Array);
     const len = arr.items.len;
     const n = args.len;
@@ -196,8 +248,11 @@ fn array_unshift(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // reverse(): swap the elements end-to-end in place (a swap moves owned refs between slots, so
 // no dup/drop), then return the receiver.
 fn array_reverse(ctx: *anyopaque, this: Value, _: []const Value) Value {
-    _ = ctx;
-    if (!this.is(.array)) return Value.undef;
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.array)) {
+        _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
+        return Value.undef;
+    }
     const arr = this.as(Array);
     const n = arr.items.len;
     var i: usize = 0;
@@ -215,7 +270,10 @@ fn array_reverse(ctx: *anyopaque, this: Value, _: []const Value) Value {
 // duping the new one in, then return the receiver.
 fn array_fill(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
+    if (!this.is(.array)) {
+        _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
+        return Value.undef;
+    }
     const arr = this.as(Array);
     const len = arr.items.len;
     const v = common.arg_at(args, 0);
@@ -261,7 +319,10 @@ fn splice_span(args: []const Value, len: usize) Span {
 // dropped or double-owned. Returns the removed array.
 fn array_splice(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
+    if (!this.is(.array)) {
+        _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
+        return Value.undef;
+    }
     const arr = this.as(Array);
     const len = arr.items.len;
     const span = splice_span(args, len);
@@ -536,9 +597,10 @@ inline fn elem_at(arr: *const Array, i: usize) Value {
 
 fn array_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1) return Value.undef;
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
+    const callback = common.arg_at(args, 0);
+    if (!require_callable(host, callback)) return Value.undef;
     const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len; // the iterated length, captured once
@@ -547,7 +609,7 @@ fn array_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
         const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
-        const r = host.call_with_this(args[0], this_arg, cb) catch
+        const r = host.call_with_this(callback, this_arg, cb) catch
             return Value.undef; // a throw stops iteration; nothing partial to release
         gc.drop(host.heap, r); // forEach ignores the callback's result
     }
@@ -556,9 +618,10 @@ fn array_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1) return Value.undef;
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
+    const callback = common.arg_at(args, 0);
+    if (!require_callable(host, callback)) return Value.undef;
     const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len;
@@ -569,7 +632,7 @@ fn array_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
         assert(built < limits.array_len_max);
         const elem = elem_at(arr, built);
         const r = host.call_with_this(
-            args[0],
+            callback,
             this_arg,
             &.{ elem, Value.num(@floatFromInt(built)), recv.val },
         ) catch {
@@ -585,9 +648,10 @@ fn array_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_filter(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1) return Value.undef;
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
+    const callback = common.arg_at(args, 0);
+    if (!require_callable(host, callback)) return Value.undef;
     const arr = recv.val.as(Array);
     const len = arr.items.len;
     if (len == 0) return empty_array(host.heap);
@@ -600,7 +664,7 @@ fn array_filter(ctx: *anyopaque, this: Value, args: []const Value) Value {
         const elem = elem_at(arr, i);
         gc.dup(elem); // own a ref across the callback: it may drop this element's last array slot
         const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
-        const r = host.call_with_this(args[0], this_arg, cb) catch {
+        const r = host.call_with_this(callback, this_arg, cb) catch {
             gc.drop(host.heap, elem); // release the held ref on a throw
             for (out[0..kept]) |v| gc.drop(host.heap, v);
             host.heap.gpa.free(out);
@@ -627,9 +691,10 @@ fn array_filter(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_reduce(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1) return Value.undef;
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
+    const callback = common.arg_at(args, 0);
+    if (!require_callable(host, callback)) return Value.undef;
     const arr = recv.val.as(Array);
     const len = arr.items.len;
     var i: usize = 0;
@@ -639,9 +704,12 @@ fn array_reduce(ctx: *anyopaque, this: Value, args: []const Value) Value {
         gc.dup(acc); // we own the accumulator
     } else {
         // No initial value: the accumulator seeds from the first element. An empty array with
-        // no initial value is a spec TypeError; this subset returns undefined (cannot throw
-        // from a Value-returning native).
-        if (len == 0) return Value.undef;
+        // no initial value is the spec's TypeError, staged on the host throw channel; the VM
+        // re-raises it as a catchable exception.
+        if (len == 0) {
+            host.throw_error(.type_error, "Reduce of empty array with no initial value");
+            return Value.undef;
+        }
         acc = arr.items[0];
         gc.dup(acc);
         i = 1;
@@ -650,7 +718,7 @@ fn array_reduce(ctx: *anyopaque, this: Value, args: []const Value) Value {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
         const r = host.call_value(
-            args[0],
+            callback,
             &.{ acc, elem, Value.num(@floatFromInt(i)), recv.val },
         ) catch {
             gc.drop(host.heap, acc); // release the in-flight accumulator on a throw
@@ -664,9 +732,10 @@ fn array_reduce(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_some(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1) return Value.from_bool(false);
     const recv = array_receiver(host, this) orelse return Value.from_bool(false);
     defer drop_receiver(host, recv);
+    const callback = common.arg_at(args, 0);
+    if (!require_callable(host, callback)) return Value.from_bool(false);
     const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len;
@@ -675,7 +744,7 @@ fn array_some(ctx: *anyopaque, this: Value, args: []const Value) Value {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
         const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
-        const r = host.call_with_this(args[0], this_arg, cb) catch return Value.undef;
+        const r = host.call_with_this(callback, this_arg, cb) catch return Value.undef;
         const truthy = r.is_truthy();
         gc.drop(host.heap, r);
         if (truthy) return Value.from_bool(true);
@@ -685,9 +754,10 @@ fn array_some(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_every(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1) return Value.from_bool(true);
     const recv = array_receiver(host, this) orelse return Value.from_bool(true);
     defer drop_receiver(host, recv);
+    const callback = common.arg_at(args, 0);
+    if (!require_callable(host, callback)) return Value.from_bool(true);
     const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len;
@@ -696,7 +766,7 @@ fn array_every(ctx: *anyopaque, this: Value, args: []const Value) Value {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
         const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
-        const r = host.call_with_this(args[0], this_arg, cb) catch return Value.undef;
+        const r = host.call_with_this(callback, this_arg, cb) catch return Value.undef;
         const truthy = r.is_truthy();
         gc.drop(host.heap, r);
         if (!truthy) return Value.from_bool(false);
@@ -706,9 +776,10 @@ fn array_every(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_find(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1) return Value.undef;
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
+    const callback = common.arg_at(args, 0);
+    if (!require_callable(host, callback)) return Value.undef;
     const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len;
@@ -718,7 +789,7 @@ fn array_find(ctx: *anyopaque, this: Value, args: []const Value) Value {
         const elem = elem_at(arr, i);
         gc.dup(elem); // own a ref across the callback: it may drop this element's last array slot
         const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
-        const r = host.call_with_this(args[0], this_arg, cb) catch {
+        const r = host.call_with_this(callback, this_arg, cb) catch {
             gc.drop(host.heap, elem); // release the held ref on a throw
             return Value.undef;
         };
@@ -732,9 +803,10 @@ fn array_find(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_find_index(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1) return Value.num(-1);
     const recv = array_receiver(host, this) orelse return Value.num(-1);
     defer drop_receiver(host, recv);
+    const callback = common.arg_at(args, 0);
+    if (!require_callable(host, callback)) return Value.num(-1);
     const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len;
@@ -743,7 +815,7 @@ fn array_find_index(ctx: *anyopaque, this: Value, args: []const Value) Value {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
         const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
-        const r = host.call_with_this(args[0], this_arg, cb) catch return Value.undef;
+        const r = host.call_with_this(callback, this_arg, cb) catch return Value.undef;
         const truthy = r.is_truthy();
         gc.drop(host.heap, r);
         if (truthy) return Value.num(@floatFromInt(i));
@@ -757,9 +829,10 @@ fn array_find_index(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // across the callback; the spread dups each sub-element and drops the mapped array after.
 fn array_flat_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1) return Value.undef;
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
+    const callback = common.arg_at(args, 0);
+    if (!require_callable(host, callback)) return Value.undef;
     const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     const len = arr.items.len;
@@ -769,7 +842,7 @@ fn array_flat_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
         const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
-        const r = host.call_with_this(args[0], this_arg, cb) catch {
+        const r = host.call_with_this(callback, this_arg, cb) catch {
             for (out.items) |v| gc.drop(host.heap, v);
             out.deinit(host.heap.gpa);
             return Value.undef;
@@ -808,9 +881,10 @@ fn array_flat_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // the element's last array slot cannot leave the returned element dangling.
 fn array_find_last(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1) return Value.undef;
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
+    const callback = common.arg_at(args, 0);
+    if (!require_callable(host, callback)) return Value.undef;
     const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     var i: usize = arr.items.len;
@@ -820,7 +894,7 @@ fn array_find_last(ctx: *anyopaque, this: Value, args: []const Value) Value {
         const elem = elem_at(arr, i);
         gc.dup(elem); // own a ref across the callback (it may drop this element's last slot)
         const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
-        const r = host.call_with_this(args[0], this_arg, cb) catch {
+        const r = host.call_with_this(callback, this_arg, cb) catch {
             gc.drop(host.heap, elem);
             return Value.undef;
         };
@@ -836,9 +910,10 @@ fn array_find_last(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // truthy, else -1. The index is returned, not the element, so no element ref is held.
 fn array_find_last_index(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1) return Value.num(-1);
     const recv = array_receiver(host, this) orelse return Value.num(-1);
     defer drop_receiver(host, recv);
+    const callback = common.arg_at(args, 0);
+    if (!require_callable(host, callback)) return Value.num(-1);
     const arr = recv.val.as(Array);
     const this_arg = common.arg_at(args, 1); // the optional callback `this`
     var i: usize = arr.items.len;
@@ -847,7 +922,7 @@ fn array_find_last_index(ctx: *anyopaque, this: Value, args: []const Value) Valu
         assert(i < limits.array_len_max);
         const elem = elem_at(arr, i);
         const cb = &.{ elem, Value.num(@floatFromInt(i)), recv.val };
-        const r = host.call_with_this(args[0], this_arg, cb) catch return Value.undef;
+        const r = host.call_with_this(callback, this_arg, cb) catch return Value.undef;
         const truthy = r.is_truthy();
         gc.drop(host.heap, r);
         if (truthy) return Value.num(@floatFromInt(i));
@@ -856,13 +931,14 @@ fn array_find_last_index(ctx: *anyopaque, this: Value, args: []const Value) Valu
 }
 
 // reduceRight(cb[, init]): fold from the right. With no initial value the accumulator seeds from
-// the last element; an empty array with no initial value yields undefined (a spec TypeError this
-// subset cannot throw). Mirrors reduce's owned-accumulator discipline.
+// the last element; an empty array with no initial value is the spec's TypeError (staged on the
+// host throw channel). Mirrors reduce's owned-accumulator discipline.
 fn array_reduce_right(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len < 1) return Value.undef;
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
+    const callback = common.arg_at(args, 0);
+    if (!require_callable(host, callback)) return Value.undef;
     const arr = recv.val.as(Array);
     const len = arr.items.len;
     var acc: Value = undefined;
@@ -872,7 +948,10 @@ fn array_reduce_right(ctx: *anyopaque, this: Value, args: []const Value) Value {
         gc.dup(acc); // we own the accumulator
         i = @as(isize, @intCast(len)) - 1;
     } else {
-        if (len == 0) return Value.undef;
+        if (len == 0) {
+            host.throw_error(.type_error, "Reduce of empty array with no initial value");
+            return Value.undef;
+        }
         acc = arr.items[len - 1];
         gc.dup(acc);
         i = @as(isize, @intCast(len)) - 2;
@@ -882,7 +961,7 @@ fn array_reduce_right(ctx: *anyopaque, this: Value, args: []const Value) Value {
         const idx: usize = @intCast(i);
         const elem = elem_at(arr, idx);
         const r = host.call_value(
-            args[0],
+            callback,
             &.{ acc, elem, Value.num(@floatFromInt(idx)), recv.val },
         ) catch {
             gc.drop(host.heap, acc); // release the in-flight accumulator on a throw
@@ -901,7 +980,10 @@ fn array_reduce_right(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // ordering hazard. Returns the receiver.
 fn array_copy_within(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
+    if (!this.is(.array)) {
+        _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
+        return Value.undef;
+    }
     const arr = this.as(Array);
     const len = arr.items.len;
     const to = clamp_index(common.str_to_integer(common.arg_at(args, 0)), len);
@@ -1019,14 +1101,22 @@ fn sort_items(host: *Host, cmp: ?Value, buf: []Value) anyerror!void {
 // sorted snapshot, so the result is deterministic and identical on both backends.
 fn array_sort(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (!this.is(.array)) return Value.undef;
+    // Step 1 (before ToObject): a comparator that is neither undefined nor callable is a TypeError.
+    const cmp: ?Value = if (args.len >= 1 and !args[0].is(.undef)) args[0] else null;
+    if (cmp) |c| if (!is_callable(host, c)) {
+        host.throw_error(.type_error, "Array.prototype.sort comparator is not a function");
+        return Value.undef;
+    };
+    if (!this.is(.array)) {
+        _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
+        return Value.undef;
+    }
     const arr = this.as(Array);
     const len = arr.items.len;
     if (len <= 1) {
         gc.dup(this);
         return this;
     }
-    const cmp: ?Value = if (args.len >= 1 and !args[0].is(.undef)) args[0] else null;
     const buf = host.heap.gpa.alloc(Value, len) catch return Value.undef;
     for (arr.items, 0..) |v, idx| {
         gc.dup(v); // the snapshot owns its own ref on every element
@@ -1191,8 +1281,8 @@ fn array_to_reversed(ctx: *anyopaque, this: Value, _: []const Value) Value {
 }
 
 // with(index, value): a fresh copy with the element at `index` (negative counts from the end)
-// replaced by `value`; the receiver is unchanged. An out-of-range index is a spec RangeError,
-// which a Value-returning native cannot throw, so it yields undefined.
+// replaced by `value`; the receiver is unchanged. An out-of-range index is the spec's RangeError,
+// staged on the host throw channel; the VM re-raises it as a catchable exception.
 fn array_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const recv = array_receiver(host, this) orelse return Value.undef;
@@ -1202,7 +1292,10 @@ fn array_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const rel = common.str_to_integer(common.arg_at(args, 0));
     const flen: f64 = @floatFromInt(len);
     const idx_f = if (rel < 0) flen + rel else rel;
-    if (idx_f < 0 or idx_f >= flen) return Value.undef; // spec: a RangeError
+    if (idx_f < 0 or idx_f >= flen) {
+        host.throw_error(.range_error, "Invalid index for Array.prototype.with");
+        return Value.undef;
+    }
     const idx: usize = @intFromFloat(idx_f);
     assert(idx < len);
     const new_v = common.arg_at(args, 1);
@@ -1219,12 +1312,17 @@ fn array_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // dup'd), sorts the snapshot with the shared stable merge sort, then wraps it as a new array.
 fn array_to_sorted(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    // Step 1 (before ToObject): a comparator that is neither undefined nor callable is a TypeError.
+    const cmp: ?Value = if (args.len >= 1 and !args[0].is(.undef)) args[0] else null;
+    if (cmp) |c| if (!is_callable(host, c)) {
+        host.throw_error(.type_error, "Array.prototype.toSorted comparator is not a function");
+        return Value.undef;
+    };
     const recv = array_receiver(host, this) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
     const len = arr.items.len;
     if (len == 0) return empty_array(host.heap);
-    const cmp: ?Value = if (args.len >= 1 and !args[0].is(.undef)) args[0] else null;
     const buf = host.heap.gpa.alloc(Value, len) catch return Value.undef;
     for (arr.items, 0..) |v, idx| {
         gc.dup(v); // the snapshot owns its own ref on every element
@@ -1282,15 +1380,23 @@ fn array_is_array(ctx: *anyopaque, _: Value, args: []const Value) Value {
 }
 
 // The callable `Array(...)` / `new Array(...)` handler. A single numeric argument is a length:
-// a fresh array of that many undefined holes (an out-of-range or non-integer length yields
-// undefined, the spec's RangeError this subset cannot throw). Any other argument list becomes
-// the element list, each element dup'd in. `new Array(n)` and `Array(n)` behave identically.
+// a fresh array of that many undefined holes. A length that is negative, fractional, or beyond
+// the 2^32-1 array bound is the spec's RangeError (staged on the host throw channel); a length
+// within the spec bound but past THIS subset's much smaller array cap degrades to undefined (an
+// engine limitation, not a spec throw). Any other argument list becomes the element list, each
+// element dup'd in. `new Array(n)` and `Array(n)` behave identically.
 fn js_array(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len == 1 and args[0].is(.number)) {
         const n = args[0].as_number();
         const fmax: f64 = @floatFromInt(limits.array_len_max);
-        if (n < 0 or @floor(n) != n or n > fmax) return Value.undef; // spec: a RangeError
+        // The spec's array-length bound: a length outside [0, 2^32-1] or non-integral is a
+        // RangeError ("Invalid array length"). 2^32 is exactly representable in f64.
+        if (n < 0 or @floor(n) != n or n > 4294967295.0) {
+            host.throw_error(.range_error, "Invalid array length");
+            return Value.undef;
+        }
+        if (n > fmax) return Value.undef; // within spec, past the subset cap: degrade to undefined
         const count: usize = @intFromFloat(n);
         if (count == 0) return empty_array(host.heap);
         const items = host.heap.gpa.alloc(Value, count) catch return Value.undef;
@@ -1625,10 +1731,59 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         },
         // A string receiver spreads its bytes as one-char elements (the array-like-of-chars view).
         .{ "Array.prototype.slice.call(\"hello\",1,3).join(\",\")", "e,l" },
-        // A primitive receiver has no indices (ToObject-then-empty), so slice yields an empty
-        // array rather than throwing the spec's null/undefined TypeError (deferred: a native
-        // cannot throw here).
+        // A non-nullish primitive receiver has no indices (ToObject-then-empty), so slice yields
+        // an empty array; only a null/undefined receiver throws (covered in the throws battery).
         .{ "String(Array.prototype.slice.call(true).length)", "0" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Array: the spec throws are catchable Errors, byte-identical on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // Each native the spec says must throw now stages the matching Error on the host channel; the
+    // VM re-raises it as a catchable JS exception. Every case catches the throw and ends in the
+    // error's `.name` (or a sentinel when no throw fires), a STRING completion both backends must
+    // produce byte-identically while the heap returns to the registered baseline (the leak oracle).
+    const cases = [_][2][]const u8{
+        // RequireObjectCoercible / ToObject: a null or undefined receiver is a TypeError, raised
+        // before any iteration (reached via .call so the receiver is genuinely nullish).
+        .{ "var r='no'; try { Array.prototype.forEach.call(null,function(){}) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { Array.prototype.map.call(undefined,function(){}) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { Array.prototype.push.call(null,1) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { Array.prototype.join.call(undefined) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { Array.prototype.sort.call(null) } catch(e){ r=e.name } r", "TypeError" },
+        // a non-callable callback on the iterators is a TypeError (the spec's IsCallable step).
+        .{ "var r='no'; try { [1,2,3].forEach(5) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { [1,2,3].map({}) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { [1,2,3].filter() } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { [1,2,3].some(\"x\") } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { [1,2,3].every(null) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { [1,2,3].find(3) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { [1,2,3].reduce(1) } catch(e){ r=e.name } r", "TypeError" },
+        // reduce / reduceRight of an empty array with no initial value is a TypeError.
+        .{ "var r='no'; try { [].reduce(function(a,b){return a+b}) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { [].reduceRight(function(a,b){return a+b}) } catch(e){ r=e.name } r", "TypeError" },
+        // sort / toSorted with a non-callable (and non-undefined) comparator is a TypeError.
+        .{ "var r='no'; try { [3,1,2].sort(5) } catch(e){ r=e.name } r", "TypeError" },
+        .{ "var r='no'; try { [3,1,2].toSorted(\"x\") } catch(e){ r=e.name } r", "TypeError" },
+        // with(): an out-of-range index is a RangeError; an in-range one still works.
+        .{ "var r='no'; try { [1,2,3].with(5,9) } catch(e){ r=e.name } r", "RangeError" },
+        .{ "var r='no'; try { [1,2,3].with(-9,9) } catch(e){ r=e.name } r", "RangeError" },
+        .{ "var r='no'; try { r = [1,2,3].with(1,9).join(\",\") } catch(e){ r=e.name } r", "1,9,3" },
+        // the Array constructor: an invalid length (negative / fractional / past 2^32-1) is a
+        // RangeError, while a valid length builds the array (the throw path does not swallow it).
+        .{ "var r='no'; try { new Array(-1) } catch(e){ r=e.name } r", "RangeError" },
+        .{ "var r='no'; try { new Array(2.5) } catch(e){ r=e.name } r", "RangeError" },
+        .{ "var r='no'; try { new Array(4294967296) } catch(e){ r=e.name } r", "RangeError" },
+        .{ "var r='no'; try { r = String(new Array(3).length) } catch(e){ r=e.name } r", "3" },
+        // the thrown value is a real Error subclass, reachable through the prototype chain.
+        .{ "var r='no'; try { [1,2,3].reduce(5) } catch(e){ r=String(e instanceof TypeError) } r", "true" },
+        .{ "var r='no'; try { [1].with(9,0) } catch(e){ r=String(e instanceof RangeError) } r", "true" },
+        // a valid callback still runs normally (the IsCallable guard does not break the happy
+        // path); inline, outside a try, to keep the leak oracle on a closure-call-free run.
+        .{ "String([1,2,3].map(function(x){return x*2}))", "2,4,6" },
+        .{ "String([1,2,3].with(1,9))", "1,9,3" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
