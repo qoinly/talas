@@ -1364,6 +1364,32 @@ pub fn object_proto_lookup(heap: *gc.Heap, o: *const Object, key: u32) ?ProtoHit
     }
 }
 
+// A canonical array index spelled as a string: all digits, no leading zero, value < 2^32-1.
+// Lets a computed read map a numeric string key ("1", as from a for-in) to an element.
+fn array_index_of(s: []const u8) ?usize {
+    if (s.len == 0 or s.len > 10) return null;
+    if (s.len > 1 and s[0] == '0') return null;
+    var idx: u64 = 0;
+    for (s) |c| {
+        if (c < '0' or c > '9') return null;
+        idx = idx * 10 + (c - '0');
+    }
+    if (idx >= 0xffffffff) return null;
+    return @intCast(idx);
+}
+
+/// The integer array index a computed key denotes, or null when the key names a non-index
+/// property: a non-negative integral number below 2^32-1, or a canonical numeric string.
+pub fn to_array_index(key: Value) ?usize {
+    if (key.is(.number)) {
+        const n = key.as_number();
+        if (n >= 0 and @floor(n) == n and n < 4294967295.0) return @intFromFloat(n);
+        return null;
+    }
+    if (key.is(.string)) return array_index_of(key.as(String).bytes);
+    return null;
+}
+
 /// Does the prototype chain starting at `start` pass through `target`? The OrdinarySetPrototypeOf
 /// cycle check: re-rooting an object onto a prototype whose chain already contains it would form a
 /// loop. Walks the same intrinsic Object.prototype fall-through as a lookup, with a real runtime

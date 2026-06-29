@@ -1055,6 +1055,16 @@ const Compiler = struct {
                     try self.emit(.get_prop, try self.add_prop_site(m.name));
                     for (c.args) |arg| try self.compile_expr(arg, depth + 1);
                     try self.emit(.call_method, @intCast(c.args.len));
+                } else if (c.callee.* == .index) {
+                    // Computed method call obj[key](): keep the receiver for `this`, like a
+                    // dotted method call - dup it under the looked-up method.
+                    const x = c.callee.index;
+                    try self.compile_expr(x.object, depth + 1);
+                    try self.emit(.dup, 0);
+                    try self.compile_expr(x.key, depth + 1);
+                    try self.emit(.get_index, 0);
+                    for (c.args) |arg| try self.compile_expr(arg, depth + 1);
+                    try self.emit(.call_method, @intCast(c.args.len));
                 } else {
                     try self.compile_expr(c.callee, depth + 1);
                     for (c.args) |arg| try self.compile_expr(arg, depth + 1);

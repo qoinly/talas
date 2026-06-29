@@ -1144,6 +1144,23 @@ const RegCompiler = struct {
                 try self.compile_expr_to(arg, r, depth + 1);
             }
             try self.emit(.r_call_method, dst, base, @intCast(c.args.len));
+        } else if (c.callee.* == .index) {
+            // Computed method obj[key](): reg[base] = receiver (this), reg[base+1] = obj[key].
+            // The key is a transient above the method; the args reuse its register (its value is
+            // dropped when an arg overwrites it, or at frame unwind for a zero-arg call).
+            const x = c.callee.index;
+            const recv = try self.reserve_reg();
+            try self.compile_expr_to(x.object, recv, depth + 1);
+            const meth = try self.reserve_reg();
+            const key = try self.reserve_reg();
+            try self.compile_expr_to(x.key, key, depth + 1);
+            try self.emit(.r_get_index, meth, recv, key);
+            self.free_to(meth + 1);
+            for (c.args) |arg| {
+                const r = try self.reserve_reg();
+                try self.compile_expr_to(arg, r, depth + 1);
+            }
+            try self.emit(.r_call_method, dst, base, @intCast(c.args.len));
         } else {
             // Plain: reg[base] = callee.
             const callee = try self.reserve_reg();

@@ -617,22 +617,9 @@ pub const VmReg = struct {
             .r_get_index => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                const obj = self.reg[base + i.a];
-                const key = self.reg[base + i.b];
-                if (obj.is(.nul) or obj.is(.undef)) {
-                    self.err_message = "cannot read index of null or undefined";
-                    return error.TypeError;
-                }
-                // R3: read both operands and DUP the element before the write drops dst.
-                var result = Value.undef;
-                if (obj.is(.array) and key.is(.number)) {
-                    const items = obj.as(value.Array).items;
-                    const n = key.as_number();
-                    if (n >= 0 and @floor(n) == n and n < @as(f64, @floatFromInt(items.len))) {
-                        result = items[@as(usize, @intFromFloat(n))];
-                        gc.dup(result); // R4: the array keeps its slot's ref
-                    }
-                }
+                // The operands are read (borrowed) and an owned result is computed before the
+                // write drops dst, so a dst aliasing a or b is safe (the result is independent).
+                const result = try self.get_index_value(self.reg[base + i.a], self.reg[base + i.b]);
                 self.write(base + i.dst, result);
                 ip += 1;
                 continue :dispatch code[ip].op;
@@ -2068,6 +2055,119 @@ pub const VmReg = struct {
             return self.accessor_get(hit.holder.slots[hit.slot].as(value.Accessor), receiver);
         }
         return dup_value(hit.holder.slots[hit.slot]);
+    }
+
+    // obj[key]: an array/string integer index reads the element/character directly; any other
+    // key reads the property named ToString(key) (obj[k] is obj.k for a non-index key). Returns
+    // an owned value. A null/undefined obj is a TypeError. The object is borrowed.
+    fn get_index_value(self: *VmReg, obj: Value, key: Value) Error!Value {
+        if (obj.is(.nul) or obj.is(.undef)) {
+            self.err_message = "cannot read index of null or undefined";
+            return error.TypeError;
+        }
+        if (obj.is(.array)) {
+            if (value.to_array_index(key)) |idx| {
+                const items = obj.as(value.Array).items;
+                if (idx < items.len) return dup_value(items[idx]);
+                return Value.undef;
+            }
+        }
+        if (obj.is(.string)) {
+            if (value.to_array_index(key)) |idx| {
+                const bytes = obj.as(value.String).bytes;
+                if (idx < bytes.len) {
+                    return Value.ref(try value.new_string(self.heap, bytes[idx .. idx + 1]));
+                }
+                return Value.undef;
+            }
+        }
+        const name = if (key.is(.string))
+            key.as(value.String).bytes
+        else
+            value.to_string(self.arena, key) catch return error.OutOfMemory;
+        const atom = self.heap.atoms.lookup(name) orelse return Value.undef;
+        return self.get_property(obj, atom);
+    }
+
+    // OrdinaryGet for a computed key (no inline cache): mirrors get_prop_value's per-kind
+    // resolution and returns an owned value.
+    fn get_property(self: *VmReg, obj: Value, atom: u32) Error!Value {
+        switch (obj.kind()) {
+            .object => {
+                const o = obj.as(value.Object);
+                if (o.shape.find_slot_flags(atom)) |sf| {
+                    if (sf.flags & value.attr_accessor != 0)
+                        return self.accessor_get(o.slots[sf.slot].as(value.Accessor), obj);
+                    return dup_value(o.slots[sf.slot]);
+                }
+                if (value.object_proto_lookup(self.heap, o, atom)) |hit| {
+                    const slot = hit.holder.slots[hit.slot];
+                    if (hit.flags & value.attr_accessor != 0) {
+                        return self.accessor_get(slot.as(value.Accessor), obj);
+                    }
+                    return dup_value(slot);
+                }
+                return Value.undef;
+            },
+            .array => {
+                if (self.is_length(atom)) {
+                    return Value.num(@floatFromInt(obj.as(value.Array).items.len));
+                }
+                if (self.proto_lookup(.array, atom)) |hit| return self.proto_get(hit, obj);
+                return Value.undef;
+            },
+            .string => {
+                if (self.is_length(atom)) {
+                    return Value.num(@floatFromInt(obj.as(value.String).bytes.len));
+                }
+                if (self.proto_lookup(.string, atom)) |hit| return self.proto_get(hit, obj);
+                return Value.undef;
+            },
+            .number => {
+                if (self.proto_lookup(.number, atom)) |hit| return self.proto_get(hit, obj);
+                return Value.undef;
+            },
+            .boolean => {
+                if (self.proto_lookup(.boolean, atom)) |hit| return self.proto_get(hit, obj);
+                return Value.undef;
+            },
+            .symbol => {
+                if (self.proto_lookup(.symbol, atom)) |hit| return self.proto_get(hit, obj);
+                return Value.undef;
+            },
+            .promise => {
+                if (self.proto_lookup(.promise, atom)) |hit| {
+                    return dup_value(hit.holder.slots[hit.slot]);
+                }
+                return Value.undef;
+            },
+            .closure => {
+                const clo = obj.as(value.Closure);
+                if (self.is_named(atom, "prototype")) {
+                    const p = try value.closure_prototype(self.heap, clo);
+                    return dup_value(Value.ref(p));
+                }
+                if (clo.props) |props| {
+                    if (props.shape.find_slot_flags(atom)) |sf| {
+                        if (sf.flags & value.attr_accessor != 0)
+                            return self.accessor_get(props.slots[sf.slot].as(value.Accessor), obj);
+                        return dup_value(props.slots[sf.slot]);
+                    }
+                }
+                if (self.proto_lookup(.closure, atom)) |hit| return self.proto_get(hit, obj);
+                return Value.undef;
+            },
+            .native => {
+                if (self.is_named(atom, "name")) {
+                    return Value.ref(try value.new_string(self.heap, ""));
+                }
+                if (self.is_length(atom)) return Value.num(0);
+                if (self.is_named(atom, "prototype")) return Value.undef;
+                if (self.proto_lookup(.native, atom)) |hit| return self.proto_get(hit, obj);
+                return Value.undef;
+            },
+            else => return Value.undef,
+        }
     }
 
     // OrdinaryGet of `obj`'s property at site `b`, returned as an OWNED (dup'd) reference: own
