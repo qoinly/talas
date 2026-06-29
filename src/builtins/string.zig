@@ -16,7 +16,6 @@ const Array = value.Array;
 const Host = host_iface.Host;
 const Globals = host_iface.Globals;
 
-const js_ws = common.js_ws;
 const arg_at = common.arg_at;
 const str_to_integer = common.str_to_integer;
 
@@ -333,27 +332,80 @@ fn string_ends_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return Value.from_bool(fits and std.mem.endsWith(u8, bytes[0..endp], search));
 }
 
+// Is `cp` a JS WhiteSpace or LineTerminator code point? The ASCII set (tab/LF/VT/FF/CR/space)
+// plus every Space_Separator (Zs) code point - NBSP, OGHAM SPACE, the U+2000-block spaces, the
+// narrow/medium-math spaces, the ideographic space - the two line/paragraph separators, and the
+// BOM/ZWNBSP. Notably EXCLUDES near-spaces the spec does not strip (U+0085 NEL, U+200B ZWSP,
+// U+180E). The single source of truth for trim/trimStart/trimEnd over the full Unicode set.
+fn ws_code_point(cp: u21) bool {
+    return switch (cp) {
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20 => true,
+        0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
+        0x2000...0x200A => true,
+        else => false,
+    };
+}
+
+// The code point at `bytes[i..]` decoded from UTF-8: its byte length and whether it is JS
+// whitespace. Invalid/truncated UTF-8 is treated as a single non-whitespace byte so trim never
+// stalls or reads past the slice (Talas strings are byte-oriented; a lone continuation byte is not
+// whitespace anyway). `i` MUST be < bytes.len.
+const CodePoint = struct { len: usize, ws: bool };
+fn decode_cp(bytes: []const u8, i: usize) CodePoint {
+    assert(i < bytes.len);
+    const c = bytes[i];
+    if (c < 0x80) return .{ .len = 1, .ws = ws_code_point(c) };
+    const len = std.unicode.utf8ByteSequenceLength(c) catch return .{ .len = 1, .ws = false };
+    if (i + len > bytes.len) return .{ .len = 1, .ws = false };
+    const cp = std.unicode.utf8Decode(bytes[i..][0..len]) catch return .{ .len = 1, .ws = false };
+    return .{ .len = len, .ws = ws_code_point(cp) };
+}
+
+// The [start, end) slice of `bytes` with leading (when `left`) and trailing (when `right`) JS
+// whitespace code points removed - the shared core of trim/trimStart/trimEnd. The trailing trim is
+// a forward scan (UTF-8 is not seekable backward without re-decoding) tracking the byte index just
+// past the last non-whitespace code point.
+fn js_trim(bytes: []const u8, left: bool, right: bool) []const u8 {
+    var start: usize = 0;
+    if (left) {
+        while (start < bytes.len) {
+            const cp = decode_cp(bytes, start);
+            if (!cp.ws) break;
+            start += cp.len;
+        }
+    }
+    var end: usize = bytes.len;
+    if (right) {
+        var i: usize = start;
+        end = start;
+        while (i < bytes.len) {
+            const cp = decode_cp(bytes, i);
+            i += cp.len;
+            if (!cp.ws) end = i;
+        }
+    }
+    assert(start <= end and end <= bytes.len);
+    return bytes[start..end];
+}
+
 fn string_trim(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const bytes = this_string(host, this) orelse return Value.undef;
-    const trimmed = std.mem.trim(u8, bytes, js_ws);
-    const s = value.new_string(host.heap, trimmed) catch return Value.undef;
+    const s = value.new_string(host.heap, js_trim(bytes, true, true)) catch return Value.undef;
     return Value.ref(s);
 }
 
 fn string_trim_start(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const bytes = this_string(host, this) orelse return Value.undef;
-    const trimmed = std.mem.trimStart(u8, bytes, js_ws);
-    const s = value.new_string(host.heap, trimmed) catch return Value.undef;
+    const s = value.new_string(host.heap, js_trim(bytes, true, false)) catch return Value.undef;
     return Value.ref(s);
 }
 
 fn string_trim_end(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const bytes = this_string(host, this) orelse return Value.undef;
-    const trimmed = std.mem.trimEnd(u8, bytes, js_ws);
-    const s = value.new_string(host.heap, trimmed) catch return Value.undef;
+    const s = value.new_string(host.heap, js_trim(bytes, false, true)) catch return Value.undef;
     return Value.ref(s);
 }
 
@@ -1113,6 +1165,16 @@ test "String.prototype: the expanded method battery matches the oracle on both b
         .{ "\"  hi  \".trim()", "hi" },
         .{ "\"  hi  \".trimStart()", "hi  " },
         .{ "\"  hi  \".trimEnd()", "  hi" },
+        // trim strips the FULL Unicode WhiteSpace + LineTerminator set, not just ASCII: NBSP, the
+        // U+2000-block spaces, the line/paragraph separators, the ideographic space, the BOM. The
+        // JS source carries the literal UTF-8 bytes (Zig \u{...}); the engine is byte-oriented, so
+        // trim decodes the code points it scans.
+        .{ "\"\u{00a0}\u{2028}x\u{2029}\u{3000}\".trim()", "x" },
+        .{ "\"\u{feff}\u{2003}x\t\".trimStart()", "x\t" },
+        .{ "\"\tx\u{205f}\u{1680}\".trimEnd()", "\tx" },
+        .{ "\"\u{2028}\u{00a0}\u{3000}\".trim()", "" }, // all-whitespace collapses to empty
+        // a non-whitespace near-space (U+200B ZWSP, U+0085 NEL) is NOT stripped.
+        .{ "\"\u{200b}x\u{0085}\".trim()", "\u{200b}x\u{0085}" },
         .{ "\"ab\".repeat(3)", "ababab" },
         .{ "\"ab\".repeat(0)", "" },
         // repeat's adversarial bounds: a huge FINITE count (and a finite count whose product
