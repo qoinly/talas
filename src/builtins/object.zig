@@ -62,7 +62,15 @@ fn to_property_key(host: *Host, key: Value) std.mem.Allocator.Error![]const u8 {
             // returned slice outlives the drop of `prim` on the deferred line above.
             const s = try value.to_string(host.arena, prim);
             return host.arena.dupe(u8, s);
-        } else |_| {}
+        } else |err| if (err == error.NotPrimitive) {
+            // Neither toString nor valueOf yielded a primitive: the spec "Cannot convert object to
+            // primitive value" TypeError. Stage it and signal the caller (via an error) to return
+            // its no-key default; the VM drains the staged throw and raises it. (A user method that
+            // THREW already had its exception dropped at the re-entry boundary, so that case cannot
+            // be re-raised here and falls through to a default coercion below.)
+            host.throw_error(.type_error, "Cannot convert object to primitive value");
+            return error.OutOfMemory; // a stop signal; the staged TypeError is the real throw
+        }
     }
     return value.to_string(host.arena, key);
 }
@@ -829,14 +837,10 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
     const o = common.arg_at(args, 0);
-    // O must be an object: a primitive is the spec TypeError. A non-plain object kind (an array,
-    // a function, ...) is an object too but carries no definable slots here, so it is a no-op.
-    if (!o.is(.object)) {
-        if (is_primitive(o)) {
-            host.throw_error(.type_error, "Object.defineProperty called on non-object");
-            return Value.undef;
-        }
-        return object_return_self(args);
+    // O must be an object: a primitive is the spec TypeError.
+    if (is_primitive(o)) {
+        host.throw_error(.type_error, "Object.defineProperty called on non-object");
+        return Value.undef;
     }
     // ToPropertyDescriptor: the descriptor must be an object (an array is one too); a primitive
     // descriptor is a TypeError.
@@ -845,7 +849,15 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
         host.throw_error(.type_error, "Property description must be an object");
         return Value.undef;
     }
-    const obj = o.as(Object);
+    // The definable property object behind O: a plain object is itself; a function defines on its
+    // own-property object (vivified here); any other kind (an array) carries no definable named
+    // slots in this subset, so it is a no-op.
+    const obj: *Object = if (o.is(.object))
+        o.as(Object)
+    else if (o.is(.closure))
+        value.closure_props(host.heap, o.as(value.Closure)) catch return Value.undef
+    else
+        return object_return_self(args);
     assert(obj.slots.len >= obj.shape.prop_count);
     // ToPropertyKey: coerce a non-string key (number/boolean/object via toString...) to its form.
     const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
@@ -1141,14 +1153,10 @@ fn object_from_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn object_define_properties(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const o = common.arg_at(args, 0);
-    // O must be an object: a primitive is the spec TypeError; another object kind (array,
-    // function, ...) has no definable slots here, so it is a no-op.
-    if (!o.is(.object)) {
-        if (is_primitive(o)) {
-            host.throw_error(.type_error, "Object.defineProperties called on non-object");
-            return Value.undef;
-        }
-        return object_return_self(args);
+    // O must be an object: a primitive is the spec TypeError.
+    if (is_primitive(o)) {
+        host.throw_error(.type_error, "Object.defineProperties called on non-object");
+        return Value.undef;
     }
     // ToObject(Properties): null/undefined throw; a non-object, non-null map has no own keys.
     const props = common.arg_at(args, 1);
@@ -1156,8 +1164,16 @@ fn object_define_properties(ctx: *anyopaque, _: Value, args: []const Value) Valu
         host.throw_error(.type_error, "Cannot convert undefined or null to object");
         return Value.undef;
     }
+    // The definable property object behind O: a plain object is itself, a function its own-property
+    // object; any other kind (an array) has no definable named slots here, so it is a no-op.
+    const target: *Object = if (o.is(.object))
+        o.as(Object)
+    else if (o.is(.closure))
+        value.closure_props(host.heap, o.as(value.Closure)) catch return Value.undef
+    else
+        return object_return_self(args);
     if (props.is(.object)) {
-        object_define_from(host, o.as(Object), props.as(Object)) catch return Value.undef;
+        object_define_from(host, target, props.as(Object)) catch return Value.undef;
     }
     return object_return_self(args);
 }
