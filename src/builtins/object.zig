@@ -107,16 +107,17 @@ fn object_is_prototype_of(ctx: *anyopaque, this: Value, args: []const Value) Val
 }
 
 /// Object.prototype.propertyIsEnumerable(key): is `key` an OWN enumerable property of `this`?
-/// Every own property is enumerable in this subset, so this reduces to an own-property test.
-/// The key is coerced to a string then looked up (not interned), so an adversarial computed
-/// key never grows the atom table. A non-object receiver is false.
+/// Reads the key's real enumerable bit (a non-enumerable own key, or an absent key, is false).
+/// The key is coerced to a string then looked up (not interned), so an adversarial computed key
+/// never grows the atom table. A non-object receiver is false.
 fn object_property_is_enumerable(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!this.is(.object)) return Value.from_bool(false);
     const name = value.to_string(host.arena, common.arg_at(args, 0)) catch
         return Value.from_bool(false);
     const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
-    return Value.from_bool(this.as(Object).shape.find_slot(key) != null);
+    const sf = this.as(Object).shape.find_slot_flags(key) orelse return Value.from_bool(false);
+    return Value.from_bool(sf.flags & value.attr_enumerable != 0);
 }
 
 pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
@@ -138,18 +139,20 @@ pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
 
 // ---- the Object constructor global (Object.keys/values/entries/assign/...) ----
 //
-// PROPERTY ATTRIBUTES ARE NOT MODELLED (PropKey.flags / Shape.key_flags are always 0), so
-// every own property is treated as enumerable, writable, and configurable. Consequences,
-// stated honestly: getOwnPropertyNames equals keys; getOwnPropertyDescriptor(s) always report
-// writable/enumerable/configurable true; defineProperty/defineProperties store desc.value and
-// ignore the attribute flags and any get/set accessor.
+// PROPERTY ATTRIBUTES ARE MODELLED as data-property bits (value.attr_writable/enumerable/
+// configurable) riding each shape transition. A plain assignment or object-literal key is
+// writable + enumerable + configurable; Object.defineProperty sets explicit flags (an omitted
+// attribute defaults to false). The VM set_prop honors writable (a non-writable data key is a
+// sloppy no-op), delete honors configurable (a non-configurable key cannot be removed), and the
+// enumerators split: keys/values/entries/JSON expose enumerable own keys only, while
+// getOwnPropertyNames/getOwnPropertyDescriptors report every own key. ACCESSOR (get/set)
+// descriptors are NOT modelled: a slot holds a data value, not a {get, set} pair, so
+// defineProperty with a getter/setter is out of subset (data descriptors only).
 //
-// EXTENSIBILITY is modelled: each Object carries a plain `extensible` bool (default true), and
-// each VM's set_prop add path rejects a NEW key on a non-extensible object (existing keys still
-// update). So preventExtensions/isExtensible are REAL. freeze/seal/isFrozen/isSealed are not
-// provided: they additionally need per-property non-writable/non-configurable enforcement (a
-// per-property flag threaded through the shape transitions, get/set/delete, the property IC,
-// and every enumerator on both VMs), which this subset does not model.
+// EXTENSIBILITY is modelled too: each Object carries a plain `extensible` bool (default true),
+// and each VM's set_prop add path rejects a NEW key on a non-extensible object. Object.freeze
+// clears writable + configurable on every own key and marks the object non-extensible;
+// Object.seal clears configurable and marks it non-extensible; isFrozen/isSealed test those.
 
 /// A fresh empty array (ref 1, owned by the caller), or undefined on OOM.
 fn object_empty_array(heap: *gc.Heap) Value {
@@ -262,19 +265,24 @@ fn object_order_keys(host: *Host, atoms: []u32) void {
     while (j < n_rest) : (j += 1) atoms[n_idx + j] = rest[j];
 }
 
-// Own enumerable string keys of `arg` as an array of fresh heap strings in spec OwnPropertyKeys
-// order (the shared implementation of Object.keys and Object.getOwnPropertyNames - identical
-// here because no property is non-enumerable). A non-object yields an empty array.
-fn object_own_keys(host: *Host, arg: Value) Value {
+// Own string keys of `arg` as an array of fresh heap strings in spec OwnPropertyKeys order. When
+// `enumerable_only`, non-enumerable keys are dropped (Object.keys); otherwise every own key is
+// reported (Object.getOwnPropertyNames). A non-object yields an empty array.
+fn object_own_keys(host: *Host, arg: Value, enumerable_only: bool) Value {
     if (!arg.is(.object)) return object_empty_array(host.heap);
     const obj = arg.as(Object);
     const n = obj.shape.prop_count;
     if (n == 0) return object_empty_array(host.heap);
     assert(n <= limits.property_count_max);
-    const atoms = host.arena.alloc(u32, n) catch return Value.undef; // slot-order scratch
-    _ = value.own_atoms(obj, atoms);
+    const scratch = host.arena.alloc(u32, n) catch return Value.undef; // slot-order scratch
+    const count = if (enumerable_only)
+        value.own_enum_atoms(obj, scratch)
+    else
+        value.own_atoms(obj, scratch);
+    if (count == 0) return object_empty_array(host.heap);
+    const atoms = scratch[0..count];
     object_order_keys(host, atoms);
-    const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+    const items = host.heap.gpa.alloc(Value, count) catch return Value.undef;
     var built: u32 = 0;
     for (atoms, 0..) |a, i| {
         const s = value.new_string(host.heap, host.heap.atoms.name(a)) catch
@@ -290,7 +298,8 @@ fn object_own_keys(host: *Host, arg: Value) Value {
 // in order, plus a trailing "length" when `with_length` - getOwnPropertyNames reports the
 // non-enumerable length, keys does not. Any other value yields an empty array.
 fn object_string_keys(host: *Host, arg: Value, with_length: bool) Value {
-    if (arg.is(.object)) return object_own_keys(host, arg);
+    // getOwnPropertyNames (with_length) reports every own key; keys reports enumerable only.
+    if (arg.is(.object)) return object_own_keys(host, arg, !with_length);
     const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
     if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
     const n: u32 = @intCast(indexed);
@@ -352,10 +361,12 @@ fn object_values(ctx: *anyopaque, _: Value, args: []const Value) Value {
     if (n == 0) return object_empty_array(host.heap);
     assert(n <= limits.property_count_max);
     assert(obj.slots.len >= n);
-    const atoms = host.arena.alloc(u32, n) catch return Value.undef;
-    _ = value.own_atoms(obj, atoms);
+    const scratch = host.arena.alloc(u32, n) catch return Value.undef;
+    const count = value.own_enum_atoms(obj, scratch); // enumerable own keys only
+    if (count == 0) return object_empty_array(host.heap);
+    const atoms = scratch[0..count];
     object_order_keys(host, atoms);
-    const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+    const items = host.heap.gpa.alloc(Value, count) catch return Value.undef;
     for (atoms, 0..) |a, i| {
         const slot = obj.shape.find_slot(a).?;
         assert(slot < obj.slots.len);
@@ -438,10 +449,12 @@ fn object_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
     if (n == 0) return object_empty_array(host.heap);
     assert(n <= limits.property_count_max);
     assert(obj.slots.len >= n);
-    const atoms = host.arena.alloc(u32, n) catch return Value.undef;
-    _ = value.own_atoms(obj, atoms);
+    const scratch = host.arena.alloc(u32, n) catch return Value.undef;
+    const count = value.own_enum_atoms(obj, scratch); // enumerable own keys only
+    if (count == 0) return object_empty_array(host.heap);
+    const atoms = scratch[0..count];
     object_order_keys(host, atoms);
-    const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+    const items = host.heap.gpa.alloc(Value, count) catch return Value.undef;
     var built: u32 = 0;
     for (atoms, 0..) |a, i| {
         const slot = obj.shape.find_slot(a).?;
@@ -517,10 +530,11 @@ fn object_copy_into(host: *Host, target: *Object, src: *const Object) gc.Error!v
     if (n == 0) return;
     assert(n <= limits.property_count_max);
     assert(src.slots.len >= n);
-    const atoms = host.arena.alloc(u32, n) catch return error.OutOfMemory;
-    _ = value.own_atoms(src, atoms);
-    for (atoms, 0..) |a, i| {
-        const v = src.slots[i];
+    const scratch = host.arena.alloc(u32, n) catch return error.OutOfMemory;
+    const count = value.own_enum_atoms(src, scratch); // assign copies enumerable own keys only
+    for (scratch[0..count]) |a| {
+        const slot = src.shape.find_slot(a).?;
+        const v = src.slots[slot];
         gc.dup(v); // target's slot owns its own ref; set transfers it in
         target.set(host.heap, a, v) catch |e| {
             gc.drop(host.heap, v); // set failed before moving v in: release our ref
@@ -571,25 +585,23 @@ fn object_assign(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return object_return_self(args);
 }
 
-// Read each own property of the descriptor map `descs` as a property descriptor and define
-// it on `target` (best-effort: only the data `value` is honored). For Object.create's second
-// argument.
+// Read each own enumerable property of the descriptor map `descs` as a data property descriptor
+// and define it on `target` with its attribute flags (an omitted attribute defaults to false).
+// For Object.create's second argument and Object.defineProperties.
 fn object_define_from(host: *Host, target: *Object, descs: *const Object) gc.Error!void {
     const n = descs.shape.prop_count;
     if (n == 0) return;
     assert(n <= limits.property_count_max);
     assert(descs.slots.len >= n);
-    const value_atom = try host.heap.atoms.intern(host.heap.gpa, "value");
-    const atoms = host.arena.alloc(u32, n) catch return error.OutOfMemory;
-    _ = value.own_atoms(descs, atoms);
-    for (atoms, 0..) |a, i| {
-        const desc = descs.slots[i];
-        const v = if (desc.is(.object)) desc.as(Object).get(value_atom) else Value.undef;
-        gc.dup(v);
-        target.set(host.heap, a, v) catch |e| {
-            gc.drop(host.heap, v);
-            return e;
-        };
+    const scratch = host.arena.alloc(u32, n) catch return error.OutOfMemory;
+    const count = value.own_enum_atoms(descs, scratch);
+    for (scratch[0..count]) |a| {
+        const slot = descs.shape.find_slot(a).?;
+        const dd = common.read_data_descriptor(host.heap, descs.slots[slot]);
+        if (!try common.apply_descriptor(host.heap, target, a, dd)) {
+            host.throw_error(.type_error, "Cannot define property: object is not extensible");
+            return;
+        }
     }
 }
 
@@ -622,10 +634,10 @@ fn object_create(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(obj);
 }
 
-/// Object.defineProperty(o, key, desc): store desc.value under key (a data property) and
-/// return o. The attribute flags (writable/enumerable/configurable) and any get/set accessor
-/// are ignored - not modelled. A descriptor without an own `value` leaves an existing key
-/// untouched and creates a missing key as undefined.
+/// Object.defineProperty(o, key, desc): define `key` as a data property from `desc` (its value
+/// plus the writable/enumerable/configurable bits). For a NEW key an unspecified attribute is
+/// false; a REDEFINE keeps each unspecified attribute (and value) as it was. Accessor (get/set)
+/// descriptors are out of subset.
 fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -635,27 +647,19 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     assert(obj.slots.len >= obj.shape.prop_count);
     const key = host.heap.atoms.intern(host.heap.gpa, args[1].as(value.String).bytes) catch
         return Value.undef;
-    const desc = args[2];
-    const value_atom = host.heap.atoms.intern(host.heap.gpa, "value") catch return Value.undef;
-    const has_value = desc.is(.object) and desc.as(Object).shape.find_slot(value_atom) != null;
-    if (has_value) {
-        const v = desc.as(Object).get(value_atom);
-        gc.dup(v);
-        obj.set(host.heap, key, v) catch {
-            gc.drop(host.heap, v);
-            return Value.undef;
-        };
-    } else if (obj.shape.find_slot(key) == null) {
-        obj.set(host.heap, key, Value.undef) catch return Value.undef;
+    const dd = common.read_data_descriptor(host.heap, args[2]);
+    const ok = common.apply_descriptor(host.heap, obj, key, dd) catch return Value.undef;
+    if (!ok) {
+        host.throw_error(.type_error, "Cannot define property: object is not extensible");
+        return Value.undef;
     }
     return object_return_self(args);
 }
 
-// A fresh data-property descriptor {value, writable, enumerable, configurable} for `v`. The
-// three attribute flags are hard-coded true since attributes are not modelled. Returns ref 1;
-// errdefer unwinds on any allocation failure (this helper returns an error union, unlike the
-// Value-returning native that calls it).
-fn object_descriptor_of(host: *Host, v: Value) gc.Error!Value {
+// A fresh data-property descriptor {value, writable, enumerable, configurable} for `v` with the
+// three attribute bits read from `flags`. Returns ref 1; errdefer unwinds on any allocation
+// failure (this helper returns an error union, unlike the Value-returning native that calls it).
+fn object_descriptor_of(host: *Host, v: Value, flags: u8) gc.Error!Value {
     const desc = try value.new_object(host.heap);
     errdefer gc.drop(host.heap, Value.ref(desc));
     gc.dup(v); // the descriptor's `value` slot owns its own ref
@@ -663,28 +667,31 @@ fn object_descriptor_of(host: *Host, v: Value) gc.Error!Value {
         gc.drop(host.heap, v); // set failed before moving v in: release our ref
         return e;
     };
-    try desc.set_named(host.heap, "writable", Value.from_bool(true));
-    try desc.set_named(host.heap, "enumerable", Value.from_bool(true));
-    try desc.set_named(host.heap, "configurable", Value.from_bool(true));
+    const w = flags & value.attr_writable != 0;
+    const e = flags & value.attr_enumerable != 0;
+    const c = flags & value.attr_configurable != 0;
+    try desc.set_named(host.heap, "writable", Value.from_bool(w));
+    try desc.set_named(host.heap, "enumerable", Value.from_bool(e));
+    try desc.set_named(host.heap, "configurable", Value.from_bool(c));
     return Value.ref(desc);
 }
 
 /// Object.getOwnPropertyDescriptor(o, key): for an own data property, a fresh descriptor
-/// {value, writable, enumerable, configurable} with the three flags hard-coded true (not
-/// modelled); undefined when the key is not an own property.
+/// {value, writable, enumerable, configurable} reporting the key's real attribute bits;
+/// undefined when the key is not an own property.
 fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 2 or !args[0].is(.object) or !args[1].is(.string)) return Value.undef;
     const obj = args[0].as(Object);
     const key = host.heap.atoms.lookup(args[1].as(value.String).bytes) orelse return Value.undef;
-    const slot = obj.shape.find_slot(key) orelse return Value.undef;
-    assert(slot < obj.slots.len);
-    return object_descriptor_of(host, obj.slots[slot]) catch Value.undef;
+    const sf = obj.shape.find_slot_flags(key) orelse return Value.undef;
+    assert(sf.slot < obj.slots.len);
+    return object_descriptor_of(host, obj.slots[sf.slot], sf.flags) catch Value.undef;
 }
 
-/// Object.getOwnPropertyDescriptors(o): a fresh object mapping each own key to its data
-/// descriptor {value, writable, enumerable, configurable} (the three flags hard-coded true -
-/// not modelled), mirroring the single getOwnPropertyDescriptor per key. A non-object yields a
+/// Object.getOwnPropertyDescriptors(o): a fresh object mapping each own key (enumerable or not)
+/// to its data descriptor {value, writable, enumerable, configurable} reporting the key's real
+/// attribute bits, mirroring the single getOwnPropertyDescriptor per key. A non-object yields a
 /// fresh empty object.
 fn object_get_own_descriptors(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
@@ -708,9 +715,9 @@ fn object_get_own_descriptors(ctx: *anyopaque, _: Value, args: []const Value) Va
     _ = value.own_atoms(obj, atoms);
     object_order_keys(host, atoms);
     for (atoms) |a| {
-        const slot = obj.shape.find_slot(a).?;
+        const sf = obj.shape.find_slot_flags(a).?;
         // A fresh descriptor (ref 1) whose ref transfers into `out`'s slot via set.
-        const desc = object_descriptor_of(host, obj.slots[slot]) catch {
+        const desc = object_descriptor_of(host, obj.slots[sf.slot], sf.flags) catch {
             gc.drop(host.heap, Value.ref(out));
             return Value.undef;
         };
@@ -764,30 +771,70 @@ fn object_get_own_symbols(ctx: *anyopaque, _: Value, _: []const Value) Value {
     return object_empty_array(host.heap);
 }
 
-/// Object.seal(o) / Object.freeze(o): SetIntegrityLevel marks `o` non-extensible (rejecting new
-/// keys) and would additionally clear every own property's configurable (seal) plus writable
-/// (freeze) bit. Per-property attributes are not modelled here, so only the extensibility half
-/// is enforced; the integrity-level reporting follows the same approximation (see isSealed).
-/// Returns `o` unchanged for a non-object argument (the spec's pass-through since ES2015).
-fn object_set_integrity(ctx: *anyopaque, _: Value, args: []const Value) Value {
-    _ = ctx;
-    if (args.len >= 1 and args[0].is(.object)) args[0].as(Object).extensible = false;
+/// Object.seal(o): SetIntegrityLevel(sealed) clears every own key's configurable bit and marks
+/// `o` non-extensible (rejecting new keys), then returns o. A non-object passes through unchanged
+/// (the spec's pass-through since ES2015).
+fn object_seal(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (args.len >= 1 and args[0].is(.object)) {
+        const o = args[0].as(Object);
+        value.clear_attrs(host.heap, o, value.attr_configurable) catch return Value.undef;
+        o.extensible = false;
+    }
     return object_return_self(args);
 }
 
-/// Object.isSealed(o) / Object.isFrozen(o): TestIntegrityLevel. A non-object is sealed and
-/// frozen (true) - a primitive has no own properties to reconfigure. For an object: an
-/// extensible object is never sealed/frozen; a non-extensible one is reported sealed/frozen iff
-/// it carries NO own property (an empty non-extensible object is vacuously both). A non-empty
-/// object cannot be reported reliably without per-property configurable/writable bits, which
-/// this subset does not model, so it conservatively reports false there.
-fn object_is_integrity(ctx: *anyopaque, _: Value, args: []const Value) Value {
+/// Object.freeze(o): SetIntegrityLevel(frozen) clears every own key's writable AND configurable
+/// bit and marks `o` non-extensible, then returns o. A non-object passes through unchanged.
+fn object_freeze(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (args.len >= 1 and args[0].is(.object)) {
+        const o = args[0].as(Object);
+        value.clear_attrs(host.heap, o, value.attr_writable | value.attr_configurable) catch
+            return Value.undef;
+        o.extensible = false;
+    }
+    return object_return_self(args);
+}
+
+// Is every own key of `o` non-configurable (and, when `also_non_writable`, non-writable)? The
+// per-key half of TestIntegrityLevel, an alloc-free walk of the shape chain. Vacuously true for
+// an object with no own keys.
+fn all_keys_locked(o: *const Object, also_non_writable: bool) bool {
+    var cur: ?*const value.Shape = o.shape;
+    var depth: u32 = 0;
+    while (cur) |s| : (cur = s.parent) {
+        if (s.parent == null) break; // the root carries no key
+        assert(depth < limits.shape_depth_max);
+        depth += 1;
+        if (s.key_flags & value.attr_configurable != 0) return false;
+        if (also_non_writable and s.key_flags & value.attr_writable != 0) return false;
+    }
+    return true;
+}
+
+/// Object.isSealed(o): TestIntegrityLevel(sealed). A non-object is sealed (true) - a primitive
+/// has no own properties to reconfigure. An object is sealed iff it is non-extensible and every
+/// own key is non-configurable (an empty non-extensible object is vacuously sealed).
+fn object_is_sealed(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
     const a = common.arg_at(args, 0);
     if (a.is(.array)) return Value.from_bool(false); // an array stays extensible in this model
     if (!a.is(.object)) return Value.from_bool(true);
-    const obj = a.as(Object);
-    return Value.from_bool(!obj.extensible and obj.shape.prop_count == 0);
+    const o = a.as(Object);
+    return Value.from_bool(!o.extensible and all_keys_locked(o, false));
+}
+
+/// Object.isFrozen(o): TestIntegrityLevel(frozen). A non-object is frozen (true). An object is
+/// frozen iff it is non-extensible and every own key is non-configurable AND non-writable (an
+/// empty non-extensible object is vacuously frozen).
+fn object_is_frozen(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    _ = ctx;
+    const a = common.arg_at(args, 0);
+    if (a.is(.array)) return Value.from_bool(false); // an array stays extensible in this model
+    if (!a.is(.object)) return Value.from_bool(true);
+    const o = a.as(Object);
+    return Value.from_bool(!o.extensible and all_keys_locked(o, true));
 }
 
 // SameValue(a, b): like `===`, except NaN equals NaN and +0 does NOT equal -0. Pure.
@@ -910,10 +957,10 @@ pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         "getOwnPropertySymbols",
         Value.from_native(&object_get_own_symbols),
     );
-    try obj.set_named(heap, "seal", Value.from_native(&object_set_integrity));
-    try obj.set_named(heap, "freeze", Value.from_native(&object_set_integrity));
-    try obj.set_named(heap, "isSealed", Value.from_native(&object_is_integrity));
-    try obj.set_named(heap, "isFrozen", Value.from_native(&object_is_integrity));
+    try obj.set_named(heap, "seal", Value.from_native(&object_seal));
+    try obj.set_named(heap, "freeze", Value.from_native(&object_freeze));
+    try obj.set_named(heap, "isSealed", Value.from_native(&object_is_sealed));
+    try obj.set_named(heap, "isFrozen", Value.from_native(&object_is_frozen));
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on the intrinsic
     obj.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
         gc.drop(heap, Value.ref(proto)); // the orphaned dup; obj's errdefer drops obj
@@ -1095,4 +1142,36 @@ test "engine: Object prototype methods, key ordering, symbols, and integrity" {
     try std.testing.expect(engine.completion().as_bool());
     try engine.run("Object.getPrototypeOf(0) === Number.prototype;");
     try std.testing.expect(engine.completion().as_bool());
+}
+
+test "property attributes: the defineProperty/freeze/seal battery matches the oracle dual" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // A non-writable, non-enumerable, non-configurable data property and its consequences across
+    // the reflection surface, then freeze/seal integrity. Each case ends in a string so both
+    // backends' completions compare byte-for-byte and the heap returns to the registered baseline.
+    const def = "var o={};Object.defineProperty(o,\"x\"," ++
+        "{value:5,writable:false,enumerable:false,configurable:false});";
+    const cases = [_][2][]const u8{
+        .{ def ++ "String(o.x)", "5" }, // the descriptor value is read back
+        .{ def ++ "o.x=9;String(o.x)", "5" }, // a non-writable data key: the write is a no-op
+        .{ def ++ "String(Object.keys(o).length)", "0" }, // non-enumerable: keys omits it
+        .{ def ++ "String(Object.getOwnPropertyNames(o))", "x" }, // names reports it
+        .{ def ++ "var d=Object.getOwnPropertyDescriptor(o,\"x\");" ++
+            "String(d.value)+\",\"+String(d.writable)+\",\"+" ++
+            "String(d.enumerable)+\",\"+String(d.configurable)", "5,false,false,false" },
+        .{ def ++ "String(delete o.x)+\":\"+String(o.x)", "false:5" }, // non-configurable: stays
+        // a plain property is writable + enumerable + configurable.
+        .{ "var d=Object.getOwnPropertyDescriptor({a:1},\"a\");" ++
+            "String(d.writable&&d.enumerable&&d.configurable)", "true" },
+        .{ "var o2={a:1};Object.freeze(o2);String(Object.isFrozen(o2))", "true" },
+        .{ "var o2={a:1};Object.freeze(o2);o2.a=9;String(o2.a)", "1" }, // frozen: write no-op
+        .{ "var o3={a:1};Object.seal(o3);String(Object.isSealed(o3))", "true" },
+        .{ "var o3={a:1};Object.seal(o3);String(Object.isFrozen(o3))", "false" }, // stays writable
+        .{ "var o3={a:1};Object.seal(o3);o3.a=9;String(o3.a)", "9" }, // sealed: a write still lands
+        // JSON.stringify serializes only enumerable own keys.
+        .{ "var o={};Object.defineProperty(o,\"x\",{value:5,enumerable:false});" ++
+            "o.y=7;JSON.stringify(o)", "{\"y\":7}" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

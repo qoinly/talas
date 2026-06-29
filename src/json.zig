@@ -326,20 +326,18 @@ fn write_object(
     gap: []const u8,
 ) StringifyError!void {
     try buf.append(arena, '{');
-    // Own keys in insertion order: slot_index IS the insertion order (add-only subset). Walk
-    // the shape chain (newest-first) into a slot-indexed scratch, then emit slots in order.
+    // Own keys in insertion order: slot_index IS the insertion order (add-only subset). Snapshot
+    // each key and its attribute flags by slot, then emit slots in order, skipping the
+    // non-enumerable ones (JSON.stringify serializes only enumerable own properties).
     const n = obj.shape.prop_count;
     assert(obj.slots.len >= n);
     const keys = try arena.alloc(u32, n);
-    var cur: ?*const value.Shape = obj.shape;
-    while (cur) |s| : (cur = s.parent) {
-        if (s.parent == null) break; // a root (or proto-root) shape carries no key
-        assert(s.slot_index < n);
-        keys[s.slot_index] = s.key_atom;
-    }
+    const flags = try arena.alloc(u8, n);
+    _ = value.own_atoms_flags(obj, keys, flags);
     var emitted: u32 = 0;
     var i: u32 = 0;
     while (i < n) : (i += 1) {
+        if (flags[i] & value.attr_enumerable == 0) continue; // non-enumerable: omitted
         const val = obj.slots[i];
         // An undefined or function-valued own property is omitted (spec behavior).
         if (val.is(.undef) or val.is(.native) or val.is(.closure)) continue;

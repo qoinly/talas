@@ -342,10 +342,25 @@ pub fn object_construct_handler(o: *const Object, atoms: *const atom.AtomTable) 
     return if (v.is(.native)) v.as_native() else null;
 }
 
+/// Property attribute bits packed into Shape.key_flags and PropKey.flags. A normal property
+/// (plain assignment, object literal) carries all three; Object.defineProperty/freeze/seal can
+/// clear any of them. Two objects adding the same key with different attributes fork to distinct
+/// shapes (the shape-hash key includes flags), so the bits ride the shape with no per-object cost.
+pub const attr_writable: u8 = 1;
+pub const attr_enumerable: u8 = 2;
+pub const attr_configurable: u8 = 4;
+pub const attr_default: u8 = attr_writable | attr_enumerable | attr_configurable;
+
+// The lazy atom->slot hash packs the slot in the low bits and the key_flags above it, so a
+// hashed shape answers find_slot_flags without a chain walk. property_count_max is 1024, so a
+// slot needs 11 bits; 16 leaves ample room and keeps the unpack a pair of constant shifts.
+const hashed_slot_bits: u5 = 16;
+const hashed_slot_mask: u32 = (1 << hashed_slot_bits) - 1;
+
 /// The transition-table key: the parent shape's stable id, the atom of the property
-/// being added, and its flags (always 0 in this subset). All integers, so AutoHashMap hashes the
-/// fields directly. parent_id (not a *Shape) keeps the key computable at free time
-/// with no pointer deref.
+/// being added, and its attribute flags. All integers, so AutoHashMap hashes the fields
+/// directly. parent_id (not a *Shape) keeps the key computable at free time with no pointer
+/// deref. The flags participate in the key, so a different-attributes add forks a new shape.
 pub const PropKey = struct { parent_id: u64, key_atom: u32, flags: u8 };
 
 /// A hidden class: the shared layout of every object that reached it by adding the same
@@ -358,16 +373,17 @@ pub const Shape = struct {
     parent: ?*Shape = null, // OWNING; null only for the root empty shape
     parent_id: u64 = 0, // denormalized parent.id, so free_cell prunes the hash deref-free
     key_atom: u32 = 0, // the property this shape adds vs its parent (unused on the root)
-    key_flags: u8 = 0, // property attributes; always 0 in this subset
+    key_flags: u8 = 0, // attr_writable|attr_enumerable|attr_configurable for the added key
     proto: ?*Object = null, // OWNING; null while the subset has no prototypes
     slot_index: u32 = 0, // the slot this shape's key occupies
     prop_count: u32 = 0, // own-property count (== parent-chain depth in the add-only subset)
     hashed: ?std.AutoHashMapUnmanaged(u32, u32) = null, // lazy atom->slot, built past a threshold
 
     /// The slot for `key`, or null if absent. Consults the lazy table if built, else
-    /// walks the parent chain. Pure + allocator-free, so Object.get stays const.
+    /// walks the parent chain. Pure + allocator-free, so Object.get stays const. The lazy
+    /// table packs flags above the slot, so a hit masks off the slot bits.
     pub fn find_slot(self: *const Shape, key: u32) ?u32 {
-        if (self.hashed) |*h| return h.get(key);
+        if (self.hashed) |*h| return if (h.get(key)) |p| p & hashed_slot_mask else null;
         var cur: *const Shape = self;
         var depth: u32 = 0;
         while (cur.parent) |p| {
@@ -378,7 +394,31 @@ pub const Shape = struct {
         }
         return null;
     }
+
+    /// The slot AND attribute flags for `key`, or null if absent. The flag read rides the same
+    /// walk (or lazy-table lookup) as find_slot, so the VM checks writable/configurable without
+    /// a second pass. Pure + allocator-free.
+    pub fn find_slot_flags(self: *const Shape, key: u32) ?SlotFlags {
+        if (self.hashed) |*h| {
+            const packed_v = h.get(key) orelse return null;
+            const f: u8 = @intCast(packed_v >> hashed_slot_bits);
+            return .{ .slot = packed_v & hashed_slot_mask, .flags = f };
+        }
+        var cur: *const Shape = self;
+        var depth: u32 = 0;
+        while (cur.parent) |p| {
+            assert(depth < limits.shape_depth_max);
+            depth += 1;
+            if (cur.key_atom == key) return .{ .slot = cur.slot_index, .flags = cur.key_flags };
+            cur = p;
+        }
+        return null;
+    }
 };
+
+/// A resolved property location: its slot index and attribute flags. The value-carrying half
+/// of find_slot_flags, so the VM and the Object reflection statics share one decode.
+pub const SlotFlags = struct { slot: u32, flags: u8 };
 
 pub const Object = struct {
     header: gc.GCHeader align(header_align),
@@ -416,7 +456,8 @@ pub const Object = struct {
         }
         const n = self.shape.prop_count;
         if (n >= limits.property_count_max) return error.PropertyCountExceeded;
-        const child = try get_or_create_child(heap, self.shape, key, 0);
+        // A plain assignment / object-literal key is writable + enumerable + configurable.
+        const child = try get_or_create_child(heap, self.shape, key, attr_default);
         // Fill reserved presize capacity in place; otherwise grow by one slot. The
         // reserved slot holds undef (a no-GC immediate), so it needs no drop.
         if (self.slots.len <= n) {
@@ -497,7 +538,8 @@ fn build_hashed(gpa: std.mem.Allocator, shape: *Shape) void {
         if (s.parent == null) break; // the root carries no key
         assert(depth < limits.shape_depth_max);
         depth += 1;
-        map.put(gpa, s.key_atom, s.slot_index) catch {
+        const packed_v = s.slot_index | (@as(u32, s.key_flags) << hashed_slot_bits);
+        map.put(gpa, s.key_atom, packed_v) catch {
             map.deinit(gpa);
             return;
         };
@@ -867,6 +909,50 @@ pub fn own_atoms(obj: *const Object, out: []u32) u32 {
     return n;
 }
 
+/// Like own_atoms, but also records each key's attribute flags at its slot index. For the
+/// reflection statics that report descriptors (getOwnPropertyDescriptor(s)) and the shape
+/// rebuilders (delete/set_proto/freeze) that must carry every surviving key's flags forward.
+pub fn own_atoms_flags(obj: *const Object, out_keys: []u32, out_flags: []u8) u32 {
+    const n = obj.shape.prop_count;
+    assert(out_keys.len >= n);
+    assert(out_flags.len >= n);
+    var cur: ?*const Shape = obj.shape;
+    var depth: u32 = 0;
+    while (cur) |s| : (cur = s.parent) {
+        if (s.parent == null) break; // the root carries no key
+        assert(depth < limits.shape_depth_max);
+        depth += 1;
+        assert(s.slot_index < n);
+        out_keys[s.slot_index] = s.key_atom;
+        out_flags[s.slot_index] = s.key_flags;
+    }
+    return n;
+}
+
+/// Fill `out[0..count]` with `obj`'s own ENUMERABLE property atoms in insertion (slot) order,
+/// returning count (<= prop_count). The newest-first walk visits slots high-to-low; enumerable
+/// atoms are laid into the tail of `out` (which lands them in ascending slot order) then shifted
+/// to the front. For Object.keys/values/entries and JSON.stringify (enumerable own keys only).
+pub fn own_enum_atoms(obj: *const Object, out: []u32) u32 {
+    const n = obj.shape.prop_count;
+    assert(out.len >= n);
+    var cur: ?*const Shape = obj.shape;
+    var depth: u32 = 0;
+    var w: u32 = n; // fill downward from the top of the used region
+    while (cur) |s| : (cur = s.parent) {
+        if (s.parent == null) break; // the root carries no key
+        assert(depth < limits.shape_depth_max);
+        depth += 1;
+        if (s.key_flags & attr_enumerable != 0) {
+            w -= 1;
+            out[w] = s.key_atom; // larger slots written first -> out[w..n] is ascending slot order
+        }
+    }
+    const count = n - w;
+    if (w > 0 and count > 0) std.mem.copyForwards(u32, out[0..count], out[w..n]);
+    return count;
+}
+
 /// Re-root `obj`'s shape chain onto `new_proto`, preserving its own keys in insertion
 /// order so the existing slots stay valid, then replace `obj.shape`. Sibling objects that
 /// share the old shape are untouched - a fresh chain is built rather than mutated in place.
@@ -880,10 +966,12 @@ pub fn set_proto(heap: *gc.Heap, obj: *Object, new_proto: ?*Object) gc.Error!voi
     if (n > 0) {
         const atoms = try heap.gpa.alloc(u32, n); // slot-order snapshot of the old chain
         defer heap.gpa.free(atoms);
-        _ = own_atoms(obj, atoms);
+        const flags = try heap.gpa.alloc(u8, n);
+        defer heap.gpa.free(flags);
+        _ = own_atoms_flags(obj, atoms, flags); // re-rooting preserves each key's attributes
         var i: u32 = 0;
         while (i < n) : (i += 1) {
-            const child = try get_or_create_child(heap, tip, atoms[i], 0);
+            const child = try get_or_create_child(heap, tip, atoms[i], flags[i]);
             gc.drop(heap, Value.ref(tip)); // the child owns tip as its parent now
             tip = child;
         }
@@ -956,9 +1044,9 @@ pub fn has_property(heap: *gc.Heap, o: *const Object, key: u32) bool {
     return object_proto_lookup(heap, o, key) != null;
 }
 
-/// Remove own property `atom` from `obj`, returning whether it is now absent (always true in
-/// this subset: every own property is configurable, and an already-absent key is a no-op
-/// success). REAL removal: the object transitions to a freshly built shape carrying every
+/// Remove own property `atom` from `obj`, returning whether it is now absent. An already-absent
+/// key is a no-op success (true); a non-configurable key cannot be removed and reports false (it
+/// stays). REAL removal: the object transitions to a freshly built shape carrying every
 /// OTHER key in insertion order (shared via the shape-hash when an equal layout already
 /// exists), and the removed slot's value ref is dropped exactly once. Leak-safe: on error
 /// `obj` is left exactly as it was (the new slot buffer holds only copied bit-patterns, whose
@@ -966,25 +1054,30 @@ pub fn has_property(heap: *gc.Heap, o: *const Object, key: u32) bool {
 /// (possibly shared) shape is released, the compacted slot buffer replaces the old one, and
 /// the heap byte total is adjusted for the shrink.
 pub fn delete_key(heap: *gc.Heap, obj: *Object, key: u32) gc.Error!bool {
-    const old_slot = obj.shape.find_slot(key) orelse return true; // absent: nothing to remove
+    const sf = obj.shape.find_slot_flags(key) orelse return true; // absent: nothing to remove
+    if (sf.flags & attr_configurable == 0) return false; // non-configurable: the key stays
+    const old_slot = sf.slot;
     const n = obj.shape.prop_count;
     assert(n > 0);
     assert(old_slot < n);
-    // Snapshot the current key layout in slot order before the shape is rebuilt.
+    // Snapshot the current key layout (atoms + flags) in slot order before the shape is rebuilt.
     const keys = try heap.gpa.alloc(u32, n);
     defer heap.gpa.free(keys);
-    _ = own_atoms(obj, keys);
+    const flags = try heap.gpa.alloc(u8, n);
+    defer heap.gpa.free(flags);
+    _ = own_atoms_flags(obj, keys, flags);
     // The compacted slot buffer: one fewer entry, the surviving values re-laid in key order.
     const new_slots: []Value = if (n > 1) try heap.gpa.alloc(Value, n - 1) else &.{};
     errdefer if (n > 1) heap.gpa.free(new_slots);
-    // Build the new shape chain from a fresh proto-root, preserving every key but `key`.
+    // Build the new shape chain from a fresh proto-root, preserving every key but `key` with its
+    // attribute flags intact (a deleted key must not silently reset its siblings' attributes).
     var tip = try proto_root(heap, obj.shape.proto); // ref 1, owns its proto edge
     errdefer gc.drop(heap, Value.ref(tip));
     var dst: u32 = 0;
     var i: u32 = 0;
     while (i < n) : (i += 1) {
         if (keys[i] == key) continue;
-        const child = try get_or_create_child(heap, tip, keys[i], 0);
+        const child = try get_or_create_child(heap, tip, keys[i], flags[i]);
         gc.drop(heap, Value.ref(tip)); // the child owns tip as its parent now
         tip = child;
         assert(dst < n - 1);
@@ -1009,6 +1102,105 @@ pub fn delete_key(heap: *gc.Heap, obj: *Object, key: u32) gc.Error!bool {
     heap.account_alloc((n - 1) * @sizeOf(Value));
     assert(obj.slots.len >= obj.shape.prop_count);
     return true;
+}
+
+/// Rebuild `obj`'s shape chain so `target_key` carries `target_flags`, every other key keeping
+/// its own flags. The slot layout (order and indices) is unchanged, so `obj.slots` stays valid;
+/// only the shape's attribute bits move. The single failure point is the chain rebuild, which
+/// leaves `obj` untouched on error. The caller guarantees `target_key` is an own key.
+fn reshape_one(heap: *gc.Heap, obj: *Object, target_key: u32, target_flags: u8) gc.Error!void {
+    const n = obj.shape.prop_count;
+    assert(n > 0);
+    const keys = try heap.gpa.alloc(u32, n);
+    defer heap.gpa.free(keys);
+    const flags = try heap.gpa.alloc(u8, n);
+    defer heap.gpa.free(flags);
+    _ = own_atoms_flags(obj, keys, flags);
+    var tip = try proto_root(heap, obj.shape.proto); // ref 1, owns its proto edge
+    errdefer gc.drop(heap, Value.ref(tip));
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        const f = if (keys[i] == target_key) target_flags else flags[i];
+        const child = try get_or_create_child(heap, tip, keys[i], f);
+        gc.drop(heap, Value.ref(tip)); // the child owns tip as its parent now
+        tip = child;
+    }
+    assert(tip.prop_count == n);
+    gc.drop(heap, Value.ref(obj.shape)); // release the old (possibly shared) shape
+    obj.shape = tip; // transfers tip's ref to the object; slots unchanged
+    assert(obj.slots.len >= obj.shape.prop_count);
+}
+
+/// Define `key` on `obj` with explicit attribute `flags` and value `v` (the Object.defineProperty
+/// data-descriptor primitive, distinct from plain assignment). An existing key with the SAME flags
+/// overwrites its value in place; an existing key with DIFFERENT flags rebuilds the shape (slots
+/// preserved) before the value swap; a new key transitions the shape carrying `flags`. The caller
+/// still owns `v` on the error path (the shape rebuild and slot grow fail before `v` is moved in).
+pub fn define(heap: *gc.Heap, obj: *Object, key: u32, v: Value, flags: u8) gc.Error!void {
+    assert(obj.slots.len >= obj.shape.prop_count);
+    if (obj.shape.find_slot_flags(key)) |sf| {
+        if (sf.flags != flags) try reshape_one(heap, obj, key, flags); // fails before v moves
+        const slot = obj.shape.find_slot(key).?; // the slot index is unchanged by a reshape
+        assert(slot < obj.slots.len);
+        const old = obj.slots[slot];
+        obj.slots[slot] = v;
+        gc.drop(heap, old);
+        return;
+    }
+    const n = obj.shape.prop_count;
+    if (n >= limits.property_count_max) return error.PropertyCountExceeded;
+    const child = try get_or_create_child(heap, obj.shape, key, flags);
+    if (obj.slots.len <= n) {
+        const new_slots = heap.gpa.realloc(obj.slots, n + 1) catch |e| {
+            gc.drop(heap, Value.ref(child));
+            return e;
+        };
+        obj.slots = new_slots;
+        heap.account_alloc(@sizeOf(Value));
+    }
+    assert(n < obj.slots.len);
+    obj.slots[n] = v;
+    gc.drop(heap, Value.ref(obj.shape)); // release the old shape (child holds it as parent)
+    obj.shape = child;
+    assert(obj.slots.len >= obj.shape.prop_count);
+    if (child.prop_count >= limits.shape_hashed_threshold and child.hashed == null) {
+        build_hashed(heap.gpa, child); // best-effort: on OOM find_slot still walks
+    }
+}
+
+/// Clear the `mask` attribute bits from every own key of `obj` (the SetIntegrityLevel primitive:
+/// Object.seal clears configurable, Object.freeze clears writable + configurable). One shape
+/// rebuild for all keys; the slot layout is unchanged. A no-op (no rebuild) when no key carries
+/// any masked bit, so a re-freeze of an already-frozen object allocates nothing. On error `obj`
+/// is left exactly as it was.
+pub fn clear_attrs(heap: *gc.Heap, obj: *Object, mask: u8) gc.Error!void {
+    const n = obj.shape.prop_count;
+    if (n == 0) return;
+    const keys = try heap.gpa.alloc(u32, n);
+    defer heap.gpa.free(keys);
+    const flags = try heap.gpa.alloc(u8, n);
+    defer heap.gpa.free(flags);
+    _ = own_atoms_flags(obj, keys, flags);
+    var any = false;
+    for (flags) |f| {
+        if (f & mask != 0) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) return; // already at or below the target integrity level
+    var tip = try proto_root(heap, obj.shape.proto); // ref 1, owns its proto edge
+    errdefer gc.drop(heap, Value.ref(tip));
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        const child = try get_or_create_child(heap, tip, keys[i], flags[i] & ~mask);
+        gc.drop(heap, Value.ref(tip));
+        tip = child;
+    }
+    assert(tip.prop_count == n);
+    gc.drop(heap, Value.ref(obj.shape));
+    obj.shape = tip;
+    assert(obj.slots.len >= obj.shape.prop_count);
 }
 
 /// Resolve `atom` along an OBJECT receiver's prototype chain: start at the receiver's

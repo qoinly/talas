@@ -1054,12 +1054,24 @@ pub const Vm = struct {
                 return self.push(v);
             }
         }
-        // A non-extensible object rejects a NEW key: the add is a silent no-op (sloppy-mode
-        // semantics) and the popped value is left as the assignment's result. An existing key
-        // (own_slot above, or find_slot here) still overwrites via o.set's in-place path.
-        if (!o.extensible and o.shape.find_slot(ic.atom) == null) return self.push(v);
-        // Miss: a new key transitions the shape, an existing key overwrites (o.set fails
-        // before moving v, so v is still owned on the error path); then warm the result.
+        // IC miss: one find_slot_flags walk resolves the key and its attributes. An existing key
+        // overwrites in place when writable, else the assignment is a silent no-op (sloppy-mode;
+        // a strict-mode TypeError is out of subset). Only a writable slot is warmed, so the
+        // own-write IC hit above (which writes blind) can only ever cache a writable slot.
+        if (o.shape.find_slot_flags(ic.atom)) |sf| {
+            if (sf.flags & value.attr_writable == 0) return self.push(v);
+            assert(sf.slot < o.slots.len);
+            const old = o.slots[sf.slot];
+            o.slots[sf.slot] = v;
+            gc.drop(self.heap, old);
+            ic.warm_own(o.shape.id, sf.slot);
+            gc.dup(v); // the original ref moved into the slot; the result keeps its own
+            return self.push(v);
+        }
+        // A new key on a non-extensible object is a silent no-op; the popped value is the result.
+        if (!o.extensible) return self.push(v);
+        // A new key transitions the shape (o.set fails before moving v, so v is still owned on
+        // the error path) with default writable attributes; then warm the result.
         o.set(self.heap, ic.atom, v) catch |e| {
             gc.drop(self.heap, v);
             return e;
@@ -1375,33 +1387,36 @@ pub const Vm = struct {
         return self.heap.atoms.lookup(s);
     }
 
-    // `delete obj.atom`: remove the own property and push true (true even when absent, since
-    // every own property in this subset is configurable). A non-object receiver has no own
-    // properties, so the delete is a vacuous success.
+    // `delete obj.atom`: remove the own property and push the result. A configurable (or absent)
+    // key deletes and pushes true; a non-configurable key cannot be removed and pushes false
+    // (sloppy mode). A non-object receiver has no own properties, so the delete is a vacuous true.
     fn exec_delete_prop(self: *Vm, chunk: *const bc.Chunk, site: u32) Error!void {
         assert(site < chunk.prop_ic.len);
         const atom_id = chunk.prop_ic[site].atom;
         const obj = self.pop();
         defer gc.drop(self.heap, obj);
-        if (obj.is(.object)) {
-            _ = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
-        }
-        self.push(Value.from_bool(true));
+        const ok = if (obj.is(.object))
+            try value.delete_key(self.heap, obj.as(value.Object), atom_id)
+        else
+            true;
+        self.push(Value.from_bool(ok));
     }
 
-    // `delete obj[key]`: resolve the key to its atom and remove the own property, pushing true.
-    // A key that was never interned (so it is no object's property) is a vacuous success.
+    // `delete obj[key]`: resolve the key to its atom and remove the own property, pushing the
+    // result (false for a non-configurable key, else true). A key that was never interned (so it
+    // is no object's property) is a vacuous success.
     fn exec_delete_index(self: *Vm) Error!void {
         const key = self.pop();
         const obj = self.pop();
         defer gc.drop(self.heap, key);
         defer gc.drop(self.heap, obj);
+        var ok = true;
         if (obj.is(.object)) {
             if (try self.key_atom_lookup(key)) |atom_id| {
-                _ = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
+                ok = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
             }
         }
-        self.push(Value.from_bool(true));
+        self.push(Value.from_bool(ok));
     }
 
     fn drop_slice(self: *Vm, values: []const Value) void {

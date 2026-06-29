@@ -862,10 +862,11 @@ pub const VmReg = struct {
                 // the boolean result write, so a dst aliasing the object register is safe.
                 const atom_id = frame.chunk.prop_ic[i.b].atom;
                 const obj = self.reg[base + i.a];
-                if (obj.is(.object)) {
-                    _ = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
-                }
-                self.write(base + i.dst, Value.from_bool(true));
+                const ok = if (obj.is(.object))
+                    try value.delete_key(self.heap, obj.as(value.Object), atom_id)
+                else
+                    true;
+                self.write(base + i.dst, Value.from_bool(ok));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -873,12 +874,13 @@ pub const VmReg = struct {
                 const i = code[ip];
                 self.fuel -|= 1;
                 const obj = self.reg[base + i.a];
+                var ok = true;
                 if (obj.is(.object)) {
                     if (try self.key_atom_lookup(self.reg[base + i.b])) |atom_id| {
-                        _ = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
+                        ok = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
                     }
                 }
-                self.write(base + i.dst, Value.from_bool(true));
+                self.write(base + i.dst, Value.from_bool(ok));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -1944,10 +1946,22 @@ pub const VmReg = struct {
                 return;
             }
         }
-        // A non-extensible object rejects a NEW key: the add is a silent no-op (sloppy-mode
-        // semantics); v stays owned by its register as the assignment's result. An existing
-        // key (own_slot above, or find_slot here) still overwrites via o.set's in-place path.
-        if (!o.extensible and o.shape.find_slot(ic.atom) == null) return;
+        // IC miss: one find_slot_flags walk resolves the key and its attributes. An existing key
+        // overwrites in place when writable, else the assignment is a silent no-op (sloppy-mode;
+        // a strict-mode TypeError is out of subset). Only a writable slot is warmed, so the
+        // own-write IC hit above (which writes blind) can only ever cache a writable slot.
+        if (o.shape.find_slot_flags(ic.atom)) |sf| {
+            if (sf.flags & value.attr_writable == 0) return; // non-writable data key: no-op
+            assert(sf.slot < o.slots.len);
+            const old = o.slots[sf.slot];
+            gc.dup(v); // the object slot owns its own ref; v stays in the register
+            o.slots[sf.slot] = v;
+            gc.drop(self.heap, old);
+            ic.warm_own(o.shape.id, sf.slot);
+            return;
+        }
+        // A new key on a non-extensible object is a silent no-op; v stays owned by its register.
+        if (!o.extensible) return;
         gc.dup(v); // dup before set takes the ref; drop it back on the error path
         o.set(self.heap, ic.atom, v) catch |e| {
             gc.drop(self.heap, v);
