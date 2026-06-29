@@ -9,12 +9,30 @@ const gc = @import("../gc.zig");
 
 const Value = value.Value;
 
-/// A data property descriptor read from a defineProperty descriptor object: whether it carries a
-/// `value` (and that value, borrowed - the caller dups before storing), `present` (which attribute
-/// bits the descriptor actually specifies), and `flags` (the truthiness of those specified bits).
-/// The present/flags split lets a redefine PRESERVE an unspecified attribute instead of clearing
-/// it. Accessor (get/set) descriptors are out of subset, so only the data half is read.
-pub const DataDescriptor = struct { has_value: bool, value: Value, present: u8, flags: u8 };
+/// A property descriptor read from a defineProperty descriptor object. The DATA half: whether it
+/// carries a `value` (and that value, borrowed - the caller dups before storing), `present` (which
+/// of writable/enumerable/configurable the descriptor specifies), and `flags` (the truthiness of
+/// those specified bits). The ACCESSOR half: whether it carries a `get`/`set` (and that value,
+/// borrowed and callable-or-undefined). The present/flags split lets a redefine PRESERVE an
+/// unspecified attribute instead of clearing it. A descriptor with any get/set is an ACCESSOR
+/// descriptor (descriptor_is_accessor), mutually exclusive per spec with value/writable - the
+/// caller (Object.defineProperty) enforces that exclusion and the callability of get/set.
+pub const DataDescriptor = struct {
+    has_value: bool,
+    value: Value,
+    present: u8,
+    flags: u8,
+    has_get: bool = false,
+    get: Value = Value.undef,
+    has_set: bool = false,
+    set: Value = Value.undef,
+};
+
+/// Whether `d` is an ACCESSOR descriptor: it specifies a `get` or a `set`. Such a descriptor
+/// stores an Accessor cell (attr_accessor) rather than a data value.
+pub fn descriptor_is_accessor(d: DataDescriptor) bool {
+    return d.has_get or d.has_set;
+}
 
 // `obj`'s `name` property by the ordinary [[Get]] (own slot, else the prototype chain), or null
 // when no object on the chain carries it. Looked up (never interned), so a descriptor missing a
@@ -56,6 +74,17 @@ pub fn read_data_descriptor(heap: *gc.Heap, desc: Value) DataDescriptor {
     read_attr(heap, o, "writable", value.attr_writable, &d);
     read_attr(heap, o, "enumerable", value.attr_enumerable, &d);
     read_attr(heap, o, "configurable", value.attr_configurable, &d);
+    // The accessor half: a present `get`/`set` (own or inherited) makes this an accessor
+    // descriptor. The value is borrowed and read verbatim - the caller validates it is callable
+    // or undefined (a TypeError otherwise) before any Accessor cell is built.
+    if (descriptor_get(heap, o, "get")) |g| {
+        d.has_get = true;
+        d.get = g;
+    }
+    if (descriptor_get(heap, o, "set")) |s| {
+        d.has_set = true;
+        d.set = s;
+    }
     return d;
 }
 
@@ -74,17 +103,66 @@ pub fn apply_descriptor(
 ) gc.Error!bool {
     const existing = obj.shape.find_slot_flags(key);
     if (existing == null and !obj.extensible) return false; // no new key on a non-extensible object
-    const base: u8 = if (existing) |sf| sf.flags else 0;
+    if (descriptor_is_accessor(dd)) return apply_accessor(heap, obj, key, dd, existing);
+    // A data descriptor: a redefine of an accessor key clears the accessor bit and (absent an
+    // explicit value) resets the stored value to undefined, never reading the old Accessor cell
+    // as a data value.
+    const base_raw: u8 = if (existing) |sf| sf.flags else 0;
+    const was_accessor = base_raw & value.attr_accessor != 0;
+    const base = base_raw & ~value.attr_accessor;
     const flags = (base & ~dd.present) | dd.flags;
     const v = if (dd.has_value)
         dd.value
     else if (existing) |sf|
-        obj.slots[sf.slot]
+        (if (was_accessor) Value.undef else obj.slots[sf.slot])
     else
         Value.undef;
     gc.dup(v); // obj's slot owns its own ref; define transfers it in
     value.define(heap, obj, key, v, flags) catch |e| {
         gc.drop(heap, v); // define failed before moving v in: release our ref
+        return e;
+    };
+    return true;
+}
+
+/// Apply an ACCESSOR descriptor to `obj`'s `key`: store a fresh Accessor cell (attr_accessor)
+/// holding the getter/setter, with enumerable/configurable from the descriptor (an unspecified one
+/// defaults false on a new key, else preserves the existing). Redefining an accessor MERGES: an
+/// unspecified get/set keeps the old accessor's; converting a data key drops its value. The
+/// Accessor cell owns its own dup'd get/set refs; define drops the old slot value (the old
+/// accessor cell or data value).
+fn apply_accessor(
+    heap: *gc.Heap,
+    obj: *value.Object,
+    key: u32,
+    dd: DataDescriptor,
+    existing: ?value.SlotFlags,
+) gc.Error!bool {
+    const base: u8 = if (existing) |sf| sf.flags else 0;
+    // An accessor carries no writable bit; only enumerable/configurable ride its flags.
+    const ec_mask = value.attr_enumerable | value.attr_configurable;
+    const ec = ((base & ~dd.present) | dd.flags) & ec_mask;
+    const flags = value.attr_accessor | ec;
+    var get = Value.undef;
+    var set = Value.undef;
+    if (existing) |sf| {
+        if (sf.flags & value.attr_accessor != 0) {
+            const old = obj.slots[sf.slot].as(value.Accessor);
+            get = old.get; // borrowed from the old cell; dup'd into the new one below
+            set = old.set;
+        }
+    }
+    if (dd.has_get) get = dd.get;
+    if (dd.has_set) set = dd.set;
+    gc.dup(get); // the new Accessor cell owns its own ref on each child
+    gc.dup(set);
+    const acc = value.new_accessor(heap, get, set) catch |e| {
+        gc.drop(heap, get);
+        gc.drop(heap, set);
+        return e;
+    };
+    value.define(heap, obj, key, Value.ref(acc), flags) catch |e| {
+        gc.drop(heap, Value.ref(acc)); // define failed before moving it in: release our ref
         return e;
     };
     return true;

@@ -32,6 +32,9 @@ pub const ObjKind = enum(u6) {
     // closure captures when it reassigns an outer-function local. Refcounted; its one GC
     // child is its Value.
     cell,
+    // A two-slot heap box (value.Accessor) holding a property's getter and setter. Refcounted;
+    // its two GC children are `get` and `set`. Never wrapped in a user-facing Value.
+    accessor,
     // Last: keeps the one-for-one cast to value.Kind (shape is also last there). A
     // Shape is GC-managed/refcounted but never wrapped in a user-facing Value.
     shape,
@@ -427,6 +430,14 @@ pub const Heap = struct {
                 self.bytes_allocated -= @sizeOf(value.Cell);
                 self.gpa.destroy(c);
             },
+            .accessor => {
+                const a: *value.Accessor = parent_of(value.Accessor, header);
+                // The caller already decremented the two Value children (get + set); only the
+                // cell itself remains to reclaim.
+                assert(self.bytes_allocated >= @sizeOf(value.Accessor));
+                self.bytes_allocated -= @sizeOf(value.Accessor);
+                self.gpa.destroy(a);
+            },
             .shape => {
                 const shp: *value.Shape = parent_of(value.Shape, header);
                 // Prune the NON-OWNING shape_hash entry DEREF-FREE via the denormalized
@@ -668,6 +679,11 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
             const c: *value.Cell = parent_of(value.Cell, header);
             decref_child(heap, c.value, pending); // the cell's one owned child
         },
+        .accessor => {
+            const a: *value.Accessor = parent_of(value.Accessor, header);
+            decref_child(heap, a.get, pending); // the accessor's two owned children
+            decref_child(heap, a.set, pending);
+        },
         .shape => {
             const shp: *value.Shape = parent_of(value.Shape, header);
             if (shp.parent) |p| decref_child(heap, Value.ref(p), pending);
@@ -820,6 +836,11 @@ fn decref_internal(header: *GCHeader) void {
             const c: *value.Cell = parent_of(value.Cell, header);
             decref_one(c.value); // the cell's one owned child
         },
+        .accessor => {
+            const a: *value.Accessor = parent_of(value.Accessor, header);
+            decref_one(a.get); // the accessor's two owned children
+            decref_one(a.set);
+        },
         .shape => {
             const shp: *value.Shape = parent_of(value.Shape, header);
             if (shp.parent) |p| decref_one(Value.ref(p));
@@ -888,6 +909,11 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
         .cell => {
             const c: *value.Cell = parent_of(value.Cell, header);
             restore_one(c.value, worklist, top, cap); // the cell's one owned child
+        },
+        .accessor => {
+            const a: *value.Accessor = parent_of(value.Accessor, header);
+            restore_one(a.get, worklist, top, cap); // the accessor's two owned children
+            restore_one(a.set, worklist, top, cap);
         },
         .shape => {
             const shp: *value.Shape = parent_of(value.Shape, header);

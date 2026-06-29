@@ -47,6 +47,11 @@ pub const Kind = enum {
     // in a Value only for the GC's decref/restore walk and the VM's cell load/store - it
     // never escapes into a user-facing Value.
     cell,
+    // An Accessor is a two-slot heap box holding a getter and a setter (each callable or
+    // undefined): the storage behind a get/set property slot. Like a Cell it is wrapped in a
+    // Value only for the GC's decref/restore walk and the property dispatch - it never
+    // escapes into a user-facing Value (the attr_accessor flag intercepts every slot read).
+    accessor,
     // A Shape is GC-managed but never escapes into a user-facing Value; it is wrapped
     // in a Value only for the GC's own decref/restore walk. Last, matching gc.ObjKind.
     shape,
@@ -162,6 +167,7 @@ pub const Value = struct {
             *CombinatorState => .combinator,
             *FinalizationRegistry => .finalization_registry,
             *Cell => .cell,
+            *Accessor => .accessor,
             // Wrapped only for the GC's internal decref/restore walk; never escapes
             // into user value code (those Kind switches treat .shape as unreachable).
             *Shape => .shape,
@@ -255,6 +261,10 @@ pub const Value = struct {
             .coroutine, .combinator, .finalization_registry => "object",
             .native, .closure => "function",
             .cell => unreachable, // a cell is never a user-facing Value
+            // An Accessor cell never escapes the property dispatch as a user value, but an
+            // enumeration/serialization path that reads a slot WITHOUT invoking the getter
+            // (Object.values, JSON, spread) could; degrade to undefined rather than panic.
+            .accessor => "undefined",
             .shape => unreachable, // a shape is never a user-facing Value
         };
     }
@@ -278,6 +288,7 @@ pub const Value = struct {
             .array, .object, .native, .closure => true,
             .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
             .cell => unreachable, // a cell is never a user-facing Value
+            .accessor => false, // a leaked accessor cell degrades to falsy undefined, never panics
             .shape => unreachable, // a shape is never a user-facing Value
         };
     }
@@ -358,6 +369,10 @@ pub const attr_writable: u8 = 1;
 pub const attr_enumerable: u8 = 2;
 pub const attr_configurable: u8 = 4;
 pub const attr_default: u8 = attr_writable | attr_enumerable | attr_configurable;
+/// Marks an ACCESSOR (get/set) property: the slot holds an Accessor cell, not a data value.
+/// Mutually exclusive with attr_writable (an accessor has no writable bit). A property read
+/// dispatches the getter and a write the setter instead of touching the slot as a data value.
+pub const attr_accessor: u8 = 8;
 
 // The lazy atom->slot hash packs the slot in the low bits and the key_flags above it, so a
 // hashed shape answers find_slot_flags without a chain walk. property_count_max is 1024, so a
@@ -596,6 +611,19 @@ pub const Cell = struct {
     value: Value = Value.undef,
 };
 
+/// A two-slot heap box holding a property's getter and setter, the storage behind an
+/// accessor (get/set) property: a property whose shape flags carry attr_accessor keeps this
+/// cell in its slot instead of a data value. `get` and `set` are each a callable Value or
+/// undefined - the two OWNING GC children, dropped through the collector's children-walk and
+/// freed with the cell. A getter closure that captures the owning object forms a cycle the
+/// collector reclaims. The cell never escapes into a user-facing Value (the attr_accessor flag
+/// intercepts every slot read, dispatching the getter/setter), like a Cell or a Shape.
+pub const Accessor = struct {
+    header: gc.GCHeader align(header_align),
+    get: Value = Value.undef,
+    set: Value = Value.undef,
+};
+
 pub const PromiseState = enum { pending, fulfilled, rejected };
 
 /// One reaction parked on a promise. A then() reaction runs its handlers and
@@ -709,6 +737,7 @@ pub const WeakRef = struct {
             .combinator => Value.ref(gc.parent_of(CombinatorState, target)),
             .finalization_registry => Value.ref(gc.parent_of(FinalizationRegistry, target)),
             .cell => unreachable, // a cell is never a weak-reference target
+            .accessor => unreachable, // an accessor is never a weak-reference target
             .shape => unreachable, // a shape is never a weak-reference target
         };
     }
@@ -899,10 +928,23 @@ pub fn new_cell(heap: *gc.Heap, initial: Value) gc.Error!*Cell {
     return c;
 }
 
-/// The resolved prototype holder for a property miss: the object carrying the key and
-/// the slot inside it. The shared object_proto_lookup returns this; the VM warms its
-/// proto inline-cache from the holder's shape id and slot.
-pub const ProtoHit = struct { holder: *Object, slot: u32 };
+/// A fresh accessor cell (refcount 1) owning `get` and `set` - the caller TRANSFERS one ref on
+/// each into the cell. Either may be a callable Value or undefined. The owning property slot
+/// holds this cell (with attr_accessor set on its shape flags); the get/set dispatch reads
+/// `get`/`set` out of it and invokes the callable with the receiver as `this`.
+pub fn new_accessor(heap: *gc.Heap, get: Value, set: Value) gc.Error!*Accessor {
+    const a = try heap.create(Accessor, .accessor);
+    a.get = get;
+    a.set = set;
+    assert(a.header.ref_count == 1);
+    return a;
+}
+
+/// The resolved prototype holder for a property miss: the object carrying the key, the slot
+/// inside it, and the key's attribute flags. The shared object_proto_lookup returns this; the VM
+/// warms its proto inline-cache from the holder's shape id and slot, and reads `flags` to detect
+/// an inherited accessor (attr_accessor) - which it dispatches as a getter instead of caching.
+pub const ProtoHit = struct { holder: *Object, slot: u32, flags: u8 };
 
 /// The closure's own-property object, created on first use and reused after. The
 /// closure OWNS the one ref (transferred here from new_object), so the GC children-walk
@@ -1305,7 +1347,8 @@ pub fn object_proto_lookup(heap: *gc.Heap, o: *const Object, key: u32) ?ProtoHit
     while (true) {
         assert(depth < limits.proto_chain_max);
         depth += 1;
-        if (holder.shape.find_slot(key)) |slot| return .{ .holder = holder, .slot = slot };
+        if (holder.shape.find_slot_flags(key)) |sf|
+            return .{ .holder = holder, .slot = sf.slot, .flags = sf.flags };
         if (holder.shape.proto) |next| {
             holder = next;
         } else if (intrinsic) |i| {
@@ -1401,6 +1444,7 @@ pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]c
         .finalization_registry => "[object FinalizationRegistry]",
         .native, .closure => "function",
         .cell => unreachable, // a cell is never a user-facing Value
+        .accessor => "undefined", // a leaked accessor cell degrades to undefined, never panics
         .shape => unreachable, // a shape is never a user-facing Value
     };
 }
@@ -1455,6 +1499,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
         .array, .object, .closure, .weak_ref => a.header() == b.header(),
         .promise, .coroutine, .combinator, .finalization_registry => a.header() == b.header(),
         .cell => unreachable, // a cell is never a user-facing Value
+        .accessor => a.header() == b.header(), // a leaked accessor cell compares by identity
         .shape => unreachable, // a shape is never a user-facing Value
     };
 }
@@ -1515,6 +1560,7 @@ pub fn is_object_like(k: Kind) bool {
         .native, .object, .array, .closure => true,
         .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
         .cell => unreachable, // a cell is never a user-facing Value
+        .accessor => false, // a leaked accessor cell degrades to a primitive, never panics
         .shape => unreachable, // a shape is never a user-facing Value
     };
 }
@@ -1597,6 +1643,7 @@ pub fn to_number(v: Value) f64 {
         .undef, .native, .array, .object, .closure => std.math.nan(f64),
         .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => std.math.nan(f64),
         .cell => unreachable, // a cell is never a user-facing Value
+        .accessor => std.math.nan(f64), // a leaked accessor cell degrades to NaN, never panics
         .shape => unreachable, // a shape is never a user-facing Value
     };
 }

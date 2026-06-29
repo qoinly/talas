@@ -826,13 +826,25 @@ fn assign_sources(host: *Host, target: *Object, args: []const Value) gc.Error!vo
 // defineProperties throw a TypeError instead of silently diverging. Pure (reads, never mutates).
 fn descriptor_allowed(obj: *const Object, key: u32, dd: common.DataDescriptor) bool {
     const existing = obj.shape.find_slot_flags(key) orelse return obj.extensible;
-    if (existing.flags & value.attr_configurable != 0) return true; // configurable: any data change
+    if (existing.flags & value.attr_configurable != 0) return true; // configurable: any change
     // The key is non-configurable: only spec-compatible refinements survive.
     if (dd.present & value.attr_configurable != 0 and dd.flags & value.attr_configurable != 0)
         return false; // cannot make a non-configurable key configurable
     if (dd.present & value.attr_enumerable != 0 and
         (dd.flags & value.attr_enumerable) != (existing.flags & value.attr_enumerable))
         return false; // cannot flip enumerable on a non-configurable key
+    const existing_accessor = existing.flags & value.attr_accessor != 0;
+    const desc_accessor = common.descriptor_is_accessor(dd);
+    if (existing_accessor or desc_accessor) {
+        // A non-configurable key cannot switch category (data <-> accessor), nor change its
+        // getter/setter (each compared by SameValue).
+        if (existing_accessor != desc_accessor) return false;
+        assert(existing.slot < obj.slots.len);
+        const acc = obj.slots[existing.slot].as(value.Accessor);
+        if (dd.has_get and !same_value(dd.get, acc.get)) return false;
+        if (dd.has_set and !same_value(dd.set, acc.set)) return false;
+        return true;
+    }
     if (existing.flags & value.attr_writable == 0) {
         if (dd.present & value.attr_writable != 0 and dd.flags & value.attr_writable != 0)
             return false; // cannot make a non-writable, non-configurable key writable
@@ -884,6 +896,7 @@ fn object_define_from(host: *Host, target: *Object, descs: *const Object) gc.Err
     for (scratch[0..count]) |a| {
         const slot = descs.shape.find_slot(a).?;
         const dd = common.read_data_descriptor(host.heap, descs.slots[slot]);
+        if (!validate_descriptor(host, dd)) return; // staged a TypeError
         if (!descriptor_allowed(target, a, dd)) {
             host.throw_error(.type_error, "Cannot define property");
             return;
@@ -977,6 +990,7 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
     const key = host.heap.atoms.intern(host.heap.gpa, name) catch return Value.undef;
     const dd = common.read_data_descriptor(host.heap, desc_v);
+    if (!validate_descriptor(host, dd)) return Value.undef; // staged a TypeError
     if (!descriptor_allowed(obj, key, dd)) {
         host.throw_error(.type_error, "Cannot redefine property");
         return Value.undef;
@@ -985,20 +999,63 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     return object_return_self(args);
 }
 
-// A fresh data-property descriptor {value, writable, enumerable, configurable} for `v` with the
-// three attribute bits read from `flags`. Returns ref 1; errdefer unwinds on any allocation
-// failure (this helper returns an error union, unlike the Value-returning native that calls it).
+// ToPropertyDescriptor's well-formedness checks for the accessor case: a descriptor that
+// specifies a `get` or `set` may not also specify `value` or `writable` (the spec's "cannot both
+// specify accessors and a value or writable attribute" TypeError), and each `get`/`set` must be
+// callable or undefined. Stages the TypeError and returns false on a violation; true when the
+// descriptor is well-formed (a pure data descriptor always passes). Mirror this in any other
+// defineProperty surface so the two agree.
+fn validate_descriptor(host: *Host, dd: common.DataDescriptor) bool {
+    if (!common.descriptor_is_accessor(dd)) return true;
+    if (dd.has_value or (dd.present & value.attr_writable != 0)) {
+        host.throw_error(
+            .type_error,
+            "Cannot both specify accessors and a value or writable attribute",
+        );
+        return false;
+    }
+    if (dd.has_get and !dd.get.is(.undef) and !value.is_callable(dd.get, &host.heap.atoms)) {
+        host.throw_error(.type_error, "Getter must be a function");
+        return false;
+    }
+    if (dd.has_set and !dd.set.is(.undef) and !value.is_callable(dd.set, &host.heap.atoms)) {
+        host.throw_error(.type_error, "Setter must be a function");
+        return false;
+    }
+    return true;
+}
+
+// A fresh property descriptor for the slot value `v` with attribute bits `flags`. An ACCESSOR key
+// (attr_accessor: `v` is the Accessor cell) yields {get, set, enumerable, configurable}; a data key
+// yields {value, writable, enumerable, configurable}. Returns ref 1; errdefer unwinds on any
+// allocation failure (this helper returns an error union, unlike the Value-returning native).
 fn object_descriptor_of(host: *Host, v: Value, flags: u8) gc.Error!Value {
     const desc = try value.new_object(host.heap);
     errdefer gc.drop(host.heap, Value.ref(desc));
-    gc.dup(v); // the descriptor's `value` slot owns its own ref
-    desc.set_named(host.heap, "value", v) catch |e| {
-        gc.drop(host.heap, v); // set failed before moving v in: release our ref
-        return e;
-    };
-    const w = flags & value.attr_writable != 0;
     const e = flags & value.attr_enumerable != 0;
     const c = flags & value.attr_configurable != 0;
+    if (flags & value.attr_accessor != 0) {
+        const acc = v.as(value.Accessor);
+        gc.dup(acc.get); // the descriptor's `get` slot owns its own ref
+        desc.set_named(host.heap, "get", acc.get) catch |err| {
+            gc.drop(host.heap, acc.get);
+            return err;
+        };
+        gc.dup(acc.set);
+        desc.set_named(host.heap, "set", acc.set) catch |err| {
+            gc.drop(host.heap, acc.set);
+            return err;
+        };
+        try desc.set_named(host.heap, "enumerable", Value.from_bool(e));
+        try desc.set_named(host.heap, "configurable", Value.from_bool(c));
+        return Value.ref(desc);
+    }
+    gc.dup(v); // the descriptor's `value` slot owns its own ref
+    desc.set_named(host.heap, "value", v) catch |err| {
+        gc.drop(host.heap, v); // set failed before moving v in: release our ref
+        return err;
+    };
+    const w = flags & value.attr_writable != 0;
     try desc.set_named(host.heap, "writable", Value.from_bool(w));
     try desc.set_named(host.heap, "enumerable", Value.from_bool(e));
     try desc.set_named(host.heap, "configurable", Value.from_bool(c));

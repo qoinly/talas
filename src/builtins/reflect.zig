@@ -264,6 +264,17 @@ fn descriptor_allowed(obj: *const Object, key: u32, dd: common.DataDescriptor) b
     if (dd.present & value.attr_enumerable != 0 and
         (dd.flags & value.attr_enumerable) != (existing.flags & value.attr_enumerable))
         return false;
+    const existing_accessor = existing.flags & value.attr_accessor != 0;
+    const desc_accessor = common.descriptor_is_accessor(dd);
+    if (existing_accessor or desc_accessor) {
+        // A non-configurable key cannot switch category or change its getter/setter (SameValue).
+        if (existing_accessor != desc_accessor) return false;
+        assert(existing.slot < obj.slots.len);
+        const acc = obj.slots[existing.slot].as(value.Accessor);
+        if (dd.has_get and !same_value(dd.get, acc.get)) return false;
+        if (dd.has_set and !same_value(dd.set, acc.set)) return false;
+        return true;
+    }
     if (existing.flags & value.attr_writable == 0) {
         if (dd.present & value.attr_writable != 0 and dd.flags & value.attr_writable != 0)
             return false;
@@ -282,6 +293,26 @@ fn descriptor_allowed(obj: *const Object, key: u32, dd: common.DataDescriptor) b
 fn descriptor_of(host: *Host, v: Value, flags: u8) gc.Error!Value {
     const desc = try value.new_object(host.heap);
     errdefer gc.drop(host.heap, Value.ref(desc));
+    // An ACCESSOR key (attr_accessor: `v` is the Accessor cell) reports {get, set, ...} rather
+    // than {value, writable, ...}, never letting the internal Accessor cell escape as a value.
+    if (flags & value.attr_accessor != 0) {
+        const acc = v.as(value.Accessor);
+        gc.dup(acc.get);
+        desc.set_named(host.heap, "get", acc.get) catch |e| {
+            gc.drop(host.heap, acc.get);
+            return e;
+        };
+        gc.dup(acc.set);
+        desc.set_named(host.heap, "set", acc.set) catch |e| {
+            gc.drop(host.heap, acc.set);
+            return e;
+        };
+        const enum_b = flags & value.attr_enumerable != 0;
+        try desc.set_named(host.heap, "enumerable", Value.from_bool(enum_b));
+        const conf = flags & value.attr_configurable != 0;
+        try desc.set_named(host.heap, "configurable", Value.from_bool(conf));
+        return Value.ref(desc);
+    }
     gc.dup(v); // the descriptor's `value` slot owns its own ref
     desc.set_named(host.heap, "value", v) catch |e| {
         gc.drop(host.heap, v); // set failed before moving v in: release our ref
