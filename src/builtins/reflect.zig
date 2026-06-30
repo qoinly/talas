@@ -262,7 +262,8 @@ fn reflect_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value
     // ToPropertyKey(args[1]) via the shared sec.7.1.19 op; a symbol key (no string atom here)
     // rejects with false.
     const key = write_key(host, args[1]) orelse return Value.from_bool(false);
-    const dd = common.read_data_descriptor(host.heap, args[2]);
+    const dd = common.to_property_descriptor(host, args[2]) catch return Value.from_bool(false);
+    defer common.drop_descriptor(host.heap, dd);
     // Reflect.defineProperty RETURNS the boolean success (where Object.defineProperty THROWS):
     // a redefinition the data-property model forbids (a new key on a non-extensible object, or an
     // incompatible change to a non-configurable key) yields false rather than mutating.
@@ -323,37 +324,7 @@ fn descriptor_allowed(obj: *const Object, key: u32, dd: common.DataDescriptor) b
 // errdefer unwinds on any allocation failure. Mirrors Object's object_descriptor_of so the two
 // reflective surfaces report a key's attributes identically.
 fn descriptor_of(host: *Host, v: Value, flags: u8) gc.Error!Value {
-    const desc = try value.new_object(host.heap);
-    errdefer gc.drop(host.heap, Value.ref(desc));
-    // An ACCESSOR key (attr_accessor: `v` is the Accessor cell) reports {get, set, ...} rather
-    // than {value, writable, ...}, never letting the internal Accessor cell escape as a value.
-    if (flags & value.attr_accessor != 0) {
-        const acc = v.as(value.Accessor);
-        gc.dup(acc.get);
-        desc.set_named(host.heap, "get", acc.get) catch |e| {
-            gc.drop(host.heap, acc.get);
-            return e;
-        };
-        gc.dup(acc.set);
-        desc.set_named(host.heap, "set", acc.set) catch |e| {
-            gc.drop(host.heap, acc.set);
-            return e;
-        };
-        const enum_b = flags & value.attr_enumerable != 0;
-        try desc.set_named(host.heap, "enumerable", Value.from_bool(enum_b));
-        const conf = flags & value.attr_configurable != 0;
-        try desc.set_named(host.heap, "configurable", Value.from_bool(conf));
-        return Value.ref(desc);
-    }
-    gc.dup(v); // the descriptor's `value` slot owns its own ref
-    desc.set_named(host.heap, "value", v) catch |e| {
-        gc.drop(host.heap, v); // set failed before moving v in: release our ref
-        return e;
-    };
-    try desc.set_named(host.heap, "writable", Value.from_bool(flags & value.attr_writable != 0));
-    try desc.set_named(host.heap, "enumerable", Value.from_bool(flags & value.attr_enumerable != 0));
-    try desc.set_named(host.heap, "configurable", Value.from_bool(flags & value.attr_configurable != 0));
-    return Value.ref(desc);
+    return common.from_property_descriptor(host, v, flags);
 }
 
 // Reflect.getOwnPropertyDescriptor(target, key): for an own data property, a fresh descriptor

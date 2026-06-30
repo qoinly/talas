@@ -866,14 +866,10 @@ fn descriptor_allowed(obj: *const Object, key: u32, dd: common.DataDescriptor) b
     return true;
 }
 
-// Read each own enumerable property of the descriptor map `descs` as a data property descriptor
-// and define it on `target` with its attribute flags (an omitted attribute defaults to false).
-// For Object.create's second argument and Object.defineProperties. An incompatible redefinition
-// stages a TypeError and stops. A descriptor value read here is NOT object-checked: an accessor
-// descriptor on the map (a getter that the spec would invoke to yield the real descriptor object)
-// is unmodelled and reads as a plain `undefined` data slot, so a "must be an object" guard would
-// wrongly reject it - the map path stays lenient and reads an empty descriptor instead.
-fn object_define_from(host: *Host, target: *Object, descs: *const Object) gc.Error!void {
+// Read each own enumerable property of the descriptor map `descs` through [[Get]], parse it as a
+// property descriptor, and define it on `target`. For Object.create's second argument and
+// Object.defineProperties. An incompatible redefinition stages a TypeError and stops.
+fn object_define_from(host: *Host, target: *Object, descs: *Object) gc.Error!void {
     const n = descs.shape.prop_count;
     if (n == 0) return;
     assert(n <= limits.property_count_max);
@@ -881,32 +877,15 @@ fn object_define_from(host: *Host, target: *Object, descs: *const Object) gc.Err
     const scratch = host.arena.alloc(u32, n) catch return error.OutOfMemory;
     const raw = value.own_enum_atoms(descs, scratch);
     const count = strip_internal_atoms(host, scratch[0..raw]);
-    // ToPropertyDescriptor: a primitive descriptor is the spec TypeError (e.g.
-    // `defineProperties(o, {p: null})` or `{p: ''}`). The spec reads each enumerable descriptor via
-    // [[Get]] and throws before any is applied. We can only throw when the map is UNAMBIGUOUSLY a
-    // pure-primitive descriptors object - every enumerable own descriptor a concrete (non-undefined)
-    // primitive - because the engine over-reports enumerable own keys on built-in/boxed objects
-    // (Math's numeric constants, an Error's `stack`, a String wrapper's internal slot + `length`)
-    // that the spec keeps non-enumerable; such a map always carries at least one real OBJECT
-    // descriptor alongside the spurious primitives, so requiring ALL to be primitive screens those
-    // false positives out. An `undefined` slot is an unmodelled accessor descriptor (a getter the
-    // spec would invoke), kept lenient too.
-    var all_primitive = count > 0;
     for (scratch[0..count]) |a| {
-        const slot = descs.shape.find_slot(a).?;
-        const dv = descs.slots[slot];
-        if (dv.is(.undef) or !is_primitive(dv)) {
-            all_primitive = false;
-            break;
+        const desc = abstract_ops.get(host, Value.ref(descs), a) catch return;
+        defer gc.drop(host.heap, desc);
+        if (is_primitive(desc)) {
+            host.throw_error(.type_error, "Property description must be an object");
+            return;
         }
-    }
-    if (all_primitive) {
-        host.throw_error(.type_error, "Property description must be an object");
-        return;
-    }
-    for (scratch[0..count]) |a| {
-        const slot = descs.shape.find_slot(a).?;
-        const dd = common.read_data_descriptor(host.heap, descs.slots[slot]);
+        const dd = common.to_property_descriptor(host, desc) catch return;
+        defer common.drop_descriptor(host.heap, dd);
         if (!validate_descriptor(host, dd)) return; // staged a TypeError
         if (!descriptor_allowed(target, a, dd)) {
             host.throw_error(.type_error, "Cannot define property");
@@ -1000,7 +979,8 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     // ToPropertyKey: coerce a non-string key (number/boolean/object via toString...) to its form.
     const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
     const key = host.heap.atoms.intern(host.heap.gpa, name) catch return Value.undef;
-    const dd = common.read_data_descriptor(host.heap, desc_v);
+    const dd = common.to_property_descriptor(host, desc_v) catch return Value.undef;
+    defer common.drop_descriptor(host.heap, dd);
     if (!validate_descriptor(host, dd)) return Value.undef; // staged a TypeError
     if (!descriptor_allowed(obj, key, dd)) {
         host.throw_error(.type_error, "Cannot redefine property");
@@ -1041,36 +1021,7 @@ fn validate_descriptor(host: *Host, dd: common.DataDescriptor) bool {
 // yields {value, writable, enumerable, configurable}. Returns ref 1; errdefer unwinds on any
 // allocation failure (this helper returns an error union, unlike the Value-returning native).
 fn object_descriptor_of(host: *Host, v: Value, flags: u8) gc.Error!Value {
-    const desc = try value.new_object(host.heap);
-    errdefer gc.drop(host.heap, Value.ref(desc));
-    const e = flags & value.attr_enumerable != 0;
-    const c = flags & value.attr_configurable != 0;
-    if (flags & value.attr_accessor != 0) {
-        const acc = v.as(value.Accessor);
-        gc.dup(acc.get); // the descriptor's `get` slot owns its own ref
-        desc.set_named(host.heap, "get", acc.get) catch |err| {
-            gc.drop(host.heap, acc.get);
-            return err;
-        };
-        gc.dup(acc.set);
-        desc.set_named(host.heap, "set", acc.set) catch |err| {
-            gc.drop(host.heap, acc.set);
-            return err;
-        };
-        try desc.set_named(host.heap, "enumerable", Value.from_bool(e));
-        try desc.set_named(host.heap, "configurable", Value.from_bool(c));
-        return Value.ref(desc);
-    }
-    gc.dup(v); // the descriptor's `value` slot owns its own ref
-    desc.set_named(host.heap, "value", v) catch |err| {
-        gc.drop(host.heap, v); // set failed before moving v in: release our ref
-        return err;
-    };
-    const w = flags & value.attr_writable != 0;
-    try desc.set_named(host.heap, "writable", Value.from_bool(w));
-    try desc.set_named(host.heap, "enumerable", Value.from_bool(e));
-    try desc.set_named(host.heap, "configurable", Value.from_bool(c));
-    return Value.ref(desc);
+    return common.from_property_descriptor(host, v, flags);
 }
 
 /// Object.getOwnPropertyDescriptor(o, key): for an own data property, a fresh descriptor
@@ -1711,4 +1662,17 @@ test "Object statics throw a catchable TypeError where the spec demands one (bot
         .{ "var o={a:1};String(Object.hasOwn(o,'a'))+String(Object.hasOwn(o,'b'))", "truefalse" },
     };
     for (ok_cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "ToPropertyDescriptor reads descriptor fields in spec order" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const src =
+        "(function(){var log='';var d={};" ++
+        "Object.defineProperty(d,'enumerable',{get:function(){log=log+'e';return true;}});" ++
+        "Object.defineProperty(d,'configurable',{get:function(){log=log+'c';return true;}});" ++
+        "Object.defineProperty(d,'value',{get:function(){log=log+'v';return 3;}});" ++
+        "Object.defineProperty(d,'writable',{get:function(){log=log+'w';return true;}});" ++
+        "var o={};Object.defineProperty(o,'x',d);return log+String(o.x);})()";
+    try engine_mod.expect_str_method(ta, src, "ecvw3");
 }

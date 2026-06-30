@@ -6,17 +6,19 @@ const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("../value.zig");
 const gc = @import("../gc.zig");
+const host_iface = @import("../host.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
+const Host = host_iface.Host;
 
 /// A property descriptor read from a defineProperty descriptor object. The DATA half: whether it
-/// carries a `value` (and that value, borrowed - the caller dups before storing), `present` (which
-/// of writable/enumerable/configurable the descriptor specifies), and `flags` (the truthiness of
-/// those specified bits). The ACCESSOR half: whether it carries a `get`/`set` (and that value,
-/// borrowed and callable-or-undefined). The present/flags split lets a redefine PRESERVE an
-/// unspecified attribute instead of clearing it. A descriptor with any get/set is an ACCESSOR
-/// descriptor (descriptor_is_accessor), mutually exclusive per spec with value/writable - the
-/// caller (Object.defineProperty) enforces that exclusion and the callability of get/set.
+/// carries a `value`, `present` (which of writable/enumerable/configurable it specifies), and
+/// `flags` (the truthiness of those specified bits). The ACCESSOR half records present `get`/`set`
+/// values. `to_property_descriptor` returns owned field values; `read_data_descriptor` borrows.
+/// The present/flags split lets a redefine preserve an unspecified attribute instead of clearing
+/// it. A descriptor with any get/set is an ACCESSOR descriptor, mutually exclusive per spec with
+/// value/writable; the caller enforces that exclusion and get/set callability.
 pub const DataDescriptor = struct {
     has_value: bool,
     value: Value,
@@ -28,10 +30,108 @@ pub const DataDescriptor = struct {
     set: Value = Value.undef,
 };
 
+const descriptor_names = [_][]const u8{
+    "enumerable",
+    "configurable",
+    "value",
+    "writable",
+    "get",
+    "set",
+};
+
 /// Whether `d` is an ACCESSOR descriptor: it specifies a `get` or a `set`. Such a descriptor
 /// stores an Accessor cell (attr_accessor) rather than a data value.
 pub fn descriptor_is_accessor(d: DataDescriptor) bool {
     return d.has_get or d.has_set;
+}
+
+pub fn drop_descriptor(heap: *gc.Heap, d: DataDescriptor) void {
+    if (d.has_value) gc.drop(heap, d.value);
+    if (d.has_get) gc.drop(heap, d.get);
+    if (d.has_set) gc.drop(heap, d.set);
+}
+
+fn descriptor_field(host: *Host, obj: *value.Object, name: []const u8) !?Value {
+    assert(name.len > 0);
+    assert(name.len <= "configurable".len);
+    const atom = host.heap.atoms.lookup(name) orelse return null;
+    if (!abstract_ops.has_property(host.heap, obj, atom)) return null;
+    return try abstract_ops.get(host, Value.ref(obj), atom);
+}
+
+fn read_descriptor_attr(host: *Host, obj: *value.Object, name: []const u8, bit: u8) !DataDescriptor {
+    assert(bit != 0);
+    assert(bit & value.attr_default != 0);
+    var d = DataDescriptor{ .has_value = false, .value = Value.undef, .present = bit, .flags = 0 };
+    const field = try descriptor_field(host, obj, name) orelse {
+        d.present = 0;
+        return d;
+    };
+    defer gc.drop(host.heap, field);
+    if (field.is_truthy()) d.flags = bit;
+    return d;
+}
+
+pub fn to_property_descriptor(host: *Host, desc: Value) !DataDescriptor {
+    assert(descriptor_names.len == 6);
+    assert(value.attr_default == 7);
+    var d = DataDescriptor{ .has_value = false, .value = Value.undef, .present = 0, .flags = 0 };
+    if (!desc.is(.object)) return d;
+    const obj = desc.as(value.Object);
+    const enumerable = try read_descriptor_attr(host, obj, descriptor_names[0], value.attr_enumerable);
+    d.present |= enumerable.present;
+    d.flags |= enumerable.flags;
+    const configurable = try read_descriptor_attr(host, obj, descriptor_names[1], value.attr_configurable);
+    d.present |= configurable.present;
+    d.flags |= configurable.flags;
+    if (try descriptor_field(host, obj, descriptor_names[2])) |v| {
+        d.has_value = true;
+        d.value = v;
+    }
+    const writable = try read_descriptor_attr(host, obj, descriptor_names[3], value.attr_writable);
+    d.present |= writable.present;
+    d.flags |= writable.flags;
+    if (try descriptor_field(host, obj, descriptor_names[4])) |g| {
+        d.has_get = true;
+        d.get = g;
+    }
+    if (try descriptor_field(host, obj, descriptor_names[5])) |s| {
+        d.has_set = true;
+        d.set = s;
+    }
+    return d;
+}
+
+pub fn from_property_descriptor(host: *Host, v: Value, flags: u8) gc.Error!Value {
+    assert(flags & value.attr_accessor == 0 or flags & value.attr_writable == 0);
+    assert(flags & ~(@as(u8, value.attr_default | value.attr_accessor)) == 0);
+    const desc = try value.new_object(host.heap);
+    errdefer gc.drop(host.heap, Value.ref(desc));
+    if (flags & value.attr_accessor != 0) {
+        const acc = v.as(value.Accessor);
+        gc.dup(acc.get);
+        desc.set_named(host.heap, "get", acc.get) catch |e| {
+            gc.drop(host.heap, acc.get);
+            return e;
+        };
+        gc.dup(acc.set);
+        desc.set_named(host.heap, "set", acc.set) catch |e| {
+            gc.drop(host.heap, acc.set);
+            return e;
+        };
+        try desc.set_named(host.heap, "enumerable", Value.from_bool(flags & value.attr_enumerable != 0));
+        try desc.set_named(host.heap, "configurable", Value.from_bool(flags & value.attr_configurable != 0));
+        return Value.ref(desc);
+    }
+    gc.dup(v);
+    desc.set_named(host.heap, "value", v) catch |e| {
+        gc.drop(host.heap, v);
+        return e;
+    };
+    try desc.set_named(host.heap, "writable", Value.from_bool(flags & value.attr_writable != 0));
+    try desc.set_named(host.heap, "enumerable", Value.from_bool(flags & value.attr_enumerable != 0));
+    try desc.set_named(host.heap, "configurable", Value.from_bool(flags & value.attr_configurable != 0));
+    return Value.ref(desc);
 }
 
 // `obj`'s `name` property by the ordinary [[Get]] (own slot, else the prototype chain), or null
