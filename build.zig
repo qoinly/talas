@@ -27,23 +27,38 @@ pub fn build(b: *std.Build) void {
     // engine.zig (inside this module) imports `build_options` for the backend branch.
     mod.addImport("build_options", build_options_mod);
 
-    // The CLI host.
-    const exe = b.addExecutable(.{
-        .name = "talas",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("hosts/cli/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "talas", .module = mod }},
-        }),
-    });
-    b.installArtifact(exe);
+    if (target.result.os.tag == .freestanding) {
+        const engine_obj = b.addObject(.{
+            .name = "talas_engine",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "build_options", .module = build_options_mod }},
+            }),
+        });
+        b.getInstallStep().dependOn(
+            &b.addInstallFile(engine_obj.getEmittedBin(), "lib/talas_engine.o").step,
+        );
+    } else {
+        // The CLI host.
+        const exe = b.addExecutable(.{
+            .name = "talas",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("hosts/cli/main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "talas", .module = mod }},
+            }),
+        });
+        b.installArtifact(exe);
 
-    const run_cmd = b.addRunArtifact(exe);
-    run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
-    const run_step = b.step("run", "Run the demo harness");
-    run_step.dependOn(&run_cmd.step);
+        const run_cmd = b.addRunArtifact(exe);
+        run_cmd.step.dependOn(b.getInstallStep());
+        if (b.args) |args| run_cmd.addArgs(args);
+        const run_step = b.step("run", "Run the demo harness");
+        run_step.dependOn(&run_cmd.step);
+    }
 
     // The engine-core test aggregator. It compiles engine.zig directly (not through the
     // `talas` module), so it needs its own `build_options` import for the backend branch.
