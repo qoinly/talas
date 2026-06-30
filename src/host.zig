@@ -255,6 +255,24 @@ pub const Host = struct {
         }
     }
 
+    /// Read a previously resolved ordinary-object property slot, preserving the backend's
+    /// accessor dispatch and throw bridging. The caller supplies the original receiver for
+    /// getter `this`.
+    pub fn get_known_object_property(
+        self: *Host,
+        hit: value.ProtoHit,
+        receiver: Value,
+    ) !Value {
+        const r = if (self.vm_reg) |vr|
+            vr.proto_get(hit, receiver)
+        else
+            self.vm.proto_get(hit, receiver);
+        if (r) |val| return val else |e| {
+            self.stage_thrown(e);
+            return e;
+        }
+    }
+
     /// Move a propagating user throw (left in the active backend's pending_exception by a coercion
     /// re-entry that ran a user valueOf/toString) onto the native throw channel, so a native that
     /// swallows the Zig error while coercing an argument still re-raises the real value when it

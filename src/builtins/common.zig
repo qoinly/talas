@@ -70,8 +70,16 @@ fn descriptor_field(host: *Host, obj: *value.Object, name: []const u8) !?Value {
     assert(name.len > 0);
     assert(name.len <= "configurable".len);
     const atom = host.heap.atoms.lookup(name) orelse return null;
-    if (!abstract_ops.has_property(host.heap, obj, atom)) return null;
-    return try abstract_ops.get(host, Value.ref(obj), atom);
+    if (obj.shape.find_slot_flags(atom)) |sf| {
+        return try host.get_known_object_property(
+            .{ .holder = obj, .slot = sf.slot, .flags = sf.flags },
+            Value.ref(obj),
+        );
+    }
+    if (value.object_proto_lookup(host.heap, obj, atom)) |hit| {
+        return try host.get_known_object_property(hit, Value.ref(obj));
+    }
+    return null;
 }
 
 fn read_descriptor_attr(

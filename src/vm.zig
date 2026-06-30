@@ -1085,7 +1085,7 @@ pub const Vm = struct {
     // Resolve a proto-chain hit to the OWNED property value: a data slot is borrow-dup'd; an
     // accessor slot dispatches its getter with `receiver` (the original access target, not the
     // holder) as `this`.
-    fn proto_get(self: *Vm, hit: ProtoHit, receiver: Value) Error!Value {
+    pub fn proto_get(self: *Vm, hit: ProtoHit, receiver: Value) Error!Value {
         if (hit.flags & value.attr_accessor != 0) {
             return self.accessor_get(hit.holder.slots[hit.slot].as(value.Accessor), receiver);
         }
@@ -1106,7 +1106,7 @@ pub const Vm = struct {
         return self.heap.kind_proto[@intFromEnum(k)];
     }
 
-    const ProtoHit = struct { holder: *value.Object, slot: u32, flags: u8 };
+    const ProtoHit = value.ProtoHit;
 
     // Walks `k`'s prototype chain (kind_proto[k] -> .shape.proto -> ...), bounded by
     // proto_chain_max. v1 intrinsic protos have a null proto, so this is depth-1. The hit carries
