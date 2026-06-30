@@ -30,6 +30,8 @@ pub const DataDescriptor = struct {
     set: Value = Value.undef,
 };
 
+const DescriptorKind = enum { generic, data, accessor };
+
 const descriptor_names = [_][]const u8{
     "enumerable",
     "configurable",
@@ -43,6 +45,19 @@ const descriptor_names = [_][]const u8{
 /// stores an Accessor cell (attr_accessor) rather than a data value.
 pub fn descriptor_is_accessor(d: DataDescriptor) bool {
     return d.has_get or d.has_set;
+}
+
+fn descriptor_kind(d: DataDescriptor) DescriptorKind {
+    if (d.has_get or d.has_set) return .accessor;
+    if (d.has_value or d.present & value.attr_writable != 0) return .data;
+    return .generic;
+}
+
+fn descriptor_has_fields(d: DataDescriptor) bool {
+    if (d.has_value) return true;
+    if (d.has_get) return true;
+    if (d.has_set) return true;
+    return d.present != 0;
 }
 
 pub fn drop_descriptor(heap: *gc.Heap, d: DataDescriptor) void {
@@ -134,6 +149,28 @@ pub fn from_property_descriptor(host: *Host, v: Value, flags: u8) gc.Error!Value
     return Value.ref(desc);
 }
 
+pub fn validate_property_descriptor(host: *Host, d: DataDescriptor) bool {
+    assert(d.present & ~value.attr_default == 0);
+    assert(value.attr_accessor & value.attr_default == 0);
+    if (!descriptor_is_accessor(d)) return true;
+    if (d.has_value or d.present & value.attr_writable != 0) {
+        host.throw_error(
+            .type_error,
+            "Cannot both specify accessors and a value or writable attribute",
+        );
+        return false;
+    }
+    if (d.has_get and !d.get.is(.undef) and !value.is_callable(d.get, &host.heap.atoms)) {
+        host.throw_error(.type_error, "Getter must be a function");
+        return false;
+    }
+    if (d.has_set and !d.set.is(.undef) and !value.is_callable(d.set, &host.heap.atoms)) {
+        host.throw_error(.type_error, "Setter must be a function");
+        return false;
+    }
+    return true;
+}
+
 // `obj`'s `name` property by the ordinary [[Get]] (own slot, else the prototype chain), or null
 // when no object on the chain carries it. Looked up (never interned), so a descriptor missing a
 // key never grows the atom table. An accessor-defined key reads as its data slot (undefined here,
@@ -203,14 +240,56 @@ pub fn apply_descriptor(
 ) gc.Error!bool {
     const existing = obj.shape.find_slot_flags(key);
     if (existing == null and !obj.extensible) return false; // no new key on a non-extensible object
-    if (descriptor_is_accessor(dd)) return apply_accessor(heap, obj, key, dd, existing);
-    // A data descriptor: a redefine of an accessor key clears the accessor bit and (absent an
-    // explicit value) resets the stored value to undefined, never reading the old Accessor cell
-    // as a data value.
+    return switch (descriptor_kind(dd)) {
+        .generic => apply_generic(heap, obj, key, dd, existing),
+        .data => apply_data(heap, obj, key, dd, existing),
+        .accessor => apply_accessor(heap, obj, key, dd, existing),
+    };
+}
+
+fn descriptor_flags(base: u8, dd: DataDescriptor) u8 {
+    assert(base & ~(@as(u8, value.attr_default | value.attr_accessor)) == 0);
+    assert(dd.present & ~value.attr_default == 0);
+    return (base & ~dd.present) | dd.flags;
+}
+
+fn apply_generic(
+    heap: *gc.Heap,
+    obj: *value.Object,
+    key: u32,
+    dd: DataDescriptor,
+    existing: ?value.SlotFlags,
+) gc.Error!bool {
+    if (existing) |sf| {
+        assert(sf.slot < obj.slots.len);
+        const flags = descriptor_flags(sf.flags, dd);
+        const v = obj.slots[sf.slot];
+        gc.dup(v);
+        value.define(heap, obj, key, v, flags) catch |e| {
+            gc.drop(heap, v);
+            return e;
+        };
+        return true;
+    }
+    gc.dup(Value.undef);
+    value.define(heap, obj, key, Value.undef, dd.flags & value.attr_default) catch |e| {
+        gc.drop(heap, Value.undef);
+        return e;
+    };
+    return true;
+}
+
+fn apply_data(
+    heap: *gc.Heap,
+    obj: *value.Object,
+    key: u32,
+    dd: DataDescriptor,
+    existing: ?value.SlotFlags,
+) gc.Error!bool {
     const base_raw: u8 = if (existing) |sf| sf.flags else 0;
     const was_accessor = base_raw & value.attr_accessor != 0;
-    const base = base_raw & ~value.attr_accessor;
-    const flags = (base & ~dd.present) | dd.flags;
+    const base = if (was_accessor) base_raw & ~value.attr_accessor else base_raw;
+    const flags = descriptor_flags(base, dd);
     const v = if (dd.has_value)
         dd.value
     else if (existing) |sf|
@@ -266,6 +345,45 @@ fn apply_accessor(
         return e;
     };
     return true;
+}
+
+pub fn validate_and_apply_descriptor(
+    heap: *gc.Heap,
+    obj: *value.Object,
+    key: u32,
+    dd: DataDescriptor,
+) gc.Error!bool {
+    assert(obj.slots.len >= obj.shape.prop_count);
+    assert(dd.present & ~value.attr_default == 0);
+    const current = obj.shape.find_slot_flags(key) orelse return apply_descriptor(heap, obj, key, dd);
+    if (!descriptor_has_fields(dd)) return true;
+    if (current.flags & value.attr_configurable == 0) {
+        if (dd.present & value.attr_configurable != 0 and
+            dd.flags & value.attr_configurable != 0) return false;
+        if (dd.present & value.attr_enumerable != 0 and
+            (dd.flags & value.attr_enumerable) != (current.flags & value.attr_enumerable))
+            return false;
+        const current_accessor = current.flags & value.attr_accessor != 0;
+        switch (descriptor_kind(dd)) {
+            .generic => {},
+            .data => if (current_accessor) return false,
+            .accessor => if (!current_accessor) return false,
+        }
+        if (current_accessor) {
+            assert(current.slot < obj.slots.len);
+            const acc = obj.slots[current.slot].as(value.Accessor);
+            if (dd.has_get and !abstract_ops.same_value(dd.get, acc.get)) return false;
+            if (dd.has_set and !abstract_ops.same_value(dd.set, acc.set)) return false;
+        } else if (current.flags & value.attr_writable == 0) {
+            assert(current.slot < obj.slots.len);
+            if (dd.present & value.attr_writable != 0 and
+                dd.flags & value.attr_writable != 0) return false;
+            if (dd.has_value and !abstract_ops.same_value(dd.value, obj.slots[current.slot])) {
+                return false;
+            }
+        }
+    }
+    return apply_descriptor(heap, obj, key, dd);
 }
 
 // JS WhiteSpace + LineTerminator, the ASCII subset (the engine is byte-oriented, so the

@@ -245,10 +245,7 @@ fn reflect_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.from_bool(true);
 }
 
-// Reflect.defineProperty(target, key, desc): define `key` as a data property from `desc` (its
-// value plus the writable/enumerable/configurable bits) and return the boolean success. For a NEW
-// key an unspecified attribute is false; a REDEFINE keeps each unspecified attribute (and value)
-// as it was. Accessor (get/set) descriptors are out of subset.
+// Reflect.defineProperty returns false for descriptor rejection, but invalid descriptors throw.
 fn reflect_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -257,6 +254,10 @@ fn reflect_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value
         return Value.undef;
     }
     if (args.len < 3) return Value.from_bool(false);
+    if (value.is_primitive(args[2])) {
+        host.throw_error(.type_error, "Property description must be an object");
+        return Value.undef;
+    }
     const obj = args[0].as(Object);
     assert(obj.slots.len >= obj.shape.prop_count);
     // ToPropertyKey(args[1]) via the shared sec.7.1.19 op; a symbol key (no string atom here)
@@ -264,58 +265,10 @@ fn reflect_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value
     const key = write_key(host, args[1]) orelse return Value.from_bool(false);
     const dd = common.to_property_descriptor(host, args[2]) catch return Value.from_bool(false);
     defer common.drop_descriptor(host.heap, dd);
-    // Reflect.defineProperty RETURNS the boolean success (where Object.defineProperty THROWS):
-    // a redefinition the data-property model forbids (a new key on a non-extensible object, or an
-    // incompatible change to a non-configurable key) yields false rather than mutating.
-    if (!descriptor_allowed(obj, key, dd)) return Value.from_bool(false);
-    const ok = common.apply_descriptor(host.heap, obj, key, dd) catch return Value.from_bool(false);
+    if (!common.validate_property_descriptor(host, dd)) return Value.undef;
+    const ok = common.validate_and_apply_descriptor(host.heap, obj, key, dd) catch
+        return Value.from_bool(false);
     return Value.from_bool(ok);
-}
-
-// SameValue for the non-writable redefinition check: NaN equals NaN and +0 differs from -0,
-// unlike strict equality. Mirrors Object's same_value so the two reflective surfaces agree.
-fn same_value(a: Value, b: Value) bool {
-    if (a.is(.number) and b.is(.number)) {
-        const x = a.as_number();
-        const y = b.as_number();
-        if (std.math.isNan(x) and std.math.isNan(y)) return true;
-        if (x == 0 and y == 0) return std.math.signbit(x) == std.math.signbit(y);
-        return x == y;
-    }
-    return value.strict_equal(a, b);
-}
-
-// ValidateAndApplyPropertyDescriptor for the DATA-property subset: may `dd` be applied to `obj`'s
-// `key`? A brand-new key needs an extensible object; a non-configurable key rejects turning
-// configurable on, flipping enumerable, turning a non-writable key writable, or (while
-// non-writable) changing the stored value. Mirrors Object's descriptor_allowed. Pure.
-fn descriptor_allowed(obj: *const Object, key: u32, dd: common.DataDescriptor) bool {
-    const existing = obj.shape.find_slot_flags(key) orelse return obj.extensible;
-    if (existing.flags & value.attr_configurable != 0) return true;
-    if (dd.present & value.attr_configurable != 0 and dd.flags & value.attr_configurable != 0)
-        return false;
-    if (dd.present & value.attr_enumerable != 0 and
-        (dd.flags & value.attr_enumerable) != (existing.flags & value.attr_enumerable))
-        return false;
-    const existing_accessor = existing.flags & value.attr_accessor != 0;
-    const desc_accessor = common.descriptor_is_accessor(dd);
-    if (existing_accessor or desc_accessor) {
-        // A non-configurable key cannot switch category or change its getter/setter (SameValue).
-        if (existing_accessor != desc_accessor) return false;
-        assert(existing.slot < obj.slots.len);
-        const acc = obj.slots[existing.slot].as(value.Accessor);
-        if (dd.has_get and !same_value(dd.get, acc.get)) return false;
-        if (dd.has_set and !same_value(dd.set, acc.set)) return false;
-        return true;
-    }
-    if (existing.flags & value.attr_writable == 0) {
-        if (dd.present & value.attr_writable != 0 and dd.flags & value.attr_writable != 0)
-            return false;
-        assert(existing.slot < obj.slots.len);
-        if (dd.has_value and !same_value(dd.value, obj.slots[existing.slot]))
-            return false;
-    }
-    return true;
 }
 
 // A fresh data-property descriptor {value, writable, enumerable, configurable} for `v` with the

@@ -829,43 +829,6 @@ fn assign_sources(host: *Host, target: *Object, args: []const Value) gc.Error!vo
     }
 }
 
-// ValidateAndApplyPropertyDescriptor for the DATA-property subset: may `dd` be applied to
-// `obj`'s `key`? A brand-new key needs an extensible object. Redefining a NON-configurable key
-// is rejected when the descriptor would turn configurable on, change enumerable, turn a
-// non-writable key writable, or (while non-writable) change the stored value; a configurable key
-// accepts any data redefinition. Mirrors the spec's rejection set so defineProperty/
-// defineProperties throw a TypeError instead of silently diverging. Pure (reads, never mutates).
-fn descriptor_allowed(obj: *const Object, key: u32, dd: common.DataDescriptor) bool {
-    const existing = obj.shape.find_slot_flags(key) orelse return obj.extensible;
-    if (existing.flags & value.attr_configurable != 0) return true; // configurable: any change
-    // The key is non-configurable: only spec-compatible refinements survive.
-    if (dd.present & value.attr_configurable != 0 and dd.flags & value.attr_configurable != 0)
-        return false; // cannot make a non-configurable key configurable
-    if (dd.present & value.attr_enumerable != 0 and
-        (dd.flags & value.attr_enumerable) != (existing.flags & value.attr_enumerable))
-        return false; // cannot flip enumerable on a non-configurable key
-    const existing_accessor = existing.flags & value.attr_accessor != 0;
-    const desc_accessor = common.descriptor_is_accessor(dd);
-    if (existing_accessor or desc_accessor) {
-        // A non-configurable key cannot switch category (data <-> accessor), nor change its
-        // getter/setter (each compared by SameValue).
-        if (existing_accessor != desc_accessor) return false;
-        assert(existing.slot < obj.slots.len);
-        const acc = obj.slots[existing.slot].as(value.Accessor);
-        if (dd.has_get and !same_value(dd.get, acc.get)) return false;
-        if (dd.has_set and !same_value(dd.set, acc.set)) return false;
-        return true;
-    }
-    if (existing.flags & value.attr_writable == 0) {
-        if (dd.present & value.attr_writable != 0 and dd.flags & value.attr_writable != 0)
-            return false; // cannot make a non-writable, non-configurable key writable
-        assert(existing.slot < obj.slots.len);
-        if (dd.has_value and !same_value(dd.value, obj.slots[existing.slot]))
-            return false; // cannot change the value of a non-writable, non-configurable key
-    }
-    return true;
-}
-
 // Read each own enumerable property of the descriptor map `descs` through [[Get]], parse it as a
 // property descriptor, and define it on `target`. For Object.create's second argument and
 // Object.defineProperties. An incompatible redefinition stages a TypeError and stops.
@@ -887,11 +850,11 @@ fn object_define_from(host: *Host, target: *Object, descs: *Object) gc.Error!voi
         const dd = common.to_property_descriptor(host, desc) catch return;
         defer common.drop_descriptor(host.heap, dd);
         if (!validate_descriptor(host, dd)) return; // staged a TypeError
-        if (!descriptor_allowed(target, a, dd)) {
+        const ok = try common.validate_and_apply_descriptor(host.heap, target, a, dd);
+        if (!ok) {
             host.throw_error(.type_error, "Cannot define property");
             return;
         }
-        _ = try common.apply_descriptor(host.heap, target, a, dd);
     }
 }
 
@@ -982,11 +945,12 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     const dd = common.to_property_descriptor(host, desc_v) catch return Value.undef;
     defer common.drop_descriptor(host.heap, dd);
     if (!validate_descriptor(host, dd)) return Value.undef; // staged a TypeError
-    if (!descriptor_allowed(obj, key, dd)) {
+    const ok = common.validate_and_apply_descriptor(host.heap, obj, key, dd) catch
+        return Value.undef;
+    if (!ok) {
         host.throw_error(.type_error, "Cannot redefine property");
         return Value.undef;
     }
-    _ = common.apply_descriptor(host.heap, obj, key, dd) catch return Value.undef;
     return object_return_self(args);
 }
 
@@ -997,23 +961,7 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
 // descriptor is well-formed (a pure data descriptor always passes). Mirror this in any other
 // defineProperty surface so the two agree.
 fn validate_descriptor(host: *Host, dd: common.DataDescriptor) bool {
-    if (!common.descriptor_is_accessor(dd)) return true;
-    if (dd.has_value or (dd.present & value.attr_writable != 0)) {
-        host.throw_error(
-            .type_error,
-            "Cannot both specify accessors and a value or writable attribute",
-        );
-        return false;
-    }
-    if (dd.has_get and !dd.get.is(.undef) and !value.is_callable(dd.get, &host.heap.atoms)) {
-        host.throw_error(.type_error, "Getter must be a function");
-        return false;
-    }
-    if (dd.has_set and !dd.set.is(.undef) and !value.is_callable(dd.set, &host.heap.atoms)) {
-        host.throw_error(.type_error, "Setter must be a function");
-        return false;
-    }
-    return true;
+    return common.validate_property_descriptor(host, dd);
 }
 
 // A fresh property descriptor for the slot value `v` with attribute bits `flags`. An ACCESSOR key
@@ -1149,6 +1097,34 @@ fn object_get_own_symbols(ctx: *anyopaque, _: Value, _: []const Value) Value {
     return object_empty_array(host.heap);
 }
 
+fn set_integrity_level(host: *Host, obj: *Object, freeze: bool) gc.Error!bool {
+    const n = obj.shape.prop_count;
+    assert(n <= limits.property_count_max);
+    assert(obj.slots.len >= n);
+    if (n == 0) {
+        obj.extensible = false;
+        return true;
+    }
+    const keys = try host.arena.alloc(u32, n);
+    const flags = try host.arena.alloc(u8, n);
+    _ = value.own_atoms_flags(obj, keys, flags);
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        var dd = common.DataDescriptor{
+            .has_value = false,
+            .value = Value.undef,
+            .present = value.attr_configurable,
+            .flags = 0,
+        };
+        if (freeze and flags[i] & value.attr_accessor == 0) {
+            dd.present |= value.attr_writable;
+        }
+        if (!try common.validate_and_apply_descriptor(host.heap, obj, keys[i], dd)) return false;
+    }
+    obj.extensible = false;
+    return true;
+}
+
 /// Object.seal(o): SetIntegrityLevel(sealed) clears every own key's configurable bit and marks
 /// `o` non-extensible (rejecting new keys), then returns o. A non-object passes through unchanged
 /// (the spec's pass-through since ES2015).
@@ -1156,8 +1132,11 @@ fn object_seal(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len >= 1 and args[0].is(.object)) {
         const o = args[0].as(Object);
-        value.clear_attrs(host.heap, o, value.attr_configurable) catch return Value.undef;
-        o.extensible = false;
+        const ok = set_integrity_level(host, o, false) catch return Value.undef;
+        if (!ok) {
+            host.throw_error(.type_error, "Cannot seal object");
+            return Value.undef;
+        }
     }
     return object_return_self(args);
 }
@@ -1168,9 +1147,11 @@ fn object_freeze(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len >= 1 and args[0].is(.object)) {
         const o = args[0].as(Object);
-        value.clear_attrs(host.heap, o, value.attr_writable | value.attr_configurable) catch
+        const ok = set_integrity_level(host, o, true) catch return Value.undef;
+        if (!ok) {
+            host.throw_error(.type_error, "Cannot freeze object");
             return Value.undef;
-        o.extensible = false;
+        }
     }
     return object_return_self(args);
 }
@@ -1675,4 +1656,34 @@ test "ToPropertyDescriptor reads descriptor fields in spec order" {
         "Object.defineProperty(d,'writable',{get:function(){log=log+'w';return true;}});" ++
         "var o={};Object.defineProperty(o,'x',d);return log+String(o.x);})()";
     try engine_mod.expect_str_method(ta, src, "ecvw3");
+}
+
+test "ValidateAndApplyPropertyDescriptor handles generic and kind changes" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "(function(){var o={};Object.defineProperty(o,'x'," ++
+                "{get:function(){return 9},configurable:false});" ++
+                "Object.defineProperty(o,'x',{enumerable:false});return String(o.x);})()",
+            "9",
+        },
+        .{
+            "(function(){var o={};Object.defineProperty(o,'x',{value:1,configurable:true});" ++
+                "Object.defineProperty(o,'x',{get:function(){return 4}});return String(o.x);})()",
+            "4",
+        },
+        .{
+            "(function(){var o={};Object.defineProperty(o,'x'," ++
+                "{get:function(){return 4},configurable:true});" ++
+                "Object.defineProperty(o,'x',{value:6});return String(o.x);})()",
+            "6",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+    const thrower =
+        "(function(){var ok=false;var o={};Object.defineProperty(o,'x'," ++
+        "{get:function(){return 1},configurable:false});try{Object.defineProperty(o,'x'," ++
+        "{get:function(){return 2}});}catch(e){ok=e instanceof TypeError;}return String(ok);})()";
+    try engine_mod.expect_str_method(ta, thrower, "true");
 }
