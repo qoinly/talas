@@ -2402,6 +2402,9 @@ pub const VmReg = struct {
             if (hit.flags & value.attr_accessor != 0) {
                 return self.accessor_set(hit.holder.slots[hit.slot].as(value.Accessor), obj, v);
             }
+            // A non-writable inherited DATA property blocks the set (no shadow); a writable one
+            // falls through to a fresh own (shadowing) key per OrdinarySetWithOwnDescriptor.
+            if (hit.flags & value.attr_writable == 0) return;
         }
         // A new key on a non-extensible object is a silent no-op; v stays owned by its register.
         if (!o.extensible) return;

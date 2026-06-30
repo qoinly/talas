@@ -1232,6 +1232,9 @@ pub const Vm = struct {
                 };
                 return self.push(v);
             }
+            // A non-writable inherited DATA property blocks the set (no shadow); a writable one
+            // falls through to a fresh own (shadowing) key per OrdinarySetWithOwnDescriptor.
+            if (hit.flags & value.attr_writable == 0) return self.push(v);
         }
         // A new key on a non-extensible object is a silent no-op; the popped value is the result.
         if (!o.extensible) return self.push(v);

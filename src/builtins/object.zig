@@ -1592,6 +1592,10 @@ test "property attributes: the defineProperty/freeze/seal battery matches the or
         // JSON.stringify serializes only enumerable own keys.
         .{ "var o={};Object.defineProperty(o,\"x\",{value:5,enumerable:false});" ++
             "o.y=7;JSON.stringify(o)", "{\"y\":7}" },
+        // a non-writable inherited data property blocks the set; a writable one shadows.
+        .{ "var p={};Object.defineProperty(p,\"x\",{value:1,writable:false});" ++
+            "var o=Object.create(p);o.x=2;String(o.x)", "1" },
+        .{ "var p={};p.x=1;var o=Object.create(p);o.x=2;String(o.x)+\",\"+String(p.x)", "2,1" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
