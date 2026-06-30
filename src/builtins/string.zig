@@ -42,6 +42,8 @@ fn str_clamp_abs(n: f64, len: usize) usize {
 // The reserved own key (leading NUL, unreachable from any lexer identifier) under which a String
 // wrapper object (`new String(x)`, and String.prototype itself) stores its boxed [[StringData]].
 const string_data_key = "\x00string_data";
+const string_iter_data_key = "\x00string_iter_data";
+const string_iter_index_key = "\x00string_iter_index";
 
 // The boxed primitive of a String wrapper (an object carrying the reserved string-data slot),
 // or null for any other object. Lets a String.prototype method unbox a `new String(x)` receiver.
@@ -505,6 +507,79 @@ fn string_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
         }
     }
     return Value.undef;
+}
+
+fn utf8_char_len(first: u8) usize {
+    if (first < 0x80) return 1;
+    if (first & 0xe0 == 0xc0) return 2;
+    if (first & 0xf0 == 0xe0) return 3;
+    if (first & 0xf8 == 0xf0) return 4;
+    return 1;
+}
+
+fn string_iter_result(heap: *gc.Heap, v: Value, done: bool) Value {
+    const o = value.new_object(heap) catch {
+        gc.drop(heap, v);
+        return Value.undef;
+    };
+    o.set_named(heap, "value", v) catch {
+        gc.drop(heap, v);
+        gc.drop(heap, Value.ref(o));
+        return Value.undef;
+    };
+    o.set_named(heap, "done", Value.from_bool(done)) catch {
+        gc.drop(heap, Value.ref(o));
+        return Value.undef;
+    };
+    return Value.ref(o);
+}
+
+fn string_iter_next(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object)) return string_iter_result(host.heap, Value.undef, true);
+    const obj = this.as(Object);
+    const data = obj.get_named(&host.heap.atoms, string_iter_data_key);
+    if (!data.is(.string)) return string_iter_result(host.heap, Value.undef, true);
+    const bytes = data.as(value.String).bytes;
+    const pos_f = value.to_number(obj.get_named(&host.heap.atoms, string_iter_index_key));
+    if (!(pos_f >= 0) or pos_f >= @as(f64, @floatFromInt(bytes.len))) {
+        obj.set_named(host.heap, string_iter_data_key, Value.undef) catch {};
+        return string_iter_result(host.heap, Value.undef, true);
+    }
+    const pos: usize = @intFromFloat(pos_f);
+    assert(pos < bytes.len);
+    const width = utf8_char_len(bytes[pos]);
+    const next = if (pos + width <= bytes.len) pos + width else pos + 1;
+    assert(next > pos);
+    assert(next <= bytes.len);
+    obj.set_named(host.heap, string_iter_index_key, Value.num(@floatFromInt(next))) catch {};
+    const out = value.new_string(host.heap, bytes[pos..next]) catch
+        return string_iter_result(host.heap, Value.undef, true);
+    return string_iter_result(host.heap, Value.ref(out), false);
+}
+
+fn string_iterator(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const bytes = this_string(host, this) orelse return Value.undef;
+    const it = value.new_object(host.heap) catch return Value.undef;
+    const data = value.new_string(host.heap, bytes) catch {
+        gc.drop(host.heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(host.heap, string_iter_data_key, Value.ref(data)) catch {
+        gc.drop(host.heap, Value.ref(data));
+        gc.drop(host.heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(host.heap, string_iter_index_key, Value.num(0)) catch {
+        gc.drop(host.heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(host.heap, "next", Value.from_native(&string_iter_next)) catch {
+        gc.drop(host.heap, Value.ref(it));
+        return Value.undef;
+    };
+    return Value.ref(it);
 }
 
 // String.prototype.localeCompare: this engine carries no locale data, so it orders by raw byte
@@ -1027,6 +1102,7 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "localeCompare", Value.from_native(&string_locale_compare));
     try p.set_named(heap, "toString", Value.from_native(&string_value_of));
     try p.set_named(heap, "valueOf", Value.from_native(&string_value_of));
+    try p.set_named(heap, "Symbol.iterator", Value.from_native(&string_iterator));
     // Annex B B.2.3 HTML wrapper methods: each returns a string of HTML wrapping the receiver.
     try p.set_named(heap, "anchor", Value.from_native(&string_anchor));
     try p.set_named(heap, "link", Value.from_native(&string_link));
@@ -1048,7 +1124,7 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
         gc.drop(heap, Value.ref(empty));
         return err;
     };
-    assert(p.shape.prop_count == 48);
+    assert(p.shape.prop_count == 49);
     return p;
 }
 
@@ -1177,6 +1253,18 @@ test "String.prototype: the expanded method battery matches the oracle on both b
         .{ "\"abc\".toString()", "abc" },
         .{ "\"abc\".valueOf()", "abc" },
         .{ "String(\"abc\".length)", "3" }, // the exotic own length needs no prototype
+        .{ "\"abc\"[Symbol.iterator]().next().value", "a" },
+        .{
+            "(function(){var it=\"ab\"[Symbol.iterator]();it.next();" ++
+                "return it.next().value})()",
+            "b",
+        },
+        .{
+            "(function(){var it=\"a\"[Symbol.iterator]();it.next();" ++
+                "return String(it.next().done)})()",
+            "true",
+        },
+        .{ "String(String.fromCharCode(192)[Symbol.iterator]().next().value.length)", "1" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
