@@ -330,6 +330,7 @@ pub const String = struct {
 pub const Symbol = struct {
     header: gc.GCHeader align(header_align),
     desc: ?[]const u8 = null,
+    well_known_key: ?[]const u8 = null,
 };
 
 /// The reserved own-key under which a CALLABLE host object stores its native call handler.
@@ -850,11 +851,23 @@ pub fn new_symbol(heap: *gc.Heap, desc: ?[]const u8) gc.Error!*Symbol {
     errdefer if (owned) |o| heap.gpa.free(o);
     const sym = try heap.create(Symbol, .symbol);
     sym.desc = owned;
+    sym.well_known_key = null;
     // create charged the cell; charge the owned description bytes too (freed symmetrically
     // in free_cell) so the GC-heap high-water reflects the real symbol memory.
     if (owned) |o| heap.account_alloc(o.len);
     assert(sym.header.ref_count == 1);
     return sym;
+}
+
+pub fn mark_well_known_symbol(sym: *Symbol, key: []const u8) void {
+    assert(key.len > 0);
+    assert(sym.desc != null);
+    sym.well_known_key = key;
+}
+
+pub fn well_known_symbol_key(v: Value) ?[]const u8 {
+    if (!v.is(.symbol)) return null;
+    return v.as(Symbol).well_known_key;
 }
 
 /// The global-registry Symbol for `key` (Symbol.for): the existing registered symbol, or a
@@ -1664,8 +1677,8 @@ pub fn is_coercible_primitive(v: Value) bool {
 
 /// The probe order for ECMAScript OrdinaryToPrimitive: which of valueOf/toString a coercion tries
 /// first. `number` (the default for `+`, `==`, the relational and arithmetic operators) tries
-/// valueOf then toString; `string` tries toString then valueOf. Symbol.toPrimitive is never
-/// present - symbols cannot be property keys in this subset - so there is no exotic branch.
+/// valueOf then toString; `string` tries toString then valueOf. Symbol.toPrimitive is not routed
+/// into this probe yet, so there is no exotic branch.
 pub const ToPrimitiveHint = enum { number, string };
 
 /// The two method names a ToPrimitive probe tries, in order, for `hint`.

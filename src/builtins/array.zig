@@ -1619,9 +1619,8 @@ fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value)) bool {
 }
 
 // Array.from(items, mapFn?, thisArg?): build an array from an array / string / array-like object,
-// optionally mapping each element through mapFn(value, index) bound to thisArg. Iterables that
-// rely on Symbol.iterator are out of subset (no symbol-keyed lookup). undefined/null sources are
-// a spec TypeError, returned here as undefined.
+// optionally mapping each element through mapFn(value, index) bound to thisArg. General iterables
+// are out of subset. undefined/null sources are a spec TypeError, returned here as undefined.
 fn js_array_from(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const src = common.arg_at(args, 0);
@@ -1699,11 +1698,12 @@ pub fn build_array_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "entries", Value.from_native(&array_entries));
     try p.set_named(heap, "keys", Value.from_native(&array_keys));
     try p.set_named(heap, "values", Value.from_native(&array_values));
+    try p.set_named(heap, "Symbol.iterator", Value.from_native(&array_values));
     try p.set_named(heap, "toReversed", Value.from_native(&array_to_reversed));
     try p.set_named(heap, "with", Value.from_native(&array_with));
     try p.set_named(heap, "toSorted", Value.from_native(&array_to_sorted));
     try p.set_named(heap, "toSpliced", Value.from_native(&array_to_spliced));
-    assert(p.shape.prop_count == 38);
+    assert(p.shape.prop_count == 39);
     return p;
 }
 

@@ -1306,6 +1306,7 @@ pub const VmReg = struct {
     // key coerces to a string in the scratch arena first. Mirrors the stack VM's helper.
     fn key_atom_lookup(self: *VmReg, key: Value) Error!?u32 {
         if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
+        if (value.well_known_symbol_key(key)) |name| return self.heap.atoms.lookup(name);
         const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
         return self.heap.atoms.lookup(s);
     }
@@ -2095,11 +2096,7 @@ pub const VmReg = struct {
                 return Value.undef;
             }
         }
-        const name = if (key.is(.string))
-            key.as(value.String).bytes
-        else
-            value.to_string(self.arena, key) catch return error.OutOfMemory;
-        const atom = self.heap.atoms.lookup(name) orelse return Value.undef;
+        const atom = (try self.key_atom_lookup(key)) orelse return Value.undef;
         return self.get_property(obj, atom);
     }
 

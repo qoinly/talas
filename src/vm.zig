@@ -1284,13 +1284,7 @@ pub const Vm = struct {
                 return Value.undef;
             }
         }
-        // A string key is its own property name; any other key coerces. An unknown name cannot
-        // match an interned property, so it reads undefined without growing the atom table.
-        const name = if (key.is(.string))
-            key.as(value.String).bytes
-        else
-            value.to_string(self.arena, key) catch return error.OutOfMemory;
-        const atom = self.heap.atoms.lookup(name) orelse return Value.undef;
+        const atom = (try self.key_atom_lookup(key)) orelse return Value.undef;
         return self.get_property(obj, atom);
     }
 
@@ -1706,6 +1700,7 @@ pub const Vm = struct {
     // string in the scratch arena first. Allocation-free for a string key.
     fn key_atom_lookup(self: *Vm, key: Value) Error!?u32 {
         if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
+        if (value.well_known_symbol_key(key)) |name| return self.heap.atoms.lookup(name);
         const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
         return self.heap.atoms.lookup(s);
     }
