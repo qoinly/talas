@@ -2,9 +2,8 @@
 //! WeakRef instance is a plain object holding its target under a reserved leading-NUL key the lexer
 //! cannot produce, with its prototype set to WeakRef.prototype. Opt-in, like Set/Map.
 //!
-//! A WeakRef target MUST be able to be held weakly (an object, in this subset); a primitive target
-//! is the defining invariant violation and the constructor throws a TypeError (the spec's
-//! CanBeHeldWeakly gate, which also rejects an absent argument).
+//! A WeakRef target MUST be able to be held weakly (an object-like value or symbol); any other
+//! primitive target makes the constructor throw a TypeError.
 //!
 //! The backing is a STRONG reference (the reserved slot owns the target), so this models the API
 //! surface and the throws, not true weakness: a real WeakRef would let the collector clear the
@@ -27,22 +26,12 @@ const Globals = host_iface.Globals;
 
 const arg_at = common.arg_at;
 
-// The target lives under this reserved key (a leading NUL the lexer cannot produce), like the Set/
-// Map data slots. A real WeakRef always stores an object-like target here, never a primitive, so a
-// non-object-like read of this slot means the receiver is not a WeakRef at all.
 const wref_target_key = "\x00wref";
 
-// CanBeHeldWeakly: whether `v` may be a WeakRef target - an object-like reference (object, array,
-// function/closure, native), never a primitive (number/string/boolean/null/undefined/symbol). The
-// defining WeakRef invariant; the constructor throws on a false here.
 fn can_be_held_weakly(v: Value) bool {
-    return value.is_object_like(v.kind());
+    return value.is_object_like(v.kind()) or v.is(.symbol);
 }
 
-// The target of a WeakRef instance, or a staged TypeError: the spec's RequireInternalSlot ([[Target]]
-// in this subset), so WeakRef.prototype.deref on a non-WeakRef `this` (a primitive, a plain object,
-// a Set, a Map, or WeakRef.prototype itself) is a TypeError. The slot only ever holds an object-like
-// target, so a non-object-like read means the slot is absent.
 fn target_or_throw(host: *Host, this: Value) ?Value {
     if (this.is(.object)) {
         const t = this.as(Object).get_named(&host.heap.atoms, wref_target_key);
@@ -70,8 +59,6 @@ fn wref_instance_proto(host: *Host, obj: *Object) gc.Error!void {
     if (proto_v.is(.object)) try value.set_proto(host.heap, obj, proto_v.as(Object));
 }
 
-// `new WeakRef(target)`: a fresh instance holding `target` under the reserved slot, prototype set to
-// WeakRef.prototype. A target that cannot be held weakly (or an absent argument) throws a TypeError.
 fn js_weakref_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const target = arg_at(args, 0);
@@ -101,15 +88,27 @@ pub fn build_weakref_proto(heap: *gc.Heap) gc.Error!*Object {
     return p;
 }
 
-/// Builds the `WeakRef` constructor object: the reserved construct handler (so `new WeakRef(...)`
-/// builds an instance), a `prototype` property (WeakRef.prototype), and the
-/// `prototype.constructor === WeakRef` back-link (a cycle the collector reclaims). NOT callable: no
-/// call handler, so `WeakRef()` without `new` is rejected (NotCallable), as the spec's TypeError
-/// approximation.
+fn define_data(heap: *gc.Heap, obj: *Object, name: []const u8, v: Value) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(v);
+    value.define(heap, obj, key, v, value.attr_configurable) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
+}
+
 pub fn build_weakref(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, o, fp);
     try o.set_named(heap, value.construct_handler_key, Value.from_native(&js_weakref_construct));
+    try define_data(heap, o, "length", Value.num(1));
+    const name = try value.new_string(heap, "WeakRef");
+    define_data(heap, o, "name", Value.ref(name)) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
+    gc.drop(heap, Value.ref(name));
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on WeakRef.prototype
     o.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
         gc.drop(heap, Value.ref(proto));
@@ -120,7 +119,7 @@ pub fn build_weakref(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(o));
         return e;
     };
-    assert(o.shape.prop_count == 2);
+    assert(o.shape.prop_count == 4);
     return o;
 }
 
@@ -140,7 +139,7 @@ test "build_weakref frees every partial allocation and leaks nothing under OOM" 
     // only through the dropped builder refs) must be reclaimed by heap.deinit's collection - every
     // case is the leak oracle (heap.deinit asserts live_count == 0).
     var fail_index: usize = 0;
-    while (fail_index < 60) : (fail_index += 1) {
+    while (fail_index < 80) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(
             std.testing.allocator,
             .{ .fail_index = fail_index },
@@ -171,11 +170,16 @@ test "WeakRef: the constructor + deref match the oracle on both backends" {
     // must agree and the heap returns to baseline.
     const cases = [_][2][]const u8{
         .{ "String(typeof new WeakRef({}))", "object" },
+        .{ "typeof WeakRef", "function" },
+        .{ "WeakRef.name", "WeakRef" },
+        .{ "String(WeakRef.length)", "1" },
+        .{ "String(Object.getPrototypeOf(WeakRef)===Function.prototype)", "true" },
         // deref returns the same target object (identity preserved across calls).
         .{ "var o={}; var r=new WeakRef(o); String(r.deref()===o)", "true" },
         .{ "var o={}; var r=new WeakRef(o); r.deref(); String(r.deref()===o)", "true" },
         // an array (an object) is a valid target.
         .{ "var a=[1]; var r=new WeakRef(a); String(r.deref()===a)", "true" },
+        .{ "var s=Symbol(); var r=new WeakRef(s); String(r.deref()===s)", "true" },
         // a non-object target throws a TypeError, caught here.
         .{ "var e=0; try{new WeakRef(1);}catch(x){e=1;} String(e)", "1" },
         .{ "var e=0; try{new WeakRef('s');}catch(x){e=1;} String(e)", "1" },
