@@ -41,50 +41,18 @@ fn array_has_own_key(host: *Host, arr: *const value.Array, name: []const u8) boo
     return props.shape.find_slot(atom) != null;
 }
 
-// ToPrimitive(obj, hint string): invoke the object's user toString then valueOf by re-entering the
-// VM (host.call_with_this), returning the first PRIMITIVE result (OWNED by the caller). An error
-// when neither is callable-and-primitive-yielding, or a probed method itself threw; the thrown
-// value is already released at the call boundary (the VM drops it), so the caller falls back to a
-// default coercion. `obj`'s ref is borrowed (call_with_this dups what it keeps).
-fn to_primitive_string(host: *Host, obj: *Object) !Value {
-    const recv = Value.ref(obj); // BORROWED by call_with_this; not dropped here
-    for (value.to_primitive_methods(.string)) |name| {
-        const k = try host.heap.atoms.intern(host.heap.gpa, name);
-        const method = value.get_method(host.heap, obj, k);
-        if (!value.is_callable(method, &host.heap.atoms)) continue;
-        const r = try host.call_with_this(method, recv, &.{});
-        if (value.is_primitive(r)) return r; // owned
-        gc.drop(host.heap, r); // an object result: try the next method
-    }
-    return error.NotPrimitive;
-}
-
-// ToPropertyKey(arg) reduced to its string name. A well-known symbol maps to its reserved atom
-// spelling (`Symbol.iterator`, `Symbol.species`, ...), matching computed property VM lookup; other
-// symbols still stringify in this subset. A string passes through; a number/boolean/null/undefined
-// coerces by ToString; an OBJECT key is run through ToPrimitive(string) - its user
-// toString/valueOf invoked via a VM re-entry - then ToString'd. The returned slice lives in
-// host.arena. A re-entry failure falls back to a plain ToString.
-fn to_property_key(host: *Host, key: Value) std.mem.Allocator.Error![]const u8 {
+fn to_property_key(host: *Host, key: Value) ![]const u8 {
     if (value.well_known_symbol_key(key)) |name| return name;
-    if (key.is(.object)) {
-        if (to_primitive_string(host, key.as(Object))) |prim| {
-            defer gc.drop(host.heap, prim);
-            // value.to_string BORROWS a string primitive's bytes; copy into the arena so the
-            // returned slice outlives the `defer` drop of `prim` above.
-            const s = try value.to_string(host.arena, prim);
-            return host.arena.dupe(u8, s);
-        } else |err| if (err == error.NotPrimitive) {
-            // Neither toString nor valueOf yielded a primitive: the spec "Cannot convert object to
-            // primitive value" TypeError. Stage it and signal the caller (via an error) to return
-            // its no-key default; the VM drains the staged throw and raises it. (A user method that
-            // THREW already had its exception dropped at the re-entry boundary, so that case cannot
-            // be re-raised here and falls through to a default coercion below.)
+    if (value.is_primitive(key)) return value.to_string(host.arena, key);
+    const prop = abstract_ops.to_property_key(host, key) catch |e| {
+        if (e == error.TypeError and host.pending_error.is(.undef))
             host.throw_error(.type_error, "Cannot convert object to primitive value");
-            return error.OutOfMemory; // a stop signal; the staged TypeError is the real throw
-        }
-    }
-    return value.to_string(host.arena, key);
+        return e;
+    };
+    defer gc.drop(host.heap, prop);
+    if (value.well_known_symbol_key(prop)) |name| return name;
+    const s = try value.to_string(host.arena, prop);
+    return host.arena.dupe(u8, s);
 }
 
 fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
