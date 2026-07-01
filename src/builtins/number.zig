@@ -547,6 +547,11 @@ fn define_number_ctor_data(heap: *gc.Heap, obj: *Object) gc.Error!void {
     gc.drop(heap, Value.ref(name));
 }
 
+fn define_number_constant(heap: *gc.Heap, obj: *Object, name: []const u8, n: f64) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    try value.define(heap, obj, key, Value.num(n), 0);
+}
+
 // Builds the `Number` namespace object: the static predicates/parsers, the numeric
 // constants, and a `prototype` link to `proto` (which it dups - the kind_proto table owns
 // the other ref). Structurally like Math, with number-valued properties added.
@@ -565,14 +570,14 @@ pub fn build_number(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     try o.set_named(heap, "isSafeInteger", Value.from_native(&number_is_safe_integer));
     try o.set_named(heap, "parseInt", Value.from_native(&js_parse_int));
     try o.set_named(heap, "parseFloat", Value.from_native(&js_parse_float));
-    try o.set_named(heap, "MAX_SAFE_INTEGER", Value.num(number_max_safe));
-    try o.set_named(heap, "MIN_SAFE_INTEGER", Value.num(-number_max_safe));
-    try o.set_named(heap, "MAX_VALUE", Value.num(std.math.floatMax(f64)));
-    try o.set_named(heap, "MIN_VALUE", Value.num(std.math.floatTrueMin(f64)));
-    try o.set_named(heap, "EPSILON", Value.num(std.math.floatEps(f64)));
-    try o.set_named(heap, "POSITIVE_INFINITY", Value.num(std.math.inf(f64)));
-    try o.set_named(heap, "NEGATIVE_INFINITY", Value.num(-std.math.inf(f64)));
-    try o.set_named(heap, "NaN", Value.num(std.math.nan(f64)));
+    try define_number_constant(heap, o, "MAX_SAFE_INTEGER", number_max_safe);
+    try define_number_constant(heap, o, "MIN_SAFE_INTEGER", -number_max_safe);
+    try define_number_constant(heap, o, "MAX_VALUE", std.math.floatMax(f64));
+    try define_number_constant(heap, o, "MIN_VALUE", std.math.floatTrueMin(f64));
+    try define_number_constant(heap, o, "EPSILON", std.math.floatEps(f64));
+    try define_number_constant(heap, o, "POSITIVE_INFINITY", std.math.inf(f64));
+    try define_number_constant(heap, o, "NEGATIVE_INFINITY", -std.math.inf(f64));
+    try define_number_constant(heap, o, "NaN", std.math.nan(f64));
     gc.dup(Value.ref(proto));
     o.set_named(heap, "prototype", Value.ref(proto)) catch |err| {
         gc.drop(heap, Value.ref(proto)); // set keeps the caller's ref on its error path
