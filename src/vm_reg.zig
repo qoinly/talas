@@ -1753,6 +1753,15 @@ pub const VmReg = struct {
         return self.call_with_this_impl(callee, this_val, args, false);
     }
 
+    pub fn call_with_this_preserve_throw(
+        self: *VmReg,
+        callee: Value,
+        this_val: Value,
+        args: []const Value,
+    ) Error!Value {
+        return self.call_with_this_impl(callee, this_val, args, true);
+    }
+
     // The re-entry shared by call_with_this and the ToPrimitive coercion. `preserve_throw`
     // (comptime) selects how an uncaught throw surfaces: a callback re-entry (false) SWALLOWS it
     // - a native callback that threw cannot re-raise in this subset, so the staged value is
