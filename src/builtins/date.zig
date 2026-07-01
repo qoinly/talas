@@ -77,21 +77,19 @@ fn fi(n: i64) f64 {
     return @floatFromInt(n);
 }
 
-// Surface an aborted coercion onto the native throw channel: a user valueOf/toString that THREW was
-// already bridged to pending_error by host.to_primitive, so it is left untouched; the abstract op's
-// OWN no-primitive abort surfaces as a bare error.TypeError, so stage that spec TypeError natively
-// when nothing is pending yet. A genuine OOM / determinism error stays unstaged for the fatal path.
+// Surface an aborted coercion onto the native throw channel: a user valueOf/toString that THREW
+// was already bridged to pending_error by host.to_primitive, so it is left untouched. The
+// abstract op's OWN no-primitive abort surfaces as a bare error.TypeError, so stage that spec
+// TypeError natively when nothing is pending yet. A genuine OOM / determinism error stays fatal.
 fn stage_coercion_abort(host: *Host, e: anyerror) void {
     if (e == error.TypeError and host.pending_error.is(.undef)) {
         host.throw_error(.type_error, "Cannot convert object to primitive value");
     }
 }
 
-// Re-entrant ToNumber routed through the shared sec.7.1.4 abstract op - the coercion every Date.UTC
-// / `new Date` field / setter argument begins with. A non-primitive goes through ToPrimitive(number)
-// (a user valueOf/toString runs in spec order, an array reduces to its toString join, a throwing one
-// propagates its value), then the primitive is converted. Returns null to ABORT - a staged throw the
-// VM re-raises after the native returns.
+// Re-entrant ToNumber routed through the shared sec.7.1.4 abstract op - the coercion every
+// Date.UTC / `new Date` field / setter argument begins with. A non-primitive goes through
+// ToPrimitive(number), then the primitive is converted. Returns null to ABORT.
 fn arg_to_number(host: *Host, v: Value) ?f64 {
     return abstract_ops.to_number(host, v) catch |e| {
         stage_coercion_abort(host, e);
@@ -468,13 +466,29 @@ fn store_time(host: *Host, this: Value, t: f64) Value {
 // so any KEPT field forces make_time_value back to NaN (the Date stays invalid); a reviving setter
 // (setFullYear/setYear, `revive` true) instead seeds the kept fields from the epoch, so a year
 // argument alone resurrects the Date.
-const Cur = struct { year: f64, month: f64, day: f64, hours: f64, minutes: f64, seconds: f64, millis: f64 };
+const Cur = struct {
+    year: f64,
+    month: f64,
+    day: f64,
+    hours: f64,
+    minutes: f64,
+    seconds: f64,
+    millis: f64,
+};
 
 fn current_fields(raw: f64, revive: bool) Cur {
     if (!std.math.isFinite(raw)) {
         if (!revive) {
             const nan = std.math.nan(f64);
-            return .{ .year = nan, .month = nan, .day = nan, .hours = nan, .minutes = nan, .seconds = nan, .millis = nan };
+            return .{
+                .year = nan,
+                .month = nan,
+                .day = nan,
+                .hours = nan,
+                .minutes = nan,
+                .seconds = nan,
+                .millis = nan,
+            };
         }
         return cur_from(decompose(0)); // +0: a reviving setter seeds the kept fields from the epoch
     }
@@ -504,9 +518,19 @@ fn date_set_full_year(ctx: *anyopaque, this: Value, args: []const Value) Value {
     // ToNumber the PROVIDED args in order (objects re-enter; a throwing coercion aborts to
     // undefined and the VM re-raises). An absent month/date keeps the current (or epoch) field.
     const y = arg_to_number(host, arg_at(args, 0)) orelse return Value.undef;
-    const mo = if (args.len > 1) (arg_to_number(host, args[1]) orelse return Value.undef) else cur.month;
-    const d = if (args.len > 2) (arg_to_number(host, args[2]) orelse return Value.undef) else cur.day;
-    return store_time(host, this, make_time_value(y, mo, d, cur.hours, cur.minutes, cur.seconds, cur.millis));
+    const mo = if (args.len > 1)
+        (arg_to_number(host, args[1]) orelse return Value.undef)
+    else
+        cur.month;
+    const d = if (args.len > 2)
+        (arg_to_number(host, args[2]) orelse return Value.undef)
+    else
+        cur.day;
+    return store_time(
+        host,
+        this,
+        make_time_value(y, mo, d, cur.hours, cur.minutes, cur.seconds, cur.millis),
+    );
 }
 
 // setMonth(month[, date]): replace the month (and optionally date). An invalid Date stays invalid,
@@ -516,8 +540,15 @@ fn date_set_month(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const raw = this_time_or_throw(host, this) orelse return Value.undef;
     const cur = current_fields(raw, false);
     const mo = arg_to_number(host, arg_at(args, 0)) orelse return Value.undef;
-    const d = if (args.len > 1) (arg_to_number(host, args[1]) orelse return Value.undef) else cur.day;
-    return store_time(host, this, make_time_value(cur.year, mo, d, cur.hours, cur.minutes, cur.seconds, cur.millis));
+    const d = if (args.len > 1)
+        (arg_to_number(host, args[1]) orelse return Value.undef)
+    else
+        cur.day;
+    return store_time(
+        host,
+        this,
+        make_time_value(cur.year, mo, d, cur.hours, cur.minutes, cur.seconds, cur.millis),
+    );
 }
 
 // setDate(date): replace the day of the month. An invalid Date stays invalid.
@@ -526,7 +557,11 @@ fn date_set_date(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const raw = this_time_or_throw(host, this) orelse return Value.undef;
     const cur = current_fields(raw, false);
     const d = arg_to_number(host, arg_at(args, 0)) orelse return Value.undef;
-    return store_time(host, this, make_time_value(cur.year, cur.month, d, cur.hours, cur.minutes, cur.seconds, cur.millis));
+    return store_time(
+        host,
+        this,
+        make_time_value(cur.year, cur.month, d, cur.hours, cur.minutes, cur.seconds, cur.millis),
+    );
 }
 
 // setHours(hours[, min[, sec[, ms]]]): replace the time-of-day fields from hours onward, each
@@ -536,9 +571,18 @@ fn date_set_hours(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const raw = this_time_or_throw(host, this) orelse return Value.undef;
     const cur = current_fields(raw, false);
     const h = arg_to_number(host, arg_at(args, 0)) orelse return Value.undef;
-    const mi = if (args.len > 1) (arg_to_number(host, args[1]) orelse return Value.undef) else cur.minutes;
-    const s = if (args.len > 2) (arg_to_number(host, args[2]) orelse return Value.undef) else cur.seconds;
-    const ms = if (args.len > 3) (arg_to_number(host, args[3]) orelse return Value.undef) else cur.millis;
+    const mi = if (args.len > 1)
+        (arg_to_number(host, args[1]) orelse return Value.undef)
+    else
+        cur.minutes;
+    const s = if (args.len > 2)
+        (arg_to_number(host, args[2]) orelse return Value.undef)
+    else
+        cur.seconds;
+    const ms = if (args.len > 3)
+        (arg_to_number(host, args[3]) orelse return Value.undef)
+    else
+        cur.millis;
     return store_time(host, this, make_time_value(cur.year, cur.month, cur.day, h, mi, s, ms));
 }
 
@@ -548,9 +592,19 @@ fn date_set_minutes(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const raw = this_time_or_throw(host, this) orelse return Value.undef;
     const cur = current_fields(raw, false);
     const mi = arg_to_number(host, arg_at(args, 0)) orelse return Value.undef;
-    const s = if (args.len > 1) (arg_to_number(host, args[1]) orelse return Value.undef) else cur.seconds;
-    const ms = if (args.len > 2) (arg_to_number(host, args[2]) orelse return Value.undef) else cur.millis;
-    return store_time(host, this, make_time_value(cur.year, cur.month, cur.day, cur.hours, mi, s, ms));
+    const s = if (args.len > 1)
+        (arg_to_number(host, args[1]) orelse return Value.undef)
+    else
+        cur.seconds;
+    const ms = if (args.len > 2)
+        (arg_to_number(host, args[2]) orelse return Value.undef)
+    else
+        cur.millis;
+    return store_time(
+        host,
+        this,
+        make_time_value(cur.year, cur.month, cur.day, cur.hours, mi, s, ms),
+    );
 }
 
 // setSeconds(sec[, ms]): replace the seconds (and optionally ms), keeping hours and minutes.
@@ -559,8 +613,15 @@ fn date_set_seconds(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const raw = this_time_or_throw(host, this) orelse return Value.undef;
     const cur = current_fields(raw, false);
     const s = arg_to_number(host, arg_at(args, 0)) orelse return Value.undef;
-    const ms = if (args.len > 1) (arg_to_number(host, args[1]) orelse return Value.undef) else cur.millis;
-    return store_time(host, this, make_time_value(cur.year, cur.month, cur.day, cur.hours, cur.minutes, s, ms));
+    const ms = if (args.len > 1)
+        (arg_to_number(host, args[1]) orelse return Value.undef)
+    else
+        cur.millis;
+    return store_time(
+        host,
+        this,
+        make_time_value(cur.year, cur.month, cur.day, cur.hours, cur.minutes, s, ms),
+    );
 }
 
 // setMilliseconds(ms): replace the millisecond field, keeping every other field.
@@ -569,7 +630,11 @@ fn date_set_millis(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const raw = this_time_or_throw(host, this) orelse return Value.undef;
     const cur = current_fields(raw, false);
     const ms = arg_to_number(host, arg_at(args, 0)) orelse return Value.undef;
-    return store_time(host, this, make_time_value(cur.year, cur.month, cur.day, cur.hours, cur.minutes, cur.seconds, ms));
+    return store_time(
+        host,
+        this,
+        make_time_value(cur.year, cur.month, cur.day, cur.hours, cur.minutes, cur.seconds, ms),
+    );
 }
 
 // getYear() (Annex B): YearFromTime - 1900 for the instance, NaN for an invalid Date, a TypeError
@@ -591,7 +656,11 @@ fn date_set_year(ctx: *anyopaque, this: Value, args: []const Value) Value {
     if (std.math.isNan(yn)) return store_time(host, this, std.math.nan(f64));
     const yt = @trunc(yn);
     const y = if (yt >= 0 and yt <= 99) 1900 + yt else yt;
-    return store_time(host, this, make_time_value(y, cur.month, cur.day, cur.hours, cur.minutes, cur.seconds, cur.millis));
+    return store_time(
+        host,
+        this,
+        make_time_value(y, cur.month, cur.day, cur.hours, cur.minutes, cur.seconds, cur.millis),
+    );
 }
 
 // The 3-letter weekday abbreviation for a UTC weekday index (0 = Sunday), for the toString family.
@@ -922,14 +991,35 @@ pub fn build_date_proto(heap: *gc.Heap) gc.Error!*Object {
     return p;
 }
 
+fn define_ctor_data(heap: *gc.Heap, obj: *Object, name: []const u8, v: Value) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(v);
+    value.define(heap, obj, key, v, value.attr_configurable) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
+}
+
+fn define_date_ctor_data(heap: *gc.Heap, obj: *Object) gc.Error!void {
+    try define_ctor_data(heap, obj, "length", Value.num(7));
+    const name = try value.new_string(heap, "Date");
+    define_ctor_data(heap, obj, "name", Value.ref(name)) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
+    gc.drop(heap, Value.ref(name));
+}
+
 /// Builds the `Date` object: the statics (now/parse/UTC), the reserved call/construct handlers
 /// that make `Date(...)` / `new Date(...)` invocable, a `prototype` property (Date.prototype),
 /// and the `prototype.constructor === Date` back-link (a cycle the collector reclaims).
 pub fn build_date(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, o, fp);
     try o.set_named(heap, value.call_handler_key, Value.from_native(&js_date_call));
     try o.set_named(heap, value.construct_handler_key, Value.from_native(&js_date_construct));
+    try define_date_ctor_data(heap, o);
     try o.set_named(heap, "now", Value.from_native(&date_now));
     try o.set_named(heap, "parse", Value.from_native(&date_parse));
     try o.set_named(heap, "UTC", Value.from_native(&date_utc));
@@ -943,7 +1033,7 @@ pub fn build_date(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(o));
         return e;
     };
-    assert(o.shape.prop_count == 6);
+    assert(o.shape.prop_count == 8);
     return o;
 }
 
@@ -993,6 +1083,9 @@ test "Date: the static UTC/parse battery matches the oracle on both backends" {
     // cases) and the strict ISO 8601 Date.parse (Z, fractional seconds, offsets). Date.now is
     // tested separately because it reads the host clock. Every case ends in a string.
     const cases = [_][2][]const u8{
+        .{ "String(Date.length)", "7" },
+        .{ "Date.name", "Date" },
+        .{ "String(Object.getPrototypeOf(Date)===Function.prototype)", "true" },
         .{ "String(Date.UTC(1970, 0, 1))", "0" },
         .{ "String(Date.UTC(1970, 0, 2))", "86400000" },
         .{ "String(Date.UTC(2000, 0, 1))", "946684800000" },
@@ -1015,7 +1108,7 @@ test "Date: the static UTC/parse battery matches the oracle on both backends" {
         .{ "String(Date.parse(\"-271821-04-19T23:59:59.999Z\"))", "NaN" },
         .{ "String(Date.parse(\"+275760-09-13T00:00:00.001Z\"))", "NaN" },
         .{ "String(Date.parse(\"-000000-01-01T00:00:00.000Z\"))", "NaN" },
-        // a negative extended-year date-only string parses and decomposes back through getUTCFullYear.
+        // negative extended-year date-only string parses and decomposes through getUTCFullYear.
         .{ "String(new Date(\"-000001-07-01T00:00Z\").getUTCFullYear())", "-1" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
@@ -1047,13 +1140,32 @@ test "Date.prototype: instances + getters + toISOString match the oracle on both
         .{ "String(new Date(Number.NaN).toJSON())", "null" },
         // toJSON is GENERIC: it invokes the receiver's own toISOString (any object, not just Date).
         .{ "Date.prototype.toJSON.call({toISOString:function(){return \"X\";}})", "X" },
-        .{ "var r=''; try { Date.prototype.toJSON.call(undefined) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Date.prototype.toJSON.call({}) } catch(e){ r = e.name } r", "TypeError" },
+        .{
+            "var r=''; try { Date.prototype.toJSON.call(undefined) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Date.prototype.toJSON.call({}) } catch(e){ r = e.name } r",
+            "TypeError",
+        },
         .{ "String(typeof new Date(0).toISOString())", "string" },
         // toISOString on an invalid (NaN) Date -> RangeError; on a non-Date receiver -> TypeError.
-        .{ "var r=''; try { new Date(Number.NaN).toISOString() } catch(e){ r = e.name } r", "RangeError" },
-        .{ "var r=''; try { Date.prototype.toISOString.call({}) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=false; try { new Date(NaN).toISOString() } catch(e){ r = e instanceof RangeError } String(r)", "true" },
+        .{
+            "var r=''; try { new Date(Number.NaN).toISOString() }" ++
+                " catch(e){ r = e.name } r",
+            "RangeError",
+        },
+        .{
+            "var r=''; try { Date.prototype.toISOString.call({}) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=false; try { new Date(NaN).toISOString() }" ++
+                " catch(e){ r = e instanceof RangeError } String(r)",
+            "true",
+        },
         .{ "String(new Date(\"2000-01-01T00:00:00.000Z\").getTime())", "946684800000" },
         .{ "String(new Date(2000, 0, 1).getUTCFullYear())", "2000" }, // fields are UTC here
         .{ "String(new Date(0).getTimezoneOffset())", "0" },
@@ -1120,30 +1232,54 @@ test "Date: an object argument re-enters ToNumber/ToPrimitive on both backends" 
     // ToPrimitive(number) - the user's valueOf (then toString) runs and its primitive result flows
     // into the field math. Each case reduces to a NUMBER, so expect_fn_num compares the completion
     // format-independently on BOTH backends and the per-engine deinit collector is the leak oracle
-    // (it reclaims the valueOf closures' prototype cycles, which a bare refcount cannot). The spec's
+    // (it reclaims the valueOf closures' prototype cycles). The spec's
     // left-to-right coercion ORDER is covered by the built-ins/Date *coercion-order* conformance
     // tests; each case here pins the coerced VALUE that flowed through the re-entry.
     const cases = [_]struct { src: []const u8, want: f64 }{
         // Date.UTC coerces each object field (1970-01-02 -> one day past the epoch).
-        .{ .src = "Date.UTC({valueOf:function(){return 1970;}}," ++
-            "{valueOf:function(){return 0;}},{valueOf:function(){return 2;}})", .want = 86400000 },
+        .{
+            .src = "Date.UTC({valueOf:function(){return 1970;}}," ++
+                "{valueOf:function(){return 0;}},{valueOf:function(){return 2;}})",
+            .want = 86400000,
+        },
         // new Date(fields...) coerces its object fields.
-        .{ .src = "new Date({valueOf:function(){return 2000;}}," ++
-            "{valueOf:function(){return 0;}}).getUTCFullYear()", .want = 2000 },
+        .{
+            .src = "new Date({valueOf:function(){return 2000;}}," ++
+                "{valueOf:function(){return 0;}}).getUTCFullYear()",
+            .want = 2000,
+        },
         // a setter coerces each provided object argument, then applies it.
-        .{ .src = "var d=new Date(0); d.setFullYear({valueOf:function(){return 2001;}}," ++
-            "{valueOf:function(){return 2;}}); d.getUTCMonth()", .want = 2 },
-        .{ .src = "var d=new Date(0); d.setMonth({valueOf:function(){return 5;}}); d.getUTCMonth()", .want = 5 },
+        .{
+            .src = "var d=new Date(0); d.setFullYear({valueOf:function(){return 2001;}}," ++
+                "{valueOf:function(){return 2;}}); d.getUTCMonth()",
+            .want = 2,
+        },
+        .{
+            .src = "var d=new Date(0); d.setMonth({valueOf:function(){return 5;}});" ++
+                " d.getUTCMonth()",
+            .want = 5,
+        },
         // an invalid Date still coerces every provided argument before staying NaN.
-        .{ .src = "var d=new Date(Number.NaN); d.setHours({valueOf:function(){return 1;}}," ++
-            "{valueOf:function(){return 2;}}); d.getTime()", .want = std.math.nan(f64) },
+        .{
+            .src = "var d=new Date(Number.NaN);" ++
+                " d.setHours({valueOf:function(){return 1;}}," ++
+                "{valueOf:function(){return 2;}}); d.getTime()",
+            .want = std.math.nan(f64),
+        },
         // new Date(obj): ToPrimitive(number) - valueOf wins when it yields a primitive number.
         .{ .src = "new Date({valueOf:function(){return 0;}}).getTime()", .want = 0 },
         // when valueOf yields a non-primitive (inherited Object.prototype.valueOf -> the object),
         // toString wins; a String result is PARSED as a date rather than ToNumber'd.
-        .{ .src = "new Date({toString:function(){return \"1970-01-01\";}}).getTime()", .want = 0 },
+        .{
+            .src = "new Date({toString:function(){return \"1970-01-01\";}}).getTime()",
+            .want = 0,
+        },
         // setTime coerces its object argument through valueOf too.
-        .{ .src = "var d=new Date(0); d.setTime({valueOf:function(){return 1000;}}); d.getTime()", .want = 1000 },
+        .{
+            .src = "var d=new Date(0); d.setTime({valueOf:function(){return 1000;}});" ++
+                " d.getTime()",
+            .want = 1000,
+        },
     };
     for (cases) |c| try engine_mod.expect_fn_num(ta, c.src, c.want);
 }
@@ -1182,23 +1318,71 @@ test "Date.prototype: thisTimeValue throws a TypeError on a non-Date receiver on
     // string forms yield "Invalid Date" (no throw) - the throw is reserved for a foreign `this`.
     const cases = [_][2][]const u8{
         // getters reached through the first-class native via .call on a primitive `this`.
-        .{ "var r=''; try { Date.prototype.getTime.call(0) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Date.prototype.getFullYear.call(null) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Date.prototype.getUTCHours.call(\"x\") } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Date.prototype.getTimezoneOffset.call(true) } catch(e){ r = e.name } r", "TypeError" },
+        .{
+            "var r=''; try { Date.prototype.getTime.call(0) } catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Date.prototype.getFullYear.call(null) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Date.prototype.getUTCHours.call(\"x\") }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Date.prototype.getTimezoneOffset.call(true) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
         // a plain object and Date.prototype itself have no [[DateValue]] slot.
-        .{ "var r=''; try { Date.prototype.getTime.call({}) } catch(e){ r = e.name } r", "TypeError" },
+        .{
+            "var r=''; try { Date.prototype.getTime.call({}) } catch(e){ r = e.name } r",
+            "TypeError",
+        },
         .{ "var r=''; try { Date.prototype.getTime() } catch(e){ r = e.name } r", "TypeError" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Date.prototype: setter/string receiver throws match both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
         // setters validate the receiver before any input coercion.
-        .{ "var r=''; try { Date.prototype.setTime.call(0, 1) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Date.prototype.setFullYear.call(undefined, 2000) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Date.prototype.setMonth.call({}, 5) } catch(e){ r = e.name } r", "TypeError" },
-        // the string forms throw on a non-Date too (thisTimeValue precedes formatting).
-        .{ "var r=''; try { Date.prototype.toString.call(0) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Date.prototype.toUTCString.call({}) } catch(e){ r = e.name } r", "TypeError" },
+        .{
+            "var r=''; try { Date.prototype.setTime.call(0, 1) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Date.prototype.setFullYear.call(undefined, 2000) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Date.prototype.setMonth.call({}, 5) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Date.prototype.toString.call(0) } catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Date.prototype.toUTCString.call({}) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
         // a genuine instance, not just a name match.
-        .{ "var r=false; try { Date.prototype.getTime.call(0) } catch(e){ r = e instanceof TypeError } String(r)", "true" },
-        // an invalid (NaN) Date is STILL a Date: its getters yield NaN, its toString "Invalid Date".
+        .{
+            "var r=false; try { Date.prototype.getTime.call(0) }" ++
+                " catch(e){ r = e instanceof TypeError } String(r)",
+            "true",
+        },
+        // an invalid (NaN) Date is still a Date, not a throw.
         .{ "String(new Date(Number.NaN).getUTCFullYear())", "NaN" },
         .{ "new Date(Number.NaN).toString()", "Invalid Date" },
         // a valid receiver still works (the throw path does not shadow the success path).
