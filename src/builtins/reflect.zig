@@ -2,8 +2,6 @@
 //! method forwards to the same value.zig primitives the `Object` statics use (own_atoms,
 //! set_proto, object_proto_lookup), so Reflect adds no new object semantics - only the
 //! method-style surface. Opt-in, like Math/JSON. NOT callable and carries no prototype.
-//!
-//! deleteProperty is not provided: the add-only shape model has no property deletion.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -143,6 +141,23 @@ fn reflect_has(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const obj = args[0].as(Object);
     const key = read_key(host, args[1]) orelse return Value.from_bool(false);
     return Value.from_bool(abstract_ops.has_property(host.heap, obj, key)); // sec.7.3.12
+}
+
+// Reflect.deleteProperty(target, key): ordinary [[Delete]] over own string-named properties. A
+// non-object target is a TypeError; an absent key, including an unsupported symbol key, succeeds.
+fn reflect_delete_property(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    if (args.len < 1 or !args[0].is(.object)) {
+        host.throw_error(.type_error, "Reflect.deleteProperty called on non-object");
+        return Value.undef;
+    }
+    if (args.len < 2) return Value.from_bool(true);
+    const key = read_key(host, args[1]) orelse {
+        if (!host.pending_error.is(.undef)) return Value.undef;
+        return Value.from_bool(true);
+    };
+    return Value.from_bool(value.delete_key(host.heap, args[0].as(Object), key) catch false);
 }
 
 // Drop the first `built` elements of a partly-filled items slice and free it, returning
@@ -446,6 +461,7 @@ pub fn build_reflect(heap: *gc.Heap) gc.Error!*Object {
     try o.set_named(heap, "get", Value.from_native(&reflect_get));
     try o.set_named(heap, "set", Value.from_native(&reflect_set));
     try o.set_named(heap, "has", Value.from_native(&reflect_has));
+    try o.set_named(heap, "deleteProperty", Value.from_native(&reflect_delete_property));
     try o.set_named(heap, "ownKeys", Value.from_native(&reflect_own_keys));
     try o.set_named(heap, "getPrototypeOf", Value.from_native(&reflect_get_proto));
     try o.set_named(heap, "setPrototypeOf", Value.from_native(&reflect_set_proto));
@@ -459,7 +475,7 @@ pub fn build_reflect(heap: *gc.Heap) gc.Error!*Object {
     try o.set_named(heap, "construct", Value.from_native(&reflect_construct));
     try o.set_named(heap, "isExtensible", Value.from_native(&reflect_is_extensible));
     try o.set_named(heap, "preventExtensions", Value.from_native(&reflect_prevent_extensions));
-    assert(o.shape.prop_count == 12);
+    assert(o.shape.prop_count == 13);
     return o;
 }
 
@@ -483,6 +499,8 @@ test "Reflect: the reflection battery matches the oracle on both backends" {
         .{ "String(Reflect.get({a: 5}, \"b\"))", "undefined" },
         .{ "String(Reflect.get({}, \"toString\") === Object.prototype.toString)", "true" },
         .{ "var o = {}; String(Reflect.set(o, \"x\", 9)) + \":\" + String(o.x)", "true:9" },
+        .{ "var o = {a: 1}; String(Reflect.deleteProperty(o, \"a\"))" ++
+            " + \":\" + String(\"a\" in o)", "true:false" },
         .{ "String(Reflect.ownKeys({a: 1, b: 2}))", "a,b" },
         .{ "String(Reflect.ownKeys({a: 1, b: 2}).length)", "2" },
         .{ "String(Reflect.ownKeys({}).length)", "0" },
@@ -531,6 +549,10 @@ test "Reflect: a non-object target (or bad proto) is a catchable TypeError on bo
         .{ "var r=''; try { Reflect.get(5, \"x\") } catch(e){ r = e.name } r", "TypeError" },
         .{ "var r=''; try { Reflect.set(5, \"x\", 9) } catch(e){ r = e.name } r", "TypeError" },
         .{ "var r=''; try { Reflect.has(5, \"x\") } catch(e){ r = e.name } r", "TypeError" },
+        .{
+            "var r=''; try { Reflect.deleteProperty(5, \"x\") } catch(e){ r = e.name } r",
+            "TypeError",
+        },
         .{ "var r=''; try { Reflect.ownKeys(5) } catch(e){ r = e.name } r", "TypeError" },
         .{
             "var r=''; try { Reflect.getPrototypeOf(\"x\") } catch(e){ r = e.name } r",
