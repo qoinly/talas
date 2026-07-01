@@ -71,7 +71,7 @@ fn to_property_key(host: *Host, key: Value) std.mem.Allocator.Error![]const u8 {
         if (to_primitive_string(host, key.as(Object))) |prim| {
             defer gc.drop(host.heap, prim);
             // value.to_string BORROWS a string primitive's bytes; copy into the arena so the
-            // returned slice outlives the drop of `prim` on the deferred line above.
+            // returned slice outlives the `defer` drop of `prim` above.
             const s = try value.to_string(host.arena, prim);
             return host.arena.dupe(u8, s);
         } else |err| if (err == error.NotPrimitive) {
@@ -1238,6 +1238,23 @@ fn array_descriptor_of(host: *Host, arr: *value.Array, name: []const u8) gc.Erro
     return try object_descriptor_of(host, props.slots[sf.slot], sf.flags);
 }
 
+fn string_descriptor_of(host: *Host, s: *value.String, name: []const u8) gc.Error!?Value {
+    if (std.mem.eql(u8, name, "length")) {
+        return try object_descriptor_of(
+            host,
+            Value.num(@floatFromInt(s.bytes.len)),
+            0,
+        );
+    }
+    if (canonical_index(name)) |idx| {
+        if (idx >= s.bytes.len) return null;
+        const ch = try value.new_string(host.heap, s.bytes[idx .. idx + 1]);
+        defer gc.drop(host.heap, Value.ref(ch));
+        return try object_descriptor_of(host, Value.ref(ch), value.attr_enumerable);
+    }
+    return null;
+}
+
 /// Object.getOwnPropertyDescriptor(o, key): for an own data property, a fresh descriptor
 /// {value, writable, enumerable, configurable} reporting the key's real attribute bits;
 /// undefined when the key is not an own property.
@@ -1258,6 +1275,10 @@ fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Val
     const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
     if (o.is(.array)) {
         const desc = array_descriptor_of(host, o.as(value.Array), name) catch return Value.undef;
+        return desc orelse Value.undef;
+    }
+    if (o.is(.string)) {
+        const desc = string_descriptor_of(host, o.as(value.String), name) catch return Value.undef;
         return desc orelse Value.undef;
     }
     // ToObject for the read: a plain object reads its own slots, a function its own-property
@@ -2154,6 +2175,31 @@ test "Object.getOwnPropertyDescriptor reports array storage" {
                 "var d=Object.getOwnPropertyDescriptor(a,'x');" ++
                 "String(d.value)+':'+String(d.enumerable)",
             "5:false",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object.getOwnPropertyDescriptor reports string exotic storage" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var d=Object.getOwnPropertyDescriptor('foo','0');" ++
+                "d.value+':'+String(d.writable)+':'+String(d.enumerable)+" ++
+                "':'+String(d.configurable)",
+            "f:false:true:false",
+        },
+        .{
+            "var d=Object.getOwnPropertyDescriptor('foo','length');" ++
+                "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+" ++
+                "':'+String(d.configurable)",
+            "3:false:false:false",
+        },
+        .{
+            "var d=Object.getOwnPropertyDescriptor(new String('abc'),'length');" ++
+                "String(d.writable)+':'+String(d.enumerable)+':'+String(d.configurable)",
+            "false:false:false",
         },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);

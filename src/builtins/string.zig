@@ -978,11 +978,14 @@ fn string_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
         gc.drop(heap, Value.ref(obj));
         return Value.undef;
     };
-    // The own `length` of a String wrapper is the boxed string's byte length (a data property
-    // in this subset, not the spec's non-writable exotic, which is moot for a value read). The
-    // integer-indexed character slots are omitted: the VM's computed member read does not resolve
-    // a numeric-looking own key, so storing them would be dead weight (a deferred core gap).
-    obj.set_named(heap, "length", Value.num(@floatFromInt(text.len))) catch {
+    // The own `length` of a String wrapper is the boxed string's byte length with all attributes
+    // false. Integer-indexed character slots are omitted because computed reads resolve them from
+    // the boxed string data directly, so storing duplicate slots would be dead weight.
+    const len_key = heap.atoms.intern(heap.gpa, "length") catch {
+        gc.drop(heap, Value.ref(obj));
+        return Value.undef;
+    };
+    value.define(heap, obj, len_key, Value.num(@floatFromInt(text.len)), 0) catch {
         gc.drop(heap, Value.ref(obj));
         return Value.undef;
     };
