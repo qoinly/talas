@@ -33,6 +33,14 @@ fn reflect_object(v: Value) ?*Object {
     };
 }
 
+fn array_has_own_key(host: *Host, arr: *const value.Array, name: []const u8) bool {
+    if (std.mem.eql(u8, name, "length")) return true;
+    if (canonical_index(name)) |idx| return idx < arr.items.len;
+    const atom = host.heap.atoms.lookup(name) orelse return false;
+    const props = arr.props orelse return false;
+    return props.shape.find_slot(atom) != null;
+}
+
 // ToPrimitive(obj, hint string): invoke the object's user toString then valueOf by re-entering the
 // VM (host.call_with_this), returning the first PRIMITIVE result (OWNED by the caller). An error
 // when neither is callable-and-primitive-yielding, or a probed method itself threw; the thrown
@@ -90,12 +98,15 @@ fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
         );
         return Value.undef;
     }
-    const obj = reflect_object(this) orelse return Value.from_bool(false);
     // ToPropertyKey: coerce a non-string key to its string form. lookup (not intern): a
     // never-seen key is a property of no object, and an adversarial computed key must not grow
     // the atom table.
     const name = to_property_key(host, common.arg_at(args, 0)) catch
         return Value.from_bool(false);
+    if (this.is(.array)) {
+        return Value.from_bool(array_has_own_key(host, this.as(value.Array), name));
+    }
+    const obj = reflect_object(this) orelse return Value.from_bool(false);
     const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
     return Value.from_bool(abstract_ops.has_own_property(obj, key)); // sec.7.3.13
 }
@@ -1091,6 +1102,51 @@ fn is_primitive(v: Value) bool {
     };
 }
 
+fn array_descriptor_length(host: *Host, v: Value) !usize {
+    const n = try abstract_ops.to_number(host, v);
+    if (!std.math.isFinite(n) or n < 0 or @trunc(n) != n or n > 4294967295.0) {
+        host.throw_error(.range_error, "Invalid array length");
+        return error.InvalidArrayLength;
+    }
+    if (n > @as(f64, @floatFromInt(limits.array_len_max))) {
+        host.throw_error(.range_error, "Array length exceeds implementation limit");
+        return error.InvalidArrayLength;
+    }
+    return @intFromFloat(n);
+}
+
+fn array_define_property(
+    host: *Host,
+    arr: *value.Array,
+    name: []const u8,
+    dd: common.DataDescriptor,
+) !bool {
+    if (std.mem.eql(u8, name, "length")) {
+        if (common.descriptor_is_accessor(dd)) return false;
+        if (!dd.has_value) return true;
+        const n = try array_descriptor_length(host, dd.value);
+        try value.resize_array(host.heap, arr, n);
+        return true;
+    }
+    if (canonical_index(name)) |idx| {
+        if (common.descriptor_is_accessor(dd)) return false;
+        if (idx >= limits.array_len_max) {
+            host.throw_error(.range_error, "Array length exceeds implementation limit");
+            return error.InvalidArrayLength;
+        }
+        if (idx >= arr.items.len) try value.resize_array(host.heap, arr, idx + 1);
+        const v = if (dd.has_value) dd.value else Value.undef;
+        gc.dup(v);
+        const old = arr.items[idx];
+        arr.items[idx] = v;
+        gc.drop(host.heap, old);
+        return true;
+    }
+    const props = try value.array_props(host.heap, arr);
+    const key = try host.heap.atoms.intern(host.heap.gpa, name);
+    return common.validate_and_apply_descriptor(host.heap, props, key, dd);
+}
+
 /// Object.defineProperty(o, key, desc): define `key` as a data property from `desc` (its value
 /// plus the writable/enumerable/configurable bits). For a NEW key an unspecified attribute is
 /// false; a REDEFINE keeps each unspecified attribute (and value) as it was. Accessor (get/set)
@@ -1111,9 +1167,23 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
         host.throw_error(.type_error, "Property description must be an object");
         return Value.undef;
     }
+    // ToPropertyKey: coerce a non-string key (number/boolean/object via toString...) to its form.
+    const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
+    const dd = common.to_property_descriptor(host, desc_v) catch return Value.undef;
+    defer common.drop_descriptor(host.heap, dd);
+    if (!validate_descriptor(host, dd)) return Value.undef; // staged a TypeError
+    if (o.is(.array)) {
+        const ok = array_define_property(host, o.as(value.Array), name, dd) catch
+            return Value.undef;
+        if (!ok) {
+            host.throw_error(.type_error, "Cannot redefine property");
+            return Value.undef;
+        }
+        return object_return_self(args);
+    }
     // The definable property object behind O: a plain object is itself; a function defines on its
-    // own-property object (vivified here); any other kind (an array) carries no definable named
-    // slots in this subset, so it is a no-op.
+    // own-property object (vivified here); any other kind carries no definable named slots in this
+    // subset, so it is a no-op.
     const obj: *Object = if (o.is(.object))
         o.as(Object)
     else if (o.is(.closure))
@@ -1121,12 +1191,7 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     else
         return object_return_self(args);
     assert(obj.slots.len >= obj.shape.prop_count);
-    // ToPropertyKey: coerce a non-string key (number/boolean/object via toString...) to its form.
-    const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
     const key = host.heap.atoms.intern(host.heap.gpa, name) catch return Value.undef;
-    const dd = common.to_property_descriptor(host, desc_v) catch return Value.undef;
-    defer common.drop_descriptor(host.heap, dd);
-    if (!validate_descriptor(host, dd)) return Value.undef; // staged a TypeError
     const ok = common.validate_and_apply_descriptor(host.heap, obj, key, dd) catch
         return Value.undef;
     if (!ok) {
@@ -1244,10 +1309,11 @@ fn object_has_own_static(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Object.hasOwn called on null or undefined");
         return Value.undef;
     }
-    const obj = reflect_object(o) orelse return Value.from_bool(false);
     // ToPropertyKey: coerce a non-string key (object via toString...); looked up, never interned.
     const name = to_property_key(host, common.arg_at(args, 1)) catch
         return Value.from_bool(false);
+    if (o.is(.array)) return Value.from_bool(array_has_own_key(host, o.as(value.Array), name));
+    const obj = reflect_object(o) orelse return Value.from_bool(false);
     const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
     return Value.from_bool(obj.shape.find_slot(key) != null);
 }
@@ -2018,6 +2084,28 @@ test "ToPropertyDescriptor reads function descriptor objects" {
                 "function d(){} var o={};Object.defineProperty(o,'x',d);o.x=8;" ++
                 "var r=String(o.hit);delete Function.prototype.set;return r;})()",
             "8",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object.defineProperty handles array length and index storage" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var a=[0,1];Object.defineProperty(a,'length',{value:3});String(a.length)",
+            "3",
+        },
+        .{
+            "var a=[0,1];Object.defineProperty(a,'length',{value:1});" ++
+                "String(a.length)+':'+String(a.hasOwnProperty('1'))",
+            "1:false",
+        },
+        .{
+            "var a=[];Object.defineProperty(a,'1',{value:7});" ++
+                "String(a.length)+':'+String(a[1])+':'+String(Object.hasOwn(a,'1'))",
+            "2:7:true",
         },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);

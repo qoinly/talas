@@ -2108,10 +2108,11 @@ pub const VmReg = struct {
 
     const ProtoHit = value.ProtoHit;
 
-    // Walks `k`'s prototype chain (kind_proto[k] -> .shape.proto -> ...), bounded by
-    // proto_chain_max. Intrinsic protos have a null proto, so this is depth-1. The hit carries the
-    // key's flags so the caller can dispatch an inherited accessor instead of reading the slot.
+    // Walks `k`'s prototype chain (kind_proto[k] -> .shape.proto -> ...), then falls through to
+    // Object.prototype once, bounded by proto_chain_max. The hit carries the key's flags so the
+    // caller can dispatch an inherited accessor instead of reading the slot.
     fn proto_lookup(self: *const VmReg, k: value.Kind, atom: u32) ?ProtoHit {
+        const intrinsic = self.heap.kind_proto[@intFromEnum(value.Kind.object)];
         var holder = self.kind_proto(k) orelse return null;
         var depth: u32 = 0;
         while (true) {
@@ -2120,7 +2121,12 @@ pub const VmReg = struct {
             depth += 1;
             if (holder.shape.find_slot_flags(atom)) |sf|
                 return .{ .holder = holder, .slot = sf.slot, .flags = sf.flags };
-            holder = holder.shape.proto orelse return null;
+            if (holder.shape.proto) |next| {
+                holder = next;
+            } else if (intrinsic) |i| {
+                if (holder == i) return null;
+                holder = i;
+            } else return null;
         }
     }
 
