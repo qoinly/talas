@@ -8,6 +8,7 @@ const value = @import("../value.zig");
 const gc = @import("../gc.zig");
 const host_iface = @import("../host.zig");
 const abstract_ops = @import("../abstract_ops.zig");
+const limits = @import("../limits.zig");
 
 const Value = value.Value;
 const Host = host_iface.Host;
@@ -66,32 +67,87 @@ pub fn drop_descriptor(heap: *gc.Heap, d: DataDescriptor) void {
     if (d.has_set) gc.drop(heap, d.set);
 }
 
-fn descriptor_field(host: *Host, obj: *value.Object, name: []const u8) !?Value {
+fn descriptor_proto_field(proto: ?*value.Object, atom: u32) ?value.ProtoHit {
+    var holder = proto orelse return null;
+    var depth: u32 = 0;
+    while (true) {
+        if (depth >= limits.proto_chain_max) return null;
+        depth += 1;
+        if (holder.shape.find_slot_flags(atom)) |sf|
+            return .{ .holder = holder, .slot = sf.slot, .flags = sf.flags };
+        holder = holder.shape.proto orelse return null;
+    }
+}
+
+fn descriptor_field(host: *Host, desc: Value, name: []const u8) !?Value {
     assert(name.len > 0);
     assert(name.len <= "configurable".len);
     const atom = host.heap.atoms.lookup(name) orelse return null;
-    if (obj.shape.find_slot_flags(atom)) |sf| {
-        return try host.get_known_object_property(
-            .{ .holder = obj, .slot = sf.slot, .flags = sf.flags },
-            Value.ref(obj),
-        );
+    if (desc.is(.object)) {
+        const obj = desc.as(value.Object);
+        if (obj.shape.find_slot_flags(atom)) |sf| {
+            return try host.get_known_object_property(
+                .{ .holder = obj, .slot = sf.slot, .flags = sf.flags },
+                desc,
+            );
+        }
+        if (value.object_proto_lookup(host.heap, obj, atom)) |hit| {
+            return try host.get_known_object_property(hit, desc);
+        }
+        return null;
     }
-    if (value.object_proto_lookup(host.heap, obj, atom)) |hit| {
-        return try host.get_known_object_property(hit, Value.ref(obj));
+    if (desc.is(.array)) {
+        const arr = desc.as(value.Array);
+        if (arr.props) |props| if (props.shape.find_slot_flags(atom)) |sf| {
+            return try host.get_known_object_property(
+                .{ .holder = props, .slot = sf.slot, .flags = sf.flags },
+                desc,
+            );
+        };
+        const proto = host.heap.kind_proto[@intFromEnum(value.Kind.array)];
+        if (descriptor_proto_field(proto, atom)) |hit| {
+            return try host.get_known_object_property(hit, desc);
+        }
+        return null;
     }
+    if (desc.is(.closure)) {
+        const clo = desc.as(value.Closure);
+        if (clo.props) |props| if (props.shape.find_slot_flags(atom)) |sf| {
+            return try host.get_known_object_property(
+                .{ .holder = props, .slot = sf.slot, .flags = sf.flags },
+                desc,
+            );
+        };
+        const proto = host.heap.kind_proto[@intFromEnum(value.Kind.closure)];
+        if (descriptor_proto_field(proto, atom)) |hit| {
+            return try host.get_known_object_property(hit, desc);
+        }
+        return null;
+    }
+    if (desc.is(.native)) {
+        const proto = host.heap.kind_proto[@intFromEnum(value.Kind.native)];
+        if (descriptor_proto_field(proto, atom)) |hit| {
+            return try host.get_known_object_property(hit, desc);
+        }
+        return null;
+    }
+    if (value.is_primitive(desc)) return null;
+    const boxed = try host.get_property(desc, atom);
+    if (!boxed.is(.undef)) return boxed;
+    gc.drop(host.heap, boxed);
     return null;
 }
 
 fn read_descriptor_attr(
     host: *Host,
-    obj: *value.Object,
+    desc: Value,
     name: []const u8,
     bit: u8,
 ) !DataDescriptor {
     assert(bit != 0);
     assert(bit & value.attr_default != 0);
     var d = DataDescriptor{ .has_value = false, .value = Value.undef, .present = bit, .flags = 0 };
-    const field = try descriptor_field(host, obj, name) orelse {
+    const field = try descriptor_field(host, desc, name) orelse {
         d.present = 0;
         return d;
     };
@@ -105,28 +161,26 @@ pub fn to_property_descriptor(host: *Host, desc: Value) !DataDescriptor {
     assert(value.attr_default == 7);
     var d = DataDescriptor{ .has_value = false, .value = Value.undef, .present = 0, .flags = 0 };
     errdefer drop_descriptor(host.heap, d);
-    if (!desc.is(.object)) return d;
-    const obj = desc.as(value.Object);
     const enumerable =
-        try read_descriptor_attr(host, obj, descriptor_names[0], value.attr_enumerable);
+        try read_descriptor_attr(host, desc, descriptor_names[0], value.attr_enumerable);
     d.present |= enumerable.present;
     d.flags |= enumerable.flags;
     const configurable =
-        try read_descriptor_attr(host, obj, descriptor_names[1], value.attr_configurable);
+        try read_descriptor_attr(host, desc, descriptor_names[1], value.attr_configurable);
     d.present |= configurable.present;
     d.flags |= configurable.flags;
-    if (try descriptor_field(host, obj, descriptor_names[2])) |v| {
+    if (try descriptor_field(host, desc, descriptor_names[2])) |v| {
         d.has_value = true;
         d.value = v;
     }
-    const writable = try read_descriptor_attr(host, obj, descriptor_names[3], value.attr_writable);
+    const writable = try read_descriptor_attr(host, desc, descriptor_names[3], value.attr_writable);
     d.present |= writable.present;
     d.flags |= writable.flags;
-    if (try descriptor_field(host, obj, descriptor_names[4])) |g| {
+    if (try descriptor_field(host, desc, descriptor_names[4])) |g| {
         d.has_get = true;
         d.get = g;
     }
-    if (try descriptor_field(host, obj, descriptor_names[5])) |s| {
+    if (try descriptor_field(host, desc, descriptor_names[5])) |s| {
         d.has_set = true;
         d.set = s;
     }

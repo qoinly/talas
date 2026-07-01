@@ -2002,6 +2002,27 @@ test "ToPropertyDescriptor reads descriptor fields in spec order" {
     try engine_mod.expect_str_method(ta, src, "ecvw3");
 }
 
+test "ToPropertyDescriptor reads function descriptor objects" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "(function(){Function.prototype.configurable=true;" ++
+                "function d(){} d.value=3; var o={};Object.defineProperty(o,'x',d);" ++
+                "var r=String(o.x)+':'+String(delete o.x);" ++
+                "delete Function.prototype.configurable;return r;})()",
+            "3:true",
+        },
+        .{
+            "(function(){Function.prototype.set=function(v){this.hit=v};" ++
+                "function d(){} var o={};Object.defineProperty(o,'x',d);o.x=8;" ++
+                "var r=String(o.hit);delete Function.prototype.set;return r;})()",
+            "8",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
 test "Object.defineProperties stages descriptors before applying" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
