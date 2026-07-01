@@ -1007,9 +1007,10 @@ fn drop_staged_descriptors(host: *Host, staged: []const StagedDescriptor) void {
 
 // Read every own enumerable descriptor before defining any key. A throwing getter in a subsequent
 // descriptor must leave `target` unchanged; a define failure may leave preceding defines.
-fn object_define_from(host: *Host, target: *Object, descs: *Object) gc.Error!void {
+fn object_define_from(host: *Host, target: Value, descs: *Object) !void {
     const n = descs.shape.prop_count;
     if (n == 0) return;
+    assert(target.is(.object) or target.is(.array));
     assert(n <= limits.property_count_max);
     assert(descs.slots.len >= n);
     const scratch = host.arena.alloc(u32, n) catch return error.OutOfMemory;
@@ -1038,12 +1039,20 @@ fn object_define_from(host: *Host, target: *Object, descs: *Object) gc.Error!voi
         staged_count += 1;
     }
     for (staged[0..staged_count]) |s| {
-        const ok = try common.validate_and_apply_descriptor(
-            host.heap,
-            target,
-            s.key,
-            s.descriptor,
-        );
+        const ok = if (target.is(.array))
+            try array_define_property(
+                host,
+                target.as(value.Array),
+                host.heap.atoms.name(s.key),
+                s.descriptor,
+            )
+        else
+            try common.validate_and_apply_descriptor(
+                host.heap,
+                target.as(Object),
+                s.key,
+                s.descriptor,
+            );
         if (!ok) {
             host.throw_error(.type_error, "Cannot define property");
             return;
@@ -1082,7 +1091,7 @@ fn object_create(ctx: *anyopaque, _: Value, args: []const Value) Value {
             return Value.undef;
         }
         if (props.is(.object)) {
-            object_define_from(host, obj, props.as(Object)) catch {
+            object_define_from(host, Value.ref(obj), props.as(Object)) catch {
                 gc.drop(host.heap, Value.ref(obj));
                 return Value.undef;
             };
@@ -1619,12 +1628,12 @@ fn object_define_properties(ctx: *anyopaque, _: Value, args: []const Value) Valu
         host.throw_error(.type_error, "Cannot convert undefined or null to object");
         return Value.undef;
     }
-    // The definable property object behind O: a plain object is itself, a function its own-property
-    // object; any other kind (an array) has no definable named slots here, so it is a no-op.
-    const target: *Object = if (o.is(.object))
-        o.as(Object)
+    const target: Value = if (o.is(.object))
+        o
+    else if (o.is(.array))
+        o
     else if (o.is(.closure))
-        value.closure_props(host.heap, o.as(value.Closure)) catch return Value.undef
+        Value.ref(value.closure_props(host.heap, o.as(value.Closure)) catch return Value.undef)
     else
         return object_return_self(args);
     if (props.is(.object)) {
@@ -2150,6 +2159,19 @@ test "Object.defineProperty handles array length and index storage" {
             "var a=[];Object.defineProperty(a,'1',{value:7});" ++
                 "String(a.length)+':'+String(a[1])+':'+String(Object.hasOwn(a,'1'))",
             "2:7:true",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object.defineProperties handles array length and index storage" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var a=[0,1];Object.defineProperties(a,{length:{value:1}});" ++
+                "String(a.length)+':'+String(a.hasOwnProperty('1'))",
+            "1:false",
         },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
