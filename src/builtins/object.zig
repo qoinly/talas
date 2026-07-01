@@ -1219,6 +1219,25 @@ fn object_descriptor_of(host: *Host, v: Value, flags: u8) gc.Error!Value {
     return common.from_property_descriptor(host, v, flags);
 }
 
+fn array_descriptor_of(host: *Host, arr: *value.Array, name: []const u8) gc.Error!?Value {
+    if (std.mem.eql(u8, name, "length")) {
+        return try object_descriptor_of(
+            host,
+            Value.num(@floatFromInt(arr.items.len)),
+            value.attr_writable,
+        );
+    }
+    if (canonical_index(name)) |idx| {
+        if (idx >= arr.items.len) return null;
+        return try object_descriptor_of(host, arr.items[idx], value.attr_default);
+    }
+    const props = arr.props orelse return null;
+    const key = host.heap.atoms.lookup(name) orelse return null;
+    const sf = props.shape.find_slot_flags(key) orelse return null;
+    assert(sf.slot < props.slots.len);
+    return try object_descriptor_of(host, props.slots[sf.slot], sf.flags);
+}
+
 /// Object.getOwnPropertyDescriptor(o, key): for an own data property, a fresh descriptor
 /// {value, writable, enumerable, configurable} reporting the key's real attribute bits;
 /// undefined when the key is not an own property.
@@ -1235,11 +1254,15 @@ fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Val
     // Object.getOwnPropertyDescriptor(this, k) working at top level; once a global object lands,
     // this should rejoin the null branch and throw. A primitive likewise boxes to a wrapper with
     // no readable own DATA property here (string index slots are unmodelled): undefined.
+    // ToPropertyKey: coerce a non-string key (object via toString...) to its string form.
+    const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
+    if (o.is(.array)) {
+        const desc = array_descriptor_of(host, o.as(value.Array), name) catch return Value.undef;
+        return desc orelse Value.undef;
+    }
     // ToObject for the read: a plain object reads its own slots, a function its own-property
     // object; a primitive (or undefined top-level `this`) has no readable own data property here.
     const obj = reflect_object(o) orelse return Value.undef;
-    // ToPropertyKey: coerce a non-string key (object via toString...) to its string form.
-    const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
     const key = host.heap.atoms.lookup(name) orelse return Value.undef;
     const sf = obj.shape.find_slot_flags(key) orelse return Value.undef;
     assert(sf.slot < obj.slots.len);
@@ -2106,6 +2129,31 @@ test "Object.defineProperty handles array length and index storage" {
             "var a=[];Object.defineProperty(a,'1',{value:7});" ++
                 "String(a.length)+':'+String(a[1])+':'+String(Object.hasOwn(a,'1'))",
             "2:7:true",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object.getOwnPropertyDescriptor reports array storage" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var d=Object.getOwnPropertyDescriptor([1,2],'length');" ++
+                "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)",
+            "2:true:false",
+        },
+        .{
+            "var d=Object.getOwnPropertyDescriptor([4],'0');" ++
+                "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+" ++
+                "':'+String(d.configurable)",
+            "4:true:true:true",
+        },
+        .{
+            "var a=[];Object.defineProperty(a,'x',{value:5,enumerable:false});" ++
+                "var d=Object.getOwnPropertyDescriptor(a,'x');" ++
+                "String(d.value)+':'+String(d.enumerable)",
+            "5:false",
         },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
