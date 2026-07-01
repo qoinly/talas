@@ -229,6 +229,9 @@ fn arg_to_string(host: *Host, v: Value) ?[]const u8 {
 fn array_push(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!this.is(.array)) {
+        if (value.is_coercible_primitive(this) and !this.is(.string) and args.len == 0) {
+            return Value.num(0);
+        }
         _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
         return Value.undef;
     }
@@ -1929,6 +1932,8 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         .{ "[5,3,8,1].toSorted(function(a,b){return a-b}).join(\",\")", "1,3,5,8" },
         .{ "[1,2,3,4].toSpliced(1,2,9,8).join(\",\")", "1,9,8,4" },
         .{ "(function(){var a=[1,2,3];a.toReversed();return a.join(\",\")})()", "1,2,3" },
+        .{ "String(Array.prototype.push.call(true))", "0" },
+        .{ "String(Array.prototype.push.call(3))", "0" },
         // toString / toLocaleString delegate to join.
         .{ "[1,2,3].toString()", "1,2,3" },
         .{ "[1,2,3].toLocaleString()", "1,2,3" },
