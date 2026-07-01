@@ -257,6 +257,20 @@ fn math_max(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(m);
 }
 
+fn define_math_data(
+    heap: *gc.Heap,
+    obj: *Object,
+    name: []const u8,
+    v: Value,
+    flags: u8,
+) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    value.define(heap, obj, key, v, flags) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
+}
+
 /// Builds the `Math` namespace object (floor/ceil/round/abs/sqrt/pow/min/max) on the
 /// GC heap, structurally like the console object: native functions under named
 /// properties, no prototype model.
@@ -297,15 +311,14 @@ pub fn build_math(heap: *gc.Heap) gc.Error!*Object {
     try math.set_named(heap, "fround", Value.from_native(&math_fround));
     try math.set_named(heap, "clz32", Value.from_native(&math_clz32));
     try math.set_named(heap, "imul", Value.from_native(&math_imul));
-    // The numeric constants (spec 21.3.1): each is an immediate f64, no refcount.
-    try math.set_named(heap, "E", Value.num(std.math.e));
-    try math.set_named(heap, "PI", Value.num(std.math.pi));
-    try math.set_named(heap, "LN2", Value.num(std.math.ln2));
-    try math.set_named(heap, "LN10", Value.num(std.math.ln10));
-    try math.set_named(heap, "LOG2E", Value.num(std.math.log2e));
-    try math.set_named(heap, "LOG10E", Value.num(std.math.log10e));
-    try math.set_named(heap, "SQRT2", Value.num(std.math.sqrt2));
-    try math.set_named(heap, "SQRT1_2", Value.num(std.math.sqrt1_2));
+    try define_math_data(heap, math, "E", Value.num(std.math.e), 0);
+    try define_math_data(heap, math, "PI", Value.num(std.math.pi), 0);
+    try define_math_data(heap, math, "LN2", Value.num(std.math.ln2), 0);
+    try define_math_data(heap, math, "LN10", Value.num(std.math.ln10), 0);
+    try define_math_data(heap, math, "LOG2E", Value.num(std.math.log2e), 0);
+    try define_math_data(heap, math, "LOG10E", Value.num(std.math.log10e), 0);
+    try define_math_data(heap, math, "SQRT2", Value.num(std.math.sqrt2), 0);
+    try define_math_data(heap, math, "SQRT1_2", Value.num(std.math.sqrt1_2), 0);
     assert(math.shape.prop_count == 42);
     return math;
 }
