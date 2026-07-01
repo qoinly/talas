@@ -67,6 +67,7 @@ fn compound_op(kind: TokenKind) ?ast.Expr.BinaryOp {
     return switch (kind) {
         .plus_eq => .add,
         .minus_eq => .sub,
+        .star_star_eq => .exp,
         .star_eq => .mul,
         .slash_eq => .div,
         .percent_eq => .mod,

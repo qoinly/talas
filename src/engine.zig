@@ -1461,6 +1461,8 @@ test "engine: compound assignment and ++/-- update a binding" {
     try std.testing.expectEqual(@as(f64, 8), engine.completion().as_number());
     try engine.run("var a = 10; a -= 2; a *= 3; a;");
     try std.testing.expectEqual(@as(f64, 24), engine.completion().as_number());
+    try engine.run("var p = 4; p **= .5; p;");
+    try std.testing.expectEqual(@as(f64, 2), engine.completion().as_number());
     // += concatenates when an operand is a string (it follows the `+` rule).
     try engine.run("var s = \"a\"; s += \"b\"; s;");
     try std.testing.expectEqualStrings("ab", engine.completion().as(value.String).bytes);
@@ -1765,6 +1767,9 @@ test "engine: errors carry a positioned WHAT message, not a bare name" {
     try std.testing.expectError(error.UnexpectedChar, engine.run("  @"));
     try std.testing.expect(has(engine.err_message, "unexpected character"));
     try std.testing.expect(has(engine.err_message, "line 1, column 3"));
+    // Malformed leading-dot numeric input leaves trailing tokens and fails syntax, not as 0.
+    try std.testing.expectError(error.UnexpectedChar, engine.run(".5.6"));
+    try std.testing.expect(has(engine.err_message, "unexpected character"));
     // A position on a later line.
     try std.testing.expectError(error.UnexpectedToken, engine.run("var a = 1;\n)"));
     try std.testing.expect(has(engine.err_message, "line 2, column 1"));

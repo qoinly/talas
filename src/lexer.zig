@@ -61,6 +61,7 @@ pub const TokenKind = enum {
     star_star, // ** (exponent)
     slash,
     percent,
+    star_star_eq,
     plus_eq,
     minus_eq,
     star_eq,
@@ -224,15 +225,17 @@ const Lexer = struct {
         }
     }
 
-    // `.`: the bare member dot, or `...` (the rest/spread marker). `...` is matched as one
-    // token so a destructuring rest `[a, ...r]` reads cleanly; a lone `.` stays the dot.
-    fn read_dot(self: *Lexer) Token {
+    // `.`: the bare member dot, `...` rest/spread, or a leading-dot number like `.5`.
+    fn read_dot(self: *Lexer) Error!Token {
         assert(self.source[self.pos] == '.');
         if (self.pos + 2 < self.len and
             self.source[self.pos + 1] == '.' and self.source[self.pos + 2] == '.')
         {
             self.pos += 3;
             return .{ .kind = .dotdotdot };
+        }
+        if (self.pos + 1 < self.len and std.ascii.isDigit(self.source[self.pos + 1])) {
+            return self.read_leading_dot_number();
         }
         return self.punct(.dot);
     }
@@ -268,11 +271,15 @@ const Lexer = struct {
         return .{ .kind = .bang };
     }
 
-    // `*`: the bare operator, the `**` exponent, or the `*=` compound form. `**` is matched
-    // before `*=`, so `**` never reads as two `*` tokens.
+    // `*`: the bare operator, `**` exponent, `*=` or `**=` compound forms. Longest matches
+    // win, so `**=` never splits as `**` then `=`.
     fn read_star(self: *Lexer) Token {
         const next1 = if (self.pos + 1 < self.len) self.source[self.pos + 1] else 0;
         if (next1 == '*') {
+            if (self.pos + 2 < self.len and self.source[self.pos + 2] == '=') {
+                self.pos += 3;
+                return .{ .kind = .star_star_eq };
+            }
             self.pos += 2;
             return .{ .kind = .star_star };
         }
@@ -483,6 +490,22 @@ const Lexer = struct {
         const text = self.source[start..self.pos];
         assert(text.len > 0);
         const n = std.fmt.parseFloat(f64, text) catch 0;
+        return .{ .kind = .number, .text = text, .number = n };
+    }
+
+    fn read_leading_dot_number(self: *Lexer) Error!Token {
+        const start = self.pos;
+        assert(self.source[start] == '.');
+        assert(start + 1 < self.len and std.ascii.isDigit(self.source[start + 1]));
+        self.pos += 2;
+        while (self.pos < self.len and std.ascii.isDigit(self.source[self.pos])) self.pos += 1;
+        if (self.pos + 1 < self.len and
+            self.source[self.pos] == '.' and std.ascii.isDigit(self.source[self.pos + 1]))
+        {
+            return error.UnexpectedChar;
+        }
+        const text = self.source[start..self.pos];
+        const n = std.fmt.parseFloat(f64, text) catch unreachable;
         return .{ .kind = .number, .text = text, .number = n };
     }
 
@@ -783,6 +806,22 @@ test "tokenize treats logical and bitwise operators distinctly" {
     };
     try std.testing.expectEqual(want.len, tokens.len);
     for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+}
+
+test "tokenize exponent assignment and leading-dot numbers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tokens = try tokenize(a, "x **= .5; o.x ...r");
+    const want = [_]TokenKind{
+        .ident, .star_star_eq, .number, .semicolon, .ident, .dot, .ident, .dotdotdot, .ident, .eof,
+    };
+    try std.testing.expectEqual(want.len, tokens.len);
+    for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+    try std.testing.expectEqual(@as(f64, 0.5), tokens[2].number);
+
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, ".5.6"));
 }
 
 test "tokenize decodes string escapes" {
