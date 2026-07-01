@@ -165,6 +165,20 @@ fn define_getter(
     };
 }
 
+fn define_data(
+    heap: *gc.Heap,
+    obj: *Object,
+    name: []const u8,
+    v: Value,
+) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(v);
+    value.define(heap, obj, key, v, value.attr_configurable) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
+}
+
 // Set.prototype.forEach(cb[, thisArg]): call cb(value, value, set) for each element in insertion
 // order, re-entering the VM through call_with_this. The iterated index re-reads the (possibly
 // mutated) backing store each step, so an element added during iteration is visited and a removed
@@ -295,7 +309,15 @@ pub fn build_set_proto(heap: *gc.Heap) gc.Error!*Object {
 pub fn build_set(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, o, fp);
     try o.set_named(heap, value.construct_handler_key, Value.from_native(&js_set_construct));
+    try define_data(heap, o, "length", Value.num(0));
+    const name = try value.new_string(heap, "Set");
+    define_data(heap, o, "name", Value.ref(name)) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
+    gc.drop(heap, Value.ref(name));
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on Set.prototype
     o.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
         gc.drop(heap, Value.ref(proto));
@@ -306,7 +328,7 @@ pub fn build_set(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(o));
         return e;
     };
-    assert(o.shape.prop_count == 2);
+    assert(o.shape.prop_count == 4);
     return o;
 }
 
@@ -356,6 +378,10 @@ test "Set: the constructor + core methods match the oracle on both backends" {
     // Each case ends in a string; both backends must agree and the heap returns to baseline.
     const cases = [_][2][]const u8{
         .{ "String(typeof new Set())", "object" },
+        .{ "typeof Set", "function" },
+        .{ "Set.name", "Set" },
+        .{ "String(Set.length)", "0" },
+        .{ "String(Object.getPrototypeOf(Set)===Function.prototype)", "true" },
         .{ "var s=new Set(); String(s.size)", "0" },
         .{ "var s=new Set(); s.add(1); s.add(2); String(s.size)", "2" },
         .{ "var s=new Set(); s.add(1); s.add(1); String(s.size)", "1" }, // dedup
