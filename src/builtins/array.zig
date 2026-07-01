@@ -178,8 +178,14 @@ fn nullish_throws(host: *Host, this: Value) bool {
 fn stage_coercion_throw(host: *Host, e: anyerror) void {
     if (!host.pending_error.is(.undef)) return; // a user throw (error.Thrown) is already staged
     switch (e) {
-        error.TypeError, error.NotCallable => host.throw_error(.type_error, "Cannot convert object to primitive value"),
-        error.ReferenceError => host.throw_error(.reference_error, "reference error during coercion"),
+        error.TypeError, error.NotCallable => host.throw_error(
+            .type_error,
+            "Cannot convert object to primitive value",
+        ),
+        error.ReferenceError => host.throw_error(
+            .reference_error,
+            "reference error during coercion",
+        ),
         else => {}, // a swallowed callback throw, or a resource/OOM fault: degrade to the default
     }
 }
@@ -340,8 +346,14 @@ fn array_fill(ctx: *anyopaque, this: Value, args: []const Value) Value {
     // An ABSENT or explicitly `undefined` end is the spec's `len` (relativeEnd default), NOT
     // ToIntegerOrInfinity(undefined)==0 - so `[0,0].fill(1, 0, undefined)` fills to the end.
     const have_end = args.len >= 3 and !args[2].is(.undef);
-    const start_n: f64 = if (args.len >= 2) (arg_to_integer(host, args[1]) orelse return Value.undef) else 0;
-    const end_n: f64 = if (have_end) (arg_to_integer(host, args[2]) orelse return Value.undef) else 0;
+    const start_n: f64 = if (args.len >= 2)
+        (arg_to_integer(host, args[1]) orelse return Value.undef)
+    else
+        0;
+    const end_n: f64 = if (have_end)
+        (arg_to_integer(host, args[2]) orelse return Value.undef)
+    else
+        0;
     const len = arr.items.len;
     const start = clamp_index(start_n, len);
     const end = if (have_end) clamp_index(end_n, len) else len;
@@ -386,8 +398,14 @@ fn splice_span(start_rel: ?f64, delete_count: ?f64, len: usize) Span {
 // splice_span takes. Null result means a coercion threw (the caller returns its default and the
 // VM re-raises). Read the receiver length only AFTER this returns.
 fn splice_args(host: *Host, args: []const Value) ?struct { start: ?f64, count: ?f64 } {
-    const start: ?f64 = if (args.len >= 1) (arg_to_integer(host, args[0]) orelse return null) else null;
-    const count: ?f64 = if (args.len >= 2) (arg_to_integer(host, args[1]) orelse return null) else null;
+    const start: ?f64 = if (args.len >= 1)
+        (arg_to_integer(host, args[0]) orelse return null)
+    else
+        null;
+    const count: ?f64 = if (args.len >= 2)
+        (arg_to_integer(host, args[1]) orelse return null)
+    else
+        null;
     return .{ .start = start, .count = count };
 }
 
@@ -600,8 +618,14 @@ fn array_slice(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const arr = recv.val.as(Array);
     // Coerce both indices BEFORE reading length: a user valueOf may re-enter and mutate the array.
     const have_end = args.len >= 2 and !args[1].is(.undef);
-    const start_n: f64 = if (args.len >= 1) (arg_to_integer(host, args[0]) orelse return Value.undef) else 0;
-    const end_n: f64 = if (have_end) (arg_to_integer(host, args[1]) orelse return Value.undef) else 0;
+    const start_n: f64 = if (args.len >= 1)
+        (arg_to_integer(host, args[0]) orelse return Value.undef)
+    else
+        0;
+    const end_n: f64 = if (have_end)
+        (arg_to_integer(host, args[1]) orelse return Value.undef)
+    else
+        0;
     const len = arr.items.len;
     const start = clamp_index(start_n, len);
     const end = if (have_end) clamp_index(end_n, len) else len;
@@ -1100,8 +1124,14 @@ fn array_copy_within(ctx: *anyopaque, this: Value, args: []const Value) Value {
     // Coerce all indices BEFORE reading length (a user valueOf may re-enter and mutate the array).
     const have_end = args.len >= 3 and !args[2].is(.undef);
     const to_n = arg_to_integer(host, common.arg_at(args, 0)) orelse return Value.undef;
-    const from_n: f64 = if (args.len >= 2) (arg_to_integer(host, args[1]) orelse return Value.undef) else 0;
-    const final_n: f64 = if (have_end) (arg_to_integer(host, args[2]) orelse return Value.undef) else 0;
+    const from_n: f64 = if (args.len >= 2)
+        (arg_to_integer(host, args[1]) orelse return Value.undef)
+    else
+        0;
+    const final_n: f64 = if (have_end)
+        (arg_to_integer(host, args[2]) orelse return Value.undef)
+    else
+        0;
     const len = arr.items.len;
     const to = clamp_index(to_n, len);
     const from = clamp_index(from_n, len);
@@ -1251,7 +1281,7 @@ fn array_sort(ctx: *anyopaque, this: Value, args: []const Value) Value {
         // A throwing comparator/coercion (or OOM) aborts: buf is still a permutation of the `len`
         // owned snapshot refs, so drop them all and leave the array untouched. A semantic coercion
         // fault (the default comparator's ToString, the comparator-result ToNumber) is staged so
-        // the VM re-raises it; a swallowed callback throw or a resource fault degrades to undefined.
+        // the VM re-raises it; callback/resource faults degrade to undefined.
         for (buf) |v| gc.drop(host.heap, v);
         host.heap.gpa.free(buf);
         stage_coercion_throw(host, e);
@@ -1769,6 +1799,25 @@ pub fn build_array_proto(heap: *gc.Heap) gc.Error!*Object {
     return p;
 }
 
+fn define_ctor_data(heap: *gc.Heap, obj: *Object, name: []const u8, v: Value) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(v);
+    value.define(heap, obj, key, v, value.attr_configurable) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
+}
+
+fn define_array_ctor_data(heap: *gc.Heap, obj: *Object) gc.Error!void {
+    try define_ctor_data(heap, obj, "length", Value.num(1));
+    const name = try value.new_string(heap, "Array");
+    define_ctor_data(heap, obj, "name", Value.ref(name)) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
+    gc.drop(heap, Value.ref(name));
+}
+
 /// Builds the `Array` constructor object: the `isArray` static, plus a `prototype` property
 /// that IS the intrinsic Array.prototype (`proto`) and the matching
 /// `prototype.constructor === Array` back-link. That back-link forms an Array <-> prototype
@@ -1778,11 +1827,13 @@ pub fn build_array_proto(heap: *gc.Heap) gc.Error!*Object {
 pub fn build_array(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const obj = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(obj));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, obj, fp);
     // The reserved call/construct handlers make `Array(...)` and `new Array(...)` invocable
     // (both build an array); they read as no ordinary property since the lexer cannot produce a
     // leading-NUL key.
     try obj.set_named(heap, value.call_handler_key, Value.from_native(&js_array));
     try obj.set_named(heap, value.construct_handler_key, Value.from_native(&js_array));
+    try define_array_ctor_data(heap, obj);
     try obj.set_named(heap, "isArray", Value.from_native(&array_is_array));
     try obj.set_named(heap, "of", Value.from_native(&js_array_of));
     try obj.set_named(heap, "from", Value.from_native(&js_array_from));
@@ -1796,7 +1847,7 @@ pub fn build_array(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(obj));
         return e;
     };
-    assert(obj.shape.prop_count == 6);
+    assert(obj.shape.prop_count == 8);
     return obj;
 }
 
@@ -1881,7 +1932,17 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         // toString / toLocaleString delegate to join.
         .{ "[1,2,3].toString()", "1,2,3" },
         .{ "[1,2,3].toLocaleString()", "1,2,3" },
-        // The statics.
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Array: statics and iterators match both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "String(Array.length)", "1" },
+        .{ "Array.name", "Array" },
+        .{ "String(Object.getPrototypeOf(Array)===Function.prototype)", "true" },
         .{ "Array.of(1,2,3).join(\",\")", "1,2,3" },
         .{ "String(Array.of(7).length)", "1" },
         .{ "Array.from(\"abc\").join(\",\")", "a,b,c" },
@@ -1913,8 +1974,14 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         },
         // A comparator that sorts numerically still sorts in place (the existing path).
         .{ "[5,3,8,1].sort(function(a,b){return a-b}).join(\",\")", "1,3,5,8" },
-        // Generic (array-like) receivers via `.call`: a plain {length, "i"} object snapshots
-        // into a real array the method then drives, identical on both backends.
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Array: generic array-like receivers match both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
         .{
             "Array.prototype.map.call({length:2,\"0\":\"a\",\"1\":\"b\"}," ++
                 "function(v){return v+\"!\"}).join(\",\")",
@@ -1948,7 +2015,7 @@ test "Array: the prototype + static battery matches the oracle on both backends"
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
 
-test "Array: object index/length/element arguments re-enter valueOf/toString, byte-identical on both backends" {
+test "Array: object arguments re-enter valueOf/toString on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
     // An index / length / element argument the spec coerces with ToInteger/ToLength/ToString now
@@ -1959,22 +2026,38 @@ test "Array: object index/length/element arguments re-enter valueOf/toString, by
         // A fromIndex / start / end object argument coerces via valueOf.
         .{ "String([0,1,2].indexOf(0,{valueOf:function(){return 1}}))", "-1" },
         .{ "[0,1,2,3,4].slice(0,{valueOf:function(){return 2}}).join(\",\")", "0,1" },
-        .{ "[1,2,3,4].splice({valueOf:function(){return 1}},{valueOf:function(){return 2}}).join(\",\")", "2,3" },
+        .{
+            "[1,2,3,4].splice({valueOf:function(){return 1}}," ++
+                "{valueOf:function(){return 2}}).join(\",\")",
+            "2,3",
+        },
         .{ "String([1,2,3].at({valueOf:function(){return -1}}))", "3" },
-        .{ "[0,0,0,0].fill(9,{valueOf:function(){return 1}},{valueOf:function(){return 3}}).join(\",\")", "0,9,9,0" },
+        .{
+            "[0,0,0,0].fill(9,{valueOf:function(){return 1}}," ++
+                "{valueOf:function(){return 3}}).join(\",\")",
+            "0,9,9,0",
+        },
         // fill: an explicitly-undefined `end` is the spec `len` default (relativeEnd), not 0.
         .{ "[0,0].fill(1,0,undefined).join(\",\")", "1,1" },
         .{ "[0,0].fill(1,0,null).join(\",\")", "0,0" }, // null end -> ToInteger(null)==0 (not len)
-        // an ARRAY index argument coerces via its comma join (ToPrimitive -> ToString -> ToInteger).
+        // an ARRAY index argument coerces via its comma join.
         .{ "String([0,0,1].indexOf(1,[\"1\"]))", "2" }, // ["1"] -> "1" -> 1; search from index 1
         .{ "[0,1,2,3].slice([\"1\"],[3]).join(\",\")", "1,2" }, // ["1"]->1, [3]->3
         // join / toString coerce an object element through its user toString.
         .{ "[1,{toString:function(){return \"X\"}},3].join(\"-\")", "1-X-3" },
         .{ "[{toString:function(){return \"a\"}}].toString()", "a" },
         // An array-like receiver's length coerces via valueOf (ToLength).
-        .{ "Array.prototype.join.call({length:{valueOf:function(){return 2}},\"0\":\"p\",\"1\":\"q\"},\",\")", "p,q" },
+        .{
+            "Array.prototype.join.call({length:{valueOf:function(){return 2}}," ++
+                "\"0\":\"p\",\"1\":\"q\"},\",\")",
+            "p,q",
+        },
         // ToInteger of an object whose valueOf+toString yield non-primitives is a TypeError.
-        .{ "var r='no'; try { [1,2,3].slice({valueOf:function(){return {}},toString:function(){return {}}}) } catch(e){ r=e.name } r", "TypeError" },
+        .{
+            "var r='no'; try { [1,2,3].slice({valueOf:function(){return {}}," ++
+                "toString:function(){return {}}}) } catch(e){ r=e.name } r",
+            "TypeError",
+        },
         // A Symbol index / length / depth argument is the spec ToNumber TypeError.
         .{ "var r='no'; try { [1,2].copyWithin(0,Symbol()) } catch(e){ r=e.name } r", "TypeError" },
         .{ "var r='no'; try { [1,2].flat(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
@@ -1982,7 +2065,11 @@ test "Array: object index/length/element arguments re-enter valueOf/toString, by
         .{ "var r='no'; try { Array.from(null) } catch(e){ r=e.name } r", "TypeError" },
         .{ "var r='no'; try { Array.from([], Symbol()) } catch(e){ r=e.name } r", "TypeError" },
         // Array.from maps an array-like whose length coerces via valueOf.
-        .{ "Array.from({length:{valueOf:function(){return 2}},\"0\":\"a\",\"1\":\"b\"}).join(\",\")", "a,b" },
+        .{
+            "Array.from({length:{valueOf:function(){return 2}}," ++
+                "\"0\":\"a\",\"1\":\"b\"}).join(\",\")",
+            "a,b",
+        },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
@@ -1997,11 +2084,30 @@ test "Array: the spec throws are catchable Errors, byte-identical on both backen
     const cases = [_][2][]const u8{
         // RequireObjectCoercible / ToObject: a null or undefined receiver is a TypeError, raised
         // before any iteration (reached via .call so the receiver is genuinely nullish).
-        .{ "var r='no'; try { Array.prototype.forEach.call(null,function(){}) } catch(e){ r=e.name } r", "TypeError" },
-        .{ "var r='no'; try { Array.prototype.map.call(undefined,function(){}) } catch(e){ r=e.name } r", "TypeError" },
-        .{ "var r='no'; try { Array.prototype.push.call(null,1) } catch(e){ r=e.name } r", "TypeError" },
-        .{ "var r='no'; try { Array.prototype.join.call(undefined) } catch(e){ r=e.name } r", "TypeError" },
-        .{ "var r='no'; try { Array.prototype.sort.call(null) } catch(e){ r=e.name } r", "TypeError" },
+        .{
+            "var r='no'; try { Array.prototype.forEach.call(null,function(){}) }" ++
+                " catch(e){ r=e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r='no'; try { Array.prototype.map.call(undefined,function(){}) }" ++
+                " catch(e){ r=e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r='no'; try { Array.prototype.push.call(null,1) }" ++
+                " catch(e){ r=e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r='no'; try { Array.prototype.join.call(undefined) }" ++
+                " catch(e){ r=e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r='no'; try { Array.prototype.sort.call(null) } catch(e){ r=e.name } r",
+            "TypeError",
+        },
         // a non-callable callback on the iterators is a TypeError (the spec's IsCallable step).
         .{ "var r='no'; try { [1,2,3].forEach(5) } catch(e){ r=e.name } r", "TypeError" },
         .{ "var r='no'; try { [1,2,3].map({}) } catch(e){ r=e.name } r", "TypeError" },
@@ -2011,15 +2117,35 @@ test "Array: the spec throws are catchable Errors, byte-identical on both backen
         .{ "var r='no'; try { [1,2,3].find(3) } catch(e){ r=e.name } r", "TypeError" },
         .{ "var r='no'; try { [1,2,3].reduce(1) } catch(e){ r=e.name } r", "TypeError" },
         // reduce / reduceRight of an empty array with no initial value is a TypeError.
-        .{ "var r='no'; try { [].reduce(function(a,b){return a+b}) } catch(e){ r=e.name } r", "TypeError" },
-        .{ "var r='no'; try { [].reduceRight(function(a,b){return a+b}) } catch(e){ r=e.name } r", "TypeError" },
+        .{
+            "var r='no'; try { [].reduce(function(a,b){return a+b}) }" ++
+                " catch(e){ r=e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r='no'; try { [].reduceRight(function(a,b){return a+b}) }" ++
+                " catch(e){ r=e.name } r",
+            "TypeError",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Array: range and constructor throws are catchable on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
         // sort / toSorted with a non-callable (and non-undefined) comparator is a TypeError.
         .{ "var r='no'; try { [3,1,2].sort(5) } catch(e){ r=e.name } r", "TypeError" },
         .{ "var r='no'; try { [3,1,2].toSorted(\"x\") } catch(e){ r=e.name } r", "TypeError" },
         // with(): an out-of-range index is a RangeError; an in-range one still works.
         .{ "var r='no'; try { [1,2,3].with(5,9) } catch(e){ r=e.name } r", "RangeError" },
         .{ "var r='no'; try { [1,2,3].with(-9,9) } catch(e){ r=e.name } r", "RangeError" },
-        .{ "var r='no'; try { r = [1,2,3].with(1,9).join(\",\") } catch(e){ r=e.name } r", "1,9,3" },
+        .{
+            "var r='no'; try { r = [1,2,3].with(1,9).join(\",\") }" ++
+                " catch(e){ r=e.name } r",
+            "1,9,3",
+        },
         // the Array constructor: an invalid length (negative / fractional / past 2^32-1) is a
         // RangeError, while a valid length builds the array (the throw path does not swallow it).
         .{ "var r='no'; try { new Array(-1) } catch(e){ r=e.name } r", "RangeError" },
@@ -2027,8 +2153,16 @@ test "Array: the spec throws are catchable Errors, byte-identical on both backen
         .{ "var r='no'; try { new Array(4294967296) } catch(e){ r=e.name } r", "RangeError" },
         .{ "var r='no'; try { r = String(new Array(3).length) } catch(e){ r=e.name } r", "3" },
         // the thrown value is a real Error subclass, reachable through the prototype chain.
-        .{ "var r='no'; try { [1,2,3].reduce(5) } catch(e){ r=String(e instanceof TypeError) } r", "true" },
-        .{ "var r='no'; try { [1].with(9,0) } catch(e){ r=String(e instanceof RangeError) } r", "true" },
+        .{
+            "var r='no'; try { [1,2,3].reduce(5) }" ++
+                " catch(e){ r=String(e instanceof TypeError) } r",
+            "true",
+        },
+        .{
+            "var r='no'; try { [1].with(9,0) }" ++
+                " catch(e){ r=String(e instanceof RangeError) } r",
+            "true",
+        },
         // a valid callback still runs normally (the IsCallable guard does not break the happy
         // path); inline, outside a try, to keep the leak oracle on a closure-call-free run.
         .{ "String([1,2,3].map(function(x){return x*2}))", "2,4,6" },
