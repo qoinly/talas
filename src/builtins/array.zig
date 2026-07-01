@@ -32,6 +32,7 @@ const Globals = host_iface.Globals;
 // The recursion bound for flat(): a requested depth past this is clamped, so the flatten
 // recursion is statically bounded (TigerStyle) without an unbounded user-supplied depth.
 const flat_depth_max: u32 = 64;
+const array_like_len_max: u64 = 9007199254740991; // 2^53 - 1, ECMA-262's safe integer cap.
 
 // Each method borrows `this` (the VM owns and drops the receiver for the method's whole life)
 // and borrows its args. A method that keeps or returns a reference dups/transfers it; a fresh
@@ -155,6 +156,24 @@ fn nullish_throws(host: *Host, this: Value) bool {
     return false;
 }
 
+fn object_set_index(host: *Host, obj: *Object, idx: u64, v: Value) bool {
+    var buf: [24]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, "{d}", .{idx}) catch return false;
+    const key = host.heap.atoms.intern(host.heap.gpa, name) catch return false;
+    gc.dup(v);
+    obj.set(host.heap, key, v) catch {
+        gc.drop(host.heap, v);
+        return false;
+    };
+    return true;
+}
+
+fn object_set_length(host: *Host, obj: *Object, len: u64) bool {
+    const key = host.heap.atoms.intern(host.heap.gpa, "length") catch return false;
+    obj.set(host.heap, key, Value.num(@floatFromInt(len))) catch return false;
+    return true;
+}
+
 // ---- re-entrant coercion routed through the sec.7.1 abstract operations ----
 //
 // The index/length/element arguments the spec coerces with ToInteger/ToLength/ToString route
@@ -229,9 +248,30 @@ fn arg_to_string(host: *Host, v: Value) ?[]const u8 {
 fn array_push(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!this.is(.array)) {
-        if (value.is_coercible_primitive(this) and !this.is(.string) and args.len == 0) {
-            return Value.num(0);
+        if (this.is(.string)) {
+            host.throw_error(.type_error, "Array.prototype.push cannot modify a string");
+            return Value.undef;
         }
+        if (this.is(.object)) {
+            const len_f = abstract_ops.length_of_array_like(host, this) catch |e| {
+                stage_coercion_throw(host, e);
+                return Value.undef;
+            };
+            const len: u64 = @intFromFloat(len_f);
+            const arg_count: u64 = args.len;
+            if (len > array_like_len_max - arg_count) {
+                host.throw_error(.type_error, "Array.prototype.push length exceeds integer limit");
+                return Value.undef;
+            }
+            const obj = this.as(Object);
+            for (args, 0..) |arg, i| {
+                if (!object_set_index(host, obj, len + i, arg)) return Value.undef;
+            }
+            const next_len = len + arg_count;
+            if (!object_set_length(host, obj, next_len)) return Value.undef;
+            return Value.num(@floatFromInt(next_len));
+        }
+        if (value.is_coercible_primitive(this)) return Value.num(@floatFromInt(args.len));
         _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
         return Value.undef;
     }
@@ -1934,6 +1974,11 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         .{ "(function(){var a=[1,2,3];a.toReversed();return a.join(\",\")})()", "1,2,3" },
         .{ "String(Array.prototype.push.call(true))", "0" },
         .{ "String(Array.prototype.push.call(3))", "0" },
+        .{ "String(Array.prototype.push.call(3,'x'))", "1" },
+        .{ "var o={}; var n=Array.prototype.push.call(o,'x','y');" ++
+            " String(n)+':'+o.length+':'+o[0]+o[1]", "2:2:xy" },
+        .{ "var s='no'; try { Array.prototype.push.call('', 1) }" ++
+            " catch(e) { s=e.name } s", "TypeError" },
         // toString / toLocaleString delegate to join.
         .{ "[1,2,3].toString()", "1,2,3" },
         .{ "[1,2,3].toLocaleString()", "1,2,3" },
