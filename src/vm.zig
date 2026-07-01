@@ -636,8 +636,18 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .bit_or, .bit_xor, .bit_and, .shl, .shr, .ushr => {
+                try self.exec_bitwise(inst.op);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .neg => {
                 try self.exec_neg();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .bit_not => {
+                try self.exec_bit_not();
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -2213,6 +2223,40 @@ pub const Vm = struct {
         const pb = try self.to_primitive(b, .number);
         defer gc.drop(self.heap, pb);
         return .{ .a = value.to_number(pa), .b = value.to_number(pb) };
+    }
+
+    inline fn exec_bitwise(self: *Vm, op: bc.Op) Error!void {
+        const b = self.pop();
+        const a = self.pop();
+        defer gc.drop(self.heap, a);
+        defer gc.drop(self.heap, b);
+        const nums = if (!value.is_primitive(a) or !value.is_primitive(b))
+            try self.coerce_nums(a, b)
+        else
+            Nums2{ .a = value.to_number(a), .b = value.to_number(b) };
+        const av = Value.num(nums.a);
+        const bv = Value.num(nums.b);
+        const result = switch (op) {
+            .bit_or => @as(f64, @floatFromInt(value.bit_or(av, bv))),
+            .bit_xor => @as(f64, @floatFromInt(value.bit_xor(av, bv))),
+            .bit_and => @as(f64, @floatFromInt(value.bit_and(av, bv))),
+            .shl => @as(f64, @floatFromInt(value.shift_left(av, bv))),
+            .shr => @as(f64, @floatFromInt(value.shift_right(av, bv))),
+            .ushr => @as(f64, @floatFromInt(value.shift_right_unsigned(av, bv))),
+            else => unreachable,
+        };
+        self.push(Value.num(result));
+    }
+
+    fn exec_bit_not(self: *Vm) Error!void {
+        const a = self.pop();
+        defer gc.drop(self.heap, a);
+        const n = if (!value.is_primitive(a)) blk: {
+            const pa = try self.to_primitive(a, .number);
+            defer gc.drop(self.heap, pa);
+            break :blk value.to_int32(pa);
+        } else value.to_int32(a);
+        self.push(Value.num(@floatFromInt(~n)));
     }
 
     fn exec_neg(self: *Vm) Error!void {

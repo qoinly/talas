@@ -307,6 +307,12 @@ fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
         .mul => .mul,
         .div => .div,
         .mod => .mod,
+        .bit_or => .bit_or,
+        .bit_xor => .bit_xor,
+        .bit_and => .bit_and,
+        .shl => .shl,
+        .shr => .shr,
+        .ushr => .ushr,
         .lt => .lt,
         .gt => .gt,
         .le => .le,
@@ -1098,6 +1104,7 @@ const Compiler = struct {
                 switch (u.op) {
                     .not => try self.emit(.not, 0),
                     .neg => try self.emit(.neg, 0),
+                    .bit_not => try self.emit(.bit_not, 0),
                     .typeof_ => try self.emit(.type_of, 0),
                     .delete_, .void_ => unreachable, // handled above
                 }
@@ -1125,6 +1132,12 @@ const Compiler = struct {
                 .mul,
                 .div,
                 .mod,
+                .bit_or,
+                .bit_xor,
+                .bit_and,
+                .shl,
+                .shr,
+                .ushr,
                 .lt,
                 .gt,
                 .le,

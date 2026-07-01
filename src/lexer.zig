@@ -66,6 +66,19 @@ pub const TokenKind = enum {
     star_eq,
     slash_eq,
     percent_eq,
+    amp,
+    pipe,
+    caret,
+    tilde,
+    amp_eq,
+    pipe_eq,
+    caret_eq,
+    lt_lt,
+    gt_gt,
+    gt_gt_gt,
+    lt_lt_eq,
+    gt_gt_eq,
+    gt_gt_gt_eq,
     plus_plus,
     minus_minus,
     or_or,
@@ -177,8 +190,10 @@ const Lexer = struct {
             ':' => return self.punct(.colon),
             '|' => return self.read_or(),
             '&' => return self.read_and(),
-            '<' => return self.read_op_eq(.lt, .le),
-            '>' => return self.read_op_eq(.gt, .ge),
+            '^' => return self.read_op_eq(.caret, .caret_eq),
+            '~' => return self.punct(.tilde),
+            '<' => return self.read_lt(),
+            '>' => return self.read_gt(),
             '!' => return self.read_bang(),
             '"', '\'' => return self.read_string(c),
             else => {},
@@ -278,6 +293,53 @@ const Lexer = struct {
         return .{ .kind = single };
     }
 
+    fn read_lt(self: *Lexer) Token {
+        assert(self.source[self.pos] == '<');
+        const next1 = if (self.pos + 1 < self.len) self.source[self.pos + 1] else 0;
+        if (next1 == '<') {
+            if (self.pos + 2 < self.len and self.source[self.pos + 2] == '=') {
+                self.pos += 3;
+                return .{ .kind = .lt_lt_eq };
+            }
+            self.pos += 2;
+            return .{ .kind = .lt_lt };
+        }
+        if (next1 == '=') {
+            self.pos += 2;
+            return .{ .kind = .le };
+        }
+        self.pos += 1;
+        return .{ .kind = .lt };
+    }
+
+    fn read_gt(self: *Lexer) Token {
+        assert(self.source[self.pos] == '>');
+        const next1 = if (self.pos + 1 < self.len) self.source[self.pos + 1] else 0;
+        if (next1 == '>') {
+            const next2 = if (self.pos + 2 < self.len) self.source[self.pos + 2] else 0;
+            if (next2 == '>') {
+                if (self.pos + 3 < self.len and self.source[self.pos + 3] == '=') {
+                    self.pos += 4;
+                    return .{ .kind = .gt_gt_gt_eq };
+                }
+                self.pos += 3;
+                return .{ .kind = .gt_gt_gt };
+            }
+            if (next2 == '=') {
+                self.pos += 3;
+                return .{ .kind = .gt_gt_eq };
+            }
+            self.pos += 2;
+            return .{ .kind = .gt_gt };
+        }
+        if (next1 == '=') {
+            self.pos += 2;
+            return .{ .kind = .ge };
+        }
+        self.pos += 1;
+        return .{ .kind = .gt };
+    }
+
     // `+` / `-`: the bare operator, the `=` compound form, or the doubled `++`/`--`.
     fn read_plus_minus(
         self: *Lexer,
@@ -305,7 +367,7 @@ const Lexer = struct {
             self.pos += 2;
             return .{ .kind = .and_and };
         }
-        return error.UnexpectedChar;
+        return self.read_op_eq(.amp, .amp_eq);
     }
 
     fn read_or(self: *Lexer) Error!Token {
@@ -314,7 +376,7 @@ const Lexer = struct {
             self.pos += 2;
             return .{ .kind = .or_or };
         }
-        return error.UnexpectedChar;
+        return self.read_op_eq(.pipe, .pipe_eq);
     }
 
     fn read_ident(self: *Lexer) Token {
@@ -709,13 +771,18 @@ test "tokenize maps the exception/oop/switch keywords, and this vs true" {
     try std.testing.expectEqual(TokenKind.ident, pairs[5].kind);
 }
 
-test "tokenize treats || as one token and rejects a lone |" {
+test "tokenize treats logical and bitwise operators distinctly" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const tokens = try tokenize(a, "x || y");
-    try std.testing.expectEqual(TokenKind.or_or, tokens[1].kind);
-    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "x | y"));
+    const tokens = try tokenize(a, "x || y | z & q ^ r << 1 >> 2 >>>= 3 ~n");
+    const want = [_]TokenKind{
+        .ident, .or_or, .ident,  .pipe,  .ident,  .amp,         .ident,  .caret,
+        .ident, .lt_lt, .number, .gt_gt, .number, .gt_gt_gt_eq, .number, .tilde,
+        .ident, .eof,
+    };
+    try std.testing.expectEqual(want.len, tokens.len);
+    for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
 }
 
 test "tokenize decodes string escapes" {

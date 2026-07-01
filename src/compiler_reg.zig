@@ -89,6 +89,12 @@ fn rop_of(op: ast.Expr.BinaryOp) ROp {
         .mul => .r_mul,
         .div => .r_div,
         .mod => .r_mod,
+        .bit_or => .r_bit_or,
+        .bit_xor => .r_bit_xor,
+        .bit_and => .r_bit_and,
+        .shl => .r_shl,
+        .shr => .r_shr,
+        .ushr => .r_ushr,
         .lt => .r_lt,
         .gt => .r_gt,
         .le => .r_le,
@@ -714,6 +720,7 @@ const RegCompiler = struct {
                 const op: ROp = switch (u.op) {
                     .not => .r_not,
                     .neg => .r_neg,
+                    .bit_not => .r_bit_not,
                     .typeof_ => .r_type_of, // typeof yields a fresh String of the type name
                     .delete_, .void_ => unreachable, // handled above
                 };

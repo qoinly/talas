@@ -854,10 +854,26 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_bit_or, .r_bit_xor, .r_bit_and, .r_shl, .r_shr, .r_ushr => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const va = self.reg[base + i.a];
+                const vb = self.reg[base + i.b];
+                self.write(base + i.dst, try self.r_bitwise(va, vb, i.op));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_neg => {
                 const i = code[ip];
                 self.fuel -|= 1;
                 self.write(base + i.dst, try self.r_neg_value(self.reg[base + i.a]));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_bit_not => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                self.write(base + i.dst, try self.r_bit_not_value(self.reg[base + i.a]));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -1880,6 +1896,34 @@ pub const VmReg = struct {
             .mod => if (nums.b == 0) std.math.nan(f64) else @rem(nums.a, nums.b),
             .exp => std.math.pow(f64, nums.a, nums.b), // IEEE pow
         });
+    }
+
+    noinline fn r_bitwise(self: *VmReg, va: Value, vb: Value, op: ROp) Error!Value {
+        const nums = if (!value.is_primitive(va) or !value.is_primitive(vb))
+            try self.coerce_nums(va, vb)
+        else
+            Nums2{ .a = value.to_number(va), .b = value.to_number(vb) };
+        const av = Value.num(nums.a);
+        const bv = Value.num(nums.b);
+        const result = switch (op) {
+            .r_bit_or => @as(f64, @floatFromInt(value.bit_or(av, bv))),
+            .r_bit_xor => @as(f64, @floatFromInt(value.bit_xor(av, bv))),
+            .r_bit_and => @as(f64, @floatFromInt(value.bit_and(av, bv))),
+            .r_shl => @as(f64, @floatFromInt(value.shift_left(av, bv))),
+            .r_shr => @as(f64, @floatFromInt(value.shift_right(av, bv))),
+            .r_ushr => @as(f64, @floatFromInt(value.shift_right_unsigned(av, bv))),
+            else => unreachable,
+        };
+        return Value.num(result);
+    }
+
+    noinline fn r_bit_not_value(self: *VmReg, va: Value) Error!Value {
+        const n = if (!value.is_primitive(va)) blk: {
+            const pa = try self.to_primitive(va, .number);
+            defer gc.drop(self.heap, pa);
+            break :blk value.to_int32(pa);
+        } else value.to_int32(va);
+        return Value.num(@floatFromInt(~n));
     }
 
     // Unary `-`: ToPrimitive(number) an object operand, then negate. Out-of-line like r_arith.

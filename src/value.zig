@@ -1774,6 +1774,49 @@ pub fn to_number(v: Value) f64 {
     };
 }
 
+/// ECMAScript ToUint32 over an already ToPrimitive'd value. Non-finite, NaN, and +/-0 collapse
+/// to 0; otherwise truncate toward zero then wrap modulo 2^32.
+pub fn to_uint32(v: Value) u32 {
+    const n = to_number(v);
+    if (!std.math.isFinite(n) or n == 0) return 0;
+    const two32 = 4294967296.0;
+    var wrapped = @mod(@trunc(n), two32);
+    if (wrapped < 0) wrapped += two32;
+    return @intFromFloat(wrapped);
+}
+
+pub fn to_int32(v: Value) i32 {
+    return @bitCast(to_uint32(v));
+}
+
+pub fn to_shift_count(v: Value) u5 {
+    return @intCast(to_uint32(v) & 31);
+}
+
+pub fn bit_or(a: Value, b: Value) i32 {
+    return to_int32(a) | to_int32(b);
+}
+
+pub fn bit_xor(a: Value, b: Value) i32 {
+    return to_int32(a) ^ to_int32(b);
+}
+
+pub fn bit_and(a: Value, b: Value) i32 {
+    return to_int32(a) & to_int32(b);
+}
+
+pub fn shift_left(a: Value, b: Value) i32 {
+    return @bitCast(to_uint32(a) << to_shift_count(b));
+}
+
+pub fn shift_right(a: Value, b: Value) i32 {
+    return to_int32(a) >> to_shift_count(b);
+}
+
+pub fn shift_right_unsigned(a: Value, b: Value) u32 {
+    return to_uint32(a) >> to_shift_count(b);
+}
+
 fn string_to_number(bytes: []const u8) f64 {
     const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
     if (trimmed.len == 0) return 0;

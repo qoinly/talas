@@ -1731,6 +1731,23 @@ test "engine: binary arithmetic, precedence, unary minus, and IEEE edge cases" {
     try std.testing.expectEqualStrings("NaN", engine.console.items[0]);
 }
 
+test "engine: bitwise and shift operators match both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "String(5 & 3)", "1" },
+        .{ "String(5 | 2)", "7" },
+        .{ "String(5 ^ 1)", "4" },
+        .{ "String(~5)", "-6" },
+        .{ "String(1 << 5)", "32" },
+        .{ "String(-8 >> 1)", "-4" },
+        .{ "String(-1 >>> 0)", "4294967295" },
+        .{ "String(1 | 2 & 0)", "1" },
+        .{ "var x=1;x<<=5;String(x)", "32" },
+        .{ "var x=-1;x>>>=0;String(x)", "4294967295" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
 test "engine: errors carry a positioned WHAT message, not a bare name" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
