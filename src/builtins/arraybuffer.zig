@@ -631,6 +631,14 @@ fn ctor_name(heap: *gc.Heap, obj: *Object, name: []const u8, len: f64) gc.Error!
     gc.drop(heap, Value.ref(s));
 }
 
+fn link_proto_constructor(heap: *gc.Heap, proto: *Object, ctor: *Object) gc.Error!void {
+    gc.dup(Value.ref(ctor));
+    proto.set_named(heap, "constructor", Value.ref(ctor)) catch |e| {
+        gc.drop(heap, Value.ref(ctor));
+        return e;
+    };
+}
+
 fn build_arraybuffer(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
@@ -640,6 +648,7 @@ fn build_arraybuffer(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     try ctor_name(heap, o, "ArrayBuffer", 1);
     try o.set_named(heap, "isView", Value.from_native(&arraybuffer_is_view));
     try define_data(heap, o, "prototype", Value.ref(proto));
+    try link_proto_constructor(heap, proto, o);
     return o;
 }
 
@@ -655,6 +664,7 @@ fn build_sharedarraybuffer(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     );
     try ctor_name(heap, o, "SharedArrayBuffer", 1);
     try define_data(heap, o, "prototype", Value.ref(proto));
+    try link_proto_constructor(heap, proto, o);
     return o;
 }
 
@@ -666,6 +676,7 @@ fn build_dataview(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     try o.set_named(heap, value.construct_handler_key, Value.from_native(&dataview_construct));
     try ctor_name(heap, o, "DataView", 1);
     try define_data(heap, o, "prototype", Value.ref(proto));
+    try link_proto_constructor(heap, proto, o);
     return o;
 }
 
