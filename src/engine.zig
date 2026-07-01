@@ -38,6 +38,7 @@ const weakset_b = @import("builtins/weakset.zig");
 const weakref_b = @import("builtins/weakref.zig");
 const globals_b = @import("builtins/globals.zig");
 const promise_b = @import("builtins/promise.zig");
+const arraybuffer_b = @import("builtins/arraybuffer.zig");
 const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const gc = @import("gc.zig");
@@ -2249,6 +2250,11 @@ pub fn register_promise(engine: *Engine) !void {
     try promise_b.register_promise(&engine.globals, &engine.heap);
 }
 
+/// Registers ArrayBuffer and DataView, backed by fixed-length byte arrays.
+pub fn register_arraybuffer(engine: *Engine) !void {
+    try arraybuffer_b.register_arraybuffer(&engine.globals, &engine.heap);
+}
+
 /// The standard bundle, in registration order. Adding a built-in to the default set is now a
 /// SINGLE list entry here (no separate edit to register_std), which removes the recurring
 /// merge conflict in the function body. `register_std` iterates this list. Order matters: the
@@ -2275,6 +2281,7 @@ const std_registrars = .{
     register_weakref,
     register_globals,
     register_promise,
+    register_arraybuffer,
 };
 
 /// The default host bundle (console + Math + the intrinsic prototypes + Object/String/JSON/

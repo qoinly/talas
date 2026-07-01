@@ -28,6 +28,8 @@ pub const ObjKind = enum(u6) {
     coroutine,
     combinator,
     finalization_registry,
+    // Raw mutable bytes for ArrayBuffer. Leaf cell; payload is []u8 charged to the GC heap.
+    byte_buffer,
     // A single-slot heap box (value.Cell) holding one Value: the shared mutable binding a
     // closure captures when it reassigns an outer-function local. Refcounted; its one GC
     // child is its Value.
@@ -422,6 +424,14 @@ pub const Heap = struct {
                 self.bytes_allocated -= @sizeOf(value.Symbol) + payload;
                 self.gpa.destroy(sym);
             },
+            .byte_buffer => {
+                const b: *value.ByteBuffer = parent_of(value.ByteBuffer, header);
+                const payload = b.bytes.len;
+                self.gpa.free(b.bytes);
+                assert(self.bytes_allocated >= @sizeOf(value.ByteBuffer) + payload);
+                self.bytes_allocated -= @sizeOf(value.ByteBuffer) + payload;
+                self.gpa.destroy(b);
+            },
             .cell => {
                 const c: *value.Cell = parent_of(value.Cell, header);
                 // The caller already decremented the one Value child (drop_children / the
@@ -675,6 +685,7 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
         },
         .string => {}, // a string is a leaf: no owned GC children to walk
         .symbol => {}, // a symbol is a leaf: its description is owned bytes, not a GC child
+        .byte_buffer => {}, // raw bytes, no GC children
         .cell => {
             const c: *value.Cell = parent_of(value.Cell, header);
             decref_child(heap, c.value, pending); // the cell's one owned child
@@ -832,6 +843,7 @@ fn decref_internal(header: *GCHeader) void {
         },
         .string => {}, // a string is a leaf: no owned GC children to walk
         .symbol => {}, // a symbol is a leaf: its description is owned bytes, not a GC child
+        .byte_buffer => {}, // raw bytes, no GC children
         .cell => {
             const c: *value.Cell = parent_of(value.Cell, header);
             decref_one(c.value); // the cell's one owned child
@@ -906,6 +918,7 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
         },
         .string => {}, // a string is a leaf: no owned GC children to walk
         .symbol => {}, // a symbol is a leaf: its description is owned bytes, not a GC child
+        .byte_buffer => {}, // raw bytes, no GC children
         .cell => {
             const c: *value.Cell = parent_of(value.Cell, header);
             restore_one(c.value, worklist, top, cap); // the cell's one owned child
