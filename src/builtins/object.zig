@@ -1264,6 +1264,53 @@ fn string_descriptor_of(host: *Host, s: *value.String, name: []const u8) gc.Erro
     return null;
 }
 
+fn set_descriptor_value(host: *Host, out: *Object, key: u32, desc: Value) gc.Error!void {
+    out.set(host.heap, key, desc) catch |e| {
+        gc.drop(host.heap, desc);
+        return e;
+    };
+}
+
+fn string_own_descriptors(host: *Host, s: *value.String) Value {
+    const out = value.new_object(host.heap) catch return Value.undef;
+    if (s.bytes.len + 1 > limits.property_count_max) {
+        gc.drop(host.heap, Value.ref(out));
+        return Value.undef;
+    }
+    var buf: [20]u8 = undefined;
+    for (s.bytes, 0..) |_, i| {
+        const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch {
+            gc.drop(host.heap, Value.ref(out));
+            return Value.undef;
+        };
+        const key = host.heap.atoms.intern(host.heap.gpa, name) catch {
+            gc.drop(host.heap, Value.ref(out));
+            return Value.undef;
+        };
+        const desc = string_descriptor_of(host, s, name) catch {
+            gc.drop(host.heap, Value.ref(out));
+            return Value.undef;
+        };
+        set_descriptor_value(host, out, key, desc.?) catch {
+            gc.drop(host.heap, Value.ref(out));
+            return Value.undef;
+        };
+    }
+    const len_key = host.heap.atoms.intern(host.heap.gpa, "length") catch {
+        gc.drop(host.heap, Value.ref(out));
+        return Value.undef;
+    };
+    const len_desc = string_descriptor_of(host, s, "length") catch {
+        gc.drop(host.heap, Value.ref(out));
+        return Value.undef;
+    };
+    set_descriptor_value(host, out, len_key, len_desc.?) catch {
+        gc.drop(host.heap, Value.ref(out));
+        return Value.undef;
+    };
+    return Value.ref(out);
+}
+
 /// Object.getOwnPropertyDescriptor(o, key): for an own data property, a fresh descriptor
 /// {value, writable, enumerable, configurable} reporting the key's real attribute bits;
 /// undefined when the key is not an own property.
@@ -1313,6 +1360,7 @@ fn object_get_own_descriptors(ctx: *anyopaque, _: Value, args: []const Value) Va
         );
         return Value.undef;
     }
+    if (a0.is(.string)) return string_own_descriptors(host, a0.as(value.String));
     if (!a0.is(.object)) {
         const empty = value.new_object(host.heap) catch return Value.undef;
         return Value.ref(empty);
@@ -2222,6 +2270,24 @@ test "Object.getOwnPropertyDescriptor reports string exotic storage" {
             "var d=Object.getOwnPropertyDescriptor(new String('abc'),'length');" ++
                 "String(d.writable)+':'+String(d.enumerable)+':'+String(d.configurable)",
             "false:false:false",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object.getOwnPropertyDescriptors reports string exotic storage" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var r=Object.getOwnPropertyDescriptors('a');" ++
+                "Object.keys(r).join(',')+':'+r[0].value+':'+String(r.length.value)",
+            "0,length:a:1",
+        },
+        .{
+            "var r=Object.getOwnPropertyDescriptors('a');" ++
+                "String(r[0].writable)+':'+String(r[0].enumerable)+':'+String(r[0].configurable)",
+            "false:true:false",
         },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
