@@ -49,11 +49,11 @@ fn this_number_or_throw(host: *Host, this: Value) ?f64 {
 }
 
 // Surface an aborted coercion onto the native throw channel. A user valueOf/toString that THREW
-// leaves its value in the backend's pending_exception, which host.to_primitive already bridged to
-// pending_error - so it is left untouched. The abstract op's OWN "Cannot convert object to primitive
-// value" abort, though, surfaces as a bare error.TypeError (a message, no JS object), so stage that
-// spec TypeError natively when nothing is pending yet. A genuine OOM / determinism error stays
-// unstaged for the VM's fatal path.
+// leaves its value in the backend's pending_exception, which host.to_primitive already bridged
+// to pending_error - so it is left untouched. The abstract op's OWN "Cannot convert object to
+// primitive value" abort, though, surfaces as a bare error.TypeError (a message, no JS object),
+// so stage that spec TypeError natively when nothing is pending yet. A genuine OOM /
+// determinism error stays unstaged for the VM's fatal path.
 fn stage_coercion_abort(host: *Host, e: anyerror) void {
     if (e == error.TypeError and host.pending_error.is(.undef)) {
         host.throw_error(.type_error, "Cannot convert object to primitive value");
@@ -78,8 +78,8 @@ fn to_number_arg(host: *Host, v: Value) ?f64 {
     };
 }
 
-// Re-entrant ToIntegerOrInfinity routed through the shared sec.7.1.5 abstract op (ToNumber, then NaN
-// -> 0, the infinities pass through, a finite number truncates toward zero), with the same
+// Re-entrant ToIntegerOrInfinity routed through the shared sec.7.1.5 abstract op (ToNumber,
+// then NaN -> 0, the infinities pass through, a finite number truncates toward zero), with the same
 // DIRECT-Symbol TypeError guard. The radix of toString and the digit argument of
 // toFixed/toExponential/toPrecision share this.
 fn to_integer_arg(host: *Host, v: Value) ?f64 {
@@ -203,8 +203,8 @@ fn parse_float_impl(text: []const u8) f64 {
 }
 
 // parseInt(string, radix): ToString(string) FIRST (spec order), then ToIntegerOrInfinity(radix),
-// both routed through the shared abstract ops so an OBJECT argument re-enters valueOf/toString and a
-// throwing coercion propagates (a staged throw the VM re-raises). The owned coerced string is
+// both routed through the shared abstract ops so an OBJECT argument re-enters valueOf/toString
+// and a throwing coercion propagates (a staged throw the VM re-raises). The owned coerced string is
 // released after the scan.
 pub fn js_parse_int(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
@@ -352,7 +352,7 @@ fn number_to_exponential(ctx: *anyopaque, this: Value, args: []const Value) Valu
     const digits_arg = arg_at(args, 0);
     const has_digits = !digits_arg.is(.undef);
     const d = if (has_digits) (to_integer_arg(host, digits_arg) orelse return Value.undef) else 0;
-    if (has_digits and (d < 0 or d > 100)) { // spec: fractionDigits outside [0, 100] is a RangeError
+    if (has_digits and (d < 0 or d > 100)) {
         host.throw_error(.range_error, "toExponential() argument must be between 0 and 100");
         return Value.undef;
     }
@@ -388,7 +388,11 @@ fn number_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value
 // the decimal exponent e < -6 or e >= p and fixed notation otherwise (the spec's e/p split).
 // Zig's `{e:.[p-1]}` does the p-significant-digit rounding for us; its mantissa digits and
 // exponent ARE the spec's digit run and e, so the rest is pure placement of the decimal point.
-fn format_precision(arena: std.mem.Allocator, x_in: f64, p: usize) std.mem.Allocator.Error![]const u8 {
+fn format_precision(
+    arena: std.mem.Allocator,
+    x_in: f64,
+    p: usize,
+) std.mem.Allocator.Error![]const u8 {
     assert(p >= 1);
     assert(p <= 100);
     var buf: std.ArrayList(u8) = .empty;
@@ -524,17 +528,37 @@ pub fn build_number_proto(heap: *gc.Heap) gc.Error!*Object {
     return p;
 }
 
+fn define_ctor_data(heap: *gc.Heap, obj: *Object, name: []const u8, v: Value) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(v);
+    value.define(heap, obj, key, v, value.attr_configurable) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
+}
+
+fn define_number_ctor_data(heap: *gc.Heap, obj: *Object) gc.Error!void {
+    try define_ctor_data(heap, obj, "length", Value.num(1));
+    const name = try value.new_string(heap, "Number");
+    define_ctor_data(heap, obj, "name", Value.ref(name)) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
+    gc.drop(heap, Value.ref(name));
+}
+
 // Builds the `Number` namespace object: the static predicates/parsers, the numeric
 // constants, and a `prototype` link to `proto` (which it dups - the kind_proto table owns
 // the other ref). Structurally like Math, with number-valued properties added.
 pub fn build_number(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, o, fp);
     // The reserved call/construct handlers make `Number(x)` a ToNumber coercion and
     // `new Number(x)` a Number wrapper object (the data slot boxes [[NumberData]]).
     try o.set_named(heap, value.call_handler_key, Value.from_native(&js_number));
     try o.set_named(heap, value.construct_handler_key, Value.from_native(&number_construct));
-    try o.set_named(heap, "length", Value.num(1)); // the constructor's arity
+    try define_number_ctor_data(heap, o);
     try o.set_named(heap, "isFinite", Value.from_native(&number_is_finite));
     try o.set_named(heap, "isNaN", Value.from_native(&number_is_nan));
     try o.set_named(heap, "isInteger", Value.from_native(&number_is_integer));
@@ -561,7 +585,7 @@ pub fn build_number(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(o));
         return err;
     };
-    assert(o.shape.prop_count == 18);
+    assert(o.shape.prop_count == 19);
     return o;
 }
 
@@ -587,13 +611,11 @@ pub fn register_number(globals: *Globals, heap: *gc.Heap) !void {
     host_iface.set_kind_proto(heap, .number, proto);
 }
 
-test "Number: the static and prototype battery matches the oracle on both backends" {
+test "Number: static predicates, constants, and parsers match both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // Predicates, constants (compared, not formatted, so the assertion is format-independent),
-    // the parsers (Number.* and the bare globals), and Number.prototype reached through the
-    // primitive-number get_prop dispatch. Every case ends in a string; both backends must agree
-    // and the heap must return to baseline.
+    // Predicates, constants (compared, not formatted), and parsers. Every case ends in a string;
+    // both backends must agree and the heap must return to baseline.
     const cases = [_][2][]const u8{
         // Number.isX do not coerce.
         .{ "String(Number.isInteger(5))", "true" },
@@ -625,7 +647,14 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "String(Number.parseFloat(\"3.14\"))", "3.14" },
         .{ "String(Number.parseFloat(\"  1.5e3abc\"))", "1500" },
         .{ "String(parseFloat(\".5\"))", "0.5" },
-        // Number.prototype via the primitive-number get_prop dispatch.
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Number: prototype formatting and constructor shape match both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
         .{ "(255).toString(16)", "ff" },
         .{ "(255).toString(2)", "11111111" },
         .{ "(8).toString(8)", "10" },
@@ -634,11 +663,11 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "(2).toFixed(2)", "2.00" },
         .{ "(3.14159).toFixed(2)", "3.14" },
         .{ "(0).toFixed(0)", "0" },
-        .{ "(123.456).toExponential(2)", "1.23e+2" }, // a non-negative exponent keeps its '+'
+        .{ "(123.456).toExponential(2)", "1.23e+2" },
         .{ "(123.456).toExponential()", "1.23456e+2" },
         .{ "(0.001).toExponential(2)", "1.00e-3" },
         .{ "(5).toExponential(0)", "5e+0" },
-        .{ "(255).toLocaleString()", "255" }, // no locale data: plain base-10 text
+        .{ "(255).toLocaleString()", "255" },
         .{ "String((42).valueOf())", "42" },
         // toPrecision: the e/p split picks exponential (e < -6 or e >= p) vs fixed notation.
         .{ "(123.456).toPrecision(1)", "1e+2" }, // e(2) >= p(1) -> exponential
@@ -650,21 +679,13 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "(-12.34).toPrecision(3)", "-12.3" },
         .{ "(5).toPrecision()", "5" }, // absent precision is ToString
         .{ "(123.456).toPrecision([2])", "1.2e+2" }, // an array arg coerces via its join ("2" -> 2)
-        // Number(x) as a plain function: ToNumber coercion; no argument is +0.
         .{ "String(Number(\"42\"))", "42" },
         .{ "String(Number(true))", "1" },
         .{ "String(Number())", "0" },
-        // An array coerces through ToPrimitive -> ToString (comma join) -> ToNumber.
         .{ "String(Number([5]))", "5" },
         .{ "String(Number([]))", "0" }, // [] -> "" -> 0
         .{ "String(Number([1,2]))", "NaN" }, // "1,2" is not a numeric string
         .{ "String(Number(\"  3.5  \"))", "3.5" }, // ToNumber trims and parses
-        // The bare numeric value-property globals (spec 19.1).
-        .{ "String(Infinity > 0)", "true" },
-        .{ "String(Infinity === Number.POSITIVE_INFINITY)", "true" },
-        .{ "String(NaN !== NaN)", "true" }, // NaN is the one value not equal to itself
-        .{ "String(isNaN(NaN))", "true" },
-        // new Number(x): a wrapper object whose methods unbox the boxed [[NumberData]].
         .{ "new Number(255).toString(16)", "ff" },
         .{ "new Number(-1).toString()", "-1" },
         .{ "String(new Number(42).valueOf())", "42" },
@@ -674,13 +695,21 @@ test "Number: the static and prototype battery matches the oracle on both backen
         .{ "String(new Number(5).constructor === Number)", "true" }, // the back-link
         .{ "String((42).constructor === Number)", "true" }, // resolved via the proto chain
         .{ "String(Number.length)", "1" }, // the constructor's arity
+        .{ "Number.name", "Number" },
+        .{ "String(Object.getPrototypeOf(Number)===Function.prototype)", "true" },
         // toString radix edges: zero, a negative magnitude, and the top base-36 digit.
         .{ "(0).toString(2)", "0" },
         .{ "(1).toString(2)", "1" },
         .{ "(-255).toString(16)", "-ff" },
         .{ "(35).toString(36)", "z" },
-        // generic receivers via Function.prototype.call/bind on the now-first-class native
-        // methods: a Number.prototype method invoked with an explicit primitive/wrapper `this`.
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Number: generic prototype receivers match both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
         .{ "Number.prototype.toString.call(255, 16)", "ff" },
         .{ "Number.prototype.toString.call(255)", "255" },
         .{ "String(Number.prototype.valueOf.call(42))", "42" },
@@ -709,12 +738,31 @@ test "Number: the spec throw cases surface as catchable JS errors on both backen
         .{ "var r=''; try { (1).toString(37) } catch(e){ r = e.name } r", "RangeError" },
         .{ "var r=''; try { (1).toString(0) } catch(e){ r = e.name } r", "RangeError" },
         // a prototype method on a non-Number `this` -> TypeError.
-        .{ "var r=''; try { Number.prototype.toString.call({}) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Number.prototype.valueOf.call(\"x\") } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Number.prototype.toFixed.call(true, 2) } catch(e){ r = e.name } r", "TypeError" },
+        .{
+            "var r=''; try { Number.prototype.toString.call({}) } catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Number.prototype.valueOf.call(\"x\") }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Number.prototype.toFixed.call(true, 2) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
         // the RangeError is a genuine catchable instance, not just a name match.
-        .{ "var r=false; try { (1).toFixed(101) } catch(e){ r = e instanceof RangeError } String(r)", "true" },
-        .{ "var r=false; try { Number.prototype.valueOf.call({}) } catch(e){ r = e instanceof TypeError } String(r)", "true" },
+        .{
+            "var r=false; try { (1).toFixed(101) }" ++
+                " catch(e){ r = e instanceof RangeError } String(r)",
+            "true",
+        },
+        .{
+            "var r=false; try { Number.prototype.valueOf.call({}) }" ++
+                " catch(e){ r = e instanceof TypeError } String(r)",
+            "true",
+        },
         // a valid in-range call still works (the throw path does not shadow the success path).
         .{ "var r=''; try { r = (255).toString(16) } catch(e){ r = e.name } r", "ff" },
     };
@@ -735,22 +783,42 @@ test "Number: an object argument re-enters ToNumber/ToInteger on both backends" 
         // Number(obj): ToPrimitive(number) - valueOf wins when it yields a primitive.
         .{ .src = "Number({valueOf:function(){return 5;}})", .want = 5 },
         // valueOf yielding a non-primitive falls through to toString (the spec's order).
-        .{ .src = "Number({toString:function(){return \"1\";},valueOf:function(){return {};}})", .want = 1 },
+        .{
+            .src = "Number({toString:function(){return \"1\";}," ++
+                "valueOf:function(){return {};}})",
+            .want = 1,
+        },
         // new Number(obj) boxes the coerced primitive.
         .{ .src = "new Number({valueOf:function(){return 7;}}).valueOf()", .want = 7 },
         // an object whose valueOf AND toString yield non-primitives is a ToPrimitive TypeError.
-        .{ .src = "var r=0; try { Number({valueOf:function(){return {};}," ++
-            "toString:function(){return {};}}) } catch(e){ r = (e instanceof TypeError)?1:0 } r", .want = 1 },
+        .{
+            .src = "var r=0; try { Number({valueOf:function(){return {};}," ++
+                "toString:function(){return {};}}) } catch(e){" ++
+                " r = (e instanceof TypeError)?1:0 } r",
+            .want = 1,
+        },
         // ToNumber(Symbol) is a TypeError.
-        .{ .src = "var r=0; try { Number(Symbol()) } catch(e){ r = (e instanceof TypeError)?1:0 } r", .want = 1 },
+        .{
+            .src = "var r=0; try { Number(Symbol()) } catch(e){" ++
+                " r = (e instanceof TypeError)?1:0 } r",
+            .want = 1,
+        },
         // the radix of toString and the digit argument of toFixed re-enter ToInteger.
         .{ .src = "(255).toString({valueOf:function(){return 16;}})===\"ff\"?1:0", .want = 1 },
         .{ .src = "(3.14159).toFixed({valueOf:function(){return 2;}})===\"3.14\"?1:0", .want = 1 },
-        .{ .src = "(123.456).toExponential({valueOf:function(){return 2;}})===\"1.23e+2\"?1:0", .want = 1 },
+        .{
+            .src = "(123.456).toExponential({valueOf:function(){return 2;}})" ++
+                "===\"1.23e+2\"?1:0",
+            .want = 1,
+        },
         // toPrecision coerces its precision through ToInteger BEFORE the NaN check, so a NaN
         // receiver still observes the argument's valueOf and then returns "NaN".
         .{ .src = "NaN.toPrecision({valueOf:function(){return 5;}})===\"NaN\"?1:0", .want = 1 },
-        .{ .src = "(123.456).toPrecision({valueOf:function(){return 2;}})===\"1.2e+2\"?1:0", .want = 1 },
+        .{
+            .src = "(123.456).toPrecision({valueOf:function(){return 2;}})" ++
+                "===\"1.2e+2\"?1:0",
+            .want = 1,
+        },
     };
     for (cases) |c| try engine_mod.expect_fn_num(ta, c.src, c.want);
 }

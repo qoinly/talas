@@ -221,7 +221,10 @@ fn string_code_point_at(ctx: *anyopaque, this: Value, args: []const Value) Value
 fn string_slice(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const bytes = this_string(host, this) orelse return Value.undef;
-    const from = str_clamp_rel(arg_integer(host, arg_at(args, 0)) orelse return Value.undef, bytes.len);
+    const from = str_clamp_rel(
+        arg_integer(host, arg_at(args, 0)) orelse return Value.undef,
+        bytes.len,
+    );
     const end_arg = arg_at(args, 1);
     const to = if (end_arg.is(.undef))
         bytes.len
@@ -237,7 +240,10 @@ fn string_slice(ctx: *anyopaque, this: Value, args: []const Value) Value {
 fn string_substring(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const bytes = this_string(host, this) orelse return Value.undef;
-    const a = str_clamp_abs(arg_integer(host, arg_at(args, 0)) orelse return Value.undef, bytes.len);
+    const a = str_clamp_abs(
+        arg_integer(host, arg_at(args, 0)) orelse return Value.undef,
+        bytes.len,
+    );
     const end_arg = arg_at(args, 1);
     const b = if (end_arg.is(.undef))
         bytes.len
@@ -262,7 +268,10 @@ fn string_substr(ctx: *anyopaque, this: Value, args: []const Value) Value {
     else
         (if (start_i >= lenf) bytes.len else @intFromFloat(start_i));
     const len_arg = arg_at(args, 1);
-    const want = if (len_arg.is(.undef)) lenf else arg_integer(host, len_arg) orelse return Value.undef;
+    const want = if (len_arg.is(.undef))
+        lenf
+    else
+        arg_integer(host, len_arg) orelse return Value.undef;
     const avail = bytes.len - from;
     const availf: f64 = @floatFromInt(avail);
     const take: usize = if (want <= 0) 0 else if (want >= availf) avail else @intFromFloat(want);
@@ -275,7 +284,10 @@ fn string_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const bytes = this_string(host, this) orelse return Value.num(-1);
     const search = arg_string(host, arg_at(args, 0)) orelse return Value.num(-1);
-    const pos = str_clamp_abs(arg_integer(host, arg_at(args, 1)) orelse return Value.num(-1), bytes.len);
+    const pos = str_clamp_abs(
+        arg_integer(host, arg_at(args, 1)) orelse return Value.num(-1),
+        bytes.len,
+    );
     const found = std.mem.indexOfPos(u8, bytes, pos, search);
     return Value.num(if (found) |p| @floatFromInt(p) else -1);
 }
@@ -292,7 +304,10 @@ fn string_includes(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const bytes = this_string(host, this) orelse return Value.from_bool(false);
     const search = arg_string(host, arg_at(args, 0)) orelse return Value.from_bool(false);
-    const pos = str_clamp_abs(arg_integer(host, arg_at(args, 1)) orelse return Value.from_bool(false), bytes.len);
+    const pos = str_clamp_abs(
+        arg_integer(host, arg_at(args, 1)) orelse return Value.from_bool(false),
+        bytes.len,
+    );
     return Value.from_bool(std.mem.indexOfPos(u8, bytes, pos, search) != null);
 }
 
@@ -300,7 +315,10 @@ fn string_starts_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const bytes = this_string(host, this) orelse return Value.from_bool(false);
     const search = arg_string(host, arg_at(args, 0)) orelse return Value.from_bool(false);
-    const pos = str_clamp_abs(arg_integer(host, arg_at(args, 1)) orelse return Value.from_bool(false), bytes.len);
+    const pos = str_clamp_abs(
+        arg_integer(host, arg_at(args, 1)) orelse return Value.from_bool(false),
+        bytes.len,
+    );
     const fits = bytes.len - pos >= search.len;
     return Value.from_bool(fits and std.mem.startsWith(u8, bytes[pos..], search));
 }
@@ -628,7 +646,9 @@ fn string_from_char_code(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const buf = host.arena.alloc(u8, args.len) catch return Value.undef;
     // ToNumber each unit re-entrant (a symbol throws; an object coerces via valueOf/toString),
     // then ToUint16; the byte model keeps the low byte (units >= 256 lose their high half).
-    for (args, 0..) |a, i| buf[i] = @truncate(to_uint16(arg_number(host, a) orelse return Value.undef));
+    for (args, 0..) |a, i| {
+        buf[i] = @truncate(to_uint16(arg_number(host, a) orelse return Value.undef));
+    }
     assert(buf.len == args.len);
     const s = value.new_string(host.heap, buf) catch return Value.undef;
     return Value.ref(s);
@@ -689,7 +709,10 @@ fn string_normalize(ctx: *anyopaque, this: Value, args: []const Value) Value {
         const valid = std.mem.eql(u8, form, "NFC") or std.mem.eql(u8, form, "NFD") or
             std.mem.eql(u8, form, "NFKC") or std.mem.eql(u8, form, "NFKD");
         if (!valid) {
-            host.throw_error(.range_error, "The normalization form should be one of NFC, NFD, NFKC, NFKD.");
+            host.throw_error(
+                .range_error,
+                "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
+            );
             return Value.undef;
         }
     }
@@ -904,7 +927,10 @@ fn string_raw(ctx: *anyopaque, _: Value, args: []const Value) Value {
     var buf: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        const seg = value.to_string(host.arena, raw_segment(atoms, raw, i)) catch return Value.undef;
+        const seg = value.to_string(
+            host.arena,
+            raw_segment(atoms, raw, i),
+        ) catch return Value.undef;
         buf.appendSlice(host.arena, seg) catch return Value.undef;
         if (i + 1 == count) break;
         if (i < num_subs) {
@@ -1138,6 +1164,25 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     return p;
 }
 
+fn define_ctor_data(heap: *gc.Heap, obj: *Object, name: []const u8, v: Value) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(v);
+    value.define(heap, obj, key, v, value.attr_configurable) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
+}
+
+fn define_string_ctor_data(heap: *gc.Heap, obj: *Object) gc.Error!void {
+    try define_ctor_data(heap, obj, "length", Value.num(1));
+    const name = try value.new_string(heap, "String");
+    define_ctor_data(heap, obj, "name", Value.ref(name)) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
+    gc.drop(heap, Value.ref(name));
+}
+
 // Builds the `String` constructor object: a callable object (the reserved call handler makes
 // `String(x)` a ToString coercion), carrying the static factories and a `prototype` link to the
 // intrinsic string prototype (which it dups - heap.kind_proto owns the other ref). String is
@@ -1146,12 +1191,13 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
 pub fn build_string(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, o, fp);
     try o.set_named(heap, value.call_handler_key, Value.from_native(&js_string));
     try o.set_named(heap, value.construct_handler_key, Value.from_native(&string_construct));
     try o.set_named(heap, "fromCharCode", Value.from_native(&string_from_char_code));
     try o.set_named(heap, "fromCodePoint", Value.from_native(&string_from_code_point));
     try o.set_named(heap, "raw", Value.from_native(&string_raw));
-    try o.set_named(heap, "length", Value.num(1)); // the constructor's arity
+    try define_string_ctor_data(heap, o);
     gc.dup(Value.ref(proto)); // the `prototype` slot owns its own ref
     o.set_named(heap, "prototype", Value.ref(proto)) catch |err| {
         gc.drop(heap, Value.ref(proto));
@@ -1164,7 +1210,7 @@ pub fn build_string(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(o));
         return err;
     };
-    assert(o.shape.prop_count == 7);
+    assert(o.shape.prop_count == 8);
     return o;
 }
 
@@ -1334,6 +1380,8 @@ test "String.prototype: replace/replaceAll/split/normalize match the oracle on b
         .{ "String(new String(\"x\").constructor === String)", "true" }, // the back-link
         .{ "String(\"abc\".constructor === String)", "true" }, // resolved via the proto chain
         .{ "String(String.length)", "1" }, // the constructor's arity
+        .{ "String.name", "String" },
+        .{ "String(Object.getPrototypeOf(String)===Function.prototype)", "true" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
@@ -1377,22 +1425,56 @@ test "String.prototype: Annex B trim aliases + HTML wrappers match the oracle on
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
 
-test "String.prototype: the spec throws are catchable Errors, byte-identical on both backends" {
+test "String.prototype: nullish and receiver throws are catchable on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // Each native that the spec says must throw now stages the matching Error on the host channel;
-    // the VM re-raises it as a catchable JS exception. Every case catches the throw and ends in the
-    // error's `.name` (or a sentinel when no throw fires), a STRING completion both backends must
-    // produce byte-identically while the heap returns to the registered baseline (the leak oracle).
+    // Every case catches the throw and ends in a string completion both backends must share.
     const cases = [_][2][]const u8{
         // RequireObjectCoercible: a null or undefined receiver is a TypeError (reached via .call so
         // the receiver is genuinely nullish, not the global `this`).
-        .{ "var r='no'; try { String.prototype.toUpperCase.call(null) } catch(e){ r=e.name } r", "TypeError" },
-        .{ "var r='no'; try { String.prototype.slice.call(undefined) } catch(e){ r=e.name } r", "TypeError" },
-        .{ "var r='no'; try { String.prototype.indexOf.call(null,'x') } catch(e){ r=e.name } r", "TypeError" },
-        .{ "var r='no'; try { String.prototype.charAt.call(undefined,0) } catch(e){ r=e.name } r", "TypeError" },
+        .{
+            "var r='no'; try { String.prototype.toUpperCase.call(null) }" ++
+                " catch(e){ r=e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r='no'; try { String.prototype.slice.call(undefined) }" ++
+                " catch(e){ r=e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r='no'; try { String.prototype.indexOf.call(null,'x') }" ++
+                " catch(e){ r=e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r='no'; try { String.prototype.charAt.call(undefined,0) }" ++
+                " catch(e){ r=e.name } r",
+            "TypeError",
+        },
         // ToString(Symbol) on the receiver is a TypeError (symbols cannot coerce to a string here).
-        .{ "var r='no'; try { String.prototype.toUpperCase.call(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
+        .{
+            "var r='no'; try { String.prototype.toUpperCase.call(Symbol()) }" ++
+                " catch(e){ r=e.name } r",
+            "TypeError",
+        },
+        // String() / new String() still COERCE a symbol, not throw.
+        .{ "String(Symbol())", "Symbol()" },
+        .{ "new String(Symbol()).valueOf()", "Symbol()" },
+        // thrown values are real Error subclasses.
+        .{
+            "var r='no'; try { String.prototype.trim.call(null) }" ++
+                " catch(e){ r=String(e instanceof TypeError) } r",
+            "true",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "String.prototype: argument throws are catchable on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
         // repeat: a negative or infinite count is a RangeError.
         .{ "var r='no'; try { \"ab\".repeat(-1) } catch(e){ r=e.name } r", "RangeError" },
         .{ "var r='no'; try { \"ab\".repeat(Infinity) } catch(e){ r=e.name } r", "RangeError" },
@@ -1407,25 +1489,31 @@ test "String.prototype: the spec throws are catchable Errors, byte-identical on 
         // TypeError, and ToNumber of a Symbol position/count argument is too.
         .{ "var r='no'; try { \"abc\".indexOf(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
         .{ "var r='no'; try { \"abc\".includes(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
-        .{ "var r='no'; try { \"abc\".includes(\"a\", Symbol()) } catch(e){ r=e.name } r", "TypeError" },
+        .{
+            "var r='no'; try { \"abc\".includes(\"a\", Symbol()) }" ++
+                " catch(e){ r=e.name } r",
+            "TypeError",
+        },
         .{ "var r='no'; try { \"abc\".concat(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
         .{ "var r='no'; try { \"abc\".split(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
-        .{ "var r='no'; try { \"abc\".replace(Symbol(),\"x\") } catch(e){ r=e.name } r", "TypeError" },
+        .{
+            "var r='no'; try { \"abc\".replace(Symbol(),\"x\") } catch(e){ r=e.name } r",
+            "TypeError",
+        },
         .{ "var r='no'; try { \"abc\".charAt(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
         .{ "var r='no'; try { \"abc\".repeat(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
         .{ "var r='no'; try { \"abc\".padStart(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
-        // String() / new String() still COERCE a symbol (these are not RequireObjectCoercible/
-        // ToString sites): String(Symbol()) is "Symbol()" and must NOT throw.
-        .{ "String(Symbol())", "Symbol()" },
-        .{ "new String(Symbol()).valueOf()", "Symbol()" },
-        // the thrown value is a real Error subclass, reachable through the prototype chain.
-        .{ "var r='no'; try { \"a\".repeat(-1) } catch(e){ r=String(e instanceof RangeError) } r", "true" },
-        .{ "var r='no'; try { String.prototype.trim.call(null) } catch(e){ r=String(e instanceof TypeError) } r", "true" },
+        // the thrown RangeError is a real Error subclass.
+        .{
+            "var r='no'; try { \"a\".repeat(-1) }" ++
+                " catch(e){ r=String(e instanceof RangeError) } r",
+            "true",
+        },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
 
-test "String: object arguments + receivers re-enter valueOf/toString, byte-identical on both backends" {
+test "String: object arguments + receivers re-enter valueOf/toString on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
     // A String method's object argument / receiver now coerces through the object's user
@@ -1435,28 +1523,43 @@ test "String: object arguments + receivers re-enter valueOf/toString, byte-ident
     const cases = [_][2][]const u8{
         // A search/position object argument coerces via toString / valueOf.
         .{ "String(\"abcabc\".indexOf({toString:function(){return \"c\"}}))", "2" },
-        // An ARRAY position argument coerces via its comma join (ToPrimitive -> ToString -> ToInteger).
+        // An ARRAY position argument coerces via its comma join.
         .{ "String(\"aaaa\".indexOf(\"aa\", [\"1\"]))", "1" }, // ["1"] -> "1" -> 1
         .{ "String(\"aaaa\".indexOf(\"aa\", [\"2\"]))", "2" },
-        .{ "\"abcdef\".slice({valueOf:function(){return 1}}, {valueOf:function(){return 3}})", "bc" },
+        .{
+            "\"abcdef\".slice({valueOf:function(){return 1}}," ++
+                " {valueOf:function(){return 3}})",
+            "bc",
+        },
         .{ "String(\"abcdef\".charAt({valueOf:function(){return 2}}))", "c" },
         .{ "String(\"abcde\".includes(\"d\", {valueOf:function(){return 4}}))", "false" },
         // A plain-object receiver ToString's through its user toString (an IIFE keeps `o` a local,
         // off the persistent global table, so the leak oracle holds).
-        .{ "(function(){var o={toString:function(){return \"hello\"}}; o.up=String.prototype.toUpperCase; return o.up()})()", "HELLO" },
+        .{
+            "(function(){var o={toString:function(){return \"hello\"}};" ++
+                "o.up=String.prototype.toUpperCase; return o.up()})()",
+            "HELLO",
+        },
         // String() coerces an object through its user toString (not "[object Object]").
         .{ "String({toString:function(){return \"x\"}})", "x" },
         // String() uses the string hint: toString is tried before valueOf.
         .{ "String({toString:function(){return \"T\"},valueOf:function(){return 9}})", "T" },
         // An object whose valueOf AND toString yield non-primitives is the ToPrimitive TypeError.
-        .{ "var r='no'; try { \"ab\".charAt({valueOf:function(){return {}},toString:function(){return {}}}) } catch(e){ r=e.name } r", "TypeError" },
+        .{
+            "var r='no'; try { \"ab\".charAt({valueOf:function(){return {}}," ++
+                "toString:function(){return {}}}) } catch(e){ r=e.name } r",
+            "TypeError",
+        },
         // fromCharCode / fromCodePoint ToNumber each unit; a wrapper object round-trips.
         .{ "String(String.fromCharCode(new Number(65)))", "A" },
         .{ "String(String.fromCodePoint(new Number(66)))", "B" },
         // fromCodePoint: a non-integral / out-of-range / Symbol code point is the spec throw.
         .{ "var r='no'; try { String.fromCodePoint(3.14) } catch(e){ r=e.name } r", "RangeError" },
         .{ "var r='no'; try { String.fromCodePoint(-1) } catch(e){ r=e.name } r", "RangeError" },
-        .{ "var r='no'; try { String.fromCodePoint(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
+        .{
+            "var r='no'; try { String.fromCodePoint(Symbol()) } catch(e){ r=e.name } r",
+            "TypeError",
+        },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
