@@ -404,7 +404,14 @@ pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "__defineSetter__", Value.from_native(&object_define_setter));
     try p.set_named(heap, "__lookupGetter__", Value.from_native(&object_lookup_getter));
     try p.set_named(heap, "__lookupSetter__", Value.from_native(&object_lookup_setter));
-    assert(p.shape.prop_count == 10);
+    try define_accessor(
+        heap,
+        p,
+        "__proto__",
+        Value.from_native(&object_proto_get),
+        Value.from_native(&object_proto_set),
+    );
+    assert(p.shape.prop_count == 11);
     return p;
 }
 
@@ -895,6 +902,46 @@ fn object_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     value.set_proto(host.heap, obj, new_proto) catch {};
     return object_return_self(args);
+}
+
+fn object_proto_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    return object_get_proto(ctx, Value.undef, &.{this});
+}
+
+fn object_proto_set(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Object.prototype.__proto__ setter called on null");
+        return Value.undef;
+    }
+    const p = common.arg_at(args, 0);
+    const new_proto: ?*Object = if (p.is(.object))
+        p.as(Object)
+    else if (p.is(.nul))
+        null
+    else
+        return Value.undef;
+    if (!this.is(.object)) return Value.undef;
+    const obj = this.as(Object);
+    const intrinsic_obj_proto = host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    if (intrinsic_obj_proto != null and obj == intrinsic_obj_proto.?) {
+        if (new_proto == null) return Value.undef;
+        host.throw_error(.type_error, "Immutable prototype object's prototype cannot be changed");
+        return Value.undef;
+    }
+    const cur: ?*Object =
+        obj.shape.proto orelse host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    if (new_proto == cur) return Value.undef;
+    if (!obj.extensible) {
+        host.throw_error(.type_error, "Object is not extensible");
+        return Value.undef;
+    }
+    if (new_proto) |np| if (proto_chain_contains(host.heap, np, obj)) {
+        host.throw_error(.type_error, "Cyclic prototype value");
+        return Value.undef;
+    };
+    value.set_proto(host.heap, obj, new_proto) catch {};
+    return Value.undef;
 }
 
 // Copy each own enumerable property of `src` into `target`, dup'ing the value (the source
@@ -1447,6 +1494,31 @@ fn object_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn object_get_own_symbols(ctx: *anyopaque, _: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     return object_empty_array(host.heap);
+}
+
+fn define_accessor(
+    heap: *gc.Heap,
+    obj: *Object,
+    name: []const u8,
+    get: Value,
+    set: Value,
+) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    const acc = value.new_accessor(heap, get, set) catch |e| {
+        gc.drop(heap, get);
+        gc.drop(heap, set);
+        return e;
+    };
+    value.define(
+        heap,
+        obj,
+        key,
+        Value.ref(acc),
+        value.attr_accessor | value.attr_configurable,
+    ) catch |e| {
+        gc.drop(heap, Value.ref(acc));
+        return e;
+    };
 }
 
 fn set_integrity_level(host: *Host, obj: *Object, freeze: bool) gc.Error!bool {
