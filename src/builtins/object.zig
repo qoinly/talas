@@ -179,37 +179,22 @@ fn object_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.ref(obj);
 }
 
-/// Object.prototype.isPrototypeOf(v): is `this` anywhere on v's prototype chain? Walks v's
-/// `shape.proto` links with the same intrinsic-Object.prototype fall-through as a normal
-/// property lookup (value.object_proto_lookup), bounded by proto_chain_max. A non-object `this`
-/// or `v` is false (no boxing, no chain).
+/// Object.prototype.isPrototypeOf(v): is `this` anywhere on v's prototype chain? Uses the shared
+/// kind-aware chain walker, so arrays/functions/promises start at their intrinsic prototypes just
+/// like property lookup and `instanceof`. A primitive `v` is false (no boxing here).
 fn object_is_prototype_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     // Spec order: a non-object argument V short-circuits to false BEFORE ToObject(this), so
     // isPrototypeOf.call(null, primitive) is false (not a throw); only an object V reaches the
     // ToObject(this) step, where a null/undefined receiver is the TypeError.
     const v = common.arg_at(args, 0);
-    if (!v.is(.object)) return Value.from_bool(false);
+    if (value.is_primitive(v)) return Value.from_bool(false);
     if (this.is(.undef) or this.is(.nul)) {
         host.throw_error(.type_error, "Object.prototype.isPrototypeOf called on null or undefined");
         return Value.undef;
     }
     if (!this.is(.object)) return Value.from_bool(false);
-    const target = this.as(Object);
-    const intrinsic = host.heap.kind_proto[@intFromEnum(value.Kind.object)];
-    var holder = v.as(Object).shape.proto orelse intrinsic orelse return Value.from_bool(false);
-    var depth: u32 = 0;
-    while (true) {
-        assert(depth < limits.proto_chain_max);
-        depth += 1;
-        if (holder == target) return Value.from_bool(true);
-        if (holder.shape.proto) |next| {
-            holder = next;
-        } else if (intrinsic) |i| {
-            if (holder == i) return Value.from_bool(false); // chain ended at Object.prototype
-            holder = i; // end of the user chain -> consult Object.prototype once
-        } else return Value.from_bool(false);
-    }
+    return Value.from_bool(value.instance_of(host.heap, v, this.as(Object)));
 }
 
 /// Object.prototype.propertyIsEnumerable(key): is `key` an OWN enumerable property of `this`?
