@@ -586,6 +586,7 @@ fn build_hashed(gpa: std.mem.Allocator, shape: *Shape) void {
 pub const Array = struct {
     header: gc.GCHeader align(header_align),
     items: []Value = &.{},
+    props: ?*Object = null,
 };
 
 pub const ByteBuffer = struct {
@@ -787,8 +788,32 @@ pub fn new_object_sized(heap: *gc.Heap, n: u32) gc.Error!*Object {
 pub fn new_array(heap: *gc.Heap, items: []Value) gc.Error!*Array {
     const arr = try heap.create(Array, .array);
     arr.items = items;
+    arr.props = null;
     assert(arr.header.ref_count == 1);
     return arr;
+}
+
+pub fn array_props(heap: *gc.Heap, arr: *Array) gc.Error!*Object {
+    if (arr.props) |p| return p;
+    const p = try new_object(heap);
+    arr.props = p;
+    return p;
+}
+
+pub fn resize_array(heap: *gc.Heap, arr: *Array, new_len: usize) gc.Error!void {
+    const old_len = arr.items.len;
+    if (new_len == old_len) return;
+    if (new_len < old_len) {
+        for (arr.items[new_len..old_len]) |*slot| {
+            gc.drop(heap, slot.*);
+            slot.* = Value.undef;
+        }
+        if (heap.gpa.realloc(arr.items, new_len)) |shrunk| arr.items = shrunk else |_| {}
+        return;
+    }
+    const grown = try heap.gpa.realloc(arr.items, new_len);
+    @memset(grown[old_len..new_len], Value.undef);
+    arr.items = grown;
 }
 
 /// A fresh array holding shallow copies of `src.items[start..]` - the array-destructuring rest

@@ -2158,6 +2158,16 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         .{ "String(Array.prototype.shift.call(true))", "undefined" },
         .{ "var s='no'; try { Array.prototype.shift.call('abc') }" ++
             " catch(e) { s=e.name } s", "TypeError" },
+        .{ "var a=[]; a.x=5; String(a.x)+':'+String('x' in a)", "5:true" },
+        .{
+            "var a=[1,2,3]; a.length=1; String(a.length)+':'+a[0]+':'+String(a[1])",
+            "1:1:undefined",
+        },
+        .{ "var a=[1]; a.length=3; String(a.length)+':'+String(a[2])", "3:undefined" },
+        .{
+            "var a=[1,2,3]; a.length=0; String(a.pop())+':'+String(a.shift())+':'+a.length",
+            "undefined:undefined:0",
+        },
         // toString / toLocaleString delegate to join.
         .{ "[1,2,3].toString()", "1,2,3" },
         .{ "[1,2,3].toLocaleString()", "1,2,3" },

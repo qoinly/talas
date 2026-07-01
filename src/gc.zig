@@ -646,6 +646,7 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
         .array => {
             const arr: *value.Array = parent_of(value.Array, header);
             for (arr.items) |child| decref_child(heap, child, pending);
+            if (arr.props) |pr| decref_child(heap, Value.ref(pr), pending);
         },
         .closure => {
             const clo: *value.Closure = parent_of(value.Closure, header);
@@ -804,6 +805,7 @@ fn decref_internal(header: *GCHeader) void {
         .array => {
             const arr: *value.Array = parent_of(value.Array, header);
             for (arr.items) |child| decref_one(child);
+            if (arr.props) |pr| decref_one(Value.ref(pr));
         },
         .closure => {
             const clo: *value.Closure = parent_of(value.Closure, header);
@@ -880,6 +882,7 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
         .array => {
             const arr: *value.Array = parent_of(value.Array, header);
             for (arr.items) |child| restore_one(child, worklist, top, cap);
+            if (arr.props) |pr| restore_one(Value.ref(pr), worklist, top, cap);
         },
         .closure => {
             const clo: *value.Closure = parent_of(value.Closure, header);

@@ -19,6 +19,7 @@ const Host = @import("host.zig").Host;
 const Globals = @import("host.zig").Globals;
 const job = @import("job.zig");
 const limits = @import("limits.zig");
+const abstract_ops = @import("abstract_ops.zig");
 
 const Value = value.Value;
 const Closure = value.Closure;
@@ -973,6 +974,15 @@ pub const Vm = struct {
                 if (self.is_length(ic.atom)) {
                     return self.push(Value.num(@floatFromInt(obj.as(value.Array).items.len)));
                 }
+                if (obj.as(value.Array).props) |props| {
+                    if (props.shape.find_slot_flags(ic.atom)) |sf| {
+                        if (sf.flags & value.attr_accessor != 0) {
+                            const acc = props.slots[sf.slot].as(value.Accessor);
+                            return self.push(try self.accessor_get(acc, obj));
+                        }
+                        return self.push_dup(props.slots[sf.slot]);
+                    }
+                }
                 if (self.proto_lookup(.array, ic.atom)) |hit| {
                     return self.push(try self.proto_get(hit, obj));
                 }
@@ -1110,6 +1120,21 @@ pub const Vm = struct {
         return std.mem.eql(u8, self.heap.atoms.name(atom), "length");
     }
 
+    fn array_length_value(self: *Vm, v: Value) Error!usize {
+        const n = abstract_ops.to_number(self.host, v) catch |e| {
+            return @as(Error, @errorCast(e));
+        };
+        if (!std.math.isFinite(n) or n < 0 or @trunc(n) != n) {
+            self.host.throw_error(.range_error, "Invalid array length");
+            return error.Thrown;
+        }
+        if (n > @as(f64, @floatFromInt(limits.array_len_max))) {
+            self.host.throw_error(.range_error, "Array length exceeds implementation limit");
+            return error.Thrown;
+        }
+        return @intFromFloat(n);
+    }
+
     fn is_named(self: *const Vm, atom: u32, name: []const u8) bool {
         return std.mem.eql(u8, self.heap.atoms.name(atom), name);
     }
@@ -1162,6 +1187,78 @@ pub const Vm = struct {
         const obj = self.pop();
         defer gc.drop(self.heap, obj);
         if (!obj.is(.object)) {
+            if (obj.is(.array)) {
+                const arr = obj.as(value.Array);
+                if (self.is_length(ic.atom)) {
+                    const n = self.array_length_value(v) catch |e| {
+                        gc.drop(self.heap, v);
+                        return e;
+                    };
+                    value.resize_array(self.heap, arr, n) catch |e| {
+                        gc.drop(self.heap, v);
+                        return e;
+                    };
+                    return self.push(v);
+                }
+                if (arr.props) |props| {
+                    if (props.shape.find_slot_flags(ic.atom)) |sf| {
+                        if (sf.flags & value.attr_accessor != 0) {
+                            self.accessor_set(
+                                props.slots[sf.slot].as(value.Accessor),
+                                obj,
+                                v,
+                            ) catch |e| {
+                                gc.drop(self.heap, v);
+                                return e;
+                            };
+                            return self.push(v);
+                        }
+                    } else if (self.proto_lookup(.array, ic.atom)) |hit| {
+                        if (hit.flags & value.attr_accessor != 0) {
+                            self.accessor_set(
+                                hit.holder.slots[hit.slot].as(value.Accessor),
+                                obj,
+                                v,
+                            ) catch |e| {
+                                gc.drop(self.heap, v);
+                                return e;
+                            };
+                            return self.push(v);
+                        }
+                        if (hit.flags & value.attr_writable == 0) return self.push(v);
+                    }
+                    props.set(self.heap, ic.atom, v) catch |e| {
+                        gc.drop(self.heap, v);
+                        return e;
+                    };
+                    gc.dup(v);
+                    return self.push(v);
+                }
+                if (self.proto_lookup(.array, ic.atom)) |hit| {
+                    if (hit.flags & value.attr_accessor != 0) {
+                        self.accessor_set(
+                            hit.holder.slots[hit.slot].as(value.Accessor),
+                            obj,
+                            v,
+                        ) catch |e| {
+                            gc.drop(self.heap, v);
+                            return e;
+                        };
+                        return self.push(v);
+                    }
+                    if (hit.flags & value.attr_writable == 0) return self.push(v);
+                }
+                const props = value.array_props(self.heap, arr) catch |e| {
+                    gc.drop(self.heap, v);
+                    return e;
+                };
+                props.set(self.heap, ic.atom, v) catch |e| {
+                    gc.drop(self.heap, v);
+                    return e;
+                };
+                gc.dup(v);
+                return self.push(v);
+            }
             // A function takes its own statics: store into the closure's props, MOVING the
             // popped ref in (the stack VM's ownership rule), then leave v as the result.
             if (obj.is(.closure)) {
@@ -1326,6 +1423,15 @@ pub const Vm = struct {
             .array => {
                 if (self.is_length(atom)) {
                     return Value.num(@floatFromInt(obj.as(value.Array).items.len));
+                }
+                if (obj.as(value.Array).props) |props| {
+                    if (props.shape.find_slot_flags(atom)) |sf| {
+                        if (sf.flags & value.attr_accessor != 0)
+                            return self.accessor_get(props.slots[sf.slot].as(value.Accessor), obj);
+                        const v = props.slots[sf.slot];
+                        gc.dup(v);
+                        return v;
+                    }
                 }
                 if (self.proto_lookup(.array, atom)) |hit| return self.proto_get(hit, obj);
                 return Value.undef;
@@ -1694,6 +1800,9 @@ pub const Vm = struct {
                 return self.push(Value.from_bool(false));
             };
             if (self.is_length(atom_id)) return self.push(Value.from_bool(true));
+            if (obj.as(value.Array).props) |props| {
+                if (props.shape.find_slot(atom_id) != null) return self.push(Value.from_bool(true));
+            }
             return self.push(Value.from_bool(self.proto_lookup(.array, atom_id) != null));
         }
         if (!obj.is(.object)) {
