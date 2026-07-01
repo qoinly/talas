@@ -174,6 +174,12 @@ fn object_set_length(host: *Host, obj: *Object, len: u64) bool {
     return true;
 }
 
+fn object_lookup_index_atom(host: *Host, idx: u64) ?u32 {
+    var buf: [24]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, "{d}", .{idx}) catch return null;
+    return host.heap.atoms.lookup(name);
+}
+
 // ---- re-entrant coercion routed through the sec.7.1 abstract operations ----
 //
 // The index/length/element arguments the spec coerces with ToInteger/ToLength/ToString route
@@ -292,6 +298,41 @@ fn array_push(ctx: *anyopaque, this: Value, args: []const Value) Value {
 fn array_pop(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!this.is(.array)) {
+        if (this.is(.string)) {
+            host.throw_error(.type_error, "Array.prototype.pop cannot modify a string");
+            return Value.undef;
+        }
+        if (this.is(.object)) {
+            const len_f = abstract_ops.length_of_array_like(host, this) catch |e| {
+                stage_coercion_throw(host, e);
+                return Value.undef;
+            };
+            const obj = this.as(Object);
+            const len: u64 = @intFromFloat(len_f);
+            if (len == 0) {
+                if (!object_set_length(host, obj, 0)) return Value.undef;
+                return Value.undef;
+            }
+            const new_len = len - 1;
+            const key = object_lookup_index_atom(host, new_len) orelse {
+                if (!object_set_length(host, obj, new_len)) return Value.undef;
+                return Value.undef;
+            };
+            const elem = abstract_ops.get(host, this, key) catch |e| {
+                stage_coercion_throw(host, e);
+                return Value.undef;
+            };
+            if (!(value.delete_key(host.heap, obj, key) catch false)) {
+                gc.drop(host.heap, elem);
+                return Value.undef;
+            }
+            if (!object_set_length(host, obj, new_len)) {
+                gc.drop(host.heap, elem);
+                return Value.undef;
+            }
+            return elem;
+        }
+        if (value.is_coercible_primitive(this)) return Value.undef;
         _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
         return Value.undef;
     }
@@ -1978,6 +2019,11 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         .{ "var o={}; var n=Array.prototype.push.call(o,'x','y');" ++
             " String(n)+':'+o.length+':'+o[0]+o[1]", "2:2:xy" },
         .{ "var s='no'; try { Array.prototype.push.call('', 1) }" ++
+            " catch(e) { s=e.name } s", "TypeError" },
+        .{ "var o={}; Array.prototype.push.call(o,'a','b');" ++
+            " var v=Array.prototype.pop.call(o);" ++
+            " v+':'+o.length+':'+String('1' in o)", "b:1:false" },
+        .{ "var s='no'; try { Array.prototype.pop.call('abc') }" ++
             " catch(e) { s=e.name } s", "TypeError" },
         // toString / toLocaleString delegate to join.
         .{ "[1,2,3].toString()", "1,2,3" },
