@@ -234,6 +234,159 @@ fn object_property_is_enumerable(ctx: *anyopaque, this: Value, args: []const Val
     return Value.from_bool(sf.flags & value.attr_enumerable != 0);
 }
 
+fn annex_define_accessor(
+    host: *Host,
+    this: Value,
+    key_v: Value,
+    func: Value,
+    is_getter: bool,
+) Value {
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Object.prototype accessor helper called on null");
+        return Value.undef;
+    }
+    if (!value.is_callable(func, &host.heap.atoms)) {
+        host.throw_error(.type_error, "accessor must be callable");
+        return Value.undef;
+    }
+    const obj = if (this.is(.closure))
+        value.closure_props(host.heap, this.as(value.Closure)) catch return Value.undef
+    else
+        reflect_object(this) orelse return Value.undef;
+    const name = to_property_key(host, key_v) catch return Value.undef;
+    const key = host.heap.atoms.intern(host.heap.gpa, name) catch return Value.undef;
+    gc.dup(func);
+    var dd = common.DataDescriptor{
+        .has_value = false,
+        .value = Value.undef,
+        .present = value.attr_enumerable | value.attr_configurable,
+        .flags = value.attr_enumerable | value.attr_configurable,
+    };
+    if (is_getter) {
+        dd.has_get = true;
+        dd.get = func;
+    } else {
+        dd.has_set = true;
+        dd.set = func;
+    }
+    defer common.drop_descriptor(host.heap, dd);
+    const ok = common.validate_and_apply_descriptor(host.heap, obj, key, dd) catch
+        return Value.undef;
+    if (!ok) {
+        host.throw_error(.type_error, "Cannot define accessor");
+        return Value.undef;
+    }
+    return Value.undef;
+}
+
+fn object_define_getter(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return annex_define_accessor(
+        host,
+        this,
+        common.arg_at(args, 0),
+        common.arg_at(args, 1),
+        true,
+    );
+}
+
+fn object_define_setter(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return annex_define_accessor(
+        host,
+        this,
+        common.arg_at(args, 0),
+        common.arg_at(args, 1),
+        false,
+    );
+}
+
+fn lookup_accessor_in_hit(hit: value.ProtoHit, want_getter: bool) Value {
+    if (hit.flags & value.attr_accessor == 0) return Value.undef;
+    const acc = hit.holder.slots[hit.slot].as(value.Accessor);
+    const out = if (want_getter) acc.get else acc.set;
+    gc.dup(out);
+    return out;
+}
+
+fn lookup_accessor_from_proto(
+    heap: *gc.Heap,
+    start: ?*Object,
+    key: u32,
+    want_getter: bool,
+) Value {
+    const intrinsic = heap.kind_proto[@intFromEnum(value.Kind.object)];
+    var holder = start orelse return Value.undef;
+    var depth: u32 = 0;
+    while (true) {
+        if (depth >= limits.proto_chain_max) return Value.undef;
+        depth += 1;
+        if (holder.shape.find_slot_flags(key)) |sf| {
+            const hit = value.ProtoHit{ .holder = holder, .slot = sf.slot, .flags = sf.flags };
+            return lookup_accessor_in_hit(hit, want_getter);
+        }
+        if (holder.shape.proto) |next| {
+            holder = next;
+        } else if (intrinsic) |obj_proto| {
+            if (holder == obj_proto) return Value.undef;
+            holder = obj_proto;
+        } else return Value.undef;
+    }
+}
+
+fn annex_lookup_accessor(
+    host: *Host,
+    this: Value,
+    key_v: Value,
+    want_getter: bool,
+) Value {
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Object.prototype accessor lookup called on null");
+        return Value.undef;
+    }
+    const name = to_property_key(host, key_v) catch return Value.undef;
+    const key = host.heap.atoms.lookup(name) orelse return Value.undef;
+    if (this.is(.closure)) {
+        if (this.as(value.Closure).props) |props| {
+            if (props.shape.find_slot_flags(key)) |sf| {
+                const hit = value.ProtoHit{ .holder = props, .slot = sf.slot, .flags = sf.flags };
+                return lookup_accessor_in_hit(hit, want_getter);
+            }
+        }
+        return lookup_accessor_from_proto(
+            host.heap,
+            host.heap.kind_proto[@intFromEnum(value.Kind.closure)],
+            key,
+            want_getter,
+        );
+    }
+    if (this.is(.native)) {
+        return lookup_accessor_from_proto(
+            host.heap,
+            host.heap.kind_proto[@intFromEnum(value.Kind.closure)],
+            key,
+            want_getter,
+        );
+    }
+    const obj = reflect_object(this) orelse return Value.undef;
+    if (obj.shape.find_slot_flags(key)) |sf| {
+        const hit = value.ProtoHit{ .holder = obj, .slot = sf.slot, .flags = sf.flags };
+        return lookup_accessor_in_hit(hit, want_getter);
+    }
+    const hit = value.object_proto_lookup(host.heap, obj, key) orelse return Value.undef;
+    return lookup_accessor_in_hit(hit, want_getter);
+}
+
+fn object_lookup_getter(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return annex_lookup_accessor(host, this, common.arg_at(args, 0), true);
+}
+
+fn object_lookup_setter(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return annex_lookup_accessor(host, this, common.arg_at(args, 0), false);
+}
+
 pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
@@ -247,7 +400,11 @@ pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
         "propertyIsEnumerable",
         Value.from_native(&object_property_is_enumerable),
     );
-    assert(p.shape.prop_count == 6);
+    try p.set_named(heap, "__defineGetter__", Value.from_native(&object_define_getter));
+    try p.set_named(heap, "__defineSetter__", Value.from_native(&object_define_setter));
+    try p.set_named(heap, "__lookupGetter__", Value.from_native(&object_lookup_getter));
+    try p.set_named(heap, "__lookupSetter__", Value.from_native(&object_lookup_setter));
+    assert(p.shape.prop_count == 10);
     return p;
 }
 
@@ -1725,6 +1882,73 @@ test "property attributes: the defineProperty/freeze/seal battery matches the or
         .{ "var p={};p.x=1;var o=Object.create(p);o.x=2;String(o.x)+\",\"+String(p.x)", "2,1" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object.prototype Annex B accessor helpers match both backends" {
+    const engine_mod = @import("../engine.zig");
+    const build_options = @import("build_options");
+    const ta = std.testing.allocator;
+    const T = struct {
+        fn expect(src: []const u8, want: []const u8) !void {
+            var oracle = try engine_mod.Engine.init(ta);
+            defer oracle.deinit();
+            try engine_mod.register_std(&oracle);
+            if (build_options.register_vm) {
+                try oracle.run_register(src);
+            } else {
+                try oracle.run_script(src);
+            }
+            var reg = try engine_mod.Engine.init(ta);
+            defer reg.deinit();
+            try engine_mod.register_std(&reg);
+            try reg.run_register(src);
+            try std.testing.expectEqualStrings(
+                oracle.completion().as(value.String).bytes,
+                reg.completion().as(value.String).bytes,
+            );
+            try std.testing.expectEqualStrings(want, reg.completion().as(value.String).bytes);
+        }
+    };
+    const cases = [_][2][]const u8{
+        .{
+            "var o={};o.__defineGetter__('x',function(){return 7;});String(o.x)",
+            "7",
+        },
+        .{
+            "var o={v:1};o.__defineSetter__('x',function(n){this.v=n;});o.x=9;String(o.v)",
+            "9",
+        },
+        .{
+            "var o={};function g(){return 1;}o.__defineGetter__('x',g);" ++
+                "String(o.__lookupGetter__('x')===g)",
+            "true",
+        },
+        .{
+            "function f(){} Object.prototype.__defineGetter__.call(f,'x'," ++
+                "function(){return 3;});String(f.x)",
+            "3",
+        },
+        .{
+            "function g(){return 4;}Object.defineProperty(Function.prototype,'q'," ++
+                "{get:g,configurable:true});" ++
+                "String(Object.prototype.__lookupGetter__.call(function(){},'q')===g)",
+            "true",
+        },
+        .{
+            "var p={};function s(v){}p.__defineSetter__('x',s);" ++
+                "var o=Object.create(p);String(o.__lookupSetter__('x')===s)",
+            "true",
+        },
+        .{
+            "var o={x:1};String(o.__lookupGetter__('x'))",
+            "undefined",
+        },
+        .{
+            "var r='';try{({}).__defineGetter__('x', 1)}catch(e){r=e.name}r",
+            "TypeError",
+        },
+    };
+    for (cases) |c| try T.expect(c[0], c[1]);
 }
 
 test "Object statics throw a catchable TypeError where the spec demands one (both backends)" {
