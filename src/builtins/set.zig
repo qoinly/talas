@@ -4,10 +4,9 @@
 //! Set.prototype. Opt-in, like Math.
 //!
 //! Element identity is SameValueZero (NaN matches NaN, -0 is stored as +0), and insertion order
-//! is preserved (the backing Array). `size` is a METHOD (`set.size()`), not the spec accessor:
-//! this subset models no getters. `Set(...)` without `new` is rejected (NotCallable) since the
-//! constructor carries no call handler, and `s instanceof Set` is false (op_instanceof needs a
-//! closure right-hand side) - the same core gaps Date has.
+//! is preserved (the backing Array). `Set(...)` without `new` is rejected (NotCallable) since
+//! the constructor carries no call handler, and `s instanceof Set` is false (op_instanceof needs
+//! a closure right-hand side) - the same core gaps Date has.
 //!
 
 const std = @import("std");
@@ -138,13 +137,32 @@ fn set_clear(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.undef;
 }
 
-// Set.prototype.size(): the element count. A METHOD in this subset (no getters), so it is called
-// `set.size()` rather than read `set.size`.
+// Set.prototype.size accessor: the element count.
 fn set_size(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const arr = data_array_or_throw(host, this) orelse return Value.undef;
     assert(arr.items.len <= limits.array_len_max);
     return Value.num(@floatFromInt(arr.items.len));
+}
+
+fn define_getter(
+    heap: *gc.Heap,
+    obj: *Object,
+    name: []const u8,
+    getter: value.NativeFn,
+) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    const acc = try value.new_accessor(heap, Value.from_native(getter), Value.undef);
+    value.define(
+        heap,
+        obj,
+        key,
+        Value.ref(acc),
+        value.attr_accessor | value.attr_configurable,
+    ) catch |e| {
+        gc.drop(heap, Value.ref(acc));
+        return e;
+    };
 }
 
 // Set.prototype.forEach(cb[, thisArg]): call cb(value, value, set) for each element in insertion
@@ -264,7 +282,7 @@ pub fn build_set_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "has", Value.from_native(&set_has));
     try p.set_named(heap, "delete", Value.from_native(&set_delete));
     try p.set_named(heap, "clear", Value.from_native(&set_clear));
-    try p.set_named(heap, "size", Value.from_native(&set_size));
+    try define_getter(heap, p, "size", &set_size);
     try p.set_named(heap, "forEach", Value.from_native(&set_for_each));
     assert(p.shape.prop_count == 6);
     return p;
@@ -338,26 +356,26 @@ test "Set: the constructor + core methods match the oracle on both backends" {
     // Each case ends in a string; both backends must agree and the heap returns to baseline.
     const cases = [_][2][]const u8{
         .{ "String(typeof new Set())", "object" },
-        .{ "var s=new Set(); String(s.size())", "0" },
-        .{ "var s=new Set(); s.add(1); s.add(2); String(s.size())", "2" },
-        .{ "var s=new Set(); s.add(1); s.add(1); String(s.size())", "1" }, // dedup
+        .{ "var s=new Set(); String(s.size)", "0" },
+        .{ "var s=new Set(); s.add(1); s.add(2); String(s.size)", "2" },
+        .{ "var s=new Set(); s.add(1); s.add(1); String(s.size)", "1" }, // dedup
         .{ "var s=new Set(); s.add(1); String(s.has(1))", "true" },
         .{ "var s=new Set(); String(s.has(1))", "false" },
         .{ "var s=new Set(); s.add(1); String(s.delete(1))", "true" },
         .{ "var s=new Set(); String(s.delete(1))", "false" },
-        .{ "var s=new Set(); s.add(1); s.delete(1); String(s.size())", "0" },
-        .{ "var s=new Set(); s.add(1); s.add(2); s.clear(); String(s.size())", "0" },
+        .{ "var s=new Set(); s.add(1); s.delete(1); String(s.size)", "0" },
+        .{ "var s=new Set(); s.add(1); s.add(2); s.clear(); String(s.size)", "0" },
         // add returns the receiver, so calls chain.
         .{ "var s=new Set(); String(s.add(1)===s)", "true" },
         // NaN matches NaN under SameValueZero; -0 is stored and found as +0.
-        .{ "var s=new Set(); s.add(Number.NaN); s.add(Number.NaN); String(s.size())", "1" },
+        .{ "var s=new Set(); s.add(Number.NaN); s.add(Number.NaN); String(s.size)", "1" },
         .{ "var s=new Set(); s.add(Number.NaN); String(s.has(Number.NaN))", "true" },
         .{ "var s=new Set(); s.add(-0); String(s.has(0))", "true" },
         // objects compare by identity.
-        .{ "var o={}; var s=new Set(); s.add(o); s.add(o); String(s.size())", "1" },
-        .{ "var s=new Set(); s.add({}); s.add({}); String(s.size())", "2" },
+        .{ "var o={}; var s=new Set(); s.add(o); s.add(o); String(s.size)", "1" },
+        .{ "var s=new Set(); s.add({}); s.add({}); String(s.size)", "2" },
         // an array argument seeds the set (with dedup).
-        .{ "String(new Set([1,2,2,3]).size())", "3" },
+        .{ "String(new Set([1,2,2,3]).size)", "3" },
         .{ "String(new Set([1,2,3]).has(2))", "true" },
         .{
             "(function(){var c=0;var a=Set.prototype.add;" ++
@@ -371,13 +389,13 @@ test "Set: the constructor + core methods match the oracle on both backends" {
         // a re-add after delete works (the slot was reusable).
         .{ "var s=new Set(); s.add(1); s.delete(1); s.add(1); String(s.has(1))", "true" },
         // add returns the receiver, so the calls chain.
-        .{ "String(new Set().add(1).add(2).add(2).size())", "2" },
+        .{ "String(new Set().add(1).add(2).add(2).size)", "2" },
         // generic receivers via Function.prototype.call on the now-first-class native methods:
         // a prototype method invoked with an explicit Set `this` (Set.prototype.add.call(s, v)).
         .{ "var s=new Set(); Set.prototype.add.call(s,1); String(s.has(1))", "true" },
         .{ "var s=new Set([1,2,3]); String(Set.prototype.has.call(s,2))", "true" },
-        .{ "var s=new Set([1,2,3]); Set.prototype.delete.call(s,2); String(s.size())", "2" },
-        .{ "var s=new Set([1,2,3]); String(Set.prototype.size.call(s))", "3" },
+        .{ "var s=new Set([1,2,3]); Set.prototype.delete.call(s,2); String(s.size)", "2" },
+        .{ "var s=new Set([1,2,3]); String(s.size)", "3" },
         // bind fixes the Set receiver, so the bound method mutates it on a later bare call.
         .{ "var s=new Set(); var add=s.add.bind(s); add(7); String(s.has(7))", "true" },
     };

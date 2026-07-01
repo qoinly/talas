@@ -4,10 +4,9 @@
 //! prototype set to Map.prototype. Opt-in, like Math.
 //!
 //! Key identity is SameValueZero (NaN matches NaN, -0 is stored as +0), and insertion order is
-//! preserved. `size` is a METHOD (`map.size()`), not the spec accessor: this subset models no
-//! getters. `Map(...)` without `new` is rejected (NotCallable) since the constructor carries no
-//! call handler, and `m instanceof Map` is false (op_instanceof needs a closure right-hand side)
-//! - the same core gaps Date has.
+//! preserved. `Map(...)` without `new` is rejected (NotCallable) since the constructor carries
+//! no call handler, and `m instanceof Map` is false (op_instanceof needs a closure right-hand
+//! side) - the same core gaps Date has.
 //!
 
 const std = @import("std");
@@ -182,13 +181,32 @@ fn map_clear(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.undef;
 }
 
-// Map.prototype.size(): the entry count. A METHOD in this subset (no getters), so it is called
-// `map.size()` rather than read `map.size`.
+// Map.prototype.size accessor: the entry count.
 fn map_size(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const ka = keys_or_throw(host, this) orelse return Value.undef;
     assert(ka.items.len <= limits.array_len_max);
     return Value.num(@floatFromInt(ka.items.len));
+}
+
+fn define_getter(
+    heap: *gc.Heap,
+    obj: *Object,
+    name: []const u8,
+    getter: value.NativeFn,
+) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    const acc = try value.new_accessor(heap, Value.from_native(getter), Value.undef);
+    value.define(
+        heap,
+        obj,
+        key,
+        Value.ref(acc),
+        value.attr_accessor | value.attr_configurable,
+    ) catch |e| {
+        gc.drop(heap, Value.ref(acc));
+        return e;
+    };
 }
 
 // Map.prototype.forEach(cb[, thisArg]): call cb(value, key, map) for each entry in insertion
@@ -367,7 +385,7 @@ pub fn build_map_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "has", Value.from_native(&map_has));
     try p.set_named(heap, "delete", Value.from_native(&map_delete));
     try p.set_named(heap, "clear", Value.from_native(&map_clear));
-    try p.set_named(heap, "size", Value.from_native(&map_size));
+    try define_getter(heap, p, "size", &map_size);
     try p.set_named(heap, "forEach", Value.from_native(&map_for_each));
     assert(p.shape.prop_count == 7);
     return p;
@@ -441,19 +459,19 @@ test "Map: the constructor + core methods match the oracle on both backends" {
     // a string; both backends must agree and the heap returns to baseline.
     const cases = [_][2][]const u8{
         .{ "String(typeof new Map())", "object" },
-        .{ "var m=new Map(); String(m.size())", "0" },
+        .{ "var m=new Map(); String(m.size)", "0" },
         .{ "var m=new Map(); m.set(1,2); String(m.get(1))", "2" },
-        .{ "var m=new Map(); m.set(1,2); m.set(3,4); String(m.size())", "2" },
+        .{ "var m=new Map(); m.set(1,2); m.set(3,4); String(m.size)", "2" },
         .{ "var m=new Map(); String(m.get(9))", "undefined" }, // absent key
         .{ "var m=new Map(); m.set(1,2); String(m.has(1))", "true" },
         .{ "var m=new Map(); String(m.has(1))", "false" },
         // set replaces the value for an existing key (no new entry).
         .{ "var m=new Map(); m.set(1,2); m.set(1,9); String(m.get(1))", "9" },
-        .{ "var m=new Map(); m.set(1,2); m.set(1,9); String(m.size())", "1" },
+        .{ "var m=new Map(); m.set(1,2); m.set(1,9); String(m.size)", "1" },
         .{ "var m=new Map(); m.set(1,2); String(m.delete(1))", "true" },
         .{ "var m=new Map(); String(m.delete(1))", "false" },
         .{ "var m=new Map(); m.set(1,2); m.delete(1); String(m.has(1))", "false" },
-        .{ "var m=new Map(); m.set(1,2); m.set(3,4); m.clear(); String(m.size())", "0" },
+        .{ "var m=new Map(); m.set(1,2); m.set(3,4); m.clear(); String(m.size)", "0" },
         // set returns the receiver, so calls chain.
         .{ "var m=new Map(); String(m.set(1,2)===m)", "true" },
         // NaN matches NaN under SameValueZero; -0 and +0 are the same key.
@@ -467,7 +485,7 @@ test "Map: the constructor + core methods match the oracle on both backends" {
         // an array of [k,v] pairs seeds the map; later duplicate keys win.
         .{ "String(new Map([[1,10],[2,20]]).get(2))", "20" },
         .{ "String(new Map([[1,10],[1,99]]).get(1))", "99" },
-        .{ "String(new Map([[1,10],[2,20]]).size())", "2" },
+        .{ "String(new Map([[1,10],[2,20]]).size)", "2" },
         .{
             "(function(){var c=0;var s=Map.prototype.set;" ++
                 "Map.prototype.set=function(k,v){c=c+1;return s.call(this,k,v)};" ++
@@ -478,14 +496,14 @@ test "Map: the constructor + core methods match the oracle on both backends" {
         // a re-set after delete re-establishes the entry.
         .{ "var m=new Map(); m.set(1,2); m.delete(1); m.set(1,9); String(m.get(1))", "9" },
         // set returns the receiver, so the calls chain.
-        .{ "String(new Map().set(1,2).set(3,4).size())", "2" },
+        .{ "String(new Map().set(1,2).set(3,4).size)", "2" },
         .{ "String(new Map().set(1,2).set(1,9).get(1))", "9" }, // chained replace
         // generic receivers via Function.prototype.call on the now-first-class native methods:
         // a prototype method invoked with an explicit Map `this` (Map.prototype.set.call(m, k, v)).
         .{ "var m=new Map(); Map.prototype.set.call(m,1,2); String(m.get(1))", "2" },
         .{ "var m=new Map([[1,10]]); String(Map.prototype.get.call(m,1))", "10" },
         .{ "var m=new Map([[1,10],[2,20]]); String(Map.prototype.has.call(m,2))", "true" },
-        .{ "var m=new Map([[1,10],[2,20]]); String(Map.prototype.size.call(m))", "2" },
+        .{ "var m=new Map([[1,10],[2,20]]); String(m.size)", "2" },
         // bind fixes the Map receiver, so the bound method mutates it on a later bare call.
         .{ "var m=new Map(); var set=m.set.bind(m); set(5,50); String(m.get(5))", "50" },
     };
