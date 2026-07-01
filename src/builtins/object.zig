@@ -1422,6 +1422,25 @@ fn js_object(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return box_primitive(host, ctx, a);
 }
 
+fn define_ctor_data(heap: *gc.Heap, obj: *Object, name: []const u8, v: Value) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(v);
+    value.define(heap, obj, key, v, value.attr_configurable) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
+}
+
+fn define_object_ctor_data(heap: *gc.Heap, obj: *Object) gc.Error!void {
+    try define_ctor_data(heap, obj, "length", Value.num(1));
+    const name = try value.new_string(heap, "Object");
+    define_ctor_data(heap, obj, "name", Value.ref(name)) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
+    gc.drop(heap, Value.ref(name));
+}
+
 /// Builds the `Object` constructor object on the GC heap: the static reflection methods as
 /// natives, plus a `prototype` property that IS the intrinsic Object.prototype (`proto`) and
 /// the matching `prototype.constructor === Object` back-link. That back-link forms an
@@ -1429,11 +1448,13 @@ fn js_object(ctx: *anyopaque, _: Value, args: []const Value) Value {
 pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const obj = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(obj));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, obj, fp);
     // The reserved call/construct handlers make `Object(x)` and `new Object(x)` invocable
     // (both dispatch to ToObject); they read as no ordinary property since the lexer cannot
     // produce a leading-NUL key.
     try obj.set_named(heap, value.call_handler_key, Value.from_native(&js_object));
     try obj.set_named(heap, value.construct_handler_key, Value.from_native(&js_object));
+    try define_object_ctor_data(heap, obj);
     try obj.set_named(heap, "is", Value.from_native(&object_is));
     try obj.set_named(heap, "fromEntries", Value.from_native(&object_from_entries));
     try obj.set_named(heap, "defineProperties", Value.from_native(&object_define_properties));
@@ -1489,7 +1510,7 @@ pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(obj));
         return e;
     };
-    assert(obj.shape.prop_count == 25);
+    assert(obj.shape.prop_count == 27);
     return obj;
 }
 
@@ -1549,6 +1570,14 @@ test "engine: the Object constructor global - reflection, prototype, and cycle t
     var engine = try engine_mod.Engine.init(ta);
     defer engine.deinit(); // asserts the Object <-> prototype constructor cycle is reclaimed
     try engine_mod.register_std(&engine);
+    try engine.run("typeof Object;");
+    try std.testing.expectEqualStrings("function", engine.completion().as(value.String).bytes);
+    try engine.run("Object.name;");
+    try std.testing.expectEqualStrings("Object", engine.completion().as(value.String).bytes);
+    try engine.run("Object.length;");
+    try std.testing.expectEqual(@as(f64, 1), engine.completion().as_number());
+    try engine.run("Object.getPrototypeOf(Object) === Function.prototype;");
+    try std.testing.expect(engine.completion().as_bool());
     // keys/values/entries enumerate own enumerable props in insertion order.
     try engine.run("JSON.stringify(Object.keys({a:1,b:2,c:3}));");
     const keys = engine.completion().as(value.String).bytes;

@@ -272,6 +272,7 @@ pub fn register_function(globals: *Globals, heap: *gc.Heap) !void {
     // this never fires on success. function_obj keeps its own dup of proto alive.
     errdefer gc.drop(heap, Value.ref(proto));
     const function_obj = try build_function(heap, proto);
+    try value.set_proto(heap, function_obj, proto);
     try host_iface.define_global(globals, heap, "Function", Value.ref(function_obj));
     gc.dup(Value.ref(proto)); // a second owned ref: kind_proto[.native] shares the one intrinsic
     host_iface.set_kind_proto(heap, .closure, proto); // consumes the build ref
@@ -340,24 +341,54 @@ test "Function.prototype call/apply/bind spec throws surface as catchable errors
     // declared closure would persist as a global and trip it). Both backends agree byte-for-byte.
     const cases = [_][2][]const u8{
         // a non-callable receiver via the first-class native methods reached through .call.
-        .{ "var r=''; try { Function.prototype.call.call(undefined) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Function.prototype.apply.call(5) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Function.prototype.bind.call({}) } catch(e){ r = e.name } r", "TypeError" },
+        .{
+            "var r=''; try { Function.prototype.call.call(undefined) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Function.prototype.apply.call(5) } catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Function.prototype.bind.call({}) } catch(e){ r = e.name } r",
+            "TypeError",
+        },
         // apply with a primitive arguments list -> TypeError (null/undefined stay no-args).
         .{ "var r=''; try { Math.max.apply(null, 5) } catch(e){ r = e.name } r", "TypeError" },
         .{ "var r=''; try { Math.max.apply(null, \"ab\") } catch(e){ r = e.name } r", "TypeError" },
         .{ "var r=''; try { Math.max.apply(null, true) } catch(e){ r = e.name } r", "TypeError" },
         // a genuine instance, not just a name match.
-        .{ "var r=false; try { Function.prototype.call.call(7) } catch(e){ r = e instanceof TypeError } String(r)", "true" },
+        .{
+            "var r=false; try { Function.prototype.call.call(7) }" ++
+                " catch(e){ r = e instanceof TypeError } String(r)",
+            "true",
+        },
         // the valid paths still work (no throw shadows them); null/undefined args = no arguments.
         .{ "var r=0; try { r = Math.max.apply(null, [4, 2]) } catch(e){ r = -1 } String(r)", "4" },
         .{ "var r=0; try { r = Math.max.call(null, 7, 3) } catch(e){ r = -1 } String(r)", "7" },
         .{ "var r=0; try { r = Math.max.bind(null, 7, 3)() } catch(e){ r = -1 } String(r)", "7" },
         // Function.prototype.toString is NOT generic: a non-callable `this` is a TypeError.
-        .{ "var r=''; try { Function.prototype.toString.call(undefined) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Function.prototype.toString.call(null) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Function.prototype.toString.call({}) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=false; try { Function.prototype.toString.call(5) } catch(e){ r = e instanceof TypeError } String(r)", "true" },
+        .{
+            "var r=''; try { Function.prototype.toString.call(undefined) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Function.prototype.toString.call(null) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Function.prototype.toString.call({}) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=false; try { Function.prototype.toString.call(5) }" ++
+                " catch(e){ r = e instanceof TypeError } String(r)",
+            "true",
+        },
         // a callable receiver still renders (a native here; the throw path does not shadow it).
         .{ "var r=''; try { r = typeof Math.max.toString() } catch(e){ r = e.name } r", "string" },
     };
