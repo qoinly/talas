@@ -125,16 +125,16 @@ fn has_internal_slot(host: *Host, o: *const Object, key: []const u8) bool {
 }
 
 // The builtinTag of a plain-object receiver for Object.prototype.toString, per the spec's [[Class]]
-// detection by internal slot: a callable host object is Function; a boxed primitive or a Date
-// reports its brand via the reserved data slot the wrapper carries (the Boolean/Number/String
-// wrappers and Date set one). [[ErrorData]] and [[RegExpMatcher]] carry no detectable slot here, so
-// an Error/RegExp falls through to the default Object tag.
+// detection by internal slot: a callable host object is Function; a boxed primitive, Date,
+// RegExp, or Arguments reports its brand via the reserved data slot the built-in stores.
+// [[ErrorData]] carries no detectable slot here, so Error falls through to the default Object tag.
 fn object_brand_tag(host: *Host, o: *const Object) []const u8 {
     if (value.object_call_handler(o, &host.heap.atoms) != null) return "[object Function]";
     if (has_internal_slot(host, o, "\x00boolean_data")) return "[object Boolean]";
     if (has_internal_slot(host, o, "\x00number_data")) return "[object Number]";
     if (has_internal_slot(host, o, "\x00string_data")) return "[object String]";
     if (has_internal_slot(host, o, "\x00date")) return "[object Date]";
+    if (has_internal_slot(host, o, "\x00regexp")) return "[object RegExp]";
     if (has_internal_slot(host, o, value.arguments_data_key)) return "[object Arguments]";
     return "[object Object]";
 }

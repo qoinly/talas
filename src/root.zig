@@ -20,6 +20,7 @@ pub const register_string_proto = engine.register_string_proto;
 pub const register_prototypes = engine.register_prototypes;
 pub const register_std = engine.register_std;
 pub const register_arraybuffer = engine.register_arraybuffer;
+pub const register_regexp = engine.register_regexp;
 pub const NativeFn = value.NativeFn;
 pub const Value = value.Value;
 pub const Object = value.Object;

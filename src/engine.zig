@@ -29,6 +29,7 @@ const reflect_b = @import("builtins/reflect.zig");
 const boolean_b = @import("builtins/boolean.zig");
 const symbol_b = @import("builtins/symbol.zig");
 const date_b = @import("builtins/date.zig");
+const regexp_b = @import("builtins/regexp.zig");
 const function_b = @import("builtins/function.zig");
 const error_b = @import("builtins/error.zig");
 const set_b = @import("builtins/set.zig");
@@ -2218,6 +2219,12 @@ pub fn register_date(engine: *Engine) !void {
     try date_b.register_date(&engine.globals, &engine.heap);
 }
 
+/// Registers the minimal `RegExp` global constructor. Pattern matching is out of subset; the
+/// surface exists so truthy/object identity and prototype checks behave like JS.
+pub fn register_regexp(engine: *Engine) !void {
+    try regexp_b.register_regexp(&engine.globals, &engine.heap);
+}
+
 /// Installs the `Function` global plus the intrinsic Function.prototype (call/apply/bind/
 /// toString), wired into kind_proto[.closure] so a closure resolves these methods.
 pub fn register_function(engine: *Engine) !void {
@@ -2295,6 +2302,7 @@ const std_registrars = .{
     register_boolean,
     register_symbol,
     register_date,
+    register_regexp,
     register_error,
     register_set,
     register_map,
@@ -2307,9 +2315,9 @@ const std_registrars = .{
 };
 
 /// The default host bundle (console + Math + the intrinsic prototypes + Object/String/JSON/
-/// Number/Reflect/Boolean/Date/Error) for hosts that want the standard set; a sandboxed host
-/// instead calls only the registrars it chooses. Iterates `std_registrars` in order; the
-/// `inline for` keeps register_std's error set the exact union of the registrars' (unchanged).
+/// Number/Reflect/Boolean/Symbol/Date/RegExp/Error and collections) for hosts that want the
+/// standard set; a sandboxed host instead calls only the registrars it chooses. Iterates
+/// `std_registrars` in order; the `inline for` keeps register_std's error set the exact union.
 pub fn register_std(engine: *Engine) !void {
     inline for (std_registrars) |register| try register(engine);
 }
