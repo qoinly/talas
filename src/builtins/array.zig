@@ -740,7 +740,11 @@ fn array_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const len = arr.items.len;
     while (k < len) : (k += 1) {
         assert(k < limits.array_len_max);
-        if (value.strict_equal(arr.items[k], search)) return Value.num(@floatFromInt(k));
+        const elem = (array_live_elem(host, recv.val, arr, k) catch return Value.undef) orelse
+            continue;
+        const found = value.strict_equal(elem, search);
+        gc.drop(host.heap, elem);
+        if (found) return Value.num(@floatFromInt(k));
     }
     return Value.num(-1);
 }
@@ -768,7 +772,11 @@ fn array_last_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value 
     while (k >= 0) : (k -= 1) {
         assert(k < @as(isize, @intCast(limits.array_len_max)));
         const idx: usize = @intCast(k);
-        if (value.strict_equal(arr.items[idx], search)) return Value.num(@floatFromInt(idx));
+        const elem = (array_live_elem(host, recv.val, arr, idx) catch return Value.undef) orelse
+            continue;
+        const found = value.strict_equal(elem, search);
+        gc.drop(host.heap, elem);
+        if (found) return Value.num(@floatFromInt(idx));
     }
     return Value.num(-1);
 }
@@ -790,7 +798,11 @@ fn array_includes(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const len = arr.items.len;
     while (k < len) : (k += 1) {
         assert(k < limits.array_len_max);
-        if (same_value_zero(arr.items[k], search)) return Value.from_bool(true);
+        const elem = (array_live_elem(host, recv.val, arr, k) catch return Value.undef) orelse
+            continue;
+        const found = same_value_zero(elem, search);
+        gc.drop(host.heap, elem);
+        if (found) return Value.from_bool(true);
     }
     return Value.from_bool(false);
 }
@@ -1018,6 +1030,11 @@ fn object_index_present(host: *Host, obj: *const Object, i: usize) ?u32 {
     return if (abstract_ops.has_property(host.heap, obj, atom)) atom else null;
 }
 
+fn object_index_value(host: *Host, recv: Value, obj: *const Object, i: usize) !?Value {
+    const atom = object_index_present(host, obj, i) orelse return null;
+    return try host.get_property(recv, atom);
+}
+
 fn array_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (this.is(.object) and string_wrapper_bytes(host, this) == null) {
@@ -1066,6 +1083,38 @@ fn array_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    if (this.is(.object) and string_wrapper_bytes(host, this) == null) {
+        const len = object_array_like_len(host, this) orelse return Value.undef;
+        const callback = common.arg_at(args, 0);
+        if (!require_callable(host, callback)) return Value.undef;
+        if (len == 0) return empty_array(host.heap);
+        const this_arg = common.arg_at(args, 1);
+        const obj = this.as(Object);
+        const out = host.heap.gpa.alloc(Value, len) catch return Value.undef;
+        @memset(out, Value.undef);
+        var i: usize = 0;
+        while (i < len) : (i += 1) {
+            assert(i < limits.array_len_max);
+            const elem = (object_index_value(host, this, obj, i) catch {
+                for (out[0..i]) |v| gc.drop(host.heap, v);
+                host.heap.gpa.free(out);
+                return Value.undef;
+            }) orelse continue;
+            const r = host.call_with_this(
+                callback,
+                this_arg,
+                &.{ elem, Value.num(@floatFromInt(i)), this },
+            ) catch {
+                gc.drop(host.heap, elem);
+                for (out[0..i]) |v| gc.drop(host.heap, v);
+                host.heap.gpa.free(out);
+                return Value.undef;
+            };
+            gc.drop(host.heap, elem);
+            out[i] = r;
+        }
+        return array_of(host.heap, out);
+    }
     const recv = array_receiver(host, this, true) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const callback = common.arg_at(args, 0);
@@ -1105,6 +1154,49 @@ fn array_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_filter(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    if (this.is(.object) and string_wrapper_bytes(host, this) == null) {
+        const len = object_array_like_len(host, this) orelse return Value.undef;
+        const callback = common.arg_at(args, 0);
+        if (!require_callable(host, callback)) return Value.undef;
+        if (len == 0) return empty_array(host.heap);
+        const this_arg = common.arg_at(args, 1);
+        const obj = this.as(Object);
+        const out = host.heap.gpa.alloc(Value, len) catch return Value.undef;
+        var kept: usize = 0;
+        var i: usize = 0;
+        while (i < len) : (i += 1) {
+            assert(i < limits.array_len_max);
+            const elem = (object_index_value(host, this, obj, i) catch {
+                for (out[0..kept]) |v| gc.drop(host.heap, v);
+                host.heap.gpa.free(out);
+                return Value.undef;
+            }) orelse continue;
+            const r = host.call_with_this(
+                callback,
+                this_arg,
+                &.{ elem, Value.num(@floatFromInt(i)), this },
+            ) catch {
+                gc.drop(host.heap, elem);
+                for (out[0..kept]) |v| gc.drop(host.heap, v);
+                host.heap.gpa.free(out);
+                return Value.undef;
+            };
+            const keep = r.is_truthy();
+            gc.drop(host.heap, r);
+            if (keep) {
+                out[kept] = elem;
+                kept += 1;
+            } else {
+                gc.drop(host.heap, elem);
+            }
+        }
+        const shrunk = host.heap.gpa.realloc(out, kept) catch {
+            for (out[0..kept]) |v| gc.drop(host.heap, v);
+            host.heap.gpa.free(out);
+            return Value.undef;
+        };
+        return array_of(host.heap, shrunk);
+    }
     const recv = array_receiver(host, this, true) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const callback = common.arg_at(args, 0);
@@ -1151,6 +1243,48 @@ fn array_filter(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_reduce(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    if (this.is(.object) and string_wrapper_bytes(host, this) == null) {
+        const len = object_array_like_len(host, this) orelse return Value.undef;
+        const callback = common.arg_at(args, 0);
+        if (!require_callable(host, callback)) return Value.undef;
+        const obj = this.as(Object);
+        var i: usize = 0;
+        var acc: Value = undefined;
+        if (args.len >= 2) {
+            acc = args[1];
+            gc.dup(acc);
+        } else {
+            while (i < len) : (i += 1) {
+                if ((object_index_value(host, this, obj, i) catch return Value.undef)) |elem| {
+                    acc = elem;
+                    i += 1;
+                    break;
+                }
+            } else {
+                host.throw_error(.type_error, "Reduce of empty array with no initial value");
+                return Value.undef;
+            }
+        }
+        while (i < len) : (i += 1) {
+            assert(i < limits.array_len_max);
+            const elem = (object_index_value(host, this, obj, i) catch {
+                gc.drop(host.heap, acc);
+                return Value.undef;
+            }) orelse continue;
+            const r = host.call_value(
+                callback,
+                &.{ acc, elem, Value.num(@floatFromInt(i)), this },
+            ) catch {
+                gc.drop(host.heap, elem);
+                gc.drop(host.heap, acc);
+                return Value.undef;
+            };
+            gc.drop(host.heap, elem);
+            gc.drop(host.heap, acc);
+            acc = r;
+        }
+        return acc;
+    }
     const recv = array_receiver(host, this, true) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const callback = common.arg_at(args, 0);
@@ -1456,6 +1590,52 @@ fn array_find_last_index(ctx: *anyopaque, this: Value, args: []const Value) Valu
 // host throw channel). Mirrors reduce's owned-accumulator discipline.
 fn array_reduce_right(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    if (this.is(.object) and string_wrapper_bytes(host, this) == null) {
+        const len = object_array_like_len(host, this) orelse return Value.undef;
+        const callback = common.arg_at(args, 0);
+        if (!require_callable(host, callback)) return Value.undef;
+        const obj = this.as(Object);
+        var acc: Value = undefined;
+        var i: isize = undefined;
+        if (args.len >= 2) {
+            acc = args[1];
+            gc.dup(acc);
+            i = @as(isize, @intCast(len)) - 1;
+        } else {
+            i = @as(isize, @intCast(len)) - 1;
+            while (i >= 0) : (i -= 1) {
+                const idx: usize = @intCast(i);
+                if ((object_index_value(host, this, obj, idx) catch return Value.undef)) |elem| {
+                    acc = elem;
+                    i -= 1;
+                    break;
+                }
+            } else {
+                host.throw_error(.type_error, "Reduce of empty array with no initial value");
+                return Value.undef;
+            }
+        }
+        while (i >= 0) : (i -= 1) {
+            assert(i < @as(isize, @intCast(limits.array_len_max)));
+            const idx: usize = @intCast(i);
+            const elem = (object_index_value(host, this, obj, idx) catch {
+                gc.drop(host.heap, acc);
+                return Value.undef;
+            }) orelse continue;
+            const r = host.call_value(
+                callback,
+                &.{ acc, elem, Value.num(@floatFromInt(idx)), this },
+            ) catch {
+                gc.drop(host.heap, elem);
+                gc.drop(host.heap, acc);
+                return Value.undef;
+            };
+            gc.drop(host.heap, elem);
+            gc.drop(host.heap, acc);
+            acc = r;
+        }
+        return acc;
+    }
     const recv = array_receiver(host, this, true) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const callback = common.arg_at(args, 0);
