@@ -10,6 +10,7 @@ const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
 const abstract_ops = @import("../abstract_ops.zig");
+const regexp = @import("regexp.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -334,6 +335,44 @@ fn string_ends_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
         str_clamp_abs(arg_integer(host, end_arg) orelse return Value.from_bool(false), bytes.len);
     const fits = endp >= search.len;
     return Value.from_bool(fits and std.mem.endsWith(u8, bytes[0..endp], search));
+}
+
+fn regexp_search_bytes(host: *Host, arg: Value) ?[]const u8 {
+    if (regexp.pattern_bytes(host, arg)) |pat| return pat;
+    if (arg.is(.undef)) return "";
+    return arg_string(host, arg);
+}
+
+fn string_search(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const src = this_string(host, this) orelse return Value.undef;
+    const search = regexp_search_bytes(host, arg_at(args, 0)) orelse return Value.undef;
+    if (search.len == 0) return Value.num(0);
+    const found = std.mem.indexOf(u8, src, search);
+    return Value.num(if (found) |p| @floatFromInt(p) else -1);
+}
+
+fn string_match(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const src = this_string(host, this) orelse return Value.undef;
+    const search = regexp_search_bytes(host, arg_at(args, 0)) orelse return Value.undef;
+    const pos = if (search.len == 0)
+        0
+    else
+        std.mem.indexOf(u8, src, search) orelse return Value.nul;
+    assert(pos <= src.len);
+    const items = host.heap.gpa.alloc(Value, 1) catch return Value.undef;
+    const s = value.new_string(host.heap, src[pos .. pos + search.len]) catch {
+        host.heap.gpa.free(items);
+        return Value.undef;
+    };
+    items[0] = Value.ref(s);
+    const arr = value.new_array(host.heap, items) catch {
+        gc.drop(host.heap, Value.ref(s));
+        host.heap.gpa.free(items);
+        return Value.undef;
+    };
+    return Value.ref(arr);
 }
 
 // Is `cp` a JS WhiteSpace or LineTerminator code point? The ASCII set (tab/LF/VT/FF/CR/space)
@@ -859,7 +898,7 @@ fn string_split(ctx: *anyopaque, this: Value, args: []const Value) Value {
     if (sep_arg.is(.undef)) {
         if (limit > 0) parts.append(host.arena, src) catch return Value.undef;
     } else {
-        const sep = arg_string(host, sep_arg) orelse return Value.undef;
+        const sep = regexp_search_bytes(host, sep_arg) orelse return Value.undef;
         if (sep.len == 0) {
             var k: usize = 0;
             while (k < src.len and parts.items.len < limit) : (k += 1) {
@@ -1133,6 +1172,8 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "replace", Value.from_native(&string_replace));
     try p.set_named(heap, "replaceAll", Value.from_native(&string_replace_all));
     try p.set_named(heap, "split", Value.from_native(&string_split));
+    try p.set_named(heap, "search", Value.from_native(&string_search));
+    try p.set_named(heap, "match", Value.from_native(&string_match));
     // toLocale{Upper,Lower}Case have no locale data here, so they are the plain ASCII casers.
     try p.set_named(heap, "toLocaleUpperCase", Value.from_native(&string_to_upper));
     try p.set_named(heap, "toLocaleLowerCase", Value.from_native(&string_to_lower));
@@ -1163,7 +1204,7 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
         gc.drop(heap, Value.ref(empty));
         return err;
     };
-    assert(p.shape.prop_count == 49);
+    assert(p.shape.prop_count == 51);
     return p;
 }
 

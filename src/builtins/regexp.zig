@@ -303,6 +303,13 @@ fn regexp_string_slot(host: *Host, this: Value, key: []const u8) ?Value {
     return out;
 }
 
+pub fn pattern_bytes(host: *Host, re: Value) ?[]const u8 {
+    if (!re.is(.object)) return null;
+    const v = re.as(Object).get_named(&host.heap.atoms, regexp_pattern_key);
+    if (!v.is(.string)) return null;
+    return v.as(value.String).bytes;
+}
+
 fn flag_has(flags: []const u8, c: u8) bool {
     return std.mem.indexOfScalar(u8, flags, c) != null;
 }
