@@ -110,6 +110,52 @@ fn canonical_flags(host: *Host, raw: []const u8) ?[]const u8 {
     return host.arena.dupe(u8, buf[0..n]) catch null;
 }
 
+fn is_decimal(c: u8) bool {
+    return c >= '0' and c <= '9';
+}
+
+fn validate_pattern(host: *Host, pattern: []const u8, flags: []const u8) bool {
+    const unicode_mode = flag_has(flags, 'u') or flag_has(flags, 'v');
+    var i: usize = 0;
+    var escaped = false;
+    while (i < pattern.len) : (i += 1) {
+        const c = pattern[i];
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (c == '\\') {
+            escaped = true;
+            continue;
+        }
+        if (i + 2 < pattern.len and c == '(' and pattern[i + 1] == '?') {
+            switch (pattern[i + 2]) {
+                ':', '=', '!', '<' => {},
+                else => {
+                    var j = i + 2;
+                    while (j < pattern.len and pattern[j] != ')') : (j += 1) {
+                        if (pattern[j] == ':') {
+                            throw_syntax_error(host, "Invalid regular expression modifiers");
+                            return false;
+                        }
+                    }
+                    i = j;
+                    continue;
+                },
+            }
+        }
+        if (unicode_mode and i == 0) {
+            if (c == '*' or c == '+' or c == '?' or (c == '{' and i + 1 < pattern.len and
+                is_decimal(pattern[i + 1])))
+            {
+                throw_syntax_error(host, "Invalid regular expression quantifier");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 fn define_hidden_string(
     heap: *gc.Heap,
     obj: *Object,
@@ -140,6 +186,7 @@ fn regexp_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
         to_string_arg(host, common.arg_at(args, 1)) orelse return Value.undef;
     const source = escape_source(host, raw_pattern) orelse return Value.undef;
     const flags = canonical_flags(host, raw_flags) orelse return Value.undef;
+    if (!validate_pattern(host, raw_pattern, flags)) return Value.undef;
     const obj = value.new_object(heap) catch return Value.undef;
     if (host.globals.get("RegExp")) |ctor| {
         if (ctor.is(.object)) {
