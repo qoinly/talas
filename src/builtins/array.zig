@@ -981,8 +981,50 @@ inline fn elem_at(arr: *const Array, i: usize) Value {
     return if (i < arr.items.len) arr.items[i] else Value.undef;
 }
 
+fn object_array_like_len(host: *Host, src: Value) ?usize {
+    const len_f = abstract_ops.length_of_array_like(host, src) catch |e| {
+        stage_coercion_throw(host, e);
+        return null;
+    };
+    if (!(len_f >= 1)) return 0;
+    const fmax: f64 = @floatFromInt(limits.array_len_max);
+    return if (len_f >= fmax) limits.array_len_max else @intFromFloat(len_f);
+}
+
+fn object_index_atom(host: *Host, i: usize) ?u32 {
+    var buf: [24]u8 = undefined;
+    const key = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return null;
+    return host.heap.atoms.lookup(key);
+}
+
+fn object_index_present(host: *Host, obj: *const Object, i: usize) ?u32 {
+    const atom = object_index_atom(host, i) orelse return null;
+    return if (abstract_ops.has_property(host.heap, obj, atom)) atom else null;
+}
+
 fn array_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    if (this.is(.object) and string_wrapper_bytes(host, this) == null) {
+        const len = object_array_like_len(host, this) orelse return Value.undef;
+        const callback = common.arg_at(args, 0);
+        if (!require_callable(host, callback)) return Value.undef;
+        const this_arg = common.arg_at(args, 1);
+        const obj = this.as(Object);
+        var i: usize = 0;
+        while (i < len) : (i += 1) {
+            assert(i < limits.array_len_max);
+            const atom = object_index_present(host, obj, i) orelse continue;
+            const elem = host.get_property(this, atom) catch return Value.undef;
+            const cb = &.{ elem, Value.num(@floatFromInt(i)), this };
+            const r = host.call_with_this(callback, this_arg, cb) catch {
+                gc.drop(host.heap, elem);
+                return Value.undef;
+            };
+            gc.drop(host.heap, elem);
+            gc.drop(host.heap, r);
+        }
+        return Value.undef;
+    }
     const recv = array_receiver(host, this, true) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const callback = common.arg_at(args, 0);
@@ -1118,6 +1160,29 @@ fn array_reduce(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_some(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    if (this.is(.object) and string_wrapper_bytes(host, this) == null) {
+        const len = object_array_like_len(host, this) orelse return Value.undef;
+        const callback = common.arg_at(args, 0);
+        if (!require_callable(host, callback)) return Value.undef;
+        const this_arg = common.arg_at(args, 1);
+        const obj = this.as(Object);
+        var i: usize = 0;
+        while (i < len) : (i += 1) {
+            assert(i < limits.array_len_max);
+            const atom = object_index_present(host, obj, i) orelse continue;
+            const elem = host.get_property(this, atom) catch return Value.undef;
+            const cb = &.{ elem, Value.num(@floatFromInt(i)), this };
+            const r = host.call_with_this(callback, this_arg, cb) catch {
+                gc.drop(host.heap, elem);
+                return Value.undef;
+            };
+            const truthy = r.is_truthy();
+            gc.drop(host.heap, elem);
+            gc.drop(host.heap, r);
+            if (truthy) return Value.from_bool(true);
+        }
+        return Value.from_bool(false);
+    }
     const recv = array_receiver(host, this, true) orelse return Value.from_bool(false);
     defer drop_receiver(host, recv);
     const callback = common.arg_at(args, 0);
@@ -1140,6 +1205,29 @@ fn array_some(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn array_every(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    if (this.is(.object) and string_wrapper_bytes(host, this) == null) {
+        const len = object_array_like_len(host, this) orelse return Value.undef;
+        const callback = common.arg_at(args, 0);
+        if (!require_callable(host, callback)) return Value.undef;
+        const this_arg = common.arg_at(args, 1);
+        const obj = this.as(Object);
+        var i: usize = 0;
+        while (i < len) : (i += 1) {
+            assert(i < limits.array_len_max);
+            const atom = object_index_present(host, obj, i) orelse continue;
+            const elem = host.get_property(this, atom) catch return Value.undef;
+            const cb = &.{ elem, Value.num(@floatFromInt(i)), this };
+            const r = host.call_with_this(callback, this_arg, cb) catch {
+                gc.drop(host.heap, elem);
+                return Value.undef;
+            };
+            const truthy = r.is_truthy();
+            gc.drop(host.heap, elem);
+            gc.drop(host.heap, r);
+            if (!truthy) return Value.from_bool(false);
+        }
+        return Value.from_bool(true);
+    }
     const recv = array_receiver(host, this, true) orelse return Value.from_bool(true);
     defer drop_receiver(host, recv);
     const callback = common.arg_at(args, 0);
