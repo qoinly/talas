@@ -22,6 +22,10 @@ const dv_offset_key = "\x00dataview_offset";
 const dv_length_key = "\x00dataview_length";
 
 fn arg_to_index(host: *Host, v: Value) ?usize {
+    if (v.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to an index");
+        return null;
+    }
     const n = abstract_ops.to_index(host, v) catch |e| {
         if (e == error.TypeError and host.pending_error.is(.undef)) {
             host.throw_error(.type_error, "Cannot convert value to index");
@@ -33,6 +37,18 @@ fn arg_to_index(host: *Host, v: Value) ?usize {
         return null;
     }
     return @intFromFloat(n);
+}
+
+fn arg_to_number(host: *Host, v: Value) ?f64 {
+    if (v.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
+        return null;
+    }
+    return abstract_ops.to_number(host, v) catch |e| {
+        if (e == error.TypeError and host.pending_error.is(.undef))
+            host.throw_error(.type_error, "Cannot convert object to number");
+        return null;
+    };
 }
 
 fn data_buffer(host: *Host, buffer: Value) ?*ByteBuffer {
@@ -372,12 +388,17 @@ fn signed(raw: u64, bits: u6) f64 {
     return @floatFromInt(v);
 }
 
-fn unsigned_number(v: Value, bits: u6) u64 {
-    const n = value.to_number(v);
+fn unsigned_number(n: f64, bits: u6) u64 {
     if (!std.math.isFinite(n) or std.math.isNan(n)) return 0;
     const mod = @as(u64, 1) << bits;
     const t = @mod(@as(i128, @intFromFloat(@trunc(n))), @as(i128, @intCast(mod)));
     return @intCast(t);
+}
+
+fn offset_in_view(host: *Host, off: usize, size: usize, length: usize) bool {
+    if (off <= length and size <= length - off) return true;
+    host.throw_error(.range_error, "DataView offset out of range");
+    return false;
 }
 
 fn get_int(ctx: *anyopaque, this: Value, args: []const Value, size: usize, signed_out: bool) Value {
@@ -392,8 +413,10 @@ fn get_int(ctx: *anyopaque, this: Value, args: []const Value, size: usize, signe
 fn set_int(ctx: *anyopaque, this: Value, args: []const Value, size: usize) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const v = require_view(host, this) orelse return Value.undef;
-    const off = get_offset(host, args, size, v.length) orelse return Value.undef;
-    const raw = unsigned_number(common.arg_at(args, 1), @intCast(size * 8));
+    const off = arg_to_index(host, common.arg_at(args, 0)) orelse return Value.undef;
+    const n = arg_to_number(host, common.arg_at(args, 1)) orelse return Value.undef;
+    if (!offset_in_view(host, off, size, v.length)) return Value.undef;
+    const raw = unsigned_number(n, @intCast(size * 8));
     write_u(v.data, v.base + off, size, little(if (args.len > 2) args[1..] else &.{}), raw);
     return Value.undef;
 }
@@ -417,8 +440,10 @@ fn get_float16(ctx: *anyopaque, this: Value, args: []const Value) Value {
 fn set_float32(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const v = require_view(host, this) orelse return Value.undef;
-    const off = get_offset(host, args, 4, v.length) orelse return Value.undef;
-    const raw: u32 = @bitCast(@as(f32, @floatCast(value.to_number(common.arg_at(args, 1)))));
+    const off = arg_to_index(host, common.arg_at(args, 0)) orelse return Value.undef;
+    const n = arg_to_number(host, common.arg_at(args, 1)) orelse return Value.undef;
+    if (!offset_in_view(host, off, 4, v.length)) return Value.undef;
+    const raw: u32 = @bitCast(@as(f32, @floatCast(n)));
     write_u(v.data, v.base + off, 4, little(if (args.len > 2) args[1..] else &.{}), raw);
     return Value.undef;
 }
@@ -426,8 +451,10 @@ fn set_float32(ctx: *anyopaque, this: Value, args: []const Value) Value {
 fn set_float16(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const v = require_view(host, this) orelse return Value.undef;
-    const off = get_offset(host, args, 2, v.length) orelse return Value.undef;
-    const raw: u16 = @bitCast(@as(f16, @floatCast(value.to_number(common.arg_at(args, 1)))));
+    const off = arg_to_index(host, common.arg_at(args, 0)) orelse return Value.undef;
+    const n = arg_to_number(host, common.arg_at(args, 1)) orelse return Value.undef;
+    if (!offset_in_view(host, off, 2, v.length)) return Value.undef;
+    const raw: u16 = @bitCast(@as(f16, @floatCast(n)));
     write_u(v.data, v.base + off, 2, little(if (args.len > 2) args[1..] else &.{}), raw);
     return Value.undef;
 }
@@ -443,8 +470,10 @@ fn get_float64(ctx: *anyopaque, this: Value, args: []const Value) Value {
 fn set_float64(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const v = require_view(host, this) orelse return Value.undef;
-    const off = get_offset(host, args, 8, v.length) orelse return Value.undef;
-    const raw: u64 = @bitCast(value.to_number(common.arg_at(args, 1)));
+    const off = arg_to_index(host, common.arg_at(args, 0)) orelse return Value.undef;
+    const n = arg_to_number(host, common.arg_at(args, 1)) orelse return Value.undef;
+    if (!offset_in_view(host, off, 8, v.length)) return Value.undef;
+    const raw: u64 = @bitCast(n);
     write_u(v.data, v.base + off, 8, little(if (args.len > 2) args[1..] else &.{}), raw);
     return Value.undef;
 }
