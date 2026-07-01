@@ -1246,11 +1246,53 @@ fn object_is(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.from_bool(same_value(common.arg_at(args, 0), common.arg_at(args, 1)));
 }
 
-/// Object.fromEntries(entries): an object built from an array of [key, value] pairs. Each pair
-/// is itself an array; its first element is coerced to a string key, its second is dup'd in as
-/// the value (a missing element reads undefined). A non-array argument or non-array pair yields
-/// undefined / is skipped (the spec iterates any iterable and throws on a non-object entry,
-/// neither of which a Value-returning native can do in this subset).
+fn entry_index_value(host: *Host, entry: Value, index: u8) ?Value {
+    if (value.is_primitive(entry)) {
+        host.throw_error(.type_error, "Object.fromEntries iterator value is not an object");
+        return null;
+    }
+    if (entry.is(.array)) {
+        const items = entry.as(value.Array).items;
+        const i: usize = index;
+        if (i < items.len) {
+            const v = items[i];
+            gc.dup(v);
+            return v;
+        }
+        return Value.undef;
+    }
+    var buf: [1]u8 = undefined;
+    buf[0] = '0' + index;
+    const key = host.heap.atoms.intern(host.heap.gpa, buf[0..]) catch return null;
+    return abstract_ops.get(host, entry, key) catch return null;
+}
+
+fn add_from_entry(host: *Host, obj: *Object, entry: Value) bool {
+    const keyv = entry_index_value(host, entry, 0) orelse return false;
+    defer gc.drop(host.heap, keyv);
+    const valv = entry_index_value(host, entry, 1) orelse return false;
+    defer gc.drop(host.heap, valv);
+    const name = to_property_key(host, keyv) catch return false;
+    const key = host.heap.atoms.intern(host.heap.gpa, name) catch return false;
+    gc.dup(valv); // the object's slot owns its own ref; set transfers it in
+    obj.set(host.heap, key, valv) catch {
+        gc.drop(host.heap, valv);
+        return false;
+    };
+    return true;
+}
+
+fn add_array_entries(host: *Host, obj: *Object, entries: *value.Array) bool {
+    for (entries.items) |entry| {
+        if (!add_from_entry(host, obj, entry)) return false;
+    }
+    return true;
+}
+
+fn close_entries_iterator(host: *Host, iter: *const abstract_ops.IteratorRecord) void {
+    abstract_ops.iterator_close_abrupt(host, iter);
+}
+
 fn object_from_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const arg = common.arg_at(args, 0);
@@ -1259,36 +1301,47 @@ fn object_from_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Object.fromEntries called on null or undefined");
         return Value.undef;
     }
-    if (!arg.is(.array)) return Value.undef; // a non-array iterable (Set/Map) is out of subset
-    const entries = arg.as(value.Array);
     const obj = value.new_object(host.heap) catch return Value.undef;
-    for (entries.items) |pair| {
-        // Each iterated entry must be an object; a primitive entry (e.g. fromEntries(['ab'])) is
-        // the spec TypeError. A non-array object entry needs index [[Get]] this subset lacks, so it
-        // is skipped rather than mis-read.
-        if (is_primitive(pair)) {
-            host.throw_error(.type_error, "Object.fromEntries iterator value is not an object");
+    if (abstract_ops.get_iterator(host, arg)) |maybe_iter| {
+        if (maybe_iter) |iter_record| {
+            var iter = iter_record;
+            defer iter.deinit(host.heap);
+            var i: usize = 0;
+            while (i < limits.array_len_max) : (i += 1) {
+                const maybe_entry = abstract_ops.iterator_next_value(host, &iter) catch {
+                    close_entries_iterator(host, &iter);
+                    gc.drop(host.heap, Value.ref(obj));
+                    return Value.undef;
+                };
+                const entry = maybe_entry orelse {
+                    assert(obj.header.ref_count == 1);
+                    return Value.ref(obj);
+                };
+                if (!add_from_entry(host, obj, entry)) {
+                    gc.drop(host.heap, entry);
+                    close_entries_iterator(host, &iter);
+                    gc.drop(host.heap, Value.ref(obj));
+                    return Value.undef;
+                }
+                gc.drop(host.heap, entry);
+            }
+            close_entries_iterator(host, &iter);
             gc.drop(host.heap, Value.ref(obj));
             return Value.undef;
         }
-        if (!pair.is(.array)) continue;
-        const p = pair.as(value.Array);
-        const keyv = if (p.items.len >= 1) p.items[0] else Value.undef;
-        const valv = if (p.items.len >= 2) p.items[1] else Value.undef;
-        const name = to_property_key(host, keyv) catch {
+    } else |_| {
+        gc.drop(host.heap, Value.ref(obj));
+        return Value.undef;
+    }
+    if (arg.is(.array)) {
+        if (!add_array_entries(host, obj, arg.as(value.Array))) {
             gc.drop(host.heap, Value.ref(obj));
             return Value.undef;
-        };
-        const key = host.heap.atoms.intern(host.heap.gpa, name) catch {
-            gc.drop(host.heap, Value.ref(obj));
-            return Value.undef;
-        };
-        gc.dup(valv); // the object's slot owns its own ref; set transfers it in
-        obj.set(host.heap, key, valv) catch {
-            gc.drop(host.heap, valv);
-            gc.drop(host.heap, Value.ref(obj));
-            return Value.undef;
-        };
+        }
+    } else {
+        host.throw_error(.type_error, "Object.fromEntries source is not iterable");
+        gc.drop(host.heap, Value.ref(obj));
+        return Value.undef;
     }
     assert(obj.header.ref_count == 1);
     return Value.ref(obj);

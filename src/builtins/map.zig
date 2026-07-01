@@ -9,8 +9,6 @@
 //! call handler, and `m instanceof Map` is false (op_instanceof needs a closure right-hand side)
 //! - the same core gaps Date has.
 //!
-//! The constructor accepts an ARRAY of [key, value] ARRAY pairs as its iterable (the subset has no
-//! for-of / iterator protocol a host object could drive); any other argument builds an empty map.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -250,9 +248,97 @@ fn attach_array(host: *Host, obj: *Object, key: []const u8) ?*Array {
     return arr;
 }
 
-// `new Map([entries])`: a fresh instance carrying parallel key/value Arrays, prototype set to
-// Map.prototype. An ARRAY of [key, value] ARRAY pairs seeds the map (later duplicate keys win);
-// any other argument builds an empty map (the subset has no general iterator protocol).
+fn entry_index_value(host: *Host, entry: Value, index: u8) ?Value {
+    if (value.is_primitive(entry)) {
+        host.throw_error(.type_error, "Map iterator value is not an object");
+        return null;
+    }
+    if (entry.is(.array)) {
+        const items = entry.as(Array).items;
+        const i: usize = index;
+        if (i < items.len) {
+            const v = items[i];
+            gc.dup(v);
+            return v;
+        }
+        return Value.undef;
+    }
+    var buf: [1]u8 = undefined;
+    buf[0] = '0' + index;
+    const key = host.heap.atoms.intern(host.heap.gpa, buf[0..]) catch return null;
+    return abstract_ops.get(host, entry, key) catch return null;
+}
+
+fn map_seed_iterable(host: *Host, map: Value, iterable: Value) bool {
+    const set_atom = host.heap.atoms.intern(host.heap.gpa, "set") catch return false;
+    const adder = abstract_ops.get(host, map, set_atom) catch return false;
+    defer gc.drop(host.heap, adder);
+    if (!value.is_callable(adder, &host.heap.atoms)) {
+        host.throw_error(.type_error, "Map setter is not callable");
+        return false;
+    }
+    var iter = (abstract_ops.get_iterator(host, iterable) catch return false) orelse {
+        host.throw_error(.type_error, "Map constructor source is not iterable");
+        return false;
+    };
+    defer iter.deinit(host.heap);
+    const direct = adder.is(.native) and adder.as_native() == &map_set;
+    const direct_keys = if (direct)
+        data_array(host, map, map_keys_key) orelse return false
+    else
+        null;
+    const direct_vals = if (direct)
+        data_array(host, map, map_vals_key) orelse return false
+    else
+        null;
+    var i: usize = 0;
+    while (i < limits.array_len_max) : (i += 1) {
+        const maybe_entry = abstract_ops.iterator_next_value(host, &iter) catch {
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        const entry = maybe_entry orelse return true;
+        const key = entry_index_value(host, entry, 0) orelse {
+            gc.drop(host.heap, entry);
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        const val = entry_index_value(host, entry, 1) orelse {
+            gc.drop(host.heap, key);
+            gc.drop(host.heap, entry);
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        if (direct_keys) |ka| {
+            const va = direct_vals.?;
+            map_put(host.heap, ka, va, normalize_key(key), val) catch {
+                gc.drop(host.heap, val);
+                gc.drop(host.heap, key);
+                gc.drop(host.heap, entry);
+                abstract_ops.iterator_close_abrupt(host, &iter);
+                return false;
+            };
+            gc.drop(host.heap, val);
+            gc.drop(host.heap, key);
+            gc.drop(host.heap, entry);
+            continue;
+        }
+        const r = host.call_with_this(adder, map, &.{ key, val }) catch {
+            gc.drop(host.heap, val);
+            gc.drop(host.heap, key);
+            gc.drop(host.heap, entry);
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        gc.drop(host.heap, r);
+        gc.drop(host.heap, val);
+        gc.drop(host.heap, key);
+        gc.drop(host.heap, entry);
+    }
+    abstract_ops.iterator_close_abrupt(host, &iter);
+    return false;
+}
+
 fn js_map_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const obj = value.new_object(host.heap) catch return Value.undef;
@@ -262,17 +348,13 @@ fn js_map_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     const ka = attach_array(host, obj, map_keys_key) orelse return Value.undef;
     const va = attach_array(host, obj, map_vals_key) orelse return Value.undef;
-    if (args.len >= 1 and args[0].is(.array)) {
-        for (args[0].as(Array).items) |entry| {
-            if (!entry.is(.array)) continue; // a non-array entry is a spec TypeError; skip it
-            const pair = entry.as(Array);
-            const key = normalize_key(if (pair.items.len > 0) pair.items[0] else Value.undef);
-            const val = if (pair.items.len > 1) pair.items[1] else Value.undef;
-            map_put(host.heap, ka, va, key, val) catch {
-                gc.drop(host.heap, Value.ref(obj)); // drops both data arrays + their contents
-                return Value.undef;
-            };
-        }
+    _ = ka;
+    _ = va;
+    if (args.len >= 1 and !args[0].is(.undef) and
+        !map_seed_iterable(host, Value.ref(obj), args[0]))
+    {
+        gc.drop(host.heap, Value.ref(obj));
+        return Value.undef;
     }
     return Value.ref(obj);
 }
@@ -386,6 +468,12 @@ test "Map: the constructor + core methods match the oracle on both backends" {
         .{ "String(new Map([[1,10],[2,20]]).get(2))", "20" },
         .{ "String(new Map([[1,10],[1,99]]).get(1))", "99" },
         .{ "String(new Map([[1,10],[2,20]]).size())", "2" },
+        .{
+            "(function(){var c=0;var s=Map.prototype.set;" ++
+                "Map.prototype.set=function(k,v){c=c+1;return s.call(this,k,v)};" ++
+                "new Map([[1,10],[2,20]]);Map.prototype.set=s;return String(c)})()",
+            "2",
+        },
         .{ "String(Map.prototype.constructor===Map)", "true" },
         // a re-set after delete re-establishes the entry.
         .{ "var m=new Map(); m.set(1,2); m.delete(1); m.set(1,9); String(m.get(1))", "9" },

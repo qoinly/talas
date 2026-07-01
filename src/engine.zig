@@ -3164,6 +3164,7 @@ test "register backend: the Object builtin matches the stack oracle and leaks no
         "Object.is(0, -0)", // SameValue: +0 is not -0 -> false
         "Object.is(1, 1)", // -> true
         "JSON.stringify(Object.fromEntries([[\"a\",1],[\"b\",2]]))", // -> {"a":1,"b":2}
+        "JSON.stringify(Object.fromEntries([[\"a\",1],[\"b\",2]].values()))", // iterator source
         "JSON.stringify(Object())", // ToObject of no argument -> a fresh {} -> "{}"
         "var o={a:1}; Object(o)===o", // ToObject of an object passes it through -> true
         "JSON.stringify(new Object())", // new Object() -> a fresh {} -> "{}"

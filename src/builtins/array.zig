@@ -1282,6 +1282,12 @@ const iter_array_key = "__talas_iter_array";
 const iter_index_key = "__talas_iter_index";
 const iter_kind_key = "__talas_iter_kind";
 
+fn iterator_identity(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    _ = ctx;
+    gc.dup(this);
+    return this;
+}
+
 // Build an iterator-result object `{ value, done }`. `v`'s ref transfers into the result on
 // success; on any OOM it is dropped, so `v` is consumed on every path. Fresh owned reference.
 fn iter_result(heap: *gc.Heap, v: Value, done: bool) Value {
@@ -1360,6 +1366,10 @@ fn make_array_iterator(heap: *gc.Heap, arr_val: Value, kind: f64) Value {
         return Value.undef;
     };
     it.set_named(heap, "next", Value.from_native(&array_iter_next)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, "Symbol.iterator", Value.from_native(&iterator_identity)) catch {
         gc.drop(heap, Value.ref(it));
         return Value.undef;
     };
@@ -1564,9 +1574,7 @@ fn drop_list(host: *Host, list: *std.ArrayList(Value)) void {
     list.deinit(host.heap.gpa);
 }
 
-// Append the source elements of `src` into `list` (each a fresh owned ref): an array spreads its
-// items, a string spreads its bytes as one-char strings, an array-like object reads length then
-// indices. Returns false on OOM (the caller drops the partial list) or a non-collectable source.
+// Append the array-like source elements of `src` into `list` (each a fresh owned ref).
 fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value)) bool {
     const gpa = host.heap.gpa;
     if (src.is(.array)) {
@@ -1618,9 +1626,45 @@ fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value)) bool {
     return false; // null/undefined/number/etc: a spec TypeError this subset cannot throw
 }
 
-// Array.from(items, mapFn?, thisArg?): build an array from an array / string / array-like object,
-// optionally mapping each element through mapFn(value, index) bound to thisArg. General iterables
-// are out of subset. undefined/null sources are a spec TypeError, returned here as undefined.
+fn close_then_false(host: *Host, iter: *const abstract_ops.IteratorRecord) bool {
+    abstract_ops.iterator_close_abrupt(host, iter);
+    return false;
+}
+
+fn from_iterable(
+    host: *Host,
+    iter: *const abstract_ops.IteratorRecord,
+    list: *std.ArrayList(Value),
+    map_fn: Value,
+    has_map: bool,
+    this_arg: Value,
+) bool {
+    const gpa = host.heap.gpa;
+    var i: usize = 0;
+    while (i < limits.array_len_max) : (i += 1) {
+        const maybe_value = abstract_ops.iterator_next_value(host, iter) catch {
+            abstract_ops.iterator_close_abrupt(host, iter);
+            return false;
+        };
+        const raw = maybe_value orelse return true;
+        const v = if (has_map) blk: {
+            const cb = &.{ raw, Value.num(@floatFromInt(i)) };
+            const r = host.call_with_this(map_fn, this_arg, cb) catch {
+                gc.drop(host.heap, raw);
+                return close_then_false(host, iter);
+            };
+            gc.drop(host.heap, raw);
+            break :blk r;
+        } else raw;
+        list.append(gpa, v) catch {
+            gc.drop(host.heap, v);
+            return close_then_false(host, iter);
+        };
+    }
+    return close_then_false(host, iter);
+}
+
+// Array.from(items, mapFn?, thisArg?): iterator sources map per step; array-likes snapshot first.
 fn js_array_from(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const src = common.arg_at(args, 0);
@@ -1638,6 +1682,24 @@ fn js_array_from(ctx: *anyopaque, _: Value, args: []const Value) Value {
     }
     const this_arg = common.arg_at(args, 2);
     var list: std.ArrayList(Value) = .empty;
+    if (abstract_ops.get_iterator(host, src)) |maybe_iter| {
+        if (maybe_iter) |iter_record| {
+            var iter = iter_record;
+            defer iter.deinit(host.heap);
+            if (!from_iterable(host, &iter, &list, map_fn, has_map, this_arg)) {
+                drop_list(host, &list);
+                return Value.undef;
+            }
+            const slice = list.toOwnedSlice(host.heap.gpa) catch {
+                drop_list(host, &list);
+                return Value.undef;
+            };
+            return array_of(host.heap, slice);
+        }
+    } else |_| {
+        drop_list(host, &list);
+        return Value.undef;
+    }
     if (!from_gather(host, src, &list)) {
         drop_list(host, &list);
         return Value.undef;
@@ -1825,6 +1887,7 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         .{ "Array.from(\"abc\").join(\",\")", "a,b,c" },
         .{ "Array.from([1,2,3], function(x){return x*this.k}, {k:10}).join(\",\")", "10,20,30" },
         .{ "Array.from({length:2,\"0\":\"a\",\"1\":\"b\"}).join(\",\")", "a,b" },
+        .{ "Array.from([4,5].values(), function(x,i){return x+i}).join(\",\")", "4,6" },
         // The entries / keys / values iterators (driven directly via next()).
         .{
             "(function(){var it=[10,20].values();" ++

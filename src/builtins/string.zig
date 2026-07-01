@@ -534,6 +534,12 @@ fn string_iter_result(heap: *gc.Heap, v: Value, done: bool) Value {
     return Value.ref(o);
 }
 
+fn string_iterator_identity(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    _ = ctx;
+    gc.dup(this);
+    return this;
+}
+
 fn string_iter_next(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!this.is(.object)) return string_iter_result(host.heap, Value.undef, true);
@@ -576,6 +582,10 @@ fn string_iterator(ctx: *anyopaque, this: Value, _: []const Value) Value {
         return Value.undef;
     };
     it.set_named(host.heap, "next", Value.from_native(&string_iter_next)) catch {
+        gc.drop(host.heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(host.heap, "Symbol.iterator", Value.from_native(&string_iterator_identity)) catch {
         gc.drop(host.heap, Value.ref(it));
         return Value.undef;
     };

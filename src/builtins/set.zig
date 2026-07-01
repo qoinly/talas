@@ -9,9 +9,6 @@
 //! constructor carries no call handler, and `s instanceof Set` is false (op_instanceof needs a
 //! closure right-hand side) - the same core gaps Date has.
 //!
-//! The constructor accepts an ARRAY argument as its iterable (the subset has no for-of / iterator
-//! protocol a host object could drive), populating the set from the array's elements; any other
-//! argument builds an empty set.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -189,9 +186,52 @@ fn set_instance_proto(host: *Host, obj: *Object) gc.Error!void {
     if (proto_v.is(.object)) try value.set_proto(host.heap, obj, proto_v.as(Object));
 }
 
-// `new Set([iterable])`: a fresh instance carrying an ordered elements Array, prototype set to
-// Set.prototype. An ARRAY argument seeds the set (each element added with SameValueZero dedup);
-// any other argument builds an empty set (the subset has no general iterator protocol).
+fn set_seed_iterable(host: *Host, set: Value, iterable: Value) bool {
+    const add_atom = host.heap.atoms.intern(host.heap.gpa, "add") catch return false;
+    const adder = abstract_ops.get(host, set, add_atom) catch return false;
+    defer gc.drop(host.heap, adder);
+    if (!value.is_callable(adder, &host.heap.atoms)) {
+        host.throw_error(.type_error, "Set adder is not callable");
+        return false;
+    }
+    var iter = (abstract_ops.get_iterator(host, iterable) catch return false) orelse {
+        host.throw_error(.type_error, "Set constructor source is not iterable");
+        return false;
+    };
+    defer iter.deinit(host.heap);
+    const direct = adder.is(.native) and adder.as_native() == &set_add;
+    const arr = if (direct) data_array(host, set) orelse return false else null;
+    var i: usize = 0;
+    while (i < limits.array_len_max) : (i += 1) {
+        const maybe_value = abstract_ops.iterator_next_value(host, &iter) catch {
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        const v = maybe_value orelse return true;
+        if (arr) |a| {
+            const key = normalize_key(v);
+            if (index_of(a, key) == null) {
+                arr_push(host.heap, a, key) catch {
+                    gc.drop(host.heap, v);
+                    abstract_ops.iterator_close_abrupt(host, &iter);
+                    return false;
+                };
+            }
+            gc.drop(host.heap, v);
+            continue;
+        }
+        const r = host.call_with_this(adder, set, &.{v}) catch {
+            gc.drop(host.heap, v);
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        gc.drop(host.heap, r);
+        gc.drop(host.heap, v);
+    }
+    abstract_ops.iterator_close_abrupt(host, &iter);
+    return false;
+}
+
 fn js_set_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const obj = value.new_object(host.heap) catch return Value.undef;
@@ -208,14 +248,10 @@ fn js_set_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
         gc.drop(host.heap, Value.ref(obj));
         return Value.undef;
     };
-    if (args.len >= 1 and args[0].is(.array)) {
-        for (args[0].as(Array).items) |elem| {
-            const key = normalize_key(elem);
-            if (index_of(arr, key) != null) continue;
-            arr_push(host.heap, arr, key) catch {
-                gc.drop(host.heap, Value.ref(obj)); // drops the data array + its elements
-                return Value.undef;
-            };
+    if (args.len >= 1 and !args[0].is(.undef)) {
+        if (!set_seed_iterable(host, Value.ref(obj), args[0])) {
+            gc.drop(host.heap, Value.ref(obj));
+            return Value.undef;
         }
     }
     return Value.ref(obj);
@@ -323,6 +359,12 @@ test "Set: the constructor + core methods match the oracle on both backends" {
         // an array argument seeds the set (with dedup).
         .{ "String(new Set([1,2,2,3]).size())", "3" },
         .{ "String(new Set([1,2,3]).has(2))", "true" },
+        .{
+            "(function(){var c=0;var a=Set.prototype.add;" ++
+                "Set.prototype.add=function(v){c=c+1;return a.call(this,v)};" ++
+                "new Set([1,2]);Set.prototype.add=a;return String(c)})()",
+            "2",
+        },
         // strings are distinct from numbers (===).
         .{ "var s=new Set(); s.add(1); String(s.has(\"1\"))", "false" },
         .{ "String(Set.prototype.constructor===Set)", "true" },
