@@ -180,6 +180,11 @@ fn object_lookup_index_atom(host: *Host, idx: u64) ?u32 {
     return host.heap.atoms.lookup(name);
 }
 
+fn object_delete_index_if_present(host: *Host, obj: *Object, idx: u64) bool {
+    const key = object_lookup_index_atom(host, idx) orelse return true;
+    return value.delete_key(host.heap, obj, key) catch false;
+}
+
 // ---- re-entrant coercion routed through the sec.7.1 abstract operations ----
 //
 // The index/length/element arguments the spec coerces with ToInteger/ToLength/ToString route
@@ -376,6 +381,55 @@ fn array_shift(ctx: *anyopaque, this: Value, _: []const Value) Value {
 fn array_unshift(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!this.is(.array)) {
+        if (this.is(.string)) {
+            host.throw_error(.type_error, "Array.prototype.unshift cannot modify a string");
+            return Value.undef;
+        }
+        if (this.is(.object)) {
+            const len_f = abstract_ops.length_of_array_like(host, this) catch |e| {
+                stage_coercion_throw(host, e);
+                return Value.undef;
+            };
+            const len: u64 = @intFromFloat(len_f);
+            const arg_count: u64 = args.len;
+            if (len > array_like_len_max - arg_count) {
+                host.throw_error(
+                    .type_error,
+                    "Array.prototype.unshift length exceeds integer limit",
+                );
+                return Value.undef;
+            }
+            const obj = this.as(Object);
+            if (arg_count > 0) {
+                var k = len;
+                while (k > 0) {
+                    k -= 1;
+                    const to = k + arg_count;
+                    if (object_lookup_index_atom(host, k)) |from_key| {
+                        if (!abstract_ops.has_property(host.heap, obj, from_key)) {
+                            if (!object_delete_index_if_present(host, obj, to)) return Value.undef;
+                            continue;
+                        }
+                        const elem = abstract_ops.get(host, this, from_key) catch |e| {
+                            stage_coercion_throw(host, e);
+                            return Value.undef;
+                        };
+                        const ok = object_set_index(host, obj, to, elem);
+                        gc.drop(host.heap, elem);
+                        if (!ok) return Value.undef;
+                    } else if (!object_delete_index_if_present(host, obj, to)) {
+                        return Value.undef;
+                    }
+                }
+                for (args, 0..) |arg, i| {
+                    if (!object_set_index(host, obj, i, arg)) return Value.undef;
+                }
+            }
+            const next_len = len + arg_count;
+            if (!object_set_length(host, obj, next_len)) return Value.undef;
+            return Value.num(@floatFromInt(next_len));
+        }
+        if (value.is_coercible_primitive(this)) return Value.num(@floatFromInt(args.len));
         _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
         return Value.undef;
     }
@@ -2025,6 +2079,15 @@ test "Array: the prototype + static battery matches the oracle on both backends"
             " v+':'+o.length+':'+String('1' in o)", "b:1:false" },
         .{ "var s='no'; try { Array.prototype.pop.call('abc') }" ++
             " catch(e) { s=e.name } s", "TypeError" },
+        .{ "var o={}; Array.prototype.push.call(o,'b');" ++
+            " var n=Array.prototype.unshift.call(o,'a');" ++
+            " String(n)+':'+o.length+':'+o[0]+o[1]", "2:2:ab" },
+        .{ "String(Array.prototype.unshift.call(true,'x'))", "1" },
+        .{ "var s='no'; try { Array.prototype.unshift.call('', 1) }" ++
+            " catch(e) { s=e.name } s", "TypeError" },
+        .{ "var o={length:2}; Array.prototype.push.call(o,'z'); o.length=2;" ++
+            " var seed={}; Array.prototype.push.call(seed,'q','r');" ++
+            " Array.prototype.unshift.call(o,'a'); String('2' in o)", "false" },
         // toString / toLocaleString delegate to join.
         .{ "[1,2,3].toString()", "1,2,3" },
         .{ "[1,2,3].toLocaleString()", "1,2,3" },
