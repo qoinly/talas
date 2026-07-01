@@ -1801,6 +1801,32 @@ fn array_is_array(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.from_bool(common.arg_at(args, 0).is(.array));
 }
 
+fn array_species(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    _ = ctx;
+    gc.dup(this);
+    return this;
+}
+
+fn define_getter(
+    heap: *gc.Heap,
+    obj: *Object,
+    name: []const u8,
+    getter: value.NativeFn,
+) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    const acc = try value.new_accessor(heap, Value.from_native(getter), Value.undef);
+    value.define(
+        heap,
+        obj,
+        key,
+        Value.ref(acc),
+        value.attr_accessor | value.attr_configurable,
+    ) catch |e| {
+        gc.drop(heap, Value.ref(acc));
+        return e;
+    };
+}
+
 // The callable `Array(...)` / `new Array(...)` handler. A single numeric argument is a length:
 // a fresh array of that many undefined holes. A length that is negative, fractional, or beyond
 // the 2^32-1 array bound is the spec's RangeError (staged on the host throw channel); a length
@@ -2097,6 +2123,7 @@ pub fn build_array(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     try obj.set_named(heap, "isArray", Value.from_native(&array_is_array));
     try obj.set_named(heap, "of", Value.from_native(&js_array_of));
     try obj.set_named(heap, "from", Value.from_native(&js_array_from));
+    try define_getter(heap, obj, "Symbol.species", &array_species);
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on the intrinsic
     obj.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
         gc.drop(heap, Value.ref(proto)); // the orphaned dup; obj's errdefer drops obj
@@ -2107,7 +2134,7 @@ pub fn build_array(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(obj));
         return e;
     };
-    assert(obj.shape.prop_count == 8);
+    assert(obj.shape.prop_count == 9);
     return obj;
 }
 
@@ -2250,6 +2277,16 @@ test "Array: statics and iterators match both backends" {
         .{ "String(Array.length)", "1" },
         .{ "Array.name", "Array" },
         .{ "String(Object.getPrototypeOf(Array)===Function.prototype)", "true" },
+        .{ "String(Array[Symbol.species] === Array)", "true" },
+        .{
+            "String(Object.getOwnPropertyDescriptor(Array, Symbol.species)" ++
+                ".get.call(Array) === Array)",
+            "true",
+        },
+        .{
+            "String(Object.getOwnPropertyDescriptor(Array, Symbol.species).configurable)",
+            "true",
+        },
         .{ "Array.of(1,2,3).join(\",\")", "1,2,3" },
         .{ "String(Array.of(7).length)", "1" },
         .{ "Array.from(\"abc\").join(\",\")", "a,b,c" },

@@ -51,11 +51,14 @@ fn to_primitive_string(host: *Host, obj: *Object) !Value {
     return error.NotPrimitive;
 }
 
-// ToPropertyKey(arg) reduced to its string name (this subset has no symbol keys). A string passes
-// through; a number/boolean/null/undefined coerces by ToString; an OBJECT key is run through
-// ToPrimitive(string) - its user toString/valueOf invoked via a VM re-entry - then ToString'd. The
-// returned slice lives in host.arena. A re-entry failure falls back to a plain ToString.
+// ToPropertyKey(arg) reduced to its string name. A well-known symbol maps to its reserved atom
+// spelling (`Symbol.iterator`, `Symbol.species`, ...), matching computed property VM lookup; other
+// symbols still stringify in this subset. A string passes through; a number/boolean/null/undefined
+// coerces by ToString; an OBJECT key is run through ToPrimitive(string) - its user
+// toString/valueOf invoked via a VM re-entry - then ToString'd. The returned slice lives in
+// host.arena. A re-entry failure falls back to a plain ToString.
 fn to_property_key(host: *Host, key: Value) std.mem.Allocator.Error![]const u8 {
+    if (value.well_known_symbol_key(key)) |name| return name;
     if (key.is(.object)) {
         if (to_primitive_string(host, key.as(Object))) |prim| {
             defer gc.drop(host.heap, prim);
