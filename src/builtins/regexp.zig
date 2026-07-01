@@ -1,5 +1,4 @@
-//! Minimal RegExp constructor surface: `RegExp()` / `new RegExp()` produce a plain object with
-//! RegExp.prototype in its prototype chain. Pattern matching is intentionally out of subset.
+//! Minimal RegExp constructor and prototype surface.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -7,6 +6,8 @@ const value = @import("../value.zig");
 const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
+const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -14,12 +15,131 @@ const Host = host_iface.Host;
 const Globals = host_iface.Globals;
 
 const regexp_data_key = "\x00regexp";
+const regexp_pattern_key = "\x00regexp_pattern";
+const regexp_source_key = "\x00regexp_source";
+const regexp_flags_key = "\x00regexp_flags";
 const lower_hex = "0123456789abcdef";
+
+fn throw_syntax_error(host: *Host, msg: []const u8) void {
+    assert(host.pending_error.is(.undef));
+    const ctor = host.global("SyntaxError") orelse return;
+    if (!ctor.is(.object)) return;
+    const handler = value.object_call_handler(ctor.as(Object), &host.heap.atoms) orelse return;
+    const msg_str = value.new_string(host.heap, msg) catch return;
+    defer gc.drop(host.heap, Value.ref(msg_str));
+    const args = [_]Value{Value.ref(msg_str)};
+    const built = handler(@ptrCast(host), Value.undef, &args);
+    if (built.is(.undef)) return;
+    host.pending_error = built;
+}
+
+fn to_string_arg(host: *Host, v: Value) ?[]const u8 {
+    if (v.is(.symbol)) {
+        host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
+        return null;
+    }
+    const s = abstract_ops.to_string(host, v) catch |e| {
+        if (e == error.TypeError and host.pending_error.is(.undef))
+            host.throw_error(.type_error, "Cannot convert object to primitive value");
+        return null;
+    };
+    defer gc.drop(host.heap, s);
+    return host.arena.dupe(u8, s.as(value.String).bytes) catch null;
+}
+
+fn escape_source(host: *Host, raw: []const u8) ?[]const u8 {
+    if (raw.len == 0) return "(?:)";
+    var out: std.ArrayList(u8) = .empty;
+    for (raw) |c| {
+        switch (c) {
+            '/' => out.appendSlice(host.arena, "\\/") catch return null,
+            '\n' => out.appendSlice(host.arena, "\\n") catch return null,
+            '\r' => out.appendSlice(host.arena, "\\r") catch return null,
+            else => out.append(host.arena, c) catch return null,
+        }
+    }
+    return out.items;
+}
+
+fn canonical_flags(host: *Host, raw: []const u8) ?[]const u8 {
+    var seen: u8 = 0;
+    for (raw) |c| {
+        const bit: u8 = switch (c) {
+            'd' => 1 << 0,
+            'g' => 1 << 1,
+            'i' => 1 << 2,
+            'm' => 1 << 3,
+            's' => 1 << 4,
+            'u' => 1 << 5,
+            'v' => 1 << 6,
+            'y' => 1 << 7,
+            else => {
+                throw_syntax_error(host, "Invalid regular expression flags");
+                return null;
+            },
+        };
+        if (seen & bit != 0) {
+            throw_syntax_error(host, "Duplicate regular expression flag");
+            return null;
+        }
+        seen |= bit;
+    }
+    if ((seen & (1 << 5)) != 0 and (seen & (1 << 6)) != 0) {
+        throw_syntax_error(host, "Invalid regular expression flags");
+        return null;
+    }
+    var buf: [8]u8 = undefined;
+    var n: usize = 0;
+    for ("dgimsuvy") |c| {
+        const bit: u8 = switch (c) {
+            'd' => 1 << 0,
+            'g' => 1 << 1,
+            'i' => 1 << 2,
+            'm' => 1 << 3,
+            's' => 1 << 4,
+            'u' => 1 << 5,
+            'v' => 1 << 6,
+            'y' => 1 << 7,
+            else => unreachable,
+        };
+        if (seen & bit != 0) {
+            buf[n] = c;
+            n += 1;
+        }
+    }
+    return host.arena.dupe(u8, buf[0..n]) catch null;
+}
+
+fn define_hidden_string(
+    heap: *gc.Heap,
+    obj: *Object,
+    name: []const u8,
+    bytes: []const u8,
+) gc.Error!void {
+    const s = try value.new_string(heap, bytes);
+    defer gc.drop(heap, Value.ref(s));
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(Value.ref(s));
+    value.define(heap, obj, key, Value.ref(s), value.attr_configurable) catch |e| {
+        gc.drop(heap, Value.ref(s));
+        return e;
+    };
+}
 
 fn regexp_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     assert(args.len <= limits.call_args_max);
     const host: *Host = @ptrCast(@alignCast(ctx));
     const heap = host.heap;
+    const raw_pattern = if (common.arg_at(args, 0).is(.undef))
+        ""
+    else
+        to_string_arg(host, common.arg_at(args, 0)) orelse return Value.undef;
+    const raw_flags = if (common.arg_at(args, 1).is(.undef))
+        ""
+    else
+        to_string_arg(host, common.arg_at(args, 1)) orelse return Value.undef;
+    const source = escape_source(host, raw_pattern) orelse return Value.undef;
+    const flags = canonical_flags(host, raw_flags) orelse return Value.undef;
     const obj = value.new_object(heap) catch return Value.undef;
     if (host.globals.get("RegExp")) |ctor| {
         if (ctor.is(.object)) {
@@ -33,6 +153,18 @@ fn regexp_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
         }
     }
     obj.set_named(heap, regexp_data_key, Value.undef) catch {
+        gc.drop(heap, Value.ref(obj));
+        return Value.undef;
+    };
+    define_hidden_string(heap, obj, regexp_pattern_key, raw_pattern) catch {
+        gc.drop(heap, Value.ref(obj));
+        return Value.undef;
+    };
+    define_hidden_string(heap, obj, regexp_source_key, source) catch {
+        gc.drop(heap, Value.ref(obj));
+        return Value.undef;
+    };
+    define_hidden_string(heap, obj, regexp_flags_key, flags) catch {
         gc.drop(heap, Value.ref(obj));
         return Value.undef;
     };
@@ -157,10 +289,181 @@ fn regexp_escape(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(s);
 }
 
+fn regexp_string_slot(host: *Host, this: Value, key: []const u8) ?Value {
+    if (!this.is(.object)) {
+        host.throw_error(.type_error, "RegExp method called on non-object");
+        return null;
+    }
+    const out = this.as(Object).get_named(&host.heap.atoms, key);
+    if (!out.is(.string)) {
+        host.throw_error(.type_error, "RegExp method called on incompatible receiver");
+        return null;
+    }
+    gc.dup(out);
+    return out;
+}
+
+fn flag_has(flags: []const u8, c: u8) bool {
+    return std.mem.indexOfScalar(u8, flags, c) != null;
+}
+
+fn regexp_source_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return regexp_string_slot(host, this, regexp_source_key) orelse Value.undef;
+}
+
+fn flag_get(ctx: *anyopaque, this: Value, c: u8) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const flags_v = regexp_string_slot(host, this, regexp_flags_key) orelse return Value.undef;
+    defer gc.drop(host.heap, flags_v);
+    return Value.from_bool(flag_has(flags_v.as(value.String).bytes, c));
+}
+
+fn regexp_global_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    return flag_get(ctx, this, 'g');
+}
+fn regexp_ignore_case_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    return flag_get(ctx, this, 'i');
+}
+fn regexp_multiline_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    return flag_get(ctx, this, 'm');
+}
+fn regexp_dot_all_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    return flag_get(ctx, this, 's');
+}
+fn regexp_unicode_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    return flag_get(ctx, this, 'u');
+}
+fn regexp_unicode_sets_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    return flag_get(ctx, this, 'v');
+}
+fn regexp_sticky_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    return flag_get(ctx, this, 'y');
+}
+fn regexp_has_indices_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    return flag_get(ctx, this, 'd');
+}
+
+fn get_named_property(host: *Host, this: Value, name: []const u8) ?Value {
+    const atom = host.heap.atoms.lookup(name) orelse return null;
+    return host.get_property(this, atom) catch null;
+}
+
+fn regexp_flags_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object)) {
+        host.throw_error(.type_error, "RegExp.prototype.flags called on non-object");
+        return Value.undef;
+    }
+    var buf: [8]u8 = undefined;
+    var n: usize = 0;
+    const names = [_]struct { []const u8, u8 }{
+        .{ "hasIndices", 'd' },
+        .{ "global", 'g' },
+        .{ "ignoreCase", 'i' },
+        .{ "multiline", 'm' },
+        .{ "dotAll", 's' },
+        .{ "unicode", 'u' },
+        .{ "unicodeSets", 'v' },
+        .{ "sticky", 'y' },
+    };
+    for (names) |entry| {
+        const v = get_named_property(host, this, entry[0]) orelse return Value.undef;
+        const yes = v.is_truthy();
+        gc.drop(host.heap, v);
+        if (yes) {
+            buf[n] = entry[1];
+            n += 1;
+        }
+    }
+    const s = value.new_string(host.heap, buf[0..n]) catch return Value.undef;
+    return Value.ref(s);
+}
+
+fn regexp_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const source = get_named_property(host, this, "source") orelse return Value.undef;
+    defer gc.drop(host.heap, source);
+    const flags = get_named_property(host, this, "flags") orelse return Value.undef;
+    defer gc.drop(host.heap, flags);
+    const source_s = to_string_arg(host, source) orelse return Value.undef;
+    const flags_s = to_string_arg(host, flags) orelse return Value.undef;
+    const out = std.fmt.allocPrint(
+        host.arena,
+        "/{s}/{s}",
+        .{ source_s, flags_s },
+    ) catch return Value.undef;
+    const s = value.new_string(host.heap, out) catch return Value.undef;
+    return Value.ref(s);
+}
+
+fn regexp_test(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const pattern = regexp_string_slot(host, this, regexp_pattern_key) orelse return Value.undef;
+    defer gc.drop(host.heap, pattern);
+    const input = to_string_arg(host, common.arg_at(args, 0)) orelse return Value.undef;
+    const pat = pattern.as(value.String).bytes;
+    return Value.from_bool(pat.len == 0 or std.mem.indexOf(u8, input, pat) != null);
+}
+
+fn regexp_exec(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const matched = regexp_test(ctx, this, args);
+    if (!matched.is(.boolean)) return Value.undef;
+    if (!matched.as_bool()) return Value.nul;
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const pattern = regexp_string_slot(host, this, regexp_pattern_key) orelse return Value.undef;
+    defer gc.drop(host.heap, pattern);
+    gc.dup(pattern);
+    const items = host.heap.gpa.alloc(Value, 1) catch {
+        gc.drop(host.heap, pattern);
+        return Value.undef;
+    };
+    items[0] = pattern;
+    const arr = value.new_array(host.heap, items) catch {
+        gc.drop(host.heap, pattern);
+        host.heap.gpa.free(items);
+        return Value.undef;
+    };
+    return Value.ref(arr);
+}
+
+fn define_accessor(heap: *gc.Heap, obj: *Object, name: []const u8, get: Value) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(get);
+    gc.dup(Value.undef);
+    const acc = value.new_accessor(heap, get, Value.undef) catch |e| {
+        gc.drop(heap, get);
+        gc.drop(heap, Value.undef);
+        return e;
+    };
+    value.define(
+        heap,
+        obj,
+        key,
+        Value.ref(acc),
+        value.attr_accessor | value.attr_configurable,
+    ) catch |e| {
+        gc.drop(heap, Value.ref(acc));
+        return e;
+    };
+}
+
 pub fn build_regexp_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
-    try p.set_named(heap, regexp_data_key, Value.undef);
+    try p.set_named(heap, "exec", Value.from_native(&regexp_exec));
+    try p.set_named(heap, "test", Value.from_native(&regexp_test));
+    try p.set_named(heap, "toString", Value.from_native(&regexp_to_string));
+    try define_accessor(heap, p, "source", Value.from_native(&regexp_source_get));
+    try define_accessor(heap, p, "flags", Value.from_native(&regexp_flags_get));
+    try define_accessor(heap, p, "global", Value.from_native(&regexp_global_get));
+    try define_accessor(heap, p, "ignoreCase", Value.from_native(&regexp_ignore_case_get));
+    try define_accessor(heap, p, "multiline", Value.from_native(&regexp_multiline_get));
+    try define_accessor(heap, p, "dotAll", Value.from_native(&regexp_dot_all_get));
+    try define_accessor(heap, p, "unicode", Value.from_native(&regexp_unicode_get));
+    try define_accessor(heap, p, "unicodeSets", Value.from_native(&regexp_unicode_sets_get));
+    try define_accessor(heap, p, "sticky", Value.from_native(&regexp_sticky_get));
+    try define_accessor(heap, p, "hasIndices", Value.from_native(&regexp_has_indices_get));
     return p;
 }
 
