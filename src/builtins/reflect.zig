@@ -216,7 +216,11 @@ fn reflect_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     }
     const obj = args[0].as(Object);
     assert(obj.slots.len >= obj.shape.prop_count);
-    const proto = obj.shape.proto orelse host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    const intrinsic = host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    const proto = if (intrinsic != null and obj == intrinsic.?)
+        null
+    else
+        value.object_prototype(host.heap, obj);
     if (proto) |p| {
         gc.dup(Value.ref(p)); // the returned reference is owned by the caller
         return Value.ref(p);
@@ -255,6 +259,9 @@ fn reflect_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     if (intrinsic_obj_proto != null and obj == intrinsic_obj_proto.?) {
         return Value.from_bool(new_proto == null);
     }
+    const cur = value.object_prototype(host.heap, obj);
+    if (new_proto == cur) return Value.from_bool(true);
+    if (!obj.extensible) return Value.from_bool(false);
     // OrdinarySetPrototypeOf: re-rooting onto a prototype whose chain already passes through obj
     // forms a cycle, which returns false (and must not be applied, or later proto walks loop).
     if (new_proto) |np| {

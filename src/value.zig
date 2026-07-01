@@ -1199,6 +1199,21 @@ pub fn set_proto(heap: *gc.Heap, obj: *Object, new_proto: ?*Object) gc.Error!voi
     assert(obj.slots.len >= obj.shape.prop_count);
 }
 
+pub fn object_prototype(heap: *const gc.Heap, obj: *const Object) ?*Object {
+    if (obj.shape.proto) |p| return p;
+    if (heap.root_shape) |root| {
+        var shape = obj.shape;
+        var depth: u32 = 0;
+        while (shape.parent) |parent| {
+            assert(depth < limits.shape_depth_max);
+            depth += 1;
+            shape = parent;
+        }
+        if (shape != root) return null;
+    }
+    return heap.kind_proto[@intFromEnum(Kind.object)];
+}
+
 /// Pure: does `x`'s prototype chain reach `proto`? Walks the `x.shape.proto` links,
 /// bounded by proto_chain_max. Only an object carries a shape chain, so a non-object is
 /// never an instance. A VM `instanceof` op layers RHS-callability over this bounded walk.

@@ -774,7 +774,7 @@ fn object_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
             if (obj == kp[@intFromEnum(value.Kind.object)]) break :blk null;
             if (value.object_call_handler(obj, &host.heap.atoms) != null)
                 break :blk kp[@intFromEnum(value.Kind.closure)];
-            break :blk kp[@intFromEnum(value.Kind.object)];
+            break :blk value.object_prototype(host.heap, obj);
         },
         .array => kp[@intFromEnum(value.Kind.array)],
         .string => kp[@intFromEnum(value.Kind.string)],
@@ -857,8 +857,7 @@ fn object_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     }
     // SameValue(new_proto, current [[Prototype]]): a no-op (allowed even on a non-extensible o). A
     // plain object's null shape.proto means it inherits the intrinsic Object.prototype.
-    const cur: ?*Object =
-        obj.shape.proto orelse host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    const cur: ?*Object = value.object_prototype(host.heap, obj);
     if (new_proto == cur) return object_return_self(args);
     if (!obj.extensible) {
         host.throw_error(.type_error, "Object is not extensible");
@@ -897,8 +896,7 @@ fn object_proto_set(ctx: *anyopaque, this: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Immutable prototype object's prototype cannot be changed");
         return Value.undef;
     }
-    const cur: ?*Object =
-        obj.shape.proto orelse host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    const cur: ?*Object = value.object_prototype(host.heap, obj);
     if (new_proto == cur) return Value.undef;
     if (!obj.extensible) {
         host.throw_error(.type_error, "Object is not extensible");
@@ -1092,7 +1090,7 @@ fn object_create(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const obj = value.new_object(host.heap) catch return Value.undef;
     // A Value-returning native cannot use errdefer (no error propagates out), so each
     // failure drops the half-built object explicitly.
-    if (proto) |p| value.set_proto(host.heap, obj, p) catch {
+    value.set_proto(host.heap, obj, proto) catch {
         gc.drop(host.heap, Value.ref(obj));
         return Value.undef;
     };
