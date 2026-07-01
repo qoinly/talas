@@ -1,13 +1,11 @@
-//! The `WeakSet` global: the constructable `new WeakSet([iterable])` and WeakSet.prototype (add/has/
-//! delete). A WeakSet instance is a plain object whose elements live in an ordered Array under a
-//! reserved leading-NUL key the lexer cannot produce, with its prototype set to WeakSet.prototype.
+//! The `WeakSet` global: the constructable `new WeakSet([iterable])` and WeakSet.prototype
+//! (add/has/delete). A WeakSet instance is a plain object whose elements live in an ordered Array
+//! under a reserved leading-NUL key the lexer cannot produce, with its prototype set to
+//! WeakSet.prototype.
 //! Opt-in, like Set.
 //!
-//! A WeakSet value MUST be able to be held weakly (an object, in this subset); a primitive value is
-//! the defining invariant violation and `add` throws a TypeError (the spec's CanBeHeldWeakly gate).
-//! The lookups (has/delete) instead degrade silently: a primitive can never match a stored object,
-//! so has/delete return false without throwing (the spec's "return false if CanBeHeldWeakly is
-//! false").
+//! A WeakSet value MUST be able to be held weakly (an object-like value or symbol); other
+//! primitives throw in `add` and degrade to absent in `has`/`delete`.
 //!
 //! The backing is a STRONG reference (the elements array owns each value), so this models the API
 //! surface and the throws, not true weakness: GC-driven collection needs collector integration and
@@ -15,11 +13,6 @@
 //! order is preserved. `WeakSet(...)` without `new` is rejected (NotCallable) since the constructor
 //! carries no call handler - the same core gap Set/Map/Date have.
 //!
-//! The constructor accepts an ARRAY argument as its iterable (the subset has no for-of / iterator
-//! protocol a host object could drive), populating the set from the array's elements; an element
-//! that cannot be held weakly throws the same TypeError `add` would; any other argument builds an
-//! empty set.
-
 const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("../value.zig");
@@ -27,6 +20,7 @@ const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -36,19 +30,14 @@ const Globals = host_iface.Globals;
 
 const arg_at = common.arg_at;
 
-// The elements Array lives under this reserved key (a leading NUL the lexer cannot produce, distinct
-// from Set's so a Set instance is not mistaken for a WeakSet and vice versa).
+// The elements Array lives under a reserved key distinct from Set's.
 const ws_data_key = "\x00wsd";
 
-// CanBeHeldWeakly: whether `v` may be a WeakSet element - an object-like reference (object, array,
-// function/closure, native), never a primitive (number/string/boolean/null/undefined/symbol). The
-// defining WeakSet invariant; `add` throws on a false here.
 fn can_be_held_weakly(v: Value) bool {
-    return value.is_object_like(v.kind());
+    return value.is_object_like(v.kind()) or v.is(.symbol);
 }
 
-// The elements Array of a WeakSet instance, or null when `this` is not a WeakSet (no slot). Elements
-// are objects compared by identity, so no SameValueZero normalization is needed.
+// The elements Array of a WeakSet instance, or null when `this` is not a WeakSet.
 fn data_array(host: *Host, this: Value) ?*Array {
     if (!this.is(.object)) return null;
     const v = this.as(Object).get_named(&host.heap.atoms, ws_data_key);
@@ -60,7 +49,10 @@ fn data_array(host: *Host, this: Value) ?*Array {
 // or WeakSet.prototype itself) is a TypeError rather than a silent undefined.
 fn data_array_or_throw(host: *Host, this: Value) ?*Array {
     return data_array(host, this) orelse {
-        host.throw_error(.type_error, "WeakSet.prototype method called on an incompatible receiver");
+        host.throw_error(
+            .type_error,
+            "WeakSet.prototype method called on an incompatible receiver",
+        );
         return null;
     };
 }
@@ -147,10 +139,64 @@ fn ws_instance_proto(host: *Host, obj: *Object) gc.Error!void {
     if (proto_v.is(.object)) try value.set_proto(host.heap, obj, proto_v.as(Object));
 }
 
-// `new WeakSet([iterable])`: a fresh instance carrying an ordered elements Array, prototype set to
-// WeakSet.prototype. An ARRAY argument seeds the set (each element added with identity dedup); an
-// element that cannot be held weakly throws the same TypeError `add` would. Any other argument
-// builds an empty set (the subset has no general iterator protocol).
+fn weakset_seed_iterable(host: *Host, set: Value, iterable: Value) bool {
+    const add_atom = host.heap.atoms.intern(host.heap.gpa, "add") catch return false;
+    const adder = abstract_ops.get(host, set, add_atom) catch return false;
+    defer gc.drop(host.heap, adder);
+    if (!value.is_callable(adder, &host.heap.atoms)) {
+        host.throw_error(.type_error, "WeakSet adder is not callable");
+        return false;
+    }
+    var iter = (abstract_ops.get_iterator(host, iterable) catch return false) orelse {
+        host.throw_error(.type_error, "WeakSet constructor source is not iterable");
+        return false;
+    };
+    defer iter.deinit(host.heap);
+    const direct = adder.is(.native) and adder.as_native() == &ws_add;
+    const arr = if (direct) data_array(host, set) orelse return false else null;
+    var i: usize = 0;
+    while (i < limits.array_len_max) : (i += 1) {
+        const maybe_value = abstract_ops.iterator_next_value(host, &iter) catch {
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        const v = maybe_value orelse return true;
+        if (arr) |a| {
+            if (!can_be_held_weakly(v)) {
+                gc.drop(host.heap, v);
+                host.throw_error(.type_error, "Invalid value used in WeakSet");
+                abstract_ops.iterator_close_abrupt(host, &iter);
+                return false;
+            }
+            if (index_of(a, v) == null) {
+                arr_push(host.heap, a, v) catch {
+                    gc.drop(host.heap, v);
+                    abstract_ops.iterator_close_abrupt(host, &iter);
+                    return false;
+                };
+            }
+            gc.drop(host.heap, v);
+            continue;
+        }
+        const r = host.call_with_this(adder, set, &.{v}) catch {
+            gc.drop(host.heap, v);
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        gc.drop(host.heap, r);
+        gc.drop(host.heap, v);
+    }
+    const extra = abstract_ops.iterator_next_value(host, &iter) catch {
+        abstract_ops.iterator_close_abrupt(host, &iter);
+        return false;
+    };
+    if (extra == null) return true;
+    gc.drop(host.heap, extra.?);
+    host.throw_error(.range_error, "WeakSet constructor source exceeds the element limit");
+    abstract_ops.iterator_close_abrupt(host, &iter);
+    return false;
+}
+
 fn js_weakset_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const obj = value.new_object(host.heap) catch return Value.undef;
@@ -167,21 +213,22 @@ fn js_weakset_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
         gc.drop(host.heap, Value.ref(obj));
         return Value.undef;
     };
-    if (args.len >= 1 and args[0].is(.array)) {
-        for (args[0].as(Array).items) |elem| {
-            if (!can_be_held_weakly(elem)) {
-                gc.drop(host.heap, Value.ref(obj)); // drops the data array + its elements
-                host.throw_error(.type_error, "Invalid value used in WeakSet");
-                return Value.undef;
-            }
-            if (index_of(arr, elem) != null) continue;
-            arr_push(host.heap, arr, elem) catch {
-                gc.drop(host.heap, Value.ref(obj));
-                return Value.undef;
-            };
+    if (args.len >= 1 and !args[0].is(.undef) and !args[0].is(.nul)) {
+        if (!weakset_seed_iterable(host, Value.ref(obj), args[0])) {
+            gc.drop(host.heap, Value.ref(obj));
+            return Value.undef;
         }
     }
     return Value.ref(obj);
+}
+
+fn define_data(heap: *gc.Heap, obj: *Object, name: []const u8, v: Value) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(v);
+    value.define(heap, obj, key, v, value.attr_configurable) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
 }
 
 pub fn build_weakset_proto(heap: *gc.Heap) gc.Error!*Object {
@@ -202,7 +249,15 @@ pub fn build_weakset_proto(heap: *gc.Heap) gc.Error!*Object {
 pub fn build_weakset(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, o, fp);
     try o.set_named(heap, value.construct_handler_key, Value.from_native(&js_weakset_construct));
+    try define_data(heap, o, "length", Value.num(0));
+    const name = try value.new_string(heap, "WeakSet");
+    define_data(heap, o, "name", Value.ref(name)) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
+    gc.drop(heap, Value.ref(name));
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on WeakSet.prototype
     o.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
         gc.drop(heap, Value.ref(proto));
@@ -213,7 +268,7 @@ pub fn build_weakset(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(o));
         return e;
     };
-    assert(o.shape.prop_count == 2);
+    assert(o.shape.prop_count == 4);
     return o;
 }
 
@@ -264,6 +319,11 @@ test "WeakSet: the constructor + core methods match the oracle on both backends"
     // both backends must agree and the heap returns to baseline.
     const cases = [_][2][]const u8{
         .{ "String(typeof new WeakSet())", "object" },
+        .{ "typeof WeakSet", "function" },
+        .{ "WeakSet.name", "WeakSet" },
+        .{ "String(WeakSet.length)", "0" },
+        .{ "String(Object.getPrototypeOf(WeakSet)===Function.prototype)", "true" },
+        .{ "String(new WeakSet(null).has({}))", "false" },
         .{ "var o={}; var s=new WeakSet(); s.add(o); String(s.has(o))", "true" },
         .{ "var s=new WeakSet(); String(s.has({}))", "false" },
         .{ "var o={}; var s=new WeakSet(); s.add(o); String(s.delete(o))", "true" },
@@ -290,13 +350,28 @@ test "WeakSet: the constructor + core methods match the oracle on both backends"
         .{ "String(WeakSet.prototype.constructor===WeakSet)", "true" },
         // an array of objects seeds the set.
         .{ "var o={}; String(new WeakSet([o]).has(o))", "true" },
+        .{
+            "(function(){var o={};var c=0;var a=WeakSet.prototype.add;" ++
+                "WeakSet.prototype.add=function(v){c=c+1;return a.call(this,v)};" ++
+                "new WeakSet([o]);WeakSet.prototype.add=a;return String(c)})()",
+            "1",
+        },
+        .{ "var k=Symbol(); String(new WeakSet([k]).has(k))", "true" },
         // a seed entry that cannot be held weakly throws, caught here.
         .{ "var e=0; try{new WeakSet([1]);}catch(x){e=1;} String(e)", "1" },
         // generic receivers via Function.prototype.call on the first-class native methods.
-        .{ "var o={}; var s=new WeakSet(); WeakSet.prototype.add.call(s,o); String(s.has(o))", "true" },
+        .{
+            "var o={}; var s=new WeakSet();" ++
+                "WeakSet.prototype.add.call(s,o); String(s.has(o))",
+            "true",
+        },
         .{ "var o={}; var s=new WeakSet([o]); String(WeakSet.prototype.has.call(s,o))", "true" },
         // bind fixes the WeakSet receiver, so the bound method mutates it on a later bare call.
-        .{ "var o={}; var s=new WeakSet(); var add=s.add.bind(s); add(o); String(s.has(o))", "true" },
+        .{
+            "var o={}; var s=new WeakSet();" ++
+                "var add=s.add.bind(s); add(o); String(s.has(o))",
+            "true",
+        },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
