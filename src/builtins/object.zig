@@ -1151,12 +1151,19 @@ fn array_define_property(
         return true;
     }
     if (canonical_index(name)) |idx| {
-        if (common.descriptor_is_accessor(dd)) return false;
+        if (common.descriptor_is_accessor(dd) and
+            (dd.present & value.attr_configurable == 0 or
+                dd.flags & value.attr_configurable == 0)) return false;
         if (idx >= limits.array_len_max) {
             host.throw_error(.range_error, "Array length exceeds implementation limit");
             return error.InvalidArrayLength;
         }
         if (idx >= arr.items.len) try value.resize_array(host.heap, arr, idx + 1);
+        if (common.descriptor_is_accessor(dd)) {
+            const props = try value.array_props(host.heap, arr);
+            const key = try host.heap.atoms.intern(host.heap.gpa, name);
+            return common.validate_and_apply_descriptor(host.heap, props, key, dd);
+        }
         const v = if (dd.has_value) dd.value else Value.undef;
         gc.dup(v);
         const old = arr.items[idx];

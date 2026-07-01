@@ -981,6 +981,22 @@ inline fn elem_at(arr: *const Array, i: usize) Value {
     return if (i < arr.items.len) arr.items[i] else Value.undef;
 }
 
+fn array_index_prop_atom(host: *Host, arr: *const Array, i: usize) ?u32 {
+    const props = arr.props orelse return null;
+    const atom = object_index_atom(host, i) orelse return null;
+    return if (props.shape.find_slot_flags(atom) != null) atom else null;
+}
+
+fn array_live_elem(host: *Host, recv: Value, arr: *const Array, i: usize) !?Value {
+    if (array_index_prop_atom(host, arr, i)) |atom| {
+        return try host.get_property(recv, atom);
+    }
+    if (i >= arr.items.len) return null;
+    const elem = arr.items[i];
+    gc.dup(elem);
+    return elem;
+}
+
 fn object_array_like_len(host: *Host, src: Value) ?usize {
     const len_f = abstract_ops.length_of_array_like(host, src) catch |e| {
         stage_coercion_throw(host, e);
@@ -1035,10 +1051,14 @@ fn array_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
     var i: usize = 0;
     while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
-        const elem = elem_at(arr, i);
+        const elem = (array_live_elem(host, recv.val, arr, i) catch return Value.undef) orelse
+            continue;
         const cb = &.{ elem, Value.num(@floatFromInt(i)), callback_receiver(recv) };
-        const r = host.call_with_this(callback, this_arg, cb) catch
-            return Value.undef; // a throw stops iteration; nothing partial to release
+        const r = host.call_with_this(callback, this_arg, cb) catch {
+            gc.drop(host.heap, elem);
+            return Value.undef;
+        };
+        gc.drop(host.heap, elem);
         gc.drop(host.heap, r); // forEach ignores the callback's result
     }
     return Value.undef;
@@ -1058,17 +1078,26 @@ fn array_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
     var built: usize = 0;
     while (built < len) : (built += 1) {
         assert(built < limits.array_len_max);
-        const elem = elem_at(arr, built);
+        const elem = (array_live_elem(host, recv.val, arr, built) catch {
+            for (out[0..built]) |v| gc.drop(host.heap, v);
+            host.heap.gpa.free(out);
+            return Value.undef;
+        }) orelse {
+            out[built] = Value.undef;
+            continue;
+        };
         const r = host.call_with_this(
             callback,
             this_arg,
             &.{ elem, Value.num(@floatFromInt(built)), callback_receiver(recv) },
         ) catch {
+            gc.drop(host.heap, elem);
             // A throw mid-map releases the results built so far and the buffer.
             for (out[0..built]) |v| gc.drop(host.heap, v);
             host.heap.gpa.free(out);
             return Value.undef;
         };
+        gc.drop(host.heap, elem);
         out[built] = r; // the owned result transfers into the new array
     }
     return array_of(host.heap, out);
@@ -1089,8 +1118,11 @@ fn array_filter(ctx: *anyopaque, this: Value, args: []const Value) Value {
     var i: usize = 0;
     while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
-        const elem = elem_at(arr, i);
-        gc.dup(elem); // own a ref across the callback: it may drop this element's last array slot
+        const elem = (array_live_elem(host, recv.val, arr, i) catch {
+            for (out[0..kept]) |v| gc.drop(host.heap, v);
+            host.heap.gpa.free(out);
+            return Value.undef;
+        }) orelse continue;
         const cb = &.{ elem, Value.num(@floatFromInt(i)), callback_receiver(recv) };
         const r = host.call_with_this(callback, this_arg, cb) catch {
             gc.drop(host.heap, elem); // release the held ref on a throw
@@ -1131,27 +1163,32 @@ fn array_reduce(ctx: *anyopaque, this: Value, args: []const Value) Value {
         acc = args[1];
         gc.dup(acc); // we own the accumulator
     } else {
-        // No initial value: the accumulator seeds from the first element. An empty array with
-        // no initial value is the spec's TypeError, staged on the host throw channel; the VM
-        // re-raises it as a catchable exception.
-        if (len == 0) {
+        while (i < len) : (i += 1) {
+            if ((array_live_elem(host, recv.val, arr, i) catch return Value.undef)) |elem| {
+                acc = elem;
+                i += 1;
+                break;
+            }
+        } else {
             host.throw_error(.type_error, "Reduce of empty array with no initial value");
             return Value.undef;
         }
-        acc = arr.items[0];
-        gc.dup(acc);
-        i = 1;
     }
     while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
-        const elem = elem_at(arr, i);
+        const elem = (array_live_elem(host, recv.val, arr, i) catch {
+            gc.drop(host.heap, acc);
+            return Value.undef;
+        }) orelse continue;
         const r = host.call_value(
             callback,
             &.{ acc, elem, Value.num(@floatFromInt(i)), callback_receiver(recv) },
         ) catch {
+            gc.drop(host.heap, elem);
             gc.drop(host.heap, acc); // release the in-flight accumulator on a throw
             return Value.undef;
         };
+        gc.drop(host.heap, elem);
         gc.drop(host.heap, acc); // the prior accumulator is replaced
         acc = r; // the owned result becomes the new accumulator
     }
@@ -1193,10 +1230,15 @@ fn array_some(ctx: *anyopaque, this: Value, args: []const Value) Value {
     var i: usize = 0;
     while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
-        const elem = elem_at(arr, i);
+        const elem = (array_live_elem(host, recv.val, arr, i) catch return Value.undef) orelse
+            continue;
         const cb = &.{ elem, Value.num(@floatFromInt(i)), callback_receiver(recv) };
-        const r = host.call_with_this(callback, this_arg, cb) catch return Value.undef;
+        const r = host.call_with_this(callback, this_arg, cb) catch {
+            gc.drop(host.heap, elem);
+            return Value.undef;
+        };
         const truthy = r.is_truthy();
+        gc.drop(host.heap, elem);
         gc.drop(host.heap, r);
         if (truthy) return Value.from_bool(true);
     }
@@ -1238,10 +1280,15 @@ fn array_every(ctx: *anyopaque, this: Value, args: []const Value) Value {
     var i: usize = 0;
     while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
-        const elem = elem_at(arr, i);
+        const elem = (array_live_elem(host, recv.val, arr, i) catch return Value.undef) orelse
+            continue;
         const cb = &.{ elem, Value.num(@floatFromInt(i)), callback_receiver(recv) };
-        const r = host.call_with_this(callback, this_arg, cb) catch return Value.undef;
+        const r = host.call_with_this(callback, this_arg, cb) catch {
+            gc.drop(host.heap, elem);
+            return Value.undef;
+        };
         const truthy = r.is_truthy();
+        gc.drop(host.heap, elem);
         gc.drop(host.heap, r);
         if (!truthy) return Value.from_bool(false);
     }
@@ -1422,25 +1469,35 @@ fn array_reduce_right(ctx: *anyopaque, this: Value, args: []const Value) Value {
         gc.dup(acc); // we own the accumulator
         i = @as(isize, @intCast(len)) - 1;
     } else {
-        if (len == 0) {
+        i = @as(isize, @intCast(len)) - 1;
+        while (i >= 0) : (i -= 1) {
+            const idx: usize = @intCast(i);
+            if ((array_live_elem(host, recv.val, arr, idx) catch return Value.undef)) |elem| {
+                acc = elem;
+                i -= 1;
+                break;
+            }
+        } else {
             host.throw_error(.type_error, "Reduce of empty array with no initial value");
             return Value.undef;
         }
-        acc = arr.items[len - 1];
-        gc.dup(acc);
-        i = @as(isize, @intCast(len)) - 2;
     }
     while (i >= 0) : (i -= 1) {
         assert(i < @as(isize, @intCast(limits.array_len_max)));
         const idx: usize = @intCast(i);
-        const elem = elem_at(arr, idx);
+        const elem = (array_live_elem(host, recv.val, arr, idx) catch {
+            gc.drop(host.heap, acc);
+            return Value.undef;
+        }) orelse continue;
         const r = host.call_value(
             callback,
             &.{ acc, elem, Value.num(@floatFromInt(idx)), callback_receiver(recv) },
         ) catch {
+            gc.drop(host.heap, elem);
             gc.drop(host.heap, acc); // release the in-flight accumulator on a throw
             return Value.undef;
         };
+        gc.drop(host.heap, elem);
         gc.drop(host.heap, acc); // the prior accumulator is replaced
         acc = r; // the owned result becomes the new accumulator
     }
