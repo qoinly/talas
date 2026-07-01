@@ -243,7 +243,7 @@ fn object_delete_index_if_present(host: *Host, obj: *Object, idx: u64) bool {
 // outside [1e-6, 1e21). A Symbol argument is still staged as the spec's ToNumber/ToString
 // TypeError HERE: the abstract ToNumber/ToString yield NaN/"Symbol(desc)" until symbols land, so
 // the throw must originate in this subset (an object whose valueOf RETURNS a symbol is the same
-// spec TypeError, likewise deferred to when the abstract layer learns to throw on symbols).
+// spec TypeError, likewise left here until the abstract layer learns to throw on symbols).
 
 // Bridge a coercion error from an abstract op onto the host throw channel, so the native's
 // "return its default" path is re-raised by the VM as a CATCHABLE exception. host.to_primitive /
@@ -1914,7 +1914,6 @@ fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value)) bool {
             }
             return true;
         }
-        const o = src.as(Object);
         // 7.3.20 LengthOfArrayLike = ToLength(Get(O,"length")): the read is getter-aware and the
         // length coerces through the shared ToPrimitive (a thrown valueOf PROPAGATES; a symbol or
         // no-primitive length is the spec's TypeError; ToLength clamps to [0, 2^53-1]).
@@ -1930,8 +1929,10 @@ fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value)) bool {
             assert(i < limits.array_len_max);
             var buf: [24]u8 = undefined;
             const key = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return false;
-            const v = o.get_named(&host.heap.atoms, key); // undef for an absent index
-            gc.dup(v);
+            const v = if (host.heap.atoms.lookup(key)) |atom|
+                host.get_property(src, atom) catch return false
+            else
+                Value.undef;
             list.append(gpa, v) catch {
                 gc.drop(host.heap, v);
                 return false;
