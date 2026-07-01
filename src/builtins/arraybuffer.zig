@@ -1,5 +1,5 @@
-//! Minimal ArrayBuffer/DataView surface backed by a hidden compact byte buffer. It is deliberately
-//! fixed-length only: resizable/detached/BigInt paths stay out of subset.
+//! Minimal ArrayBuffer/SharedArrayBuffer/DataView surface backed by hidden compact byte buffers.
+//! It is deliberately fixed-length only: resizable/detached/BigInt paths stay out of subset.
 
 const std = @import("std");
 const value = @import("../value.zig");
@@ -16,6 +16,7 @@ const Host = host_iface.Host;
 const Globals = host_iface.Globals;
 
 const ab_data_key = "\x00arraybuffer_data";
+const sab_data_key = "\x00sharedarraybuffer_data";
 const dv_buffer_key = "\x00dataview_buffer";
 const dv_offset_key = "\x00dataview_offset";
 const dv_length_key = "\x00dataview_length";
@@ -40,8 +41,23 @@ fn data_buffer(host: *Host, buffer: Value) ?*ByteBuffer {
     return if (data.is(.byte_buffer)) data.as(ByteBuffer) else null;
 }
 
+fn shared_data_buffer(host: *Host, buffer: Value) ?*ByteBuffer {
+    if (!buffer.is(.object)) return null;
+    const data = buffer.as(Object).get_named(&host.heap.atoms, sab_data_key);
+    return if (data.is(.byte_buffer)) data.as(ByteBuffer) else null;
+}
+
+fn raw_data_buffer(host: *Host, buffer: Value) ?*ByteBuffer {
+    return data_buffer(host, buffer) orelse shared_data_buffer(host, buffer);
+}
+
 fn buffer_byte_length(host: *Host, this: Value) ?usize {
     const data = data_buffer(host, this) orelse return null;
+    return data.bytes.len;
+}
+
+fn shared_buffer_byte_length(host: *Host, this: Value) ?usize {
+    const data = shared_data_buffer(host, this) orelse return null;
     return data.bytes.len;
 }
 
@@ -52,7 +68,7 @@ fn is_array_buffer(host: *Host, v: Value) bool {
 fn is_data_view(host: *Host, v: Value) bool {
     if (!v.is(.object)) return false;
     const b = v.as(Object).get_named(&host.heap.atoms, dv_buffer_key);
-    return is_array_buffer(host, b);
+    return raw_data_buffer(host, b) != null;
 }
 
 fn define_data(heap: *gc.Heap, obj: *Object, name: []const u8, v: Value) gc.Error!void {
@@ -80,6 +96,30 @@ fn make_array_buffer(host: *Host, len: usize) ?*Object {
         return null;
     };
     define_data(host.heap, obj, ab_data_key, Value.ref(data)) catch {
+        gc.drop(host.heap, Value.ref(data));
+        gc.drop(host.heap, Value.ref(obj));
+        return null;
+    };
+    gc.drop(host.heap, Value.ref(data));
+    return obj;
+}
+
+fn make_shared_array_buffer(host: *Host, len: usize) ?*Object {
+    if (len > limits.array_len_max) {
+        host.throw_error(.range_error, "SharedArrayBuffer length exceeds implementation limit");
+        return null;
+    }
+    const obj = value.new_object(host.heap) catch return null;
+    const data = value.new_byte_buffer(host.heap, len) catch {
+        gc.drop(host.heap, Value.ref(obj));
+        return null;
+    };
+    set_ctor_proto(host, obj, "SharedArrayBuffer") catch {
+        gc.drop(host.heap, Value.ref(data));
+        gc.drop(host.heap, Value.ref(obj));
+        return null;
+    };
+    define_data(host.heap, obj, sab_data_key, Value.ref(data)) catch {
         gc.drop(host.heap, Value.ref(data));
         gc.drop(host.heap, Value.ref(obj));
         return null;
@@ -150,6 +190,58 @@ fn arraybuffer_byte_length(ctx: *anyopaque, this: Value, _: []const Value) Value
     return Value.num(@floatFromInt(len));
 }
 
+fn sharedarraybuffer_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const len = arg_to_index(host, common.arg_at(args, 0)) orelse return Value.undef;
+    const obj = make_shared_array_buffer(host, len) orelse return Value.undef;
+    return Value.ref(obj);
+}
+
+fn sharedarraybuffer_call(ctx: *anyopaque, _: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    host.throw_error(.type_error, "SharedArrayBuffer constructor requires new");
+    return Value.undef;
+}
+
+fn sharedarraybuffer_byte_length(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const len = shared_buffer_byte_length(host, this) orelse {
+        host.throw_error(
+            .type_error,
+            "SharedArrayBuffer.prototype.byteLength called on non-SharedArrayBuffer",
+        );
+        return Value.undef;
+    };
+    return Value.num(@floatFromInt(len));
+}
+
+fn sharedarraybuffer_slice(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const src = shared_data_buffer(host, this) orelse {
+        host.throw_error(
+            .type_error,
+            "SharedArrayBuffer.prototype.slice called on non-SharedArrayBuffer",
+        );
+        return Value.undef;
+    };
+    const len = src.bytes.len;
+    const start_n = if (args.len >= 1)
+        (abstract_ops.to_integer_or_infinity(host, args[0]) catch return Value.undef)
+    else
+        0;
+    const end_n = if (args.len >= 2 and !args[1].is(.undef))
+        (abstract_ops.to_integer_or_infinity(host, args[1]) catch return Value.undef)
+    else
+        @as(f64, @floatFromInt(len));
+    const first = clamp(start_n, len);
+    const final = clamp(end_n, len);
+    const out_len = if (final > first) final - first else 0;
+    const out = make_shared_array_buffer(host, out_len) orelse return Value.undef;
+    const dst = shared_data_buffer(host, Value.ref(out)).?;
+    @memcpy(dst.bytes, src.bytes[first..][0..out_len]);
+    return Value.ref(out);
+}
+
 fn clamp(n: f64, len: usize) usize {
     const flen: f64 = @floatFromInt(len);
     if (n < 0) {
@@ -166,7 +258,7 @@ fn view_parts(host: *Host, this: Value) ?ViewParts {
     if (!this.is(.object)) return null;
     const o = this.as(Object);
     const buffer = o.get_named(&host.heap.atoms, dv_buffer_key);
-    const data = data_buffer(host, buffer) orelse return null;
+    const data = raw_data_buffer(host, buffer) orelse return null;
     const off = o.get_named(&host.heap.atoms, dv_offset_key);
     const len = o.get_named(&host.heap.atoms, dv_length_key);
     if (!off.is(.number) or !len.is(.number)) return null;
@@ -201,7 +293,7 @@ fn make_data_view(host: *Host, buffer: Value, offset: usize, len: usize) ?*Objec
 fn dataview_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const buffer = common.arg_at(args, 0);
-    const data = data_buffer(host, buffer) orelse {
+    const data = raw_data_buffer(host, buffer) orelse {
         host.throw_error(.type_error, "DataView buffer must be an ArrayBuffer");
         return Value.undef;
     };
@@ -401,7 +493,7 @@ fn dataview_buffer_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
         return Value.undef;
     }
     const b = this.as(Object).get_named(&host.heap.atoms, dv_buffer_key);
-    if (!is_array_buffer(host, b)) {
+    if (raw_data_buffer(host, b) == null) {
         host.throw_error(.type_error, "DataView.prototype.buffer called on non-DataView");
         return Value.undef;
     }
@@ -453,6 +545,14 @@ fn build_arraybuffer_proto(heap: *gc.Heap) gc.Error!*Object {
     errdefer gc.drop(heap, Value.ref(p));
     try p.set_named(heap, "slice", Value.from_native(&arraybuffer_slice));
     try define_accessor(heap, p, "byteLength", Value.from_native(&arraybuffer_byte_length));
+    return p;
+}
+
+fn build_sharedarraybuffer_proto(heap: *gc.Heap) gc.Error!*Object {
+    const p = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(p));
+    try p.set_named(heap, "slice", Value.from_native(&sharedarraybuffer_slice));
+    try define_accessor(heap, p, "byteLength", Value.from_native(&sharedarraybuffer_byte_length));
     return p;
 }
 
@@ -514,6 +614,21 @@ fn build_arraybuffer(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     return o;
 }
 
+fn build_sharedarraybuffer(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
+    const o = try value.new_object(heap);
+    errdefer gc.drop(heap, Value.ref(o));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, o, fp);
+    try o.set_named(heap, value.call_handler_key, Value.from_native(&sharedarraybuffer_call));
+    try o.set_named(
+        heap,
+        value.construct_handler_key,
+        Value.from_native(&sharedarraybuffer_construct),
+    );
+    try ctor_name(heap, o, "SharedArrayBuffer", 1);
+    try define_data(heap, o, "prototype", Value.ref(proto));
+    return o;
+}
+
 fn build_dataview(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
@@ -528,19 +643,27 @@ fn build_dataview(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
 pub fn register_arraybuffer(globals: *Globals, heap: *gc.Heap) !void {
     const ab_proto = try build_arraybuffer_proto(heap);
     errdefer gc.drop(heap, Value.ref(ab_proto));
+    const sab_proto = try build_sharedarraybuffer_proto(heap);
+    errdefer gc.drop(heap, Value.ref(sab_proto));
     const dv_proto = try build_dataview_proto(heap);
     errdefer gc.drop(heap, Value.ref(dv_proto));
     const ab = try build_arraybuffer(heap, ab_proto);
     var owns_ab = true;
     errdefer if (owns_ab) gc.drop(heap, Value.ref(ab));
+    const sab = try build_sharedarraybuffer(heap, sab_proto);
+    var owns_sab = true;
+    errdefer if (owns_sab) gc.drop(heap, Value.ref(sab));
     const dv = try build_dataview(heap, dv_proto);
     var owns_dv = true;
     errdefer if (owns_dv) gc.drop(heap, Value.ref(dv));
     owns_ab = false;
     try host_iface.define_global(globals, heap, "ArrayBuffer", Value.ref(ab));
+    owns_sab = false;
+    try host_iface.define_global(globals, heap, "SharedArrayBuffer", Value.ref(sab));
     owns_dv = false;
     try host_iface.define_global(globals, heap, "DataView", Value.ref(dv));
     gc.drop(heap, Value.ref(ab_proto));
+    gc.drop(heap, Value.ref(sab_proto));
     gc.drop(heap, Value.ref(dv_proto));
 }
 
@@ -570,6 +693,17 @@ test "ArrayBuffer/DataView basic bytes match both backends" {
             "1.5",
         },
         .{ "String(ArrayBuffer.isView(new DataView(new ArrayBuffer(1))))", "true" },
+        .{ "var b=new SharedArrayBuffer(4);String(b.byteLength)", "4" },
+        .{
+            "var b=new SharedArrayBuffer(2);var v=new DataView(b);" ++
+                "v.setUint8(0,7);String(v.getUint8(0))",
+            "7",
+        },
+        .{
+            "var b=new SharedArrayBuffer(2);var v=new DataView(b);v.setUint8(1,9);" ++
+                "String(new DataView(b.slice(1)).getUint8(0))",
+            "9",
+        },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
