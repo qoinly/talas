@@ -359,6 +359,69 @@ fn array_pop(ctx: *anyopaque, this: Value, _: []const Value) Value {
 fn array_shift(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!this.is(.array)) {
+        if (this.is(.string)) {
+            host.throw_error(.type_error, "Array.prototype.shift cannot modify a string");
+            return Value.undef;
+        }
+        if (this.is(.object)) {
+            const len_f = abstract_ops.length_of_array_like(host, this) catch |e| {
+                stage_coercion_throw(host, e);
+                return Value.undef;
+            };
+            const obj = this.as(Object);
+            const len: u64 = @intFromFloat(len_f);
+            if (len > limits.array_len_max) return Value.undef;
+            if (len == 0) {
+                if (!object_set_length(host, obj, 0)) return Value.undef;
+                return Value.undef;
+            }
+            var first = Value.undef;
+            if (object_lookup_index_atom(host, 0)) |first_key| {
+                if (abstract_ops.has_property(host.heap, obj, first_key)) {
+                    first = abstract_ops.get(host, this, first_key) catch |e| {
+                        stage_coercion_throw(host, e);
+                        return Value.undef;
+                    };
+                }
+            }
+            var k: u64 = 1;
+            while (k < len) : (k += 1) {
+                const to = k - 1;
+                if (object_lookup_index_atom(host, k)) |from_key| {
+                    if (!abstract_ops.has_property(host.heap, obj, from_key)) {
+                        if (!object_delete_index_if_present(host, obj, to)) {
+                            gc.drop(host.heap, first);
+                            return Value.undef;
+                        }
+                        continue;
+                    }
+                    const elem = abstract_ops.get(host, this, from_key) catch |e| {
+                        gc.drop(host.heap, first);
+                        stage_coercion_throw(host, e);
+                        return Value.undef;
+                    };
+                    const ok = object_set_index(host, obj, to, elem);
+                    gc.drop(host.heap, elem);
+                    if (!ok) {
+                        gc.drop(host.heap, first);
+                        return Value.undef;
+                    }
+                } else if (!object_delete_index_if_present(host, obj, to)) {
+                    gc.drop(host.heap, first);
+                    return Value.undef;
+                }
+            }
+            if (!object_delete_index_if_present(host, obj, len - 1)) {
+                gc.drop(host.heap, first);
+                return Value.undef;
+            }
+            if (!object_set_length(host, obj, len - 1)) {
+                gc.drop(host.heap, first);
+                return Value.undef;
+            }
+            return first;
+        }
+        if (value.is_coercible_primitive(this)) return Value.undef;
         _ = nullish_throws(host, this); // a nullish receiver stages a TypeError; else degrade
         return Value.undef;
     }
@@ -401,6 +464,7 @@ fn array_unshift(ctx: *anyopaque, this: Value, args: []const Value) Value {
             }
             const obj = this.as(Object);
             if (arg_count > 0) {
+                if (len > limits.array_len_max) return Value.undef;
                 var k = len;
                 while (k > 0) {
                     k -= 1;
@@ -2088,6 +2152,12 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         .{ "var o={length:2}; Array.prototype.push.call(o,'z'); o.length=2;" ++
             " var seed={}; Array.prototype.push.call(seed,'q','r');" ++
             " Array.prototype.unshift.call(o,'a'); String('2' in o)", "false" },
+        .{ "var o={}; Array.prototype.push.call(o,'a','b');" ++
+            " var v=Array.prototype.shift.call(o);" ++
+            " v+':'+o.length+':'+o[0]+':'+String('1' in o)", "a:1:b:false" },
+        .{ "String(Array.prototype.shift.call(true))", "undefined" },
+        .{ "var s='no'; try { Array.prototype.shift.call('abc') }" ++
+            " catch(e) { s=e.name } s", "TypeError" },
         // toString / toLocaleString delegate to join.
         .{ "[1,2,3].toString()", "1,2,3" },
         .{ "[1,2,3].toLocaleString()", "1,2,3" },
