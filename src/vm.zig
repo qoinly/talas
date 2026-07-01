@@ -1878,6 +1878,11 @@ pub const Vm = struct {
         const param_count = clo.proto.param_count;
         assert(param_count <= clo.proto.chunk.local_count);
         assert(args.len <= limits.call_args_max);
+        const arguments_obj = if (clo.proto.arguments_slot != std.math.maxInt(u32))
+            Value.ref(try value.new_arguments_object(self.heap, args))
+        else
+            Value.undef;
+        errdefer gc.drop(self.heap, arguments_obj);
         // prefill = param_count: push_frame skips zeroing the param slots, and the loop
         // below fills every one of [0..param_count) (an arg or undef) before any read.
         try self.push_frame(
@@ -1890,6 +1895,11 @@ pub const Vm = struct {
             is_construct,
         );
         const base = self.frames[self.fp - 1].locals_base;
+        if (clo.proto.arguments_slot != std.math.maxInt(u32)) {
+            assert(clo.proto.arguments_slot < clo.proto.chunk.local_count);
+            assert(clo.proto.arguments_slot >= param_count);
+            self.locals[base + clo.proto.arguments_slot] = arguments_obj;
+        }
         var i: u32 = 0;
         while (i < param_count) : (i += 1) {
             self.locals[base + i] = if (i < args.len) args[i] else Value.undef;

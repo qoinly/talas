@@ -290,6 +290,7 @@ pub const FnProto = struct {
     chunk: Chunk,
     param_count: u32,
     capture_count: u32,
+    arguments_slot: u32 = std.math.maxInt(u32),
     // A generator function's call builds a suspendable coroutine instead of
     // running the body; its frame can yield.
     is_generator: bool = false,

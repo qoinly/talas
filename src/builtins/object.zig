@@ -135,6 +135,7 @@ fn object_brand_tag(host: *Host, o: *const Object) []const u8 {
     if (has_internal_slot(host, o, "\x00number_data")) return "[object Number]";
     if (has_internal_slot(host, o, "\x00string_data")) return "[object String]";
     if (has_internal_slot(host, o, "\x00date")) return "[object Date]";
+    if (has_internal_slot(host, o, value.arguments_data_key)) return "[object Arguments]";
     return "[object Object]";
 }
 

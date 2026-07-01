@@ -359,6 +359,7 @@ pub fn object_call_handler(o: *const Object, atoms: *const atom.AtomTable) ?Nati
 /// while a constructable one (Array, Object) routes `new X(...)` to this handler. A leading NUL
 /// keeps the key unreachable from any identifier the lexer accepts.
 pub const construct_handler_key = "\x00construct";
+pub const arguments_data_key = "\x00arguments";
 
 /// The native construct handler of a constructable host object, or null for one that is not
 /// constructable. Lets the VMs route `new X(...)` to a host native that builds the instance.
@@ -814,6 +815,30 @@ pub fn resize_array(heap: *gc.Heap, arr: *Array, new_len: usize) gc.Error!void {
     const grown = try heap.gpa.realloc(arr.items, new_len);
     @memset(grown[old_len..new_len], Value.undef);
     arr.items = grown;
+}
+
+fn object_set_dup(heap: *gc.Heap, obj: *Object, key: u32, v: Value, flags: u8) gc.Error!void {
+    gc.dup(v);
+    define(heap, obj, key, v, flags) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
+}
+
+pub fn new_arguments_object(heap: *gc.Heap, args: []const Value) gc.Error!*Object {
+    const obj = try new_object_sized(heap, @intCast(args.len + 2));
+    errdefer gc.drop(heap, Value.ref(obj));
+    const len_key = try heap.atoms.intern(heap.gpa, "length");
+    try define(heap, obj, len_key, Value.num(@floatFromInt(args.len)), attr_default);
+    var buf: [24]u8 = undefined;
+    for (args, 0..) |arg, i| {
+        const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return error.OutOfMemory;
+        const key = try heap.atoms.intern(heap.gpa, name);
+        try object_set_dup(heap, obj, key, arg, attr_default);
+    }
+    const brand_key = try heap.atoms.intern(heap.gpa, arguments_data_key);
+    try define(heap, obj, brand_key, Value.undef, attr_writable | attr_configurable);
+    return obj;
 }
 
 /// A fresh array holding shallow copies of `src.items[start..]` - the array-destructuring rest

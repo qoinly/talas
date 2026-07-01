@@ -1350,6 +1350,11 @@ pub const VmReg = struct {
         const pc = clo.proto.param_count;
         assert(pc <= clo.proto.chunk.reg_count);
         assert(args.len <= limits.call_args_max);
+        const arguments_obj = if (clo.proto.arguments_slot != std.math.maxInt(u32))
+            Value.ref(try value.new_arguments_object(self.heap, args))
+        else
+            Value.undef;
+        errdefer gc.drop(self.heap, arguments_obj);
         try self.push_frame(
             &clo.proto.chunk,
             clo.captures,
@@ -1361,6 +1366,11 @@ pub const VmReg = struct {
             is_construct,
         );
         const cb = self.frames[self.fp - 1].reg_base;
+        if (clo.proto.arguments_slot != std.math.maxInt(u32)) {
+            assert(clo.proto.arguments_slot < clo.proto.chunk.reg_count);
+            assert(clo.proto.arguments_slot >= pc);
+            self.reg[cb + clo.proto.arguments_slot] = arguments_obj;
+        }
         var i: u32 = 0;
         while (i < pc) : (i += 1) {
             // MOVE (no dup): the callee window above is disjoint from the args below it.
