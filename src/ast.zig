@@ -63,6 +63,10 @@ pub const Expr = union(enum) {
     // `super(args)` inside a derived constructor: run the parent constructor
     // on the current instance, then unlock `this`.
     super_call: []const *Expr,
+    // `super.name` in a method body: read the property off the home object's
+    // prototype. The call form `super.m(args)` desugars in the parser to
+    // `super.m` -> `.call(this, args)`; only the read node reaches codegen.
+    super_member: []const u8,
     // The synthesized default derived constructor's body: forward the incoming
     // arguments (the carried expression reads the arguments object) to the
     // parent constructor.

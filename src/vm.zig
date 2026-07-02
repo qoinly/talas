@@ -593,6 +593,11 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .super_get => {
+                try self.exec_super_get(frame);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .private_get => {
                 const key = self.pop();
                 const obj = self.pop();
@@ -1450,6 +1455,48 @@ pub const Vm = struct {
             gc.drop(self.heap, r);
         }
         self.push(Value.undef);
+    }
+
+    // The frame's home object: the prototype (or constructor) the running
+    // method was defined on, stashed at definition. Absent outside a class
+    // method (a REAL TypeError - super never resolves silently).
+    fn super_home(self: *Vm, frame: *Frame) Error!*value.Object {
+        const clo = frame.closure orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const props = clo.props orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const home = props.get_named(&self.heap.atoms, value.home_object_key);
+        if (!home.is(.object)) {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        }
+        return home.as(value.Object);
+    }
+
+    // super.name: read the property one level above the home object. A null
+    // prototype (or a never-interned name) reads undefined, per OrdinaryGet.
+    fn exec_super_get(self: *Vm, frame: *Frame) Error!void {
+        const key = self.pop();
+        defer gc.drop(self.heap, key);
+        const home = try self.super_home(frame);
+        const kp = self.heap.kind_proto;
+        const proto: ?*value.Object = home.shape.proto orelse blk: {
+            if (home == kp[@intFromEnum(value.Kind.object)]) break :blk null;
+            break :blk value.object_prototype(self.heap, home);
+        };
+        const p = proto orelse {
+            self.push(Value.undef);
+            return;
+        };
+        const atom_id = (try self.key_atom_lookup(key)) orelse {
+            self.push(Value.undef);
+            return;
+        };
+        self.push(try self.get_property(Value.ref(p), atom_id));
     }
 
     // The brand-checked private store obj.#x = value: the key must already be

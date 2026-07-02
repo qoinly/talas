@@ -863,6 +863,13 @@ const RegCompiler = struct {
             .array => |elems| try self.compile_array_to(elems, dst, depth),
             .set_prop => |sp| try self.compile_set_prop_to(sp.*, dst, depth),
             .set_index => |si| try self.compile_set_index_to(si.*, dst, depth),
+            .super_member => |name| {
+                const save = self.free_reg;
+                const k = try self.reserve_reg();
+                try self.emit(.r_make_string, k, try self.add_constant(.{ .bytes = name }), 0);
+                try self.emit(.r_super_get, dst, k, 0);
+                self.free_to(save);
+            },
             .private_member => |m| {
                 const save = self.free_reg;
                 const o = try self.operand_reg(m.object, null, depth + 1);

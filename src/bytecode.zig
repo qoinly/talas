@@ -59,6 +59,7 @@ pub const Op = enum(u8) {
     class_heritage, // pop the parent, peek the ctor: wire C.prototype onto parent.prototype
     super_call, // pop operand args; run the parent ctor on this frame's instance; unlock this
     super_forward, // run the parent ctor forwarding this frame's arguments object; unlock this
+    super_get, // pop the key; read it off the frame's home-object prototype chain
     private_get, // pop key then obj; brand-check the private key, push the property value
     private_set, // pop value, key, obj; brand-check, store, push the value as the result
     init_accessor, // pop fn, key; merge into the accessor at [key] on the object at the top
@@ -174,6 +175,7 @@ pub const ROp = enum(u8) {
     r_class_heritage, // wire ctor reg[dst]'s prototype chain onto parent reg[a]
     r_super_call, // run the parent ctor with args reg[a..a+b] on this frame's instance
     r_super_forward, // run the parent ctor forwarding the arguments object reg[a]
+    r_super_get, // reg[dst] = the home-object prototype's property at key reg[a]
     r_private_get, // reg[dst] = brand-checked private read of reg[a] at key reg[b]
     r_private_set, // brand-checked private store reg[dst][reg[a]] = reg[b] (dst is READ)
     r_define_index, // DEFINE reg[dst][reg[a]] = reg[b] (a literal's computed entry)

@@ -5009,3 +5009,40 @@ test "classes: private fields, methods, accessors, statics, and the brand" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "classes: super member reads and calls through the home object" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "class A { m(){ return 'A:' + this.tag; } }" ++
+                " class B extends A { constructor(){ super(); this.tag = 'b'; }" ++
+                " m(){ return 'B+' + super.m(); } } new B().m()",
+            "B+A:b",
+        },
+        .{
+            "class A { get x(){ return 10; } }" ++
+                " class B extends A { read(){ return super.x; } } String(new B().read())",
+            "10",
+        },
+        .{
+            "class A { m(a, b){ return a + b; } }" ++
+                " class B extends A { m(){ return super.m(3, 4); } } String(new B().m())",
+            "7",
+        },
+        .{
+            "class C { m(){ return super.toString ? 'has' : 'none'; } } new C().m()",
+            "has",
+        },
+        .{
+            "class A { m(){ return 1; } } class B extends A { probe(){ return super.nope; } }" ++
+                " String(new B().probe())",
+            "undefined",
+        },
+        .{
+            "class A { static s(){ return 1; } } class B extends A { static t(){" ++
+                " return super.s(); } } var r = 'no'; try { B.t(); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}

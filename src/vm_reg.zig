@@ -856,6 +856,13 @@ pub const VmReg = struct {
                 ip = frame.ip;
                 continue :dispatch code[ip].op;
             },
+            .r_super_get => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                try self.exec_super_get_reg(frame, base + i.a, base + i.dst);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_private_get => {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -1970,6 +1977,42 @@ pub const VmReg = struct {
             gc.drop(self.heap, r);
         }
         self.write(dst, Value.undef);
+    }
+
+    // super.name: read the property one level above the frame's home object
+    // (stashed on the method at definition). Absent outside a class method is
+    // a REAL TypeError; a null prototype or never-interned name reads
+    // undefined, per OrdinaryGet. Mirrors the stack VM's exec_super_get.
+    fn exec_super_get_reg(self: *VmReg, frame: *RegFrame, key_reg: u32, dst: u32) Error!void {
+        const clo = frame.closure orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const props = clo.props orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const home_v = props.get_named(&self.heap.atoms, value.home_object_key);
+        if (!home_v.is(.object)) {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        }
+        const home = home_v.as(value.Object);
+        const kp = self.heap.kind_proto;
+        const proto: ?*value.Object = home.shape.proto orelse blk: {
+            if (home == kp[@intFromEnum(value.Kind.object)]) break :blk null;
+            break :blk value.object_prototype(self.heap, home);
+        };
+        const p = proto orelse {
+            self.write(dst, Value.undef);
+            return;
+        };
+        const atom_id = (try self.key_atom_lookup(self.reg[key_reg])) orelse {
+            self.write(dst, Value.undef);
+            return;
+        };
+        const result = try self.get_property(Value.ref(p), atom_id);
+        self.write(dst, result);
     }
 
     // An async call builds a coroutine owning a fresh result promise, drives it to the first

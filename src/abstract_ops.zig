@@ -368,6 +368,26 @@ fn stash_super(host: *Host, clo: *value.Closure, parent: Value) void {
     };
 }
 
+// A defined class-body member remembers its HOME - the prototype (instance
+// members) or the constructor (statics) - so `super.name` inside its body can
+// read one level up the chain. A hidden slot; a non-closure member (never
+// produced by the class lowering) is a no-op, as is an OOM (super.name then
+// reports the missing home as a TypeError, the graceful degradation).
+fn stash_home(host: *Host, member: Value, target: Value) void {
+    assert(!target.is(.undef));
+    if (!member.is(.closure)) return;
+    const props = value.closure_props(host.heap, member.as(value.Closure)) catch return;
+    gc.dup(target);
+    const key = host.heap.atoms.intern(host.heap.gpa, value.home_object_key) catch {
+        gc.drop(host.heap, target);
+        return;
+    };
+    value.define(host.heap, props, key, target, 0) catch {
+        gc.drop(host.heap, target);
+        return;
+    };
+}
+
 pub const ClassMemberKind = enum { method, getter, setter };
 
 /// Define one class-body member on its target - the prototype object (instance
@@ -391,6 +411,7 @@ pub fn define_class_member(
         },
     };
     const key_id = computed_key_id(host, key) orelse return;
+    stash_home(host, member, target);
     if (kind == .method) {
         gc.dup(member);
         const flags = value.attr_writable | value.attr_configurable;

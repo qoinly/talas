@@ -2002,8 +2002,24 @@ const Parser = struct {
                 break :blk self.new_expr(.{ .class_expr = cls });
             },
             .kw_super => blk: {
-                // Only the call form lands here; super.member stays residual
-                // until home objects exist (the compiler rejects it cleanly).
+                if (self.peek().kind == .dot) {
+                    _ = self.advance();
+                    const name = try self.expect_member_name();
+                    const sg = try self.new_expr(.{ .super_member = name });
+                    if (self.peek().kind != .lparen) break :blk sg;
+                    // super.m(args): the parent method runs with the CURRENT
+                    // this - lowered onto the first-class call builtin as
+                    // super.m -> .call(this, args).
+                    const args = try self.parse_arg_list(0);
+                    var call_args: std.ArrayList(*ast.Expr) = .empty;
+                    try call_args.append(self.arena, try self.new_expr(.this_));
+                    try call_args.appendSlice(self.arena, args);
+                    const callee = try self.mk_member(sg, "call");
+                    break :blk self.new_expr(
+                        .{ .call = .{ .callee = callee, .args = call_args.items } },
+                    );
+                }
+                // Otherwise only the call form is legal (super[expr] residual).
                 if (self.peek().kind != .lparen) return error.UnexpectedToken;
                 const args = try self.parse_arg_list(0);
                 break :blk self.new_expr(.{ .super_call = args });

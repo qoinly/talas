@@ -361,6 +361,7 @@ pub const construct_handler_key = "\x00construct";
 /// A class constructor's parent (its extends value), stashed on the closure's
 /// own-property object for super dispatch; NUL-prefixed so no script key can
 /// reach it. Value.nul for `extends null`.
+pub const home_object_key = "\x00home";
 pub const super_class_key = "\x00super";
 pub const arguments_data_key = "\x00arguments";
 
