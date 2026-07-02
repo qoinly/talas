@@ -2015,6 +2015,20 @@ test "engine: deep expression chains hit the nesting cap, not native recursion" 
     while (i < 300) : (i += 1) try buf.appendSlice(ta, "!");
     try buf.appendSlice(ta, "1;");
     try std.testing.expectError(error.NestingTooDeep, engine.run(buf.items));
+
+    // Nested class heritage recurses OUTSIDE the expression grammar (the class
+    // tail re-enters it); it must carry the same cap, never overflow the
+    // native stack (the auditor demonstrated a SIGSEGV before the depth was
+    // threaded through parse_class_tail).
+    buf.clearRetainingCapacity();
+    try buf.appendSlice(ta, "var z = ");
+    i = 0;
+    while (i < 300) : (i += 1) try buf.appendSlice(ta, "class extends ");
+    try buf.appendSlice(ta, "class {}");
+    i = 0;
+    while (i < 300) : (i += 1) try buf.appendSlice(ta, " {}");
+    try buf.appendSlice(ta, ";");
+    try std.testing.expectError(error.NestingTooDeep, engine.run(buf.items));
 }
 
 test "engine: async/await resumes after the awaited promise, as a microtask" {

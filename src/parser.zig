@@ -551,7 +551,12 @@ const Parser = struct {
     // what lowers now versus stays residual.
     // The kw_class token is already consumed (parse_primary's switch or
     // parse_class_decl below).
-    fn parse_class_tail(self: *Parser) Error!*const ast.Expr.Class {
+    fn parse_class_tail(self: *Parser, depth: u32) Error!*const ast.Expr.Class {
+        // The class form recurses outside the expression grammar (heritage and
+        // member values re-enter it), so it must carry the SAME depth cap as
+        // every expression - hostile `class extends class extends ...` nesting
+        // is a real error, never a native-stack overflow.
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         self.has_functions = true;
         self.class_count += 1;
         const outer_serial = self.private_serial;
@@ -562,7 +567,7 @@ const Parser = struct {
         var heritage: ?*ast.Expr = null;
         if (self.peek().kind == .kw_extends) {
             _ = self.advance();
-            heritage = try self.parse_unary(0);
+            heritage = try self.parse_unary(depth + 1);
         }
         _ = try self.expect(.lbrace);
         var members: std.ArrayList(ast.Expr.Class.Element) = .empty;
@@ -580,7 +585,7 @@ const Parser = struct {
                 _ = self.advance();
                 is_static = true;
             }
-            var member = try self.parse_class_element(0);
+            var member = try self.parse_class_element(depth + 1);
             member.is_static = is_static;
             try members.append(self.arena, member);
         }
@@ -880,7 +885,7 @@ const Parser = struct {
 
     fn parse_class_decl(self: *Parser) Error!ast.Stmt {
         _ = self.advance(); // kw_class
-        const cls = try self.parse_class_tail();
+        const cls = try self.parse_class_tail(0);
         if (cls.name == null) return error.UnexpectedToken; // a declaration needs a name
         return self.expand_class(cls, .{ .declare = cls.name.? });
     }
@@ -1998,7 +2003,7 @@ const Parser = struct {
             .kw_undefined => self.new_expr(.undefined_),
             .kw_this => self.new_expr(.this_),
             .kw_class => blk: {
-                const cls = try self.parse_class_tail();
+                const cls = try self.parse_class_tail(depth + 1);
                 break :blk self.new_expr(.{ .class_expr = cls });
             },
             .kw_super => blk: {

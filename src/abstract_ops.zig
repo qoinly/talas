@@ -331,7 +331,8 @@ pub fn arguments_element_slice(
 pub fn private_brand(host: *Host, obj: Value, key: Value) ?u32 {
     assert(key.is(.string));
     const bytes = key.as(value.String).bytes;
-    assert(bytes.len > 2 and bytes[0] == 0); // parser-mangled "\x00#N:name"
+    assert(bytes.len > 2); // parser-mangled "\x00#N:name"
+    assert(bytes[0] == 0);
     const wrong = "cannot access a private member on an object whose class did not declare it";
     const holder: *value.Object = switch (obj.kind()) {
         .object => obj.as(value.Object),
