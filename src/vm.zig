@@ -577,6 +577,21 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .dstr_open => {
+                try self.exec_dstr(.open, 0);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .dstr_elem => {
+                try self.exec_dstr(.elem, inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .dstr_rest => {
+                try self.exec_dstr(.rest, inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .obj_rest => {
                 try self.exec_obj_rest();
                 inst = self.step(frame);
@@ -1551,6 +1566,28 @@ pub const Vm = struct {
 
     // `{a, ...r}` rest: pop the source, push a clone of its own enumerable props (the bound keys
     // are deleted afterward by delete_prop). A non-object source is a TypeError; source dropped.
+    const DstrKind = enum { open, elem, rest };
+
+    // The lazy destructuring reads: open resolves the source (GetIterator for a
+    // non-indexed one), elem/rest step or index it. A staged throw (non-iterable
+    // source, an over-long rest, a throwing next) re-raises as an exception.
+    fn exec_dstr(self: *Vm, kind: DstrKind, idx: u32) Error!void {
+        const src = self.pop();
+        defer gc.drop(self.heap, src);
+        assert(self.host.pending_error.is(.undef));
+        assert(idx < limits.array_len_max);
+        const out = switch (kind) {
+            .open => abstract_ops.destructure_open(self.host, src),
+            .elem => abstract_ops.destructure_element(self.host, src, idx),
+            .rest => abstract_ops.destructure_rest(self.host, src, idx),
+        };
+        if (!self.host.pending_error.is(.undef)) {
+            gc.drop(self.heap, out);
+            return self.raise_pending();
+        }
+        self.push(out);
+    }
+
     fn exec_obj_rest(self: *Vm) Error!void {
         const src = self.pop();
         defer gc.drop(self.heap, src);
@@ -2238,7 +2275,9 @@ pub const Vm = struct {
         coro.status = .running;
         if (at_yield) self.push(send) else gc.drop(self.heap, send);
         self.run_until(base_fp) catch |err| {
-            self.drop_pending_exception(); // an uncaught throw escaping the coroutine segment
+            // error.Thrown keeps pending_exception INTACT: the value crosses the
+            // coroutine boundary to whoever resumed (a generator .next() stages it;
+            // an async drive rejects its promise with it).
             while (self.sp > base_sp) gc.drop(self.heap, self.pop());
             while (self.fp > base_fp) self.pop_frame();
             coro.status = .completed;
@@ -2313,7 +2352,18 @@ pub const Vm = struct {
     // (suspends, an await reaction now holds it) or completes (resolve its result
     // promise). The settled value is consumed.
     fn drive_async(self: *Vm, coro: *value.Coroutine) Error!void {
-        const outcome = try self.resume_coroutine(coro, Value.undef);
+        const outcome = self.resume_coroutine(coro, Value.undef) catch |err| {
+            if (err != error.Thrown) return err;
+            // An async GENERATOR binds its parameters before anything starts, so a
+            // prologue throw surfaces synchronously; an async FUNCTION captures the
+            // throw into its result promise (the call itself succeeds).
+            if (coro.closure.proto.is_generator) return err;
+            const reason = self.pending_exception;
+            self.pending_exception = Value.undef;
+            defer gc.drop(self.heap, reason);
+            try job.reject(self.heap, self.host.jobs, coro.result_promise.?, reason);
+            return;
+        };
         defer gc.drop(self.heap, outcome.value);
         if (outcome.done) {
             try job.resolve(self.heap, self.host.jobs, coro.result_promise.?, outcome.value);

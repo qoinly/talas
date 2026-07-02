@@ -177,6 +177,9 @@ const BoxScan = struct {
             .sequence => |exprs| for (exprs) |e| try self.walk_expr(e, d + 1),
             .array_rest => |ar| try self.walk_expr(ar.source, d + 1),
             .obj_rest => |src| try self.walk_expr(src, d + 1),
+            .dstr_open => |src| try self.walk_expr(src, d + 1),
+            .dstr_elem => |at| try self.walk_expr(at.source, d + 1),
+            .dstr_rest => |at| try self.walk_expr(at.source, d + 1),
             .destructure_assign => |da| {
                 try self.walk_expr(da.value, d + 1);
                 try self.walk_pattern(da.pattern, d + 1);
@@ -396,6 +399,9 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         },
         .array_rest => |ar| references_arguments_expr(ar.source, d + 1),
         .obj_rest => |src| references_arguments_expr(src, d + 1),
+        .dstr_open => |src| references_arguments_expr(src, d + 1),
+        .dstr_elem => |at| references_arguments_expr(at.source, d + 1),
+        .dstr_rest => |at| references_arguments_expr(at.source, d + 1),
         .destructure_assign => |da| references_arguments_expr(da.value, d + 1),
         .new_ => |n| blk: {
             if (try references_arguments_expr(n.callee, d + 1)) break :blk true;
@@ -1119,6 +1125,18 @@ const Compiler = struct {
                 try self.compile_expr(source, depth + 1);
                 try self.emit(.obj_rest, 0);
             },
+            .dstr_open => |source| {
+                try self.compile_expr(source, depth + 1);
+                try self.emit(.dstr_open, 0);
+            },
+            .dstr_elem => |at| {
+                try self.compile_expr(at.source, depth + 1);
+                try self.emit(.dstr_elem, at.start);
+            },
+            .dstr_rest => |at| {
+                try self.compile_expr(at.source, depth + 1);
+                try self.emit(.dstr_rest, at.start);
+            },
             // A destructuring assignment is lowered to a block at statement position; a residual
             // one (used as a nested sub-expression value) has no codegen.
             .destructure_assign => return error.Unimplemented,
@@ -1393,7 +1411,9 @@ const Compiler = struct {
             .param_count = @intCast(func.params.len),
             .capture_count = @intCast(sub.captures.items.len),
             .arguments_slot = arguments_slot,
-            .is_generator = is_gen,
+            // The syntactic flag: an async generator is both (the runtime call
+            // paths check is_async first; body lowering keyed on is_gen already ran).
+            .is_generator = func.is_generator,
             .is_async = func.is_async,
         };
         const proto_index = try self.add_proto(proto);

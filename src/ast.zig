@@ -41,6 +41,17 @@ pub const Expr = union(enum) {
     // shallow copies of `source`'s own enumerable properties. The desugaring then deletes the
     // already-bound keys from it, leaving the remaining own enumerable props.
     obj_rest: *Expr,
+    // Open an array-destructuring source: an array/string/arguments source
+    // passes through; anything else resolves to its iterator object (GetIterator,
+    // called even for an empty pattern - the spec-observable part).
+    dstr_open: *Expr,
+    // The start-th element of an opened source: an indexed read for an
+    // array/string source, ONE iterator step otherwise (the desugaring emits
+    // these strictly in index order, so stepping matches indexing).
+    dstr_elem: *const ArrayRest,
+    // The rest of an opened source from start: a slice for an indexed source, a
+    // bounded drain of the remaining iterator steps otherwise.
+    dstr_rest: *const ArrayRest,
     // A destructuring assignment held transiently (`[a, b] = rhs`); the statement layer
     // lowers it to a block. The compilers reject a residual one (an unsupported nested use).
     destructure_assign: *const DestructureAssign,

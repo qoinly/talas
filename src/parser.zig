@@ -353,14 +353,23 @@ const Parser = struct {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (pattern.*) {
             .array => |elems| {
+                // Open the source once (GetIterator for a non-indexed source, per
+                // spec even when the pattern is empty), then read lazily: element
+                // reads step the iterator in index order, so a generator source
+                // is consumed exactly as far as the pattern reaches.
+                const mat = try self.synth_name();
+                try out.append(self.arena, .{
+                    .var_decl = .{ .name = mat, .value = try self.mk_dstr_open(source) },
+                });
                 for (elems, 0..) |elem, i| {
                     if (elem.target == null and !elem.is_rest) continue; // a hole reads nothing
                     const idx: u32 = @intCast(i);
+                    const mat_ref = try self.mk_ident(mat);
                     if (elem.is_rest) {
-                        const rest_expr = try self.mk_array_rest(source, idx);
+                        const rest_expr = try self.mk_dstr_rest(mat_ref, idx);
                         try self.desugar_bind(out, kind, elem.target.?, rest_expr, depth);
                     } else {
-                        var v = try self.mk_index(source, idx);
+                        var v = try self.mk_dstr_elem(mat_ref, idx);
                         if (elem.default) |d| v = try self.mk_default(v, d);
                         try self.desugar_bind(out, kind, elem.target.?, v, depth);
                     }
@@ -551,6 +560,22 @@ const Parser = struct {
 
     fn mk_obj_rest(self: *Parser, source: *ast.Expr) Error!*ast.Expr {
         return self.new_expr(.{ .obj_rest = source });
+    }
+
+    fn mk_dstr_open(self: *Parser, source: *ast.Expr) Error!*ast.Expr {
+        return self.new_expr(.{ .dstr_open = source });
+    }
+
+    fn mk_dstr_elem(self: *Parser, source: *ast.Expr, start: u32) Error!*ast.Expr {
+        const at = try self.arena.create(ast.Expr.ArrayRest);
+        at.* = .{ .source = source, .start = start };
+        return self.new_expr(.{ .dstr_elem = at });
+    }
+
+    fn mk_dstr_rest(self: *Parser, source: *ast.Expr, start: u32) Error!*ast.Expr {
+        const at = try self.arena.create(ast.Expr.ArrayRest);
+        at.* = .{ .source = source, .start = start };
+        return self.new_expr(.{ .dstr_rest = at });
     }
 
     fn mk_delete_member(self: *Parser, obj: *ast.Expr, name: []const u8) Error!*ast.Expr {

@@ -9,8 +9,10 @@
 //! stay byte-identical. The pure primitive conversions live in value.zig and are reused here.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const value = @import("value.zig");
 const gc = @import("gc.zig");
+const limits = @import("limits.zig");
 const host_mod = @import("host.zig");
 
 const Value = value.Value;
@@ -226,6 +228,290 @@ pub fn iterator_next_value(host: *Host, iter: *const IteratorRecord) !?Value {
 
     const value_atom = try host.heap.atoms.intern(host.heap.gpa, "value");
     return try get(host, result, value_atom);
+}
+
+// The lazy array-destructuring state over a non-indexed source: a fresh engine
+// object carrying the iterator, its cached next method, the step position, and
+// the done flag under reserved NUL keys (unreachable from any script name).
+const dstr_it_key = "\x00dstr_it";
+const dstr_next_key = "\x00dstr_next";
+const dstr_pos_key = "\x00dstr_pos";
+const dstr_done_key = "\x00dstr_done";
+
+/// Open an array-destructuring source. Arrays and strings pass through (a fresh
+/// ref - the element reads index them directly); the arguments object
+/// materializes its index properties; anything else resolves its iterator (per
+/// spec, even for an empty pattern) into a hidden stepping state. Errors are
+/// staged on the host throw channel and undefined returned, like a native.
+pub fn destructure_open(host: *Host, v: Value) Value {
+    if (v.is(.array) or v.is(.string)) {
+        gc.dup(v);
+        return v;
+    }
+    if (v.is(.object)) {
+        if (arguments_to_array(host, v.as(value.Object))) |out| return out;
+    }
+    var iter = (get_iterator(host, v) catch {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "value is not iterable");
+        }
+        return Value.undef;
+    }) orelse {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "value is not iterable");
+        }
+        return Value.undef;
+    };
+    const state = value.new_object(host.heap) catch {
+        iter.deinit(host.heap);
+        return Value.undef;
+    };
+    // The record's iterator/next refs MOVE into the state slots (set_named
+    // transfers on success; on failure the record ref is still ours to drop).
+    state.set_named(host.heap, dstr_it_key, iter.iterator) catch {
+        iter.deinit(host.heap);
+        gc.drop(host.heap, Value.ref(state));
+        return Value.undef;
+    };
+    state.set_named(host.heap, dstr_next_key, iter.next) catch {
+        gc.drop(host.heap, iter.next);
+        gc.drop(host.heap, Value.ref(state));
+        return Value.undef;
+    };
+    state.set_named(host.heap, dstr_pos_key, Value.num(0)) catch {
+        gc.drop(host.heap, Value.ref(state));
+        return Value.undef;
+    };
+    state.set_named(host.heap, dstr_done_key, Value.from_bool(false)) catch {
+        gc.drop(host.heap, Value.ref(state));
+        return Value.undef;
+    };
+    return Value.ref(state);
+}
+
+// The stepping state behind an opened non-indexed source, or null when `state`
+// is an indexed one (an array or string handled by direct reads).
+fn dstr_state_of(host: *Host, state: Value) ?*value.Object {
+    if (!state.is(.object)) return null;
+    const obj = state.as(value.Object);
+    const brand = host.heap.atoms.lookup(dstr_it_key) orelse return null;
+    if (obj.shape.find_slot(brand) == null) return null;
+    return obj;
+}
+
+/// The idx-th element of an opened destructuring source: an indexed read for an
+/// array or string, iterator steps up to idx otherwise (holes were skipped by
+/// the desugaring, so stepping catches up - a hole still consumes its step, per
+/// spec). Reads past done yield undefined without stepping again.
+pub fn destructure_element(host: *Host, state: Value, idx: u32) Value {
+    assert(idx < limits.array_len_max);
+    if (state.is(.array)) {
+        const items = state.as(value.Array).items;
+        if (idx >= items.len) return Value.undef;
+        gc.dup(items[idx]);
+        return items[idx];
+    }
+    if (state.is(.string)) {
+        const bytes = state.as(value.String).bytes;
+        if (idx >= bytes.len) return Value.undef;
+        const s = value.new_string(host.heap, bytes[idx .. idx + 1]) catch return Value.undef;
+        return Value.ref(s);
+    }
+    const obj = dstr_state_of(host, state) orelse {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "value is not iterable");
+        }
+        return Value.undef;
+    };
+    var out = Value.undef;
+    var pos: u32 = step_pos(host, obj);
+    while (pos <= idx) : (pos += 1) {
+        gc.drop(host.heap, out);
+        out = dstr_step(host, obj) orelse return Value.undef;
+        if (obj.get_named(&host.heap.atoms, dstr_done_key).is_truthy()) break;
+    }
+    set_step_pos(host, obj, idx + 1);
+    return out;
+}
+
+/// The rest of an opened source from idx: a slice copy for an array, the byte
+/// tail (one one-byte string per element) for a string, a bounded drain of the
+/// remaining steps otherwise. The result is a fresh Array.
+pub fn destructure_rest(host: *Host, state: Value, idx: u32) Value {
+    assert(idx < limits.array_len_max);
+    if (state.is(.array)) {
+        const arr = value.array_rest(host.heap, state.as(value.Array), idx) catch
+            return Value.undef;
+        return Value.ref(arr);
+    }
+    if (state.is(.string)) return string_rest(host, state.as(value.String).bytes, idx);
+    const obj = dstr_state_of(host, state) orelse {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "value is not iterable");
+        }
+        return Value.undef;
+    };
+    var pos: u32 = step_pos(host, obj);
+    while (pos < idx) : (pos += 1) {
+        const skipped = dstr_step(host, obj) orelse return Value.undef;
+        gc.drop(host.heap, skipped);
+        if (obj.get_named(&host.heap.atoms, dstr_done_key).is_truthy()) break;
+    }
+    set_step_pos(host, obj, idx);
+    var items: std.ArrayList(Value) = .empty;
+    var count: u32 = 0;
+    while (count <= limits.array_len_max) : (count += 1) {
+        if (obj.get_named(&host.heap.atoms, dstr_done_key).is_truthy()) break;
+        if (count == limits.array_len_max) {
+            unwind_values(host.heap, &items);
+            if (host.pending_error.is(.undef)) {
+                host.throw_error(.range_error, "iterable exceeds the array length limit");
+            }
+            return Value.undef;
+        }
+        const element = dstr_step(host, obj) orelse {
+            unwind_values(host.heap, &items);
+            return Value.undef;
+        };
+        if (obj.get_named(&host.heap.atoms, dstr_done_key).is_truthy()) {
+            gc.drop(host.heap, element);
+            break;
+        }
+        items.append(host.heap.gpa, element) catch {
+            gc.drop(host.heap, element);
+            unwind_values(host.heap, &items);
+            return Value.undef;
+        };
+    }
+    assert(count <= limits.array_len_max);
+    const owned = items.toOwnedSlice(host.heap.gpa) catch {
+        unwind_values(host.heap, &items);
+        return Value.undef;
+    };
+    const arr = value.new_array(host.heap, owned) catch {
+        for (owned) |x| gc.drop(host.heap, x);
+        host.heap.gpa.free(owned);
+        return Value.undef;
+    };
+    return Value.ref(arr);
+}
+
+// One iterator step against the state: calls the cached next, requires an
+// object result, records done, and returns the OWNED step value (undefined at
+// done). Null when the call or a read threw (already staged).
+fn dstr_step(host: *Host, obj: *value.Object) ?Value {
+    const atoms = &host.heap.atoms;
+    if (obj.get_named(atoms, dstr_done_key).is_truthy()) return Value.undef;
+    const it = obj.get_named(atoms, dstr_it_key);
+    const next = obj.get_named(atoms, dstr_next_key);
+    const result = host.call_with_this_preserve_throw(next, it, &.{}) catch {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "iterator next is not callable");
+        }
+        return null;
+    };
+    defer gc.drop(host.heap, result);
+    if (value.is_primitive(result)) {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "iterator next returned a non-object");
+        }
+        return null;
+    }
+    const done_atom = host.heap.atoms.intern(host.heap.gpa, "done") catch return null;
+    const done_v = host.get_property(result, done_atom) catch {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "iterator result is unreadable");
+        }
+        return null;
+    };
+    const is_done = done_v.is_truthy();
+    gc.drop(host.heap, done_v);
+    if (is_done) {
+        obj.set_named(host.heap, dstr_done_key, Value.from_bool(true)) catch {};
+        return Value.undef;
+    }
+    const value_atom = host.heap.atoms.intern(host.heap.gpa, "value") catch return null;
+    return host.get_property(result, value_atom) catch {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "iterator result is unreadable");
+        }
+        return null;
+    };
+}
+
+fn step_pos(host: *Host, obj: *value.Object) u32 {
+    const raw = value.to_number(obj.get_named(&host.heap.atoms, dstr_pos_key));
+    if (!(raw >= 0)) return 0;
+    const capf: f64 = @floatFromInt(limits.array_len_max);
+    return @intFromFloat(@min(raw, capf));
+}
+
+fn set_step_pos(host: *Host, obj: *value.Object, pos: u32) void {
+    assert(pos <= limits.array_len_max);
+    // In-place write on a slot the open created; a hypothetical add-path
+    // failure degrades to a stale position, never memory unsafety.
+    obj.set_named(host.heap, dstr_pos_key, Value.num(@floatFromInt(pos))) catch {};
+}
+
+fn string_rest(host: *Host, bytes: []const u8, idx: u32) Value {
+    if (idx >= bytes.len) {
+        const arr = value.new_array(host.heap, &.{}) catch return Value.undef;
+        return Value.ref(arr);
+    }
+    const rest_len = bytes.len - idx;
+    if (rest_len > limits.array_len_max) {
+        host.throw_error(.range_error, "iterable exceeds the array length limit");
+        return Value.undef;
+    }
+    const items = host.heap.gpa.alloc(Value, rest_len) catch return Value.undef;
+    for (0..rest_len) |i| {
+        const s = value.new_string(host.heap, bytes[idx + i ..][0..1]) catch {
+            var j: usize = 0;
+            while (j < i) : (j += 1) gc.drop(host.heap, items[j]);
+            host.heap.gpa.free(items);
+            return Value.undef;
+        };
+        items[i] = Value.ref(s);
+    }
+    const arr = value.new_array(host.heap, items) catch {
+        for (items) |x| gc.drop(host.heap, x);
+        host.heap.gpa.free(items);
+        return Value.undef;
+    };
+    return Value.ref(arr);
+}
+
+// The arguments object predates its own [Symbol.iterator]; its brand slot marks
+// it, so destructuring materializes it from its index properties - what the
+// spec's %Array.prototype.values% would yield. Null when `obj` is not one.
+fn arguments_to_array(host: *Host, obj: *value.Object) ?Value {
+    const brand = host.heap.atoms.lookup(value.arguments_data_key) orelse return null;
+    if (obj.shape.find_slot(brand) == null) return null;
+    const len_raw = value.to_number(obj.get_named(&host.heap.atoms, "length"));
+    const capf: f64 = @floatFromInt(limits.array_len_max);
+    const n: u32 = if (len_raw > 0) @intFromFloat(@min(len_raw, capf)) else 0;
+    assert(n <= limits.array_len_max);
+    const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+    var buf: [24]u8 = undefined;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return Value.undef;
+        const element = obj.get_named(&host.heap.atoms, name);
+        gc.dup(element);
+        items[i] = element;
+    }
+    const arr = value.new_array(host.heap, items) catch {
+        var j: u32 = 0;
+        while (j < n) : (j += 1) gc.drop(host.heap, items[j]);
+        host.heap.gpa.free(items);
+        return Value.undef;
+    };
+    return Value.ref(arr);
+}
+
+fn unwind_values(heap: *gc.Heap, items: *std.ArrayList(Value)) void {
+    for (items.items) |x| gc.drop(heap, x);
+    items.deinit(heap.gpa);
 }
 
 pub fn iterator_close(host: *Host, iter: *const IteratorRecord) !void {

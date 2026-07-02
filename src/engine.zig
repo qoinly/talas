@@ -595,6 +595,17 @@ pub const Engine = struct {
             defer self.tick_fuel = vr.fuel;
             gc.dup(arg); // resume_coroutine consumes the sent value
             break :outcome vr.resume_coroutine(coro, arg) catch |err| {
+                if (err == error.Thrown) {
+                    // The awaited body threw: its result promise rejects with the
+                    // carried value; the drain itself continues normally.
+                    const reason = vr.pending_exception;
+                    vr.pending_exception = Value.undef;
+                    defer gc.drop(&self.heap, reason);
+                    if (coro.result_promise) |rp| {
+                        try job.reject(&self.heap, &self.jobs, rp, reason);
+                    }
+                    return;
+                }
                 self.err_message = vr.err_message orelse error_what_reg(err);
                 // A register resume can only reach the Unimplemented edge through an
                 // out-of-subset coroutine method/call_value; surface it as not-callable so
@@ -616,6 +627,15 @@ pub const Engine = struct {
             defer self.tick_fuel = vm.fuel;
             gc.dup(arg); // resume_coroutine consumes the sent value
             break :outcome vm.resume_coroutine(coro, arg) catch |err| {
+                if (err == error.Thrown) {
+                    const reason = vm.pending_exception;
+                    vm.pending_exception = Value.undef;
+                    defer gc.drop(&self.heap, reason);
+                    if (coro.result_promise) |rp| {
+                        try job.reject(&self.heap, &self.jobs, rp, reason);
+                    }
+                    return;
+                }
                 self.err_message = vm.err_message orelse error_what(err);
                 return err;
             };
@@ -4689,4 +4709,18 @@ test "re-entrant capture through a native method's call is leak-clean on both ba
         .{ .src = "var f=[10,20,30].indexOf.bind([10,20,30]);f(10)+f(20)+f(30)", .want = 3 },
     };
     for (cases) |c| try expect_fn_num(ta, c.src, c.want);
+}
+
+test "destructuring: an iterable source drains through the iterator protocol" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var [a,b] = new Set([7,8]); String(a)+','+String(b)", "7,8" },
+        .{ "var [k] = new Map([[1,2]]).keys(); String(k)", "1" },
+        .{ "var [a,b] = 'xy'; a+b", "xy" },
+        .{ "var [x, ...r] = [1,2,3]; String(x)+':'+String(r.length)", "1:2" },
+        .{ "var [a=9] = new Set([]); String(a)", "9" },
+        .{ "var s='no'; try { var [a] = 5; } catch(e) { s=e.name } s", "TypeError" },
+        .{ "var s='no'; try { var [a] = {}; } catch(e) { s=e.name } s", "TypeError" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }

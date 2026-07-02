@@ -44,6 +44,9 @@ pub const Op = enum(u8) {
     // pop a source object, push a fresh object holding shallow copies of its own enumerable
     // props (the `{a, ...r}` rest, before the bound keys are deleted); a non-object -> TypeError.
     obj_rest,
+    dstr_open, // pop a destructuring source, push its opened form (self or iterator)
+    dstr_elem, // pop an opened source, push element[operand] (indexed or one step)
+    dstr_rest, // pop an opened source, push the rest from element[operand]
     make_closure, // operand: proto index -> pop captures, push a closure
     call, // operand: argc -> pop argc args + callee, push result or enter a frame
     call_method, // operand: argc -> pop args + method + receiver, call the method
@@ -139,6 +142,9 @@ pub const ROp = enum(u8) {
     // reg[dst] = a fresh object of reg[a]'s own enumerable props (the `{a, ...r}` rest, before
     // the bound keys are deleted). reg[a] must be an object, else a TypeError.
     r_obj_rest,
+    r_dstr_open, // reg[dst] = the opened destructuring source of reg[a]
+    r_dstr_elem, // reg[dst] = element[b] of the opened source reg[a]
+    r_dstr_rest, // reg[dst] = the rest from element[b] of the opened source reg[a]
     // Calls, returns, closures (the register-window calling convention).
     r_call, // callee=reg[a], args=reg[a+1..a+1+b]; result -> reg[dst] after the callee unwinds
     r_call_method, // recv=reg[a]=this, method=reg[a+1], args=reg[a+2..a+2+b]; result -> reg[dst]

@@ -715,6 +715,28 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            // The lazy destructuring reads: open resolves the source (GetIterator
+            // for a non-indexed one), elem/rest step or index it; a staged throw
+            // re-raises as an exception.
+            .r_dstr_open, .r_dstr_elem, .r_dstr_rest => |op| {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const src = self.reg[base + i.a];
+                assert(self.host.pending_error.is(.undef));
+                const out = switch (op) {
+                    .r_dstr_open => abstract_ops.destructure_open(self.host, src),
+                    .r_dstr_elem => abstract_ops.destructure_element(self.host, src, i.b),
+                    .r_dstr_rest => abstract_ops.destructure_rest(self.host, src, i.b),
+                    else => unreachable,
+                };
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, out);
+                    return self.raise_pending();
+                }
+                self.write(base + i.dst, out);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_make_closure => {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -1573,7 +1595,9 @@ pub const VmReg = struct {
             gc.drop(self.heap, send); // suspended_start: no suspend expression to receive it
         }
         self.run_until(base_fp) catch |err| {
-            self.drop_pending_exception(); // an uncaught throw escaping the coroutine segment
+            // error.Thrown keeps pending_exception INTACT: the value crosses the
+            // coroutine boundary to whoever resumed (a generator .next() stages it;
+            // an async drive rejects its promise with it).
             while (self.fp > base_fp) self.pop_frame();
             self.locals_top = base_top;
             coro.status = .completed;
@@ -1662,7 +1686,18 @@ pub const VmReg = struct {
     // await reaction now holds it) or completes (resolve its result promise). The
     // settled/returned value is consumed. Mirrors the stack VM's drive_async.
     fn drive_async_reg(self: *VmReg, coro: *value.Coroutine) Error!void {
-        const outcome = try self.resume_coroutine(coro, Value.undef);
+        const outcome = self.resume_coroutine(coro, Value.undef) catch |err| {
+            if (err != error.Thrown) return err;
+            // An async GENERATOR binds its parameters before anything starts, so a
+            // prologue throw surfaces synchronously; an async FUNCTION captures the
+            // throw into its result promise (the call itself succeeds).
+            if (coro.closure.proto.is_generator) return err;
+            const reason = self.pending_exception;
+            self.pending_exception = Value.undef;
+            defer gc.drop(self.heap, reason);
+            try job.reject(self.heap, self.host.jobs, coro.result_promise.?, reason);
+            return;
+        };
         defer gc.drop(self.heap, outcome.value);
         if (outcome.done) {
             try job.resolve(self.heap, self.host.jobs, coro.result_promise.?, outcome.value);
