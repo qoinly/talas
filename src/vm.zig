@@ -577,14 +577,7 @@ pub const Vm = struct {
                 continue :dispatch inst.op;
             },
             .class_heritage => {
-                const parent = self.pop();
-                const ctor = self.pop();
-                defer gc.drop(self.heap, parent);
-                defer gc.drop(self.heap, ctor);
-                assert(self.host.pending_error.is(.undef));
-                abstract_ops.class_wire_heritage(self.host, ctor, parent);
-                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
-                self.push(Value.undef);
+                try self.exec_class_heritage();
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -599,14 +592,7 @@ pub const Vm = struct {
                 continue :dispatch inst.op;
             },
             .private_get => {
-                const key = self.pop();
-                const obj = self.pop();
-                defer gc.drop(self.heap, obj);
-                defer gc.drop(self.heap, key);
-                assert(self.host.pending_error.is(.undef));
-                const atom_id = abstract_ops.private_brand(self.host, obj, key) orelse
-                    return self.raise_pending();
-                self.push(try self.get_property(obj, atom_id));
+                try self.exec_private_get();
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -1455,6 +1441,30 @@ pub const Vm = struct {
             gc.drop(self.heap, r);
         }
         self.push(Value.undef);
+    }
+
+    fn exec_class_heritage(self: *Vm) Error!void {
+        const parent = self.pop();
+        const ctor = self.pop();
+        defer gc.drop(self.heap, parent);
+        defer gc.drop(self.heap, ctor);
+        assert(self.host.pending_error.is(.undef));
+        abstract_ops.class_wire_heritage(self.host, ctor, parent);
+        if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+        self.push(Value.undef);
+    }
+
+    // The brand-checked private read obj.#x: the key must be branded on the
+    // receiver (a missing key is a REAL TypeError, never undefined).
+    fn exec_private_get(self: *Vm) Error!void {
+        const key = self.pop();
+        const obj = self.pop();
+        defer gc.drop(self.heap, obj);
+        defer gc.drop(self.heap, key);
+        assert(self.host.pending_error.is(.undef));
+        const atom_id = abstract_ops.private_brand(self.host, obj, key) orelse
+            return self.raise_pending();
+        self.push(try self.get_property(obj, atom_id));
     }
 
     // The frame's home object: the prototype (or constructor) the running

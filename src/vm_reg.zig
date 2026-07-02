@@ -830,13 +830,7 @@ pub const VmReg = struct {
             .r_class_heritage => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                assert(self.host.pending_error.is(.undef));
-                abstract_ops.class_wire_heritage(
-                    self.host,
-                    self.reg[base + i.dst],
-                    self.reg[base + i.a],
-                );
-                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                try self.exec_class_heritage_reg(base + i.dst, base + i.a);
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -866,31 +860,14 @@ pub const VmReg = struct {
             .r_private_get => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                assert(self.host.pending_error.is(.undef));
-                const obj = self.reg[base + i.a];
-                const atom_id = abstract_ops.private_brand(
-                    self.host,
-                    obj,
-                    self.reg[base + i.b],
-                ) orelse return self.raise_pending();
-                const result = try self.get_property(obj, atom_id);
-                self.write(base + i.dst, result);
+                try self.exec_private_get_reg(base + i.dst, base + i.a, base + i.b);
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
-            // The brand-checked private store reg[dst][reg[a]] = reg[b]: the key
-            // must already be branded on the receiver (never created here); the
-            // value stays in its register as the result.
             .r_private_set => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                assert(self.host.pending_error.is(.undef));
-                const obj = self.reg[base + i.dst];
-                const key = self.reg[base + i.a];
-                _ = abstract_ops.private_brand(self.host, obj, key) orelse
-                    return self.raise_pending();
-                abstract_ops.set_computed(self.host, obj, key, self.reg[base + i.b]);
-                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                try self.exec_private_set_reg(base + i.dst, base + i.a, base + i.b);
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -1977,6 +1954,37 @@ pub const VmReg = struct {
             gc.drop(self.heap, r);
         }
         self.write(dst, Value.undef);
+    }
+
+    fn exec_class_heritage_reg(self: *VmReg, ctor_reg: u32, parent_reg: u32) Error!void {
+        assert(self.host.pending_error.is(.undef));
+        assert(ctor_reg != parent_reg);
+        abstract_ops.class_wire_heritage(self.host, self.reg[ctor_reg], self.reg[parent_reg]);
+        if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+    }
+
+    // The brand-checked private read reg[dst] = reg[obj].#(reg[key]): a missing
+    // key on the receiver is a REAL TypeError, never undefined.
+    fn exec_private_get_reg(self: *VmReg, dst: u32, obj_reg: u32, key_reg: u32) Error!void {
+        assert(self.host.pending_error.is(.undef));
+        const obj = self.reg[obj_reg];
+        const atom_id = abstract_ops.private_brand(self.host, obj, self.reg[key_reg]) orelse
+            return self.raise_pending();
+        const result = try self.get_property(obj, atom_id);
+        self.write(dst, result);
+    }
+
+    // The brand-checked private store reg[obj].#(reg[key]) = reg[v]: the key
+    // must already be branded on the receiver (never created here); the value
+    // stays in its register as the result.
+    fn exec_private_set_reg(self: *VmReg, obj_reg: u32, key_reg: u32, v_reg: u32) Error!void {
+        assert(self.host.pending_error.is(.undef));
+        const obj = self.reg[obj_reg];
+        const key = self.reg[key_reg];
+        _ = abstract_ops.private_brand(self.host, obj, key) orelse
+            return self.raise_pending();
+        abstract_ops.set_computed(self.host, obj, key, self.reg[v_reg]);
+        if (!self.host.pending_error.is(.undef)) return self.raise_pending();
     }
 
     // super.name: read the property one level above the frame's home object
