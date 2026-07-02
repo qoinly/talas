@@ -1548,6 +1548,11 @@ test "String.prototype.match and search route through the regexp hooks" {
         .{ "String('a.c'.search('.'))", "0" },
         .{ "var r=RegExp('b','g'); r.lastIndex=9; 'abc'.search(r); String(r.lastIndex)", "9" },
         .{ "var m='abcabc'.match(RegExp('(b)(c)')); m[1]+m[2]+m.index", "bc1" },
+        .{
+            "var o={}; Object.defineProperty(o, Symbol.search," ++
+                " {value: function(s){ return s.length; }}); String('hello'.search(o))",
+            "5",
+        },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
