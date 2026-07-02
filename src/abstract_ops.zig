@@ -693,7 +693,7 @@ fn arguments_to_array(host: *Host, obj: *value.Object) ?Value {
     var buf: [24]u8 = undefined;
     var i: u32 = 0;
     while (i < n) : (i += 1) {
-        const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return Value.undef;
+        const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable;
         const element = obj.get_named(&host.heap.atoms, name);
         gc.dup(element);
         items[i] = element;
