@@ -567,6 +567,16 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .obj_extend => {
+                const src = self.pop();
+                defer gc.drop(self.heap, src);
+                const target = self.stack[self.sp - 1];
+                assert(self.host.pending_error.is(.undef));
+                abstract_ops.copy_data_properties(self.host, target, src);
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             // The literal entries that carry a pushed key: DEFINE (computed data)
             // or accessor-half merge; the object stays on the stack for the next
             // entry. A staged throw re-raises.

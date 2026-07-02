@@ -1224,6 +1224,11 @@ const Compiler = struct {
                 // key as a value and fold through their own define ops.
                 try self.emit(.make_object, @intCast(props.len));
                 for (props) |p| {
+                    if (p.value.* == .spread) {
+                        try self.compile_expr(p.value.spread, depth + 1);
+                        try self.emit(.obj_extend, 0);
+                        continue;
+                    }
                     if (p.kind != .init) {
                         try self.compile_literal_key(p, depth);
                         try self.compile_expr(p.value, depth + 1);

@@ -1176,6 +1176,13 @@ const Parser = struct {
     }
 
     fn parse_object_entry(self: *Parser, depth: u32) Error!ast.Expr.Property {
+        if (self.peek().kind == .dotdotdot) {
+            // `{...e}`: CopyDataProperties of e's own enumerables onto the
+            // literal, carried as a spread-valued entry.
+            _ = self.advance();
+            const src = try self.parse_assign(depth + 1);
+            return .{ .key = "", .value = try self.new_expr(.{ .spread = src }) };
+        }
         var is_async = false;
         var is_generator = false;
         // `async m(){}` - only when `async` is a modifier, not itself the key.

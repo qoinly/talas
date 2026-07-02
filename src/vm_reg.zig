@@ -814,6 +814,19 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_obj_extend => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                assert(self.host.pending_error.is(.undef));
+                abstract_ops.copy_data_properties(
+                    self.host,
+                    self.reg[base + i.dst],
+                    self.reg[base + i.a],
+                );
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             // The literal entries with runtime keys: DEFINE (computed data) or
             // accessor-half merge on the object being built in reg[dst].
             .r_define_index, .r_init_getter, .r_init_setter => |op| {

@@ -274,6 +274,98 @@ pub fn define_computed(host: *Host, target: Value, key: Value, v: Value) void {
     };
 }
 
+/// CopyDataProperties: define every own ENUMERABLE property of `source` (symbol
+/// keys included) onto the literal under construction. An object copies its
+/// slots; an array contributes its elements as index keys plus its named
+/// enumerables; a string its characters; null/undefined and other primitives
+/// contribute nothing, per spec.
+pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
+    assert(host.pending_error.is(.undef));
+    if (!target.is(.object)) {
+        host.throw_error(.type_error, "literal spread target is not an object");
+        return;
+    }
+    const out = target.as(value.Object);
+    if (source.is(.object)) {
+        copy_enumerable_slots(host, out, source.as(value.Object), source);
+        return;
+    }
+    if (source.is(.array)) {
+        const arr = source.as(value.Array);
+        assert(arr.items.len <= limits.array_len_max);
+        var buf: [24]u8 = undefined;
+        for (arr.items, 0..) |element, i| {
+            const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return;
+            const key_id = host.heap.atoms.intern(host.heap.gpa, name) catch return;
+            gc.dup(element);
+            value.define(host.heap, out, key_id, element, value.attr_default) catch {
+                gc.drop(host.heap, element);
+                return;
+            };
+        }
+        if (arr.props) |props| copy_enumerable_slots(host, out, props, source);
+        return;
+    }
+    if (source.is(.string)) {
+        const bytes = source.as(value.String).bytes;
+        if (bytes.len > limits.property_count_max) {
+            host.throw_error(.range_error, "spread source exceeds the property limit");
+            return;
+        }
+        var buf: [24]u8 = undefined;
+        for (0..bytes.len) |i| {
+            const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return;
+            const key_id = host.heap.atoms.intern(host.heap.gpa, name) catch return;
+            const ch = value.new_string(host.heap, bytes[i .. i + 1]) catch return;
+            value.define(host.heap, out, key_id, Value.ref(ch), value.attr_default) catch {
+                gc.drop(host.heap, Value.ref(ch));
+                return;
+            };
+        }
+        return;
+    }
+    // null / undefined / the remaining primitives contribute nothing.
+}
+
+// Copy `src`'s own enumerable slots onto `out`, reading each through [[Get]]
+// semantics: an accessor slot invokes its getter with `receiver` as this.
+fn copy_enumerable_slots(
+    host: *Host,
+    out: *value.Object,
+    src: *const value.Object,
+    receiver: Value,
+) void {
+    const n = src.shape.prop_count;
+    assert(n <= limits.property_count_max);
+    const keys = host.arena.alloc(u32, n) catch return;
+    const count = value.own_enum_atoms(src, keys);
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        // The reserved NUL-keyed internal slots are not data properties.
+        if (!value.is_symbol_key(keys[i])) {
+            const nm = host.heap.atoms.name(keys[i]);
+            if (nm.len != 0 and nm[0] == 0) continue;
+        }
+        const sf = src.shape.find_slot_flags(keys[i]) orelse continue;
+        var v: Value = undefined;
+        if (sf.flags & value.attr_accessor != 0) {
+            const getter = src.slots[sf.slot].as(value.Accessor).get;
+            if (getter.is(.undef)) {
+                v = Value.undef;
+            } else {
+                v = host.call_with_this_preserve_throw(getter, receiver, &.{}) catch return;
+            }
+        } else {
+            v = src.slots[sf.slot];
+            gc.dup(v);
+        }
+        value.define(host.heap, out, keys[i], v, value.attr_default) catch {
+            gc.drop(host.heap, v);
+            return;
+        };
+    }
+}
+
 /// An object literal's accessor entry: merge `accessor_fn` into the getter or
 /// setter half at target[key] (a get x / set x pair share one Accessor cell),
 /// enumerable and configurable per spec.

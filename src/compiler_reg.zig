@@ -976,6 +976,13 @@ const RegCompiler = struct {
         try self.emit(.r_make_object, obj, @intCast(props.len), 0);
         for (props) |p| {
             const vsave = self.free_reg;
+            if (p.value.* == .spread) {
+                const src = try self.reserve_reg();
+                try self.compile_expr_to(p.value.spread, src, depth + 1);
+                try self.emit(.r_obj_extend, obj, src, 0);
+                self.free_to(vsave);
+                continue;
+            }
             if (p.kind != .init) {
                 const k = try self.reserve_reg();
                 try self.compile_literal_key_to(p, k, depth);

@@ -4821,3 +4821,18 @@ test "object literals: computed keys and accessors define through F2" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "object literals: spread copies own enumerables through get semantics" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var a={x:1,y:2}; var b={...a, z:3}; String(b.x)+String(b.y)+String(b.z)", "123" },
+        .{ "var b={...null, ...undefined, a:1}; String(b.a)", "1" },
+        .{ "var b={...{get g(){ return 4; }}}; String(b.g)", "4" },
+        .{ "var b={...[7,8]}; String(b[0])+String(b[1])", "78" },
+        .{ "var b={...'hi'}; b[0]+b[1]", "hi" },
+        .{ "var s=Symbol('k'); var src={}; src[s]=5; var b={...src}; String(b[s])", "5" },
+        .{ "var b={x:0, ...{x:9}}; String(b.x)", "9" },
+        .{ "var b={...{x:1}, x:0}; String(b.x)", "0" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
