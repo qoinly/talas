@@ -447,6 +447,12 @@ const Parser = struct {
                             .target = .{ .ident = a.name },
                             .default = a.value,
                         }),
+                        // `[a, ...r] = x`: a literal spread element reads back as
+                        // the pattern's rest target.
+                        .spread => |inner| try out.append(self.arena, .{
+                            .target = try self.expr_to_target(inner, depth),
+                            .is_rest = true,
+                        }),
                         else => try out.append(self.arena, .{
                             .target = try self.expr_to_target(el, depth),
                         }),
@@ -1039,7 +1045,13 @@ const Parser = struct {
         if (self.peek().kind != .rbracket) {
             while (true) {
                 if (items.items.len >= limits.array_len_max) return error.TooManyElements;
-                try items.append(self.arena, try self.parse_expr(depth + 1));
+                if (self.peek().kind == .dotdotdot) {
+                    _ = self.advance();
+                    const inner = try self.parse_expr(depth + 1);
+                    try items.append(self.arena, try self.new_expr(.{ .spread = inner }));
+                } else {
+                    try items.append(self.arena, try self.parse_expr(depth + 1));
+                }
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
             }

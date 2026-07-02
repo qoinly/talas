@@ -428,6 +428,83 @@ pub fn iterate_step(host: *Host, state: Value, index_v: Value) Value {
     return step_result(host, element, done);
 }
 
+/// Splice `iterable`'s elements onto `arr_v` (an array literal under
+/// construction): arrays and strings copy their elements, anything else drains
+/// its iterator; the combined length is capped by array_len_max as a real
+/// check. Errors staged like a native; on error the array keeps what was
+/// appended so far (the literal build then unwinds it whole).
+pub fn array_extend(host: *Host, arr_v: Value, iterable: Value) void {
+    if (!arr_v.is(.array)) {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "spread target is not an array");
+        }
+        return;
+    }
+    const arr = arr_v.as(value.Array);
+    const opened = destructure_open(host, iterable);
+    defer gc.drop(host.heap, opened);
+    if (!host.pending_error.is(.undef)) return;
+    if (opened.is(.array)) {
+        const src = opened.as(value.Array);
+        if (!extend_capacity(host, arr, src.items.len)) return;
+        const base = arr.items.len - src.items.len;
+        for (src.items, 0..) |element, i| {
+            gc.dup(element);
+            arr.items[base + i] = element;
+        }
+        return;
+    }
+    if (opened.is(.string)) {
+        const bytes = opened.as(value.String).bytes;
+        if (!extend_capacity(host, arr, bytes.len)) return;
+        const base = arr.items.len - bytes.len;
+        for (0..bytes.len) |i| {
+            const s = value.new_string(host.heap, bytes[i .. i + 1]) catch return;
+            arr.items[base + i] = Value.ref(s);
+        }
+        return;
+    }
+    const obj = dstr_state_of(host, opened) orelse {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "value is not iterable");
+        }
+        return;
+    };
+    var count: u32 = 0;
+    while (count <= limits.array_len_max) : (count += 1) {
+        const element = dstr_step(host, obj) orelse return;
+        if (obj.get_named(&host.heap.atoms, dstr_done_key).is_truthy()) {
+            gc.drop(host.heap, element);
+            return;
+        }
+        if (arr.items.len >= limits.array_len_max) {
+            gc.drop(host.heap, element);
+            host.throw_error(.range_error, "iterable exceeds the array length limit");
+            return;
+        }
+        value.resize_array(host.heap, arr, arr.items.len + 1) catch {
+            gc.drop(host.heap, element);
+            return;
+        };
+        arr.items[arr.items.len - 1] = element;
+    }
+    assert(count > limits.array_len_max); // the cap check above always fires first
+    host.throw_error(.range_error, "iterable exceeds the array length limit");
+}
+
+// Grow `arr` by `extra` slots (undef-filled) under the array cap; false with a
+// RangeError staged past it.
+fn extend_capacity(host: *Host, arr: *value.Array, extra: usize) bool {
+    if (arr.items.len + extra > limits.array_len_max) {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.range_error, "iterable exceeds the array length limit");
+        }
+        return false;
+    }
+    value.resize_array(host.heap, arr, arr.items.len + extra) catch return false;
+    return true;
+}
+
 // A fresh {value, done} result object; takes ownership of `v` on every path.
 fn step_result(host: *Host, v: Value, done: bool) Value {
     const o = value.new_object(host.heap) catch {

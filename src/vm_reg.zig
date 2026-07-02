@@ -754,6 +754,33 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            // The array-literal append ops: push one value / splice one iterable
+            // onto the array in reg[a]; a staged throw re-raises.
+            .r_arr_push => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const arr_v = self.reg[base + i.a];
+                if (!arr_v.is(.array)) {
+                    self.err_message = "spread target is not an array";
+                    return error.TypeError;
+                }
+                const arr = arr_v.as(value.Array);
+                try value.resize_array(self.heap, arr, arr.items.len + 1);
+                const v = self.reg[base + i.b];
+                gc.dup(v);
+                arr.items[arr.items.len - 1] = v;
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_arr_extend => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                assert(self.host.pending_error.is(.undef));
+                abstract_ops.array_extend(self.host, self.reg[base + i.a], self.reg[base + i.b]);
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_make_closure => {
                 const i = code[ip];
                 self.fuel -|= 1;

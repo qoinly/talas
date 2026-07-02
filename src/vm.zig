@@ -597,6 +597,28 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .arr_push => {
+                const v = self.pop();
+                const arr = self.stack[self.sp - 1];
+                if (!arr.is(.array)) {
+                    gc.drop(self.heap, v);
+                    self.err_message = "spread target is not an array";
+                    return error.TypeError;
+                }
+                value.resize_array(self.heap, arr.as(value.Array), arr.as(value.Array).items.len + 1) catch |e| {
+                    gc.drop(self.heap, v);
+                    return e;
+                };
+                const items = arr.as(value.Array).items;
+                items[items.len - 1] = v;
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .arr_extend => {
+                try self.exec_arr_extend();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .obj_rest => {
                 try self.exec_obj_rest();
                 inst = self.step(frame);
@@ -1571,6 +1593,17 @@ pub const Vm = struct {
 
     // `{a, ...r}` rest: pop the source, push a clone of its own enumerable props (the bound keys
     // are deleted afterward by delete_prop). A non-object source is a TypeError; source dropped.
+    // Splice an iterable onto the array literal under construction at the top
+    // of the stack; a staged throw re-raises as an exception.
+    fn exec_arr_extend(self: *Vm) Error!void {
+        const iterable = self.pop();
+        defer gc.drop(self.heap, iterable);
+        const arr = self.stack[self.sp - 1];
+        assert(self.host.pending_error.is(.undef));
+        abstract_ops.array_extend(self.host, arr, iterable);
+        if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+    }
+
     // One for-of step: pop the counter and the opened source, push the
     // {value, done} result; a staged throw re-raises as an exception.
     fn exec_iter_step(self: *Vm) Error!void {

@@ -48,6 +48,8 @@ pub const Op = enum(u8) {
     dstr_elem, // pop an opened source, push element[operand] (indexed or one step)
     dstr_rest, // pop an opened source, push the rest from element[operand]
     iter_step, // pop an index then an opened source, push a {value, done} step object
+    arr_push, // pop a value, append it to the array at the top of the stack
+    arr_extend, // pop an iterable, splice its elements onto the array at the top
     make_closure, // operand: proto index -> pop captures, push a closure
     call, // operand: argc -> pop argc args + callee, push result or enter a frame
     call_method, // operand: argc -> pop args + method + receiver, call the method
@@ -147,6 +149,8 @@ pub const ROp = enum(u8) {
     r_dstr_elem, // reg[dst] = element[b] of the opened source reg[a]
     r_dstr_rest, // reg[dst] = the rest from element[b] of the opened source reg[a]
     r_iter_step, // reg[dst] = a {value, done} step of opened source reg[a] at index reg[b]
+    r_arr_push, // append reg[b] to the array reg[a]
+    r_arr_extend, // splice iterable reg[b]'s elements onto the array reg[a]
     // Calls, returns, closures (the register-window calling convention).
     r_call, // callee=reg[a], args=reg[a+1..a+1+b]; result -> reg[dst] after the callee unwinds
     r_call_method, // recv=reg[a]=this, method=reg[a+1], args=reg[a+2..a+2+b]; result -> reg[dst]

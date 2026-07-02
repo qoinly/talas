@@ -4743,3 +4743,19 @@ test "for-of: iterates arrays, strings, generators, and map entries" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "spread: array literals splice iterables through the protocol" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "String([1, ...[2,3], 4])", "1,2,3,4" },
+        .{ "String([...new Set([7,8])])", "7,8" },
+        .{ "function* g(){ yield 1; yield 2; } String([...g()])", "1,2" },
+        .{ "String([...'ab'])", "a,b" },
+        .{ "String([...[]])", "" },
+        .{ "String([...[1], ...[2]])", "1,2" },
+        .{ "var x, r; [x, ...r] = [1,2,3]; String(x)+':'+String(r)", "1:2,3" },
+        .{ "var s='no'; try { [...5] } catch(e){ s=e.name } s", "TypeError" },
+        .{ "var s='no'; try { [...null] } catch(e){ s=e.name } s", "TypeError" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}

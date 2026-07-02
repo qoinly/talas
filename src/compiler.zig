@@ -184,6 +184,7 @@ const BoxScan = struct {
                 try self.walk_expr(at.state, d + 1);
                 try self.walk_expr(at.index, d + 1);
             },
+            .spread => |src| try self.walk_expr(src, d + 1),
             .destructure_assign => |da| {
                 try self.walk_expr(da.value, d + 1);
                 try self.walk_pattern(da.pattern, d + 1);
@@ -408,6 +409,7 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         .dstr_rest => |at| references_arguments_expr(at.source, d + 1),
         .iter_step => |at| (try references_arguments_expr(at.state, d + 1)) or
             (try references_arguments_expr(at.index, d + 1)),
+        .spread => |src| references_arguments_expr(src, d + 1),
         .destructure_assign => |da| references_arguments_expr(da.value, d + 1),
         .new_ => |n| blk: {
             if (try references_arguments_expr(n.callee, d + 1)) break :blk true;
@@ -1108,8 +1110,27 @@ const Compiler = struct {
                 .global => try self.emit(.load_global, try self.add_constant(.{ .bytes = name })),
             },
             .array => |elems| {
-                for (elems) |elem| try self.compile_expr(elem, depth + 1);
-                try self.emit(.make_array, @intCast(elems.len));
+                var has_spread = false;
+                for (elems) |elem| {
+                    if (elem.* == .spread) has_spread = true;
+                }
+                if (!has_spread) {
+                    for (elems) |elem| try self.compile_expr(elem, depth + 1);
+                    try self.emit(.make_array, @intCast(elems.len));
+                } else {
+                    // A spread-bearing literal builds empty then appends per
+                    // element, splicing each spread through the iterator protocol.
+                    try self.emit(.make_array, 0);
+                    for (elems) |elem| {
+                        if (elem.* == .spread) {
+                            try self.compile_expr(elem.spread, depth + 1);
+                            try self.emit(.arr_extend, 0);
+                        } else {
+                            try self.compile_expr(elem, depth + 1);
+                            try self.emit(.arr_push, 0);
+                        }
+                    }
+                }
             },
             .member => |m| {
                 try self.compile_expr(m.object, depth + 1);
@@ -1131,6 +1152,9 @@ const Compiler = struct {
                 try self.compile_expr(source, depth + 1);
                 try self.emit(.obj_rest, 0);
             },
+            // A spread element is consumed by the array-literal builder; anywhere
+            // else it is out of the expression grammar.
+            .spread => return error.Unimplemented,
             .dstr_open => |source| {
                 try self.compile_expr(source, depth + 1);
                 try self.emit(.dstr_open, 0);

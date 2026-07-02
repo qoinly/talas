@@ -55,6 +55,9 @@ pub const Expr = union(enum) {
     // One for-of step of an opened source at a counter index: yields a fresh
     // {value, done} result object whatever the mode (indexed or protocol).
     iter_step: *const StepAt,
+    // `...expr` inside an array literal: the element list splices the iterable
+    // in place. Only the array-literal compiler consumes this node.
+    spread: *Expr,
     // A destructuring assignment held transiently (`[a, b] = rhs`); the statement layer
     // lowers it to a block. The compilers reject a residual one (an unsupported nested use).
     destructure_assign: *const DestructureAssign,
