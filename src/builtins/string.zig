@@ -393,6 +393,29 @@ fn string_match(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return dispatch_pattern_method(ctx, this, args, "Symbol.match", regexp.match_impl);
 }
 
+// String.prototype.matchAll: a regexp argument must be global (the spec
+// TypeError), then its @@matchAll hook runs; a non-regexp argument becomes a
+// fresh global RegExp iterated the same way.
+fn string_match_all(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const pattern = arg_at(args, 0);
+    if (regexp.is_regexp(host, pattern)) {
+        if (!regexp.has_global_flag(host, pattern.as(Object))) {
+            host.throw_error(.type_error, "matchAll must be called with a global RegExp");
+            return Value.undef;
+        }
+    }
+    if (delegate_to_hook(host, this, args, pattern, "Symbol.matchAll") catch
+        return Value.undef) |out|
+    {
+        return out;
+    }
+    const src = this_string(host, this) orelse return Value.undef;
+    const re_v = regexp.construct_with_flags(host, pattern, "g") orelse return Value.undef;
+    defer gc.drop(host.heap, re_v);
+    return regexp.match_all_impl(host, re_v.as(Object), src);
+}
+
 // Is `cp` a JS WhiteSpace or LineTerminator code point? The ASCII set (tab/LF/VT/FF/CR/space)
 // plus every Space_Separator (Zs) code point - NBSP, OGHAM SPACE, the U+2000-block spaces, the
 // narrow/medium-math spaces, the ideographic space - the two line/paragraph separators, and the
@@ -1242,6 +1265,7 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "split", Value.from_native(&string_split));
     try p.set_named(heap, "search", Value.from_native(&string_search));
     try p.set_named(heap, "match", Value.from_native(&string_match));
+    try p.set_named(heap, "matchAll", Value.from_native(&string_match_all));
     // toLocale{Upper,Lower}Case have no locale data here, so they are the plain ASCII casers.
     try p.set_named(heap, "toLocaleUpperCase", Value.from_native(&string_to_upper));
     try p.set_named(heap, "toLocaleLowerCase", Value.from_native(&string_to_lower));
@@ -1272,7 +1296,7 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
         gc.drop(heap, Value.ref(empty));
         return err;
     };
-    assert(p.shape.prop_count == 51);
+    assert(p.shape.prop_count == 52);
     return p;
 }
 

@@ -1190,6 +1190,136 @@ fn regexp_symbol_replace(ctx: *anyopaque, this: Value, args: []const Value) Valu
     return replace_impl(host, re, input, replacer, template);
 }
 
+const iter_regexp_key = "__talas_regexp_iter_re";
+const iter_string_key = "__talas_regexp_iter_str";
+const iter_done_key = "__talas_regexp_iter_done";
+
+fn regexp_iter_identity(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    _ = ctx;
+    if (!this.is(.object)) return Value.undef;
+    gc.dup(this);
+    return this;
+}
+
+fn iter_result(heap: *gc.Heap, v: Value, done: bool) Value {
+    const o = value.new_object(heap) catch {
+        gc.drop(heap, v);
+        return Value.undef;
+    };
+    o.set_named(heap, "value", v) catch {
+        gc.drop(heap, v); // set keeps the caller's ref on its error path
+        gc.drop(heap, Value.ref(o));
+        return Value.undef;
+    };
+    o.set_named(heap, "done", Value.from_bool(done)) catch {
+        gc.drop(heap, Value.ref(o)); // v already transferred into o
+        return Value.undef;
+    };
+    return Value.ref(o);
+}
+
+fn iter_finish(host: *Host, it: *Object) Value {
+    it.set_named(host.heap, iter_done_key, Value.from_bool(true)) catch {};
+    return iter_result(host.heap, Value.undef, true);
+}
+
+/// %RegExpStringIterator%.next: run the iterator's own regexp clone against its
+/// stored string. A non-global clone yields its first match then closes; a
+/// global one advances lastIndex (past empty matches by a whole code point).
+fn regexp_iter_next(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (!this.is(.object)) return iter_result(host.heap, Value.undef, true);
+    const it = this.as(Object);
+    const atoms = &host.heap.atoms;
+    if (it.get_named(atoms, iter_done_key).is_truthy()) {
+        return iter_result(host.heap, Value.undef, true);
+    }
+    const re_v = it.get_named(atoms, iter_regexp_key);
+    const str_v = it.get_named(atoms, iter_string_key);
+    if (!re_v.is(.object) or !str_v.is(.string)) return iter_finish(host, it);
+    const re = re_v.as(Object);
+    const input = str_v.as(value.String).bytes;
+    const caps = switch (run_compiled(host, re, input)) {
+        .fail => return Value.undef,
+        .none => return iter_finish(host, it),
+        .hit => |caps| caps,
+    };
+    assert(caps[1] >= caps[0]);
+    assert(caps[1] <= input.len);
+    const arr = build_match_array(host, input, caps);
+    if (arr.is(.undef)) return Value.undef;
+    if (!has_global_flag(host, re)) {
+        it.set_named(host.heap, iter_done_key, Value.from_bool(true)) catch {};
+    } else if (caps[1] == caps[0] and caps[1] < input.len) {
+        set_last_index(host, re, @floatFromInt(advance_index(input, caps[1])));
+    }
+    return iter_result(host.heap, arr, false);
+}
+
+/// The @@matchAll algorithm: iterate a CLONE of `re` (same pattern and flags,
+/// lastIndex carried over) so stepping the iterator never mutates the original.
+pub fn match_all_impl(host: *Host, re: *Object, input: []const u8) Value {
+    assert(host.pending_error.is(.undef));
+    const heap = host.heap;
+    const clone_v = construct_for(host, Value.ref(re)) orelse return Value.undef;
+    assert(clone_v.is(.object));
+    const last = value.to_number(re.get_named(&heap.atoms, "lastIndex"));
+    if (last > 0) set_last_index(host, clone_v.as(Object), last);
+    const it = value.new_object(heap) catch {
+        gc.drop(heap, clone_v);
+        return Value.undef;
+    };
+    it.set_named(heap, iter_regexp_key, clone_v) catch {
+        gc.drop(heap, clone_v);
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    const str = value.new_string(heap, input) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, iter_string_key, Value.ref(str)) catch {
+        gc.drop(heap, Value.ref(str));
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, iter_done_key, Value.from_bool(false)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, "next", Value.from_native(&regexp_iter_next)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, "Symbol.iterator", Value.from_native(&regexp_iter_identity)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    return Value.ref(it);
+}
+
+fn regexp_symbol_match_all(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const re = this_regexp(host, this) orelse return Value.undef;
+    const input = to_string_arg(host, common.arg_at(args, 0)) orelse return Value.undef;
+    return match_all_impl(host, re, input);
+}
+
+/// Construct RegExp(pattern_arg, flags) for the String.prototype.matchAll
+/// fallback, which forces the g flag onto a non-regexp pattern.
+pub fn construct_with_flags(host: *Host, pattern_arg: Value, flags: []const u8) ?Value {
+    assert(host.pending_error.is(.undef));
+    assert(flags.len <= 8);
+    const flags_str = value.new_string(host.heap, flags) catch return null;
+    defer gc.drop(host.heap, Value.ref(flags_str));
+    const args = [_]Value{ pattern_arg, Value.ref(flags_str) };
+    const built = regexp_construct(@ptrCast(host), Value.undef, &args);
+    if (built.is(.undef)) return null;
+    assert(built.is(.object));
+    return built;
+}
+
 fn define_accessor(heap: *gc.Heap, obj: *Object, name: []const u8, get: Value) gc.Error!void {
     assert(name.len > 0);
     assert(get.is(.native));
@@ -1224,6 +1354,7 @@ pub fn build_regexp_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "Symbol.search", Value.from_native(&regexp_symbol_search));
     try p.set_named(heap, "Symbol.split", Value.from_native(&regexp_symbol_split));
     try p.set_named(heap, "Symbol.replace", Value.from_native(&regexp_symbol_replace));
+    try p.set_named(heap, "Symbol.matchAll", Value.from_native(&regexp_symbol_match_all));
     try define_accessor(heap, p, "source", Value.from_native(&regexp_source_get));
     try define_accessor(heap, p, "flags", Value.from_native(&regexp_flags_get));
     try define_accessor(heap, p, "global", Value.from_native(&regexp_global_get));
@@ -1234,7 +1365,7 @@ pub fn build_regexp_proto(heap: *gc.Heap) gc.Error!*Object {
     try define_accessor(heap, p, "unicodeSets", Value.from_native(&regexp_unicode_sets_get));
     try define_accessor(heap, p, "sticky", Value.from_native(&regexp_sticky_get));
     try define_accessor(heap, p, "hasIndices", Value.from_native(&regexp_has_indices_get));
-    assert(p.shape.prop_count == 17);
+    assert(p.shape.prop_count == 18);
     return p;
 }
 
@@ -1411,6 +1542,41 @@ test "String.prototype.replace and split route through the regexp hooks" {
         .{ "String(''.split(RegExp('')).length)", "0" },
         .{ "String('ab'.split(RegExp('b|(z)'))[1])", "undefined" },
         .{ "'a,b'.split(',').join('|')", "a|b" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "String.prototype.matchAll yields a match iterator on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var it='a1b2'.matchAll(RegExp('\\\\d','g')); it.next().value[0]", "1" },
+        .{
+            "var it='a1b2'.matchAll(RegExp('\\\\d','g')); it.next(); it.next().value[0]",
+            "2",
+        },
+        .{
+            "var it='a1b2'.matchAll(RegExp('\\\\d','g'));" ++
+                " it.next(); it.next(); String(it.next().done)",
+            "true",
+        },
+        .{ "var it='xaby'.matchAll(RegExp('(a)(b)','g')); var m=it.next().value; m[1]+m[2]", "ab" },
+        .{ "var it='xaby'.matchAll(RegExp('ab','g')); String(it.next().value.index)", "1" },
+        .{ "var it='abc'.matchAll('b'); it.next().value[0]", "b" },
+        .{
+            "var r=RegExp('a','g'); r.lastIndex=5; var it='aaa'.matchAll(r);" ++
+                " it.next(); String(r.lastIndex)",
+            "5",
+        },
+        .{
+            "var s='no'; try { 'aaa'.matchAll(RegExp('a')) } catch(e) { s=e.name } s",
+            "TypeError",
+        },
+        .{
+            "var out=''; var it=''.matchAll(RegExp('a','g'));" ++
+                " out=out+String(it.next().done); out",
+            "true",
+        },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
