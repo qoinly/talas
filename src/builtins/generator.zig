@@ -5,8 +5,7 @@
 //!
 //! return() and throw() complete the generator WITHOUT running its pending
 //! finally blocks (the frame is discarded, its refs freed by the coroutine's
-//! GC drop) - a documented divergence kept until abrupt-completion injection
-//! lands in both backends.
+//! GC drop) - a documented divergence from the spec.
 
 const std = @import("std");
 const assert = std.debug.assert;

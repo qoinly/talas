@@ -528,7 +528,7 @@ const Parser = struct {
     // then deliver the delegate's return value to `target_name` (discarded when
     // null). next/throw/return forwarding INTO the delegate is not modeled - a
     // sent value lands on the plain yield and is dropped, a documented
-    // divergence until abrupt-completion injection lands.
+    // divergence from the spec.
     const YieldStarTarget = union(enum) { discard, assign: []const u8, declare: []const u8 };
 
     fn expand_yield_star(
