@@ -3,11 +3,8 @@
 //! ordered Arrays under reserved leading-NUL keys the lexer cannot produce, with its prototype set
 //! to WeakMap.prototype. Opt-in, like Map.
 //!
-//! A WeakMap key MUST be able to be held weakly (an object, in this subset); a primitive key is the
-//! defining invariant violation and `set` throws a TypeError (the spec's CanBeHeldWeakly gate). The
-//! lookups (get/has/delete) instead degrade silently: a primitive can never match a stored object
-//! key, so get returns undefined and has/delete return false without throwing (the spec's "return
-//! undefined / return false if CanBeHeldWeakly is false").
+//! A WeakMap key MUST be able to be held weakly (an object-like value or symbol); any other
+//! primitive key is the defining invariant violation and `set` throws a TypeError.
 //!
 //! The backing is a STRONG reference (the keys array owns each key), so this models the API surface
 //! and the throws, not true weakness: GC-driven key collection needs collector integration and is
@@ -15,10 +12,6 @@
 //! preserved. `WeakMap(...)` without `new` is rejected (NotCallable) since the constructor carries
 //! no call handler - the same core gap Map/Set/Date have.
 //!
-//! The constructor accepts an ARRAY of [key, value] ARRAY pairs as its iterable (the subset has no
-//! for-of / iterator protocol a host object could drive); a non-object key in a seed entry throws
-//! the same TypeError `set` would; any other argument builds an empty map.
-
 const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("../value.zig");
@@ -26,6 +19,7 @@ const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -35,17 +29,12 @@ const Globals = host_iface.Globals;
 
 const arg_at = common.arg_at;
 
-// The keys and values Arrays live under these reserved keys (leading NULs the lexer cannot produce,
-// distinct from Map's so a Map instance is not mistaken for a WeakMap and vice versa). Kept strictly
-// parallel: index i of the keys array pairs with index i of the values array.
+// The keys and values Arrays live under reserved keys distinct from Map's, kept parallel.
 const wm_keys_key = "\x00wmk";
 const wm_vals_key = "\x00wmv";
 
-// CanBeHeldWeakly: whether `v` may be a WeakMap key - an object-like reference (object, array,
-// function/closure, native), never a primitive (number/string/boolean/null/undefined/symbol). The
-// defining WeakMap invariant; `set` throws on a false here.
 fn can_be_held_weakly(v: Value) bool {
-    return value.is_object_like(v.kind());
+    return value.is_object_like(v.kind()) or v.is(.symbol);
 }
 
 // The Array stored under `key` on a WeakMap instance, or null when `this` is not a WeakMap (no
@@ -56,13 +45,13 @@ fn data_array(host: *Host, this: Value, key: []const u8) ?*Array {
     return if (v.is(.array)) v.as(Array) else null;
 }
 
-// The keys Array of a WeakMap instance, or a staged TypeError: the spec's RequireInternalSlot, so a
-// WeakMap.prototype method on a non-WeakMap `this` (a primitive, a plain object, a Map, a Set, or
-// WeakMap.prototype itself) is a TypeError rather than a silent undefined. The values Array is a
-// sibling slot set in lockstep, so a present keys slot guarantees a present values slot.
+// The keys Array of a WeakMap instance, or a staged TypeError.
 fn keys_or_throw(host: *Host, this: Value) ?*Array {
     return data_array(host, this, wm_keys_key) orelse {
-        host.throw_error(.type_error, "WeakMap.prototype method called on an incompatible receiver");
+        host.throw_error(
+            .type_error,
+            "WeakMap.prototype method called on an incompatible receiver",
+        );
         return null;
     };
 }
@@ -203,10 +192,119 @@ fn attach_array(host: *Host, obj: *Object, key: []const u8) ?*Array {
     return arr;
 }
 
-// `new WeakMap([entries])`: a fresh instance carrying parallel key/value Arrays, prototype set to
-// WeakMap.prototype. An ARRAY of [key, value] ARRAY pairs seeds the map (later duplicate keys win);
-// a seed entry whose key cannot be held weakly throws the same TypeError `set` would. Any other
-// argument builds an empty map (the subset has no general iterator protocol).
+fn entry_index_value(host: *Host, entry: Value, index: u8) ?Value {
+    if (value.is_primitive(entry)) {
+        host.throw_error(.type_error, "WeakMap iterator value is not an object");
+        return null;
+    }
+    if (entry.is(.array)) {
+        const items = entry.as(Array).items;
+        const i: usize = index;
+        if (i < items.len) {
+            const v = items[i];
+            gc.dup(v);
+            return v;
+        }
+        return Value.undef;
+    }
+    var buf: [1]u8 = undefined;
+    buf[0] = '0' + index;
+    const key = host.heap.atoms.intern(host.heap.gpa, buf[0..]) catch return null;
+    return abstract_ops.get(host, entry, key) catch return null;
+}
+
+fn weakmap_apply_entry(
+    host: *Host,
+    map: Value,
+    adder: Value,
+    direct_keys: ?*Array,
+    direct_vals: ?*Array,
+    entry: Value,
+) bool {
+    const key = entry_index_value(host, entry, 0) orelse {
+        gc.drop(host.heap, entry);
+        return false;
+    };
+    const val = entry_index_value(host, entry, 1) orelse {
+        gc.drop(host.heap, key);
+        gc.drop(host.heap, entry);
+        return false;
+    };
+    if (direct_keys) |ka| {
+        const va = direct_vals.?;
+        if (!can_be_held_weakly(key)) {
+            gc.drop(host.heap, val);
+            gc.drop(host.heap, key);
+            gc.drop(host.heap, entry);
+            host.throw_error(.type_error, "Invalid value used as WeakMap key");
+            return false;
+        }
+        wm_put(host.heap, ka, va, key, val) catch {
+            gc.drop(host.heap, val);
+            gc.drop(host.heap, key);
+            gc.drop(host.heap, entry);
+            return false;
+        };
+    } else {
+        const r = host.call_with_this(adder, map, &.{ key, val }) catch {
+            gc.drop(host.heap, val);
+            gc.drop(host.heap, key);
+            gc.drop(host.heap, entry);
+            return false;
+        };
+        gc.drop(host.heap, r);
+    }
+    gc.drop(host.heap, val);
+    gc.drop(host.heap, key);
+    gc.drop(host.heap, entry);
+    return true;
+}
+
+fn weakmap_seed_iterable(host: *Host, map: Value, iterable: Value) bool {
+    const set_atom = host.heap.atoms.intern(host.heap.gpa, "set") catch return false;
+    const adder = abstract_ops.get(host, map, set_atom) catch return false;
+    defer gc.drop(host.heap, adder);
+    if (!value.is_callable(adder, &host.heap.atoms)) {
+        host.throw_error(.type_error, "WeakMap setter is not callable");
+        return false;
+    }
+    var iter = (abstract_ops.get_iterator(host, iterable) catch return false) orelse {
+        host.throw_error(.type_error, "WeakMap constructor source is not iterable");
+        return false;
+    };
+    defer iter.deinit(host.heap);
+    const direct = adder.is(.native) and adder.as_native() == &wm_set;
+    const direct_keys = if (direct)
+        data_array(host, map, wm_keys_key) orelse return false
+    else
+        null;
+    const direct_vals = if (direct)
+        data_array(host, map, wm_vals_key) orelse return false
+    else
+        null;
+    var i: usize = 0;
+    while (i < limits.array_len_max) : (i += 1) {
+        const maybe_entry = abstract_ops.iterator_next_value(host, &iter) catch {
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        const entry = maybe_entry orelse return true;
+        if (!weakmap_apply_entry(host, map, adder, direct_keys, direct_vals, entry)) {
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        }
+    }
+    const extra = abstract_ops.iterator_next_value(host, &iter) catch {
+        abstract_ops.iterator_close_abrupt(host, &iter);
+        return false;
+    };
+    if (extra == null) return true;
+    gc.drop(host.heap, extra.?);
+    host.throw_error(.range_error, "WeakMap constructor source exceeds the element limit");
+    abstract_ops.iterator_close_abrupt(host, &iter);
+    return false;
+}
+
 fn js_weakmap_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const obj = value.new_object(host.heap) catch return Value.undef;
@@ -216,24 +314,24 @@ fn js_weakmap_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     const ka = attach_array(host, obj, wm_keys_key) orelse return Value.undef;
     const va = attach_array(host, obj, wm_vals_key) orelse return Value.undef;
-    if (args.len >= 1 and args[0].is(.array)) {
-        for (args[0].as(Array).items) |entry| {
-            if (!entry.is(.array)) continue; // a non-array entry is a spec TypeError; skip it
-            const pair = entry.as(Array);
-            const key = if (pair.items.len > 0) pair.items[0] else Value.undef;
-            const val = if (pair.items.len > 1) pair.items[1] else Value.undef;
-            if (!can_be_held_weakly(key)) {
-                gc.drop(host.heap, Value.ref(obj)); // drops both data arrays + their contents
-                host.throw_error(.type_error, "Invalid value used as WeakMap key");
-                return Value.undef;
-            }
-            wm_put(host.heap, ka, va, key, val) catch {
-                gc.drop(host.heap, Value.ref(obj));
-                return Value.undef;
-            };
-        }
+    _ = ka;
+    _ = va;
+    if (args.len >= 1 and !args[0].is(.undef) and !args[0].is(.nul) and
+        !weakmap_seed_iterable(host, Value.ref(obj), args[0]))
+    {
+        gc.drop(host.heap, Value.ref(obj));
+        return Value.undef;
     }
     return Value.ref(obj);
+}
+
+fn define_data(heap: *gc.Heap, obj: *Object, name: []const u8, v: Value) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(v);
+    value.define(heap, obj, key, v, value.attr_configurable) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
 }
 
 pub fn build_weakmap_proto(heap: *gc.Heap) gc.Error!*Object {
@@ -255,7 +353,15 @@ pub fn build_weakmap_proto(heap: *gc.Heap) gc.Error!*Object {
 pub fn build_weakmap(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, o, fp);
     try o.set_named(heap, value.construct_handler_key, Value.from_native(&js_weakmap_construct));
+    try define_data(heap, o, "length", Value.num(0));
+    const name = try value.new_string(heap, "WeakMap");
+    define_data(heap, o, "name", Value.ref(name)) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
+    gc.drop(heap, Value.ref(name));
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on WeakMap.prototype
     o.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
         gc.drop(heap, Value.ref(proto));
@@ -266,7 +372,7 @@ pub fn build_weakmap(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(o));
         return e;
     };
-    assert(o.shape.prop_count == 2);
+    assert(o.shape.prop_count == 4);
     return o;
 }
 
@@ -317,6 +423,11 @@ test "WeakMap: the constructor + core methods match the oracle on both backends"
     // in a string; both backends must agree and the heap returns to baseline.
     const cases = [_][2][]const u8{
         .{ "String(typeof new WeakMap())", "object" },
+        .{ "typeof WeakMap", "function" },
+        .{ "WeakMap.name", "WeakMap" },
+        .{ "String(WeakMap.length)", "0" },
+        .{ "String(Object.getPrototypeOf(WeakMap)===Function.prototype)", "true" },
+        .{ "String(new WeakMap(null).has({}))", "false" },
         .{ "var k={}; var m=new WeakMap(); m.set(k,2); String(m.get(k))", "2" },
         .{ "var m=new WeakMap(); String(m.get({}))", "undefined" }, // absent key
         .{ "var k={}; var m=new WeakMap(); m.set(k,2); String(m.has(k))", "true" },
@@ -347,13 +458,28 @@ test "WeakMap: the constructor + core methods match the oracle on both backends"
         // an array of [k,v] pairs seeds the map; later duplicate keys win.
         .{ "var k={}; String(new WeakMap([[k,10]]).get(k))", "10" },
         .{ "var k={}; String(new WeakMap([[k,10],[k,99]]).get(k))", "99" },
+        .{
+            "(function(){var k={};var c=0;var s=WeakMap.prototype.set;" ++
+                "WeakMap.prototype.set=function(a,b){c=c+1;return s.call(this,a,b)};" ++
+                "new WeakMap([[k,10]]);WeakMap.prototype.set=s;return String(c)})()",
+            "1",
+        },
+        .{ "var k=Symbol(); String(new WeakMap([[k,10]]).get(k))", "10" },
         // a seed entry with a non-object key throws, caught here.
         .{ "var e=0; try{new WeakMap([[1,2]]);}catch(x){e=1;} String(e)", "1" },
         // generic receivers via Function.prototype.call on the first-class native methods.
-        .{ "var k={}; var m=new WeakMap(); WeakMap.prototype.set.call(m,k,2); String(m.get(k))", "2" },
+        .{
+            "var k={}; var m=new WeakMap();" ++
+                "WeakMap.prototype.set.call(m,k,2); String(m.get(k))",
+            "2",
+        },
         .{ "var k={}; var m=new WeakMap([[k,10]]); String(WeakMap.prototype.get.call(m,k))", "10" },
         // bind fixes the WeakMap receiver, so the bound method mutates it on a later bare call.
-        .{ "var k={}; var m=new WeakMap(); var set=m.set.bind(m); set(k,50); String(m.get(k))", "50" },
+        .{
+            "var k={}; var m=new WeakMap();" ++
+                "var set=m.set.bind(m); set(k,50); String(m.get(k))",
+            "50",
+        },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

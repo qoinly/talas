@@ -180,6 +180,79 @@ pub fn call(host: *Host, f: Value, this_arg: Value, args: []const Value) !Value 
     return host.call_with_this(f, this_arg, args);
 }
 
+pub const IteratorRecord = struct {
+    iterator: Value,
+    next: Value,
+
+    pub fn deinit(self: *IteratorRecord, heap: *gc.Heap) void {
+        gc.drop(heap, self.next);
+        gc.drop(heap, self.iterator);
+        self.* = undefined;
+    }
+};
+
+pub fn get_iterator(host: *Host, obj: Value) !?IteratorRecord {
+    const iter_atom = try host.heap.atoms.intern(host.heap.gpa, "Symbol.iterator");
+    const method = try get_method(host, obj, iter_atom);
+    if (method.is(.undef)) return null;
+    defer gc.drop(host.heap, method);
+
+    const iterator = try host.call_with_this(method, obj, &.{});
+    if (value.is_primitive(iterator)) {
+        gc.drop(host.heap, iterator);
+        host.throw_error(.type_error, "iterator method returned a non-object");
+        return error.Thrown;
+    }
+    errdefer gc.drop(host.heap, iterator);
+
+    const next_atom = try host.heap.atoms.intern(host.heap.gpa, "next");
+    const next = try get_method(host, iterator, next_atom);
+    return .{ .iterator = iterator, .next = next };
+}
+
+pub fn iterator_next_value(host: *Host, iter: *const IteratorRecord) !?Value {
+    const result = try host.call_with_this(iter.next, iter.iterator, &.{});
+    if (value.is_primitive(result)) {
+        gc.drop(host.heap, result);
+        host.throw_error(.type_error, "iterator next returned a non-object");
+        return error.Thrown;
+    }
+    defer gc.drop(host.heap, result);
+
+    const done_atom = try host.heap.atoms.intern(host.heap.gpa, "done");
+    const done = try get(host, result, done_atom);
+    defer gc.drop(host.heap, done);
+    if (done.is_truthy()) return null;
+
+    const value_atom = try host.heap.atoms.intern(host.heap.gpa, "value");
+    return try get(host, result, value_atom);
+}
+
+pub fn iterator_close(host: *Host, iter: *const IteratorRecord) !void {
+    const return_atom = try host.heap.atoms.intern(host.heap.gpa, "return");
+    const ret = try get_method(host, iter.iterator, return_atom);
+    if (ret.is(.undef)) return;
+    defer gc.drop(host.heap, ret);
+
+    const result = try host.call_with_this(ret, iter.iterator, &.{});
+    defer gc.drop(host.heap, result);
+    if (value.is_primitive(result)) {
+        host.throw_error(.type_error, "iterator return returned a non-object");
+        return error.Thrown;
+    }
+}
+
+pub fn iterator_close_abrupt(host: *Host, iter: *const IteratorRecord) void {
+    const return_atom = host.heap.atoms.intern(host.heap.gpa, "return") catch return;
+    const ret = host.get_property(iter.iterator, return_atom) catch return;
+    defer gc.drop(host.heap, ret);
+    if (ret.is(.undef) or ret.is(.nul)) return;
+    if (!value.is_callable(ret, &host.heap.atoms)) return;
+
+    const result = host.call_with_this(ret, iter.iterator, &.{}) catch return;
+    defer gc.drop(host.heap, result);
+}
+
 /// 7.3.12 HasProperty(O, P): the `in` relation - O carries P as an own or inherited property.
 /// (This is the ordinary-object path; the `in` operator additionally checks an array's exotic
 /// integer indices.)

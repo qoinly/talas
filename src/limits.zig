@@ -85,6 +85,22 @@ pub const microtask_drain_max: u64 = 1 << 20;
 /// further unhandled rejection goes unreported rather than growing the list.
 pub const unhandled_max: u32 = job_queue_max;
 
+/// The RegExp engine. Each cap is a fail-fast runtime check (SyntaxError at compile,
+/// a thrown RangeError at match), never an assert-only bound: the matcher must stay
+/// linear and finite on any pattern/input pair in every build mode.
+pub const regexp_pattern_max: u32 = 8 * 1024;
+pub const regexp_prog_max: u32 = 4 * 1024;
+pub const regexp_group_max: u32 = 32;
+pub const regexp_class_max: u32 = 64;
+pub const regexp_depth_max: u32 = 32;
+pub const regexp_repeat_max: u32 = 256;
+pub const regexp_input_max: u32 = 1 << 20;
+/// Total Pike VM closure visits per match. The structural bound is already
+/// program x input (each pc enters a thread list once per position); this budget
+/// converts the worst-case corner of that product into a fast error instead of a
+/// seconds-long stall.
+pub const regexp_steps_max: u64 = 1 << 26;
+
 /// One fuel unit per instruction. A deterministic budget bounds an infinite
 /// loop without a wall clock.
 pub const instruction_budget: u64 = 10_000_000;

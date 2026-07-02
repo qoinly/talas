@@ -7,6 +7,7 @@
 const std = @import("std");
 const Engine = @import("talas").Engine;
 const register_console = @import("talas").register_console;
+const register_std = @import("talas").register_std;
 
 const warmup_iters: u64 = 2_000;
 // Each measured workload runs `trials` times; we report the minimum (the least
@@ -47,6 +48,24 @@ const script_loop_local =
     \\run();
 ;
 
+// The regexp matcher hot loop: each iteration runs a literal, a class-plus-
+// quantifier, and an alternation pattern against one subject through the Pike
+// VM (compiled once at construction, cached on the instance). 3 x 20000 execs;
+// ns/iter is the per-exec cost.
+const script_regexp =
+    \\var literal = RegExp('abc');
+    \\var classq = RegExp('[a-z]+[0-9]{2,4}');
+    \\var alts = RegExp('foo|bar|baz');
+    \\var subject = 'zz abc yy foo1234 quux';
+    \\var hits = 0;
+    \\for (var i = 0; i < 20000; i = i + 1) {
+    \\  if (literal.test(subject)) hits = hits + 1;
+    \\  if (classq.test(subject)) hits = hits + 1;
+    \\  if (alts.test(subject)) hits = hits + 1;
+    \\}
+    \\console.log(hits);
+;
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = std.heap.smp_allocator;
@@ -70,6 +89,7 @@ pub fn main(init: std.process.Init) !void {
     // loop_n must match the iteration count baked into each script.
     try bench_hot(io, gpa, "hot-loop (in-fn)", script_loop_local, 500_000);
     try bench_hot(io, gpa, "hot-loop (global)", @embedFile("xbench_loop.js"), 500_000);
+    try bench_regexp(io, gpa, "regexp (3 execs)", script_regexp, 60_000);
     try @import("talas").register_spike_compare(gpa, io);
 }
 
@@ -99,6 +119,38 @@ fn bench_hot(
     std.debug.print(
         "{s:<18} iters={d:>7}  min={d:>6} ns/iter  (compile+execute per run)\n",
         .{ name, loop_n, min_ns / loop_n },
+    );
+}
+
+// Like bench_hot, but with the full std bundle registered (RegExp needs its
+// constructor and error classes) and the GC-heap high-water reported, so the
+// matcher's memory behavior is measured alongside its speed.
+fn bench_regexp(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    name: []const u8,
+    source: []const u8,
+    exec_n: u64,
+) !void {
+    var engine = try Engine.init(gpa);
+    defer engine.deinit();
+    try register_std(&engine);
+    var w: u64 = 0;
+    while (w < 3) : (w += 1) try engine.run(source);
+    var min_ns: u64 = std.math.maxInt(u64);
+    var sink: u64 = 0;
+    var t: u64 = 0;
+    while (t < 5) : (t += 1) {
+        const start = std.Io.Clock.now(.awake, io);
+        try engine.run(source);
+        const elapsed: u64 = @intCast(start.untilNow(io, .awake).nanoseconds);
+        min_ns = @min(min_ns, elapsed);
+        sink +%= engine.scratch_used;
+    }
+    std.mem.doNotOptimizeAway(sink);
+    std.debug.print(
+        "{s:<18} iters={d:>7}  min={d:>6} ns/exec  gc-heap={d} B\n",
+        .{ name, exec_n, min_ns / exec_n, engine.gc_heap_peak() },
     );
 }
 

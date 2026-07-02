@@ -89,6 +89,12 @@ fn rop_of(op: ast.Expr.BinaryOp) ROp {
         .mul => .r_mul,
         .div => .r_div,
         .mod => .r_mod,
+        .bit_or => .r_bit_or,
+        .bit_xor => .r_bit_xor,
+        .bit_and => .r_bit_and,
+        .shl => .r_shl,
+        .shr => .r_shr,
+        .ushr => .r_ushr,
         .lt => .r_lt,
         .gt => .r_gt,
         .le => .r_le,
@@ -714,6 +720,7 @@ const RegCompiler = struct {
                 const op: ROp = switch (u.op) {
                     .not => .r_not,
                     .neg => .r_neg,
+                    .bit_not => .r_bit_not,
                     .typeof_ => .r_type_of, // typeof yields a fresh String of the type name
                     .delete_, .void_ => unreachable, // handled above
                 };
@@ -1235,7 +1242,14 @@ const RegCompiler = struct {
                 try sub.emit(.r_return, 0, t, 0);
             },
         }
-        try self.make_closure_for(&sub, @intCast(arrow.params.len), false, false, dst);
+        try self.make_closure_for(
+            &sub,
+            @intCast(arrow.params.len),
+            std.math.maxInt(u32),
+            false,
+            false,
+            dst,
+        );
     }
 
     // Compile any `function` form into reg[dst] (a function expression, or a hoisted
@@ -1269,6 +1283,13 @@ const RegCompiler = struct {
             _ = try sub.declare_local(param, false, true);
             _ = try sub.reserve_reg();
         }
+        const arguments_slot = if (!is_gen and !func.is_async and
+            !box_pass.names_contain_arguments(func.params) and
+            try box_pass.references_arguments_stmts(func.body, 0))
+            try sub.declare_local("arguments", false, true)
+        else
+            std.math.maxInt(u32);
+        if (arguments_slot != std.math.maxInt(u32)) _ = try sub.reserve_reg();
         try sub.box_params_prologue(@intCast(func.params.len)); // box captured params at entry
         try sub.prescan_vars(func.body, depth + 1); // pin every body var + fn slot above temps
         try sub.hoist_fn_decls(func.body, depth + 1); // build hoisted closures into their slots
@@ -1278,7 +1299,14 @@ const RegCompiler = struct {
         const t = try sub.reserve_reg();
         try sub.emit(.r_undef, t, 0, 0);
         try sub.emit(.r_return, 0, t, 0);
-        try self.make_closure_for(&sub, @intCast(func.params.len), is_gen, func.is_async, dst);
+        try self.make_closure_for(
+            &sub,
+            @intCast(func.params.len),
+            arguments_slot,
+            is_gen,
+            func.is_async,
+            dst,
+        );
     }
 
     // The hoist pre-pass: AFTER the scope's slots are pre-reserved (prescan_vars, each fn slot
@@ -1359,6 +1387,7 @@ const RegCompiler = struct {
         self: *RegCompiler,
         sub: *RegCompiler,
         param_count: u32,
+        arguments_slot: u32,
         is_generator: bool,
         is_async: bool,
         dst: u32,
@@ -1367,6 +1396,7 @@ const RegCompiler = struct {
             .chunk = try sub.finish(),
             .param_count = param_count,
             .capture_count = @intCast(sub.captures.items.len),
+            .arguments_slot = arguments_slot,
             .is_generator = is_generator,
             .is_async = is_async,
         };

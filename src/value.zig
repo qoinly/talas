@@ -42,6 +42,9 @@ pub const Kind = enum {
     coroutine,
     combinator,
     finalization_registry,
+    // Internal fixed byte storage for ArrayBuffer. It is only reachable through a hidden
+    // non-enumerable object slot and never escapes as a user-facing value.
+    byte_buffer,
     // A Cell is a single-slot heap box holding one Value: the shared mutable binding a
     // closure captures when it reassigns an outer-function local. Like a Shape it is wrapped
     // in a Value only for the GC's decref/restore walk and the VM's cell load/store - it
@@ -166,6 +169,7 @@ pub const Value = struct {
             *Coroutine => .coroutine,
             *CombinatorState => .combinator,
             *FinalizationRegistry => .finalization_registry,
+            *ByteBuffer => .byte_buffer,
             *Cell => .cell,
             *Accessor => .accessor,
             // Wrapped only for the GC's internal decref/restore walk; never escapes
@@ -260,6 +264,7 @@ pub const Value = struct {
             .array, .object, .weak_ref, .promise => "object",
             .coroutine, .combinator, .finalization_registry => "object",
             .native, .closure => "function",
+            .byte_buffer => "undefined", // internal hidden slot payload
             .cell => unreachable, // a cell is never a user-facing Value
             // An Accessor cell never escapes the property dispatch as a user value, but an
             // enumeration/serialization path that reads a slot WITHOUT invoking the getter
@@ -287,6 +292,7 @@ pub const Value = struct {
             .symbol => true, // every symbol is truthy
             .array, .object, .native, .closure => true,
             .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
+            .byte_buffer => false, // internal hidden slot payload
             .cell => unreachable, // a cell is never a user-facing Value
             .accessor => false, // a leaked accessor cell degrades to falsy undefined, never panics
             .shape => unreachable, // a shape is never a user-facing Value
@@ -330,6 +336,7 @@ pub const String = struct {
 pub const Symbol = struct {
     header: gc.GCHeader align(header_align),
     desc: ?[]const u8 = null,
+    well_known_key: ?[]const u8 = null,
 };
 
 /// The reserved own-key under which a CALLABLE host object stores its native call handler.
@@ -352,6 +359,7 @@ pub fn object_call_handler(o: *const Object, atoms: *const atom.AtomTable) ?Nati
 /// while a constructable one (Array, Object) routes `new X(...)` to this handler. A leading NUL
 /// keeps the key unreachable from any identifier the lexer accepts.
 pub const construct_handler_key = "\x00construct";
+pub const arguments_data_key = "\x00arguments";
 
 /// The native construct handler of a constructable host object, or null for one that is not
 /// constructable. Lets the VMs route `new X(...)` to a host native that builds the instance.
@@ -579,6 +587,12 @@ fn build_hashed(gpa: std.mem.Allocator, shape: *Shape) void {
 pub const Array = struct {
     header: gc.GCHeader align(header_align),
     items: []Value = &.{},
+    props: ?*Object = null,
+};
+
+pub const ByteBuffer = struct {
+    header: gc.GCHeader align(header_align),
+    bytes: []u8 = &.{},
 };
 
 pub const Closure = struct {
@@ -736,6 +750,7 @@ pub const WeakRef = struct {
             .coroutine => Value.ref(gc.parent_of(Coroutine, target)),
             .combinator => Value.ref(gc.parent_of(CombinatorState, target)),
             .finalization_registry => Value.ref(gc.parent_of(FinalizationRegistry, target)),
+            .byte_buffer => unreachable, // byte buffers are internal hidden-slot payloads
             .cell => unreachable, // a cell is never a weak-reference target
             .accessor => unreachable, // an accessor is never a weak-reference target
             .shape => unreachable, // a shape is never a weak-reference target
@@ -774,8 +789,56 @@ pub fn new_object_sized(heap: *gc.Heap, n: u32) gc.Error!*Object {
 pub fn new_array(heap: *gc.Heap, items: []Value) gc.Error!*Array {
     const arr = try heap.create(Array, .array);
     arr.items = items;
+    arr.props = null;
     assert(arr.header.ref_count == 1);
     return arr;
+}
+
+pub fn array_props(heap: *gc.Heap, arr: *Array) gc.Error!*Object {
+    if (arr.props) |p| return p;
+    const p = try new_object(heap);
+    arr.props = p;
+    return p;
+}
+
+pub fn resize_array(heap: *gc.Heap, arr: *Array, new_len: usize) gc.Error!void {
+    const old_len = arr.items.len;
+    if (new_len == old_len) return;
+    if (new_len < old_len) {
+        for (arr.items[new_len..old_len]) |*slot| {
+            gc.drop(heap, slot.*);
+            slot.* = Value.undef;
+        }
+        if (heap.gpa.realloc(arr.items, new_len)) |shrunk| arr.items = shrunk else |_| {}
+        return;
+    }
+    const grown = try heap.gpa.realloc(arr.items, new_len);
+    @memset(grown[old_len..new_len], Value.undef);
+    arr.items = grown;
+}
+
+fn object_set_dup(heap: *gc.Heap, obj: *Object, key: u32, v: Value, flags: u8) gc.Error!void {
+    gc.dup(v);
+    define(heap, obj, key, v, flags) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
+}
+
+pub fn new_arguments_object(heap: *gc.Heap, args: []const Value) gc.Error!*Object {
+    const obj = try new_object_sized(heap, @intCast(args.len + 2));
+    errdefer gc.drop(heap, Value.ref(obj));
+    const len_key = try heap.atoms.intern(heap.gpa, "length");
+    try define(heap, obj, len_key, Value.num(@floatFromInt(args.len)), attr_default);
+    var buf: [24]u8 = undefined;
+    for (args, 0..) |arg, i| {
+        const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return error.OutOfMemory;
+        const key = try heap.atoms.intern(heap.gpa, name);
+        try object_set_dup(heap, obj, key, arg, attr_default);
+    }
+    const brand_key = try heap.atoms.intern(heap.gpa, arguments_data_key);
+    try define(heap, obj, brand_key, Value.undef, attr_writable | attr_configurable);
+    return obj;
 }
 
 /// A fresh array holding shallow copies of `src.items[start..]` - the array-destructuring rest
@@ -850,11 +913,36 @@ pub fn new_symbol(heap: *gc.Heap, desc: ?[]const u8) gc.Error!*Symbol {
     errdefer if (owned) |o| heap.gpa.free(o);
     const sym = try heap.create(Symbol, .symbol);
     sym.desc = owned;
+    sym.well_known_key = null;
     // create charged the cell; charge the owned description bytes too (freed symmetrically
     // in free_cell) so the GC-heap high-water reflects the real symbol memory.
     if (owned) |o| heap.account_alloc(o.len);
     assert(sym.header.ref_count == 1);
     return sym;
+}
+
+/// A compact mutable byte buffer used by ArrayBuffer. The payload is charged like String bytes,
+/// but stores raw u8 values so byte-addressed APIs do not allocate one Value per byte.
+pub fn new_byte_buffer(heap: *gc.Heap, len: usize) gc.Error!*ByteBuffer {
+    const bytes = try heap.gpa.alloc(u8, len);
+    errdefer heap.gpa.free(bytes);
+    @memset(bytes, 0);
+    const b = try heap.create(ByteBuffer, .byte_buffer);
+    b.bytes = bytes;
+    heap.account_alloc(bytes.len);
+    assert(b.header.ref_count == 1);
+    return b;
+}
+
+pub fn mark_well_known_symbol(sym: *Symbol, key: []const u8) void {
+    assert(key.len > 0);
+    assert(sym.desc != null);
+    sym.well_known_key = key;
+}
+
+pub fn well_known_symbol_key(v: Value) ?[]const u8 {
+    if (!v.is(.symbol)) return null;
+    return v.as(Symbol).well_known_key;
 }
 
 /// The global-registry Symbol for `key` (Symbol.for): the existing registered symbol, or a
@@ -1109,6 +1197,21 @@ pub fn set_proto(heap: *gc.Heap, obj: *Object, new_proto: ?*Object) gc.Error!voi
     gc.drop(heap, Value.ref(obj.shape)); // release the old (possibly shared) shape
     obj.shape = tip; // transfers tip's ref to the object
     assert(obj.slots.len >= obj.shape.prop_count);
+}
+
+pub fn object_prototype(heap: *const gc.Heap, obj: *const Object) ?*Object {
+    if (obj.shape.proto) |p| return p;
+    if (heap.root_shape) |root| {
+        var shape = obj.shape;
+        var depth: u32 = 0;
+        while (shape.parent) |parent| {
+            assert(depth < limits.shape_depth_max);
+            depth += 1;
+            shape = parent;
+        }
+        if (shape != root) return null;
+    }
+    return heap.kind_proto[@intFromEnum(Kind.object)];
 }
 
 /// Pure: does `x`'s prototype chain reach `proto`? Walks the `x.shape.proto` links,
@@ -1496,6 +1599,7 @@ pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]c
         .combinator => "[object Object]",
         .finalization_registry => "[object FinalizationRegistry]",
         .native, .closure => "function",
+        .byte_buffer => "undefined", // internal hidden slot payload
         .cell => unreachable, // a cell is never a user-facing Value
         .accessor => "undefined", // a leaked accessor cell degrades to undefined, never panics
         .shape => unreachable, // a shape is never a user-facing Value
@@ -1582,6 +1686,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
         // The GC kinds compare by reference identity: the same header pointer.
         .array, .object, .closure, .weak_ref => a.header() == b.header(),
         .promise, .coroutine, .combinator, .finalization_registry => a.header() == b.header(),
+        .byte_buffer => a.header() == b.header(), // internal hidden slot payload
         .cell => unreachable, // a cell is never a user-facing Value
         .accessor => a.header() == b.header(), // a leaked accessor cell compares by identity
         .shape => unreachable, // a shape is never a user-facing Value
@@ -1643,6 +1748,7 @@ pub fn is_object_like(k: Kind) bool {
         .undef, .nul, .boolean, .number, .string, .symbol => false,
         .native, .object, .array, .closure => true,
         .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => true,
+        .byte_buffer => false, // internal hidden slot payload
         .cell => unreachable, // a cell is never a user-facing Value
         .accessor => false, // a leaked accessor cell degrades to a primitive, never panics
         .shape => unreachable, // a shape is never a user-facing Value
@@ -1664,8 +1770,8 @@ pub fn is_coercible_primitive(v: Value) bool {
 
 /// The probe order for ECMAScript OrdinaryToPrimitive: which of valueOf/toString a coercion tries
 /// first. `number` (the default for `+`, `==`, the relational and arithmetic operators) tries
-/// valueOf then toString; `string` tries toString then valueOf. Symbol.toPrimitive is never
-/// present - symbols cannot be property keys in this subset - so there is no exotic branch.
+/// valueOf then toString; `string` tries toString then valueOf. Symbol.toPrimitive is not routed
+/// into this probe yet, so there is no exotic branch.
 pub const ToPrimitiveHint = enum { number, string };
 
 /// The two method names a ToPrimitive probe tries, in order, for `hint`.
@@ -1726,10 +1832,54 @@ pub fn to_number(v: Value) f64 {
         .symbol => std.math.nan(f64),
         .undef, .native, .array, .object, .closure => std.math.nan(f64),
         .weak_ref, .promise, .coroutine, .combinator, .finalization_registry => std.math.nan(f64),
+        .byte_buffer => std.math.nan(f64), // internal hidden slot payload
         .cell => unreachable, // a cell is never a user-facing Value
         .accessor => std.math.nan(f64), // a leaked accessor cell degrades to NaN, never panics
         .shape => unreachable, // a shape is never a user-facing Value
     };
+}
+
+/// ECMAScript ToUint32 over an already ToPrimitive'd value. Non-finite, NaN, and +/-0 collapse
+/// to 0; otherwise truncate toward zero then wrap modulo 2^32.
+pub fn to_uint32(v: Value) u32 {
+    const n = to_number(v);
+    if (!std.math.isFinite(n) or n == 0) return 0;
+    const two32 = 4294967296.0;
+    var wrapped = @mod(@trunc(n), two32);
+    if (wrapped < 0) wrapped += two32;
+    return @intFromFloat(wrapped);
+}
+
+pub fn to_int32(v: Value) i32 {
+    return @bitCast(to_uint32(v));
+}
+
+pub fn to_shift_count(v: Value) u5 {
+    return @intCast(to_uint32(v) & 31);
+}
+
+pub fn bit_or(a: Value, b: Value) i32 {
+    return to_int32(a) | to_int32(b);
+}
+
+pub fn bit_xor(a: Value, b: Value) i32 {
+    return to_int32(a) ^ to_int32(b);
+}
+
+pub fn bit_and(a: Value, b: Value) i32 {
+    return to_int32(a) & to_int32(b);
+}
+
+pub fn shift_left(a: Value, b: Value) i32 {
+    return @bitCast(to_uint32(a) << to_shift_count(b));
+}
+
+pub fn shift_right(a: Value, b: Value) i32 {
+    return to_int32(a) >> to_shift_count(b);
+}
+
+pub fn shift_right_unsigned(a: Value, b: Value) u32 {
+    return to_uint32(a) >> to_shift_count(b);
 }
 
 fn string_to_number(bytes: []const u8) f64 {

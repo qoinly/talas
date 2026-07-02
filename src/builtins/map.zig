@@ -4,13 +4,10 @@
 //! prototype set to Map.prototype. Opt-in, like Math.
 //!
 //! Key identity is SameValueZero (NaN matches NaN, -0 is stored as +0), and insertion order is
-//! preserved. `size` is a METHOD (`map.size()`), not the spec accessor: this subset models no
-//! getters. `Map(...)` without `new` is rejected (NotCallable) since the constructor carries no
-//! call handler, and `m instanceof Map` is false (op_instanceof needs a closure right-hand side)
-//! - the same core gaps Date has.
+//! preserved. `Map(...)` without `new` is rejected (NotCallable) since the constructor carries
+//! no call handler, and `m instanceof Map` is false (op_instanceof needs a closure right-hand
+//! side) - the same core gaps Date has.
 //!
-//! The constructor accepts an ARRAY of [key, value] ARRAY pairs as its iterable (the subset has no
-//! for-of / iterator protocol a host object could drive); any other argument builds an empty map.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -184,13 +181,46 @@ fn map_clear(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.undef;
 }
 
-// Map.prototype.size(): the entry count. A METHOD in this subset (no getters), so it is called
-// `map.size()` rather than read `map.size`.
+// Map.prototype.size accessor: the entry count.
 fn map_size(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const ka = keys_or_throw(host, this) orelse return Value.undef;
     assert(ka.items.len <= limits.array_len_max);
     return Value.num(@floatFromInt(ka.items.len));
+}
+
+fn define_getter(
+    heap: *gc.Heap,
+    obj: *Object,
+    name: []const u8,
+    getter: value.NativeFn,
+) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    const acc = try value.new_accessor(heap, Value.from_native(getter), Value.undef);
+    value.define(
+        heap,
+        obj,
+        key,
+        Value.ref(acc),
+        value.attr_accessor | value.attr_configurable,
+    ) catch |e| {
+        gc.drop(heap, Value.ref(acc));
+        return e;
+    };
+}
+
+fn define_data(
+    heap: *gc.Heap,
+    obj: *Object,
+    name: []const u8,
+    v: Value,
+) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(v);
+    value.define(heap, obj, key, v, value.attr_configurable) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
 }
 
 // Map.prototype.forEach(cb[, thisArg]): call cb(value, key, map) for each entry in insertion
@@ -250,9 +280,97 @@ fn attach_array(host: *Host, obj: *Object, key: []const u8) ?*Array {
     return arr;
 }
 
-// `new Map([entries])`: a fresh instance carrying parallel key/value Arrays, prototype set to
-// Map.prototype. An ARRAY of [key, value] ARRAY pairs seeds the map (later duplicate keys win);
-// any other argument builds an empty map (the subset has no general iterator protocol).
+fn entry_index_value(host: *Host, entry: Value, index: u8) ?Value {
+    if (value.is_primitive(entry)) {
+        host.throw_error(.type_error, "Map iterator value is not an object");
+        return null;
+    }
+    if (entry.is(.array)) {
+        const items = entry.as(Array).items;
+        const i: usize = index;
+        if (i < items.len) {
+            const v = items[i];
+            gc.dup(v);
+            return v;
+        }
+        return Value.undef;
+    }
+    var buf: [1]u8 = undefined;
+    buf[0] = '0' + index;
+    const key = host.heap.atoms.intern(host.heap.gpa, buf[0..]) catch return null;
+    return abstract_ops.get(host, entry, key) catch return null;
+}
+
+fn map_seed_iterable(host: *Host, map: Value, iterable: Value) bool {
+    const set_atom = host.heap.atoms.intern(host.heap.gpa, "set") catch return false;
+    const adder = abstract_ops.get(host, map, set_atom) catch return false;
+    defer gc.drop(host.heap, adder);
+    if (!value.is_callable(adder, &host.heap.atoms)) {
+        host.throw_error(.type_error, "Map setter is not callable");
+        return false;
+    }
+    var iter = (abstract_ops.get_iterator(host, iterable) catch return false) orelse {
+        host.throw_error(.type_error, "Map constructor source is not iterable");
+        return false;
+    };
+    defer iter.deinit(host.heap);
+    const direct = adder.is(.native) and adder.as_native() == &map_set;
+    const direct_keys = if (direct)
+        data_array(host, map, map_keys_key) orelse return false
+    else
+        null;
+    const direct_vals = if (direct)
+        data_array(host, map, map_vals_key) orelse return false
+    else
+        null;
+    var i: usize = 0;
+    while (i < limits.array_len_max) : (i += 1) {
+        const maybe_entry = abstract_ops.iterator_next_value(host, &iter) catch {
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        const entry = maybe_entry orelse return true;
+        const key = entry_index_value(host, entry, 0) orelse {
+            gc.drop(host.heap, entry);
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        const val = entry_index_value(host, entry, 1) orelse {
+            gc.drop(host.heap, key);
+            gc.drop(host.heap, entry);
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        if (direct_keys) |ka| {
+            const va = direct_vals.?;
+            map_put(host.heap, ka, va, normalize_key(key), val) catch {
+                gc.drop(host.heap, val);
+                gc.drop(host.heap, key);
+                gc.drop(host.heap, entry);
+                abstract_ops.iterator_close_abrupt(host, &iter);
+                return false;
+            };
+            gc.drop(host.heap, val);
+            gc.drop(host.heap, key);
+            gc.drop(host.heap, entry);
+            continue;
+        }
+        const r = host.call_with_this(adder, map, &.{ key, val }) catch {
+            gc.drop(host.heap, val);
+            gc.drop(host.heap, key);
+            gc.drop(host.heap, entry);
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        gc.drop(host.heap, r);
+        gc.drop(host.heap, val);
+        gc.drop(host.heap, key);
+        gc.drop(host.heap, entry);
+    }
+    abstract_ops.iterator_close_abrupt(host, &iter);
+    return false;
+}
+
 fn js_map_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const obj = value.new_object(host.heap) catch return Value.undef;
@@ -262,17 +380,13 @@ fn js_map_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     const ka = attach_array(host, obj, map_keys_key) orelse return Value.undef;
     const va = attach_array(host, obj, map_vals_key) orelse return Value.undef;
-    if (args.len >= 1 and args[0].is(.array)) {
-        for (args[0].as(Array).items) |entry| {
-            if (!entry.is(.array)) continue; // a non-array entry is a spec TypeError; skip it
-            const pair = entry.as(Array);
-            const key = normalize_key(if (pair.items.len > 0) pair.items[0] else Value.undef);
-            const val = if (pair.items.len > 1) pair.items[1] else Value.undef;
-            map_put(host.heap, ka, va, key, val) catch {
-                gc.drop(host.heap, Value.ref(obj)); // drops both data arrays + their contents
-                return Value.undef;
-            };
-        }
+    _ = ka;
+    _ = va;
+    if (args.len >= 1 and !args[0].is(.undef) and
+        !map_seed_iterable(host, Value.ref(obj), args[0]))
+    {
+        gc.drop(host.heap, Value.ref(obj));
+        return Value.undef;
     }
     return Value.ref(obj);
 }
@@ -285,7 +399,7 @@ pub fn build_map_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "has", Value.from_native(&map_has));
     try p.set_named(heap, "delete", Value.from_native(&map_delete));
     try p.set_named(heap, "clear", Value.from_native(&map_clear));
-    try p.set_named(heap, "size", Value.from_native(&map_size));
+    try define_getter(heap, p, "size", &map_size);
     try p.set_named(heap, "forEach", Value.from_native(&map_for_each));
     assert(p.shape.prop_count == 7);
     return p;
@@ -298,7 +412,15 @@ pub fn build_map_proto(heap: *gc.Heap) gc.Error!*Object {
 pub fn build_map(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, o, fp);
     try o.set_named(heap, value.construct_handler_key, Value.from_native(&js_map_construct));
+    try define_data(heap, o, "length", Value.num(0));
+    const name = try value.new_string(heap, "Map");
+    define_data(heap, o, "name", Value.ref(name)) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
+    gc.drop(heap, Value.ref(name));
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on Map.prototype
     o.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
         gc.drop(heap, Value.ref(proto));
@@ -309,7 +431,7 @@ pub fn build_map(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(o));
         return e;
     };
-    assert(o.shape.prop_count == 2);
+    assert(o.shape.prop_count == 4);
     return o;
 }
 
@@ -359,19 +481,23 @@ test "Map: the constructor + core methods match the oracle on both backends" {
     // a string; both backends must agree and the heap returns to baseline.
     const cases = [_][2][]const u8{
         .{ "String(typeof new Map())", "object" },
-        .{ "var m=new Map(); String(m.size())", "0" },
+        .{ "typeof Map", "function" },
+        .{ "Map.name", "Map" },
+        .{ "String(Map.length)", "0" },
+        .{ "String(Object.getPrototypeOf(Map)===Function.prototype)", "true" },
+        .{ "var m=new Map(); String(m.size)", "0" },
         .{ "var m=new Map(); m.set(1,2); String(m.get(1))", "2" },
-        .{ "var m=new Map(); m.set(1,2); m.set(3,4); String(m.size())", "2" },
+        .{ "var m=new Map(); m.set(1,2); m.set(3,4); String(m.size)", "2" },
         .{ "var m=new Map(); String(m.get(9))", "undefined" }, // absent key
         .{ "var m=new Map(); m.set(1,2); String(m.has(1))", "true" },
         .{ "var m=new Map(); String(m.has(1))", "false" },
         // set replaces the value for an existing key (no new entry).
         .{ "var m=new Map(); m.set(1,2); m.set(1,9); String(m.get(1))", "9" },
-        .{ "var m=new Map(); m.set(1,2); m.set(1,9); String(m.size())", "1" },
+        .{ "var m=new Map(); m.set(1,2); m.set(1,9); String(m.size)", "1" },
         .{ "var m=new Map(); m.set(1,2); String(m.delete(1))", "true" },
         .{ "var m=new Map(); String(m.delete(1))", "false" },
         .{ "var m=new Map(); m.set(1,2); m.delete(1); String(m.has(1))", "false" },
-        .{ "var m=new Map(); m.set(1,2); m.set(3,4); m.clear(); String(m.size())", "0" },
+        .{ "var m=new Map(); m.set(1,2); m.set(3,4); m.clear(); String(m.size)", "0" },
         // set returns the receiver, so calls chain.
         .{ "var m=new Map(); String(m.set(1,2)===m)", "true" },
         // NaN matches NaN under SameValueZero; -0 and +0 are the same key.
@@ -385,19 +511,25 @@ test "Map: the constructor + core methods match the oracle on both backends" {
         // an array of [k,v] pairs seeds the map; later duplicate keys win.
         .{ "String(new Map([[1,10],[2,20]]).get(2))", "20" },
         .{ "String(new Map([[1,10],[1,99]]).get(1))", "99" },
-        .{ "String(new Map([[1,10],[2,20]]).size())", "2" },
+        .{ "String(new Map([[1,10],[2,20]]).size)", "2" },
+        .{
+            "(function(){var c=0;var s=Map.prototype.set;" ++
+                "Map.prototype.set=function(k,v){c=c+1;return s.call(this,k,v)};" ++
+                "new Map([[1,10],[2,20]]);Map.prototype.set=s;return String(c)})()",
+            "2",
+        },
         .{ "String(Map.prototype.constructor===Map)", "true" },
         // a re-set after delete re-establishes the entry.
         .{ "var m=new Map(); m.set(1,2); m.delete(1); m.set(1,9); String(m.get(1))", "9" },
         // set returns the receiver, so the calls chain.
-        .{ "String(new Map().set(1,2).set(3,4).size())", "2" },
+        .{ "String(new Map().set(1,2).set(3,4).size)", "2" },
         .{ "String(new Map().set(1,2).set(1,9).get(1))", "9" }, // chained replace
         // generic receivers via Function.prototype.call on the now-first-class native methods:
         // a prototype method invoked with an explicit Map `this` (Map.prototype.set.call(m, k, v)).
         .{ "var m=new Map(); Map.prototype.set.call(m,1,2); String(m.get(1))", "2" },
         .{ "var m=new Map([[1,10]]); String(Map.prototype.get.call(m,1))", "10" },
         .{ "var m=new Map([[1,10],[2,20]]); String(Map.prototype.has.call(m,2))", "true" },
-        .{ "var m=new Map([[1,10],[2,20]]); String(Map.prototype.size.call(m))", "2" },
+        .{ "var m=new Map([[1,10],[2,20]]); String(m.size)", "2" },
         // bind fixes the Map receiver, so the bound method mutates it on a later bare call.
         .{ "var m=new Map(); var set=m.set.bind(m); set(5,50); String(m.get(5))", "50" },
     };

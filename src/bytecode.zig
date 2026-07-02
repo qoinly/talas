@@ -59,7 +59,14 @@ pub const Op = enum(u8) {
     div, // pop b, pop a, push toNumber(a) / toNumber(b) (IEEE: x/0 -> Infinity)
     mod, // pop b, pop a, push toNumber(a) % toNumber(b) (truncated remainder)
     exp, // pop b, pop a, push toNumber(a) ** toNumber(b) (IEEE pow)
+    bit_or, // pop b, pop a, push ToInt32(a) | ToInt32(b)
+    bit_xor, // pop b, pop a, push ToInt32(a) ^ ToInt32(b)
+    bit_and, // pop b, pop a, push ToInt32(a) & ToInt32(b)
+    shl, // pop b, pop a, push ToInt32(a) << (ToUint32(b) & 31)
+    shr, // pop b, pop a, push ToInt32(a) >> (ToUint32(b) & 31)
+    ushr, // pop b, pop a, push ToUint32(a) >>> (ToUint32(b) & 31)
     neg, // pop a, push -toNumber(a)
+    bit_not, // pop a, push ~ToInt32(a)
     lt, // pop b, pop a, push a < b
     gt, // pop b, pop a, push a > b
     le, // pop b, pop a, push a <= b
@@ -146,7 +153,14 @@ pub const ROp = enum(u8) {
     r_div, // reg[dst] = ToNumber(a) / ToNumber(b)   (IEEE: x/0 -> +/-Infinity)
     r_mod, // reg[dst] = ToNumber(a) % ToNumber(b)   (truncated remainder; %0 -> NaN)
     r_exp, // reg[dst] = ToNumber(a) ** ToNumber(b)  (IEEE pow)
+    r_bit_or, // reg[dst] = ToInt32(a) | ToInt32(b)
+    r_bit_xor, // reg[dst] = ToInt32(a) ^ ToInt32(b)
+    r_bit_and, // reg[dst] = ToInt32(a) & ToInt32(b)
+    r_shl, // reg[dst] = ToInt32(a) << (ToUint32(b) & 31)
+    r_shr, // reg[dst] = ToInt32(a) >> (ToUint32(b) & 31)
+    r_ushr, // reg[dst] = ToUint32(a) >>> (ToUint32(b) & 31)
     r_neg, // reg[dst] = -ToNumber(reg[a])
+    r_bit_not, // reg[dst] = ~ToInt32(reg[a])
     // Comparison / equality / logical-not / typeof.
     r_lt, // reg[dst] = reg[a] <  reg[b]
     r_gt, // reg[dst] = reg[a] >  reg[b]
@@ -276,6 +290,7 @@ pub const FnProto = struct {
     chunk: Chunk,
     param_count: u32,
     capture_count: u32,
+    arguments_slot: u32 = std.math.maxInt(u32),
     // A generator function's call builds a suspendable coroutine instead of
     // running the body; its frame can yield.
     is_generator: bool = false,

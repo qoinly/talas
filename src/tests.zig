@@ -9,6 +9,7 @@ test {
     _ = @import("parser.zig");
     _ = @import("bytecode.zig");
     _ = @import("json.zig");
+    _ = @import("regexp.zig");
     _ = @import("compiler.zig");
     _ = @import("compiler_reg.zig");
     _ = @import("vm.zig");
@@ -25,6 +26,7 @@ test {
     _ = @import("builtins/json.zig");
     _ = @import("builtins/symbol.zig");
     _ = @import("builtins/promise.zig");
+    _ = @import("builtins/arraybuffer.zig");
     _ = @import("engine.zig");
     _ = @import("root.zig");
     _ = @import("c_abi.zig");

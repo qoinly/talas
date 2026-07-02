@@ -49,6 +49,7 @@ const value = @import("value.zig");
 const gc = @import("gc.zig");
 const job = @import("job.zig");
 const limits = @import("limits.zig");
+const abstract_ops = @import("abstract_ops.zig");
 const Host = @import("host.zig").Host;
 const Globals = @import("host.zig").Globals;
 
@@ -854,10 +855,26 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_bit_or, .r_bit_xor, .r_bit_and, .r_shl, .r_shr, .r_ushr => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const va = self.reg[base + i.a];
+                const vb = self.reg[base + i.b];
+                self.write(base + i.dst, try self.r_bitwise(va, vb, i.op));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_neg => {
                 const i = code[ip];
                 self.fuel -|= 1;
                 self.write(base + i.dst, try self.r_neg_value(self.reg[base + i.a]));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_bit_not => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                self.write(base + i.dst, try self.r_bit_not_value(self.reg[base + i.a]));
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -998,14 +1015,14 @@ pub const VmReg = struct {
             .r_type_of => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                // A callable host object (a constructor like Array, or a bound function) is a
-                // function for typeof, though its kind is .object. The name is a static string;
-                // new_string copies it onto the heap so the result is a refcounted String. The
-                // read of reg[a] precedes the write, so a dst aliasing reg[a] is safe.
                 const a = self.reg[base + i.a];
-                const callable_obj = a.is(.object) and
-                    value.object_call_handler(a.as(value.Object), &self.heap.atoms) != null;
-                const name = if (callable_obj) "function" else a.typeof_name();
+                const function_obj = a.is(.object) and
+                    (value.object_call_handler(a.as(value.Object), &self.heap.atoms) != null or
+                        value.object_construct_handler(
+                            a.as(value.Object),
+                            &self.heap.atoms,
+                        ) != null);
+                const name = if (function_obj) "function" else a.typeof_name();
                 const s = try value.new_string(self.heap, name);
                 self.write(base + i.dst, Value.ref(s));
                 ip += 1;
@@ -1291,6 +1308,9 @@ pub const VmReg = struct {
             if (value.to_array_index(key)) |idx| return Value.from_bool(idx < items.len);
             const a = (try self.key_atom_lookup(key)) orelse return Value.from_bool(false);
             if (self.is_length(a)) return Value.from_bool(true);
+            if (obj.as(value.Array).props) |props| {
+                if (props.shape.find_slot(a) != null) return Value.from_bool(true);
+            }
             return Value.from_bool(self.proto_lookup(.array, a) != null);
         }
         if (!obj.is(.object)) {
@@ -1306,6 +1326,7 @@ pub const VmReg = struct {
     // key coerces to a string in the scratch arena first. Mirrors the stack VM's helper.
     fn key_atom_lookup(self: *VmReg, key: Value) Error!?u32 {
         if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
+        if (value.well_known_symbol_key(key)) |name| return self.heap.atoms.lookup(name);
         const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
         return self.heap.atoms.lookup(s);
     }
@@ -1329,6 +1350,11 @@ pub const VmReg = struct {
         const pc = clo.proto.param_count;
         assert(pc <= clo.proto.chunk.reg_count);
         assert(args.len <= limits.call_args_max);
+        const arguments_obj = if (clo.proto.arguments_slot != std.math.maxInt(u32))
+            Value.ref(try value.new_arguments_object(self.heap, args))
+        else
+            Value.undef;
+        errdefer gc.drop(self.heap, arguments_obj);
         try self.push_frame(
             &clo.proto.chunk,
             clo.captures,
@@ -1340,6 +1366,11 @@ pub const VmReg = struct {
             is_construct,
         );
         const cb = self.frames[self.fp - 1].reg_base;
+        if (clo.proto.arguments_slot != std.math.maxInt(u32)) {
+            assert(clo.proto.arguments_slot < clo.proto.chunk.reg_count);
+            assert(clo.proto.arguments_slot >= pc);
+            self.reg[cb + clo.proto.arguments_slot] = arguments_obj;
+        }
         var i: u32 = 0;
         while (i < pc) : (i += 1) {
             // MOVE (no dup): the callee window above is disjoint from the args below it.
@@ -1722,6 +1753,15 @@ pub const VmReg = struct {
         return self.call_with_this_impl(callee, this_val, args, false);
     }
 
+    pub fn call_with_this_preserve_throw(
+        self: *VmReg,
+        callee: Value,
+        this_val: Value,
+        args: []const Value,
+    ) Error!Value {
+        return self.call_with_this_impl(callee, this_val, args, true);
+    }
+
     // The re-entry shared by call_with_this and the ToPrimitive coercion. `preserve_throw`
     // (comptime) selects how an uncaught throw surfaces: a callback re-entry (false) SWALLOWS it
     // - a native callback that threw cannot re-raise in this subset, so the staged value is
@@ -1881,6 +1921,34 @@ pub const VmReg = struct {
         });
     }
 
+    noinline fn r_bitwise(self: *VmReg, va: Value, vb: Value, op: ROp) Error!Value {
+        const nums = if (!value.is_primitive(va) or !value.is_primitive(vb))
+            try self.coerce_nums(va, vb)
+        else
+            Nums2{ .a = value.to_number(va), .b = value.to_number(vb) };
+        const av = Value.num(nums.a);
+        const bv = Value.num(nums.b);
+        const result = switch (op) {
+            .r_bit_or => @as(f64, @floatFromInt(value.bit_or(av, bv))),
+            .r_bit_xor => @as(f64, @floatFromInt(value.bit_xor(av, bv))),
+            .r_bit_and => @as(f64, @floatFromInt(value.bit_and(av, bv))),
+            .r_shl => @as(f64, @floatFromInt(value.shift_left(av, bv))),
+            .r_shr => @as(f64, @floatFromInt(value.shift_right(av, bv))),
+            .r_ushr => @as(f64, @floatFromInt(value.shift_right_unsigned(av, bv))),
+            else => unreachable,
+        };
+        return Value.num(result);
+    }
+
+    noinline fn r_bit_not_value(self: *VmReg, va: Value) Error!Value {
+        const n = if (!value.is_primitive(va)) blk: {
+            const pa = try self.to_primitive(va, .number);
+            defer gc.drop(self.heap, pa);
+            break :blk value.to_int32(pa);
+        } else value.to_int32(va);
+        return Value.num(@floatFromInt(~n));
+    }
+
     // Unary `-`: ToPrimitive(number) an object operand, then negate. Out-of-line like r_arith.
     noinline fn r_neg_value(self: *VmReg, va: Value) Error!Value {
         if (!value.is_primitive(va)) {
@@ -2015,6 +2083,21 @@ pub const VmReg = struct {
         return std.mem.eql(u8, self.heap.atoms.name(atom), "length");
     }
 
+    fn array_length_value(self: *VmReg, v: Value) Error!usize {
+        const n = abstract_ops.to_number(self.host, v) catch |e| {
+            return @as(Error, @errorCast(e));
+        };
+        if (!std.math.isFinite(n) or n < 0 or @trunc(n) != n) {
+            self.host.throw_error(.range_error, "Invalid array length");
+            return error.Thrown;
+        }
+        if (n > @as(f64, @floatFromInt(limits.array_len_max))) {
+            self.host.throw_error(.range_error, "Array length exceeds implementation limit");
+            return error.Thrown;
+        }
+        return @intFromFloat(n);
+    }
+
     fn is_named(self: *const VmReg, atom: u32, name: []const u8) bool {
         return std.mem.eql(u8, self.heap.atoms.name(atom), name);
     }
@@ -2023,12 +2106,13 @@ pub const VmReg = struct {
         return self.heap.kind_proto[@intFromEnum(k)];
     }
 
-    const ProtoHit = struct { holder: *value.Object, slot: u32, flags: u8 };
+    const ProtoHit = value.ProtoHit;
 
-    // Walks `k`'s prototype chain (kind_proto[k] -> .shape.proto -> ...), bounded by
-    // proto_chain_max. Intrinsic protos have a null proto, so this is depth-1. The hit carries the
-    // key's flags so the caller can dispatch an inherited accessor instead of reading the slot.
+    // Walks `k`'s prototype chain (kind_proto[k] -> .shape.proto -> ...), then falls through to
+    // Object.prototype once, bounded by proto_chain_max. The hit carries the key's flags so the
+    // caller can dispatch an inherited accessor instead of reading the slot.
     fn proto_lookup(self: *const VmReg, k: value.Kind, atom: u32) ?ProtoHit {
+        const intrinsic = self.heap.kind_proto[@intFromEnum(value.Kind.object)];
         var holder = self.kind_proto(k) orelse return null;
         var depth: u32 = 0;
         while (true) {
@@ -2037,7 +2121,12 @@ pub const VmReg = struct {
             depth += 1;
             if (holder.shape.find_slot_flags(atom)) |sf|
                 return .{ .holder = holder, .slot = sf.slot, .flags = sf.flags };
-            holder = holder.shape.proto orelse return null;
+            if (holder.shape.proto) |next| {
+                holder = next;
+            } else if (intrinsic) |i| {
+                if (holder == i) return null;
+                holder = i;
+            } else return null;
         }
     }
 
@@ -2064,7 +2153,7 @@ pub const VmReg = struct {
 
     // Resolve a proto-chain hit to the OWNED property value: a data slot is borrow-dup'd; an
     // accessor slot dispatches its getter with `receiver` (the original access target) as `this`.
-    fn proto_get(self: *VmReg, hit: ProtoHit, receiver: Value) Error!Value {
+    pub fn proto_get(self: *VmReg, hit: ProtoHit, receiver: Value) Error!Value {
         if (hit.flags & value.attr_accessor != 0) {
             return self.accessor_get(hit.holder.slots[hit.slot].as(value.Accessor), receiver);
         }
@@ -2095,11 +2184,7 @@ pub const VmReg = struct {
                 return Value.undef;
             }
         }
-        const name = if (key.is(.string))
-            key.as(value.String).bytes
-        else
-            value.to_string(self.arena, key) catch return error.OutOfMemory;
-        const atom = self.heap.atoms.lookup(name) orelse return Value.undef;
+        const atom = (try self.key_atom_lookup(key)) orelse return Value.undef;
         return self.get_property(obj, atom);
     }
 
@@ -2126,6 +2211,13 @@ pub const VmReg = struct {
             .array => {
                 if (self.is_length(atom)) {
                     return Value.num(@floatFromInt(obj.as(value.Array).items.len));
+                }
+                if (obj.as(value.Array).props) |props| {
+                    if (props.shape.find_slot_flags(atom)) |sf| {
+                        if (sf.flags & value.attr_accessor != 0)
+                            return self.accessor_get(props.slots[sf.slot].as(value.Accessor), obj);
+                        return dup_value(props.slots[sf.slot]);
+                    }
                 }
                 if (self.proto_lookup(.array, atom)) |hit| return self.proto_get(hit, obj);
                 return Value.undef;
@@ -2238,6 +2330,15 @@ pub const VmReg = struct {
                 if (self.is_length(ic.atom)) {
                     return Value.num(@floatFromInt(obj.as(value.Array).items.len));
                 }
+                if (obj.as(value.Array).props) |props| {
+                    if (props.shape.find_slot_flags(ic.atom)) |sf| {
+                        if (sf.flags & value.attr_accessor != 0) {
+                            const acc = props.slots[sf.slot].as(value.Accessor);
+                            return self.accessor_get(acc, obj);
+                        }
+                        return dup_value(props.slots[sf.slot]);
+                    }
+                }
                 if (self.proto_lookup(.array, ic.atom)) |hit| {
                     return self.proto_get(hit, obj);
                 }
@@ -2339,6 +2440,57 @@ pub const VmReg = struct {
         assert(site < chunk.prop_ic.len);
         const ic = &chunk.prop_ic[site];
         if (!obj.is(.object)) {
+            if (obj.is(.array)) {
+                const arr = obj.as(value.Array);
+                if (self.is_length(ic.atom)) {
+                    const n = try self.array_length_value(v);
+                    try value.resize_array(self.heap, arr, n);
+                    return;
+                }
+                if (arr.props) |props| {
+                    if (props.shape.find_slot_flags(ic.atom)) |sf| {
+                        if (sf.flags & value.attr_accessor != 0) {
+                            return self.accessor_set(
+                                props.slots[sf.slot].as(value.Accessor),
+                                obj,
+                                v,
+                            );
+                        }
+                    } else if (self.proto_lookup(.array, ic.atom)) |hit| {
+                        if (hit.flags & value.attr_accessor != 0) {
+                            return self.accessor_set(
+                                hit.holder.slots[hit.slot].as(value.Accessor),
+                                obj,
+                                v,
+                            );
+                        }
+                        if (hit.flags & value.attr_writable == 0) return;
+                    }
+                    gc.dup(v);
+                    props.set(self.heap, ic.atom, v) catch |e| {
+                        gc.drop(self.heap, v);
+                        return e;
+                    };
+                    return;
+                }
+                if (self.proto_lookup(.array, ic.atom)) |hit| {
+                    if (hit.flags & value.attr_accessor != 0) {
+                        return self.accessor_set(
+                            hit.holder.slots[hit.slot].as(value.Accessor),
+                            obj,
+                            v,
+                        );
+                    }
+                    if (hit.flags & value.attr_writable == 0) return;
+                }
+                const props = try value.array_props(self.heap, arr);
+                gc.dup(v);
+                props.set(self.heap, ic.atom, v) catch |e| {
+                    gc.drop(self.heap, v);
+                    return e;
+                };
+                return;
+            }
             // A function takes its own statics: store into the closure's props. The value
             // stays owned by its register, so DUP it in (the register VM's ownership rule,
             // copied verbatim from the own-key path below).

@@ -67,6 +67,12 @@ pub const Expr = union(enum) {
         mul,
         div,
         mod,
+        bit_or,
+        bit_xor,
+        bit_and,
+        shl,
+        shr,
+        ushr,
         or_,
         and_,
         lt,
@@ -104,7 +110,7 @@ pub const Expr = union(enum) {
     // as prefix unary operators. delete's operand is a member/index reference (a bare
     // identifier deletes nothing and yields false); void evaluates its operand and yields
     // undefined.
-    pub const UnaryOp = enum { not, neg, typeof_, delete_, void_ };
+    pub const UnaryOp = enum { not, neg, bit_not, typeof_, delete_, void_ };
     pub const Ternary = struct { cond: *Expr, then_: *Expr, else_: *Expr };
     // `++`/`--` on a named binding. prefix yields the new value, postfix the old.
     pub const Update = struct { inc: bool, prefix: bool, target: []const u8 };

@@ -4,14 +4,10 @@
 //! Set.prototype. Opt-in, like Math.
 //!
 //! Element identity is SameValueZero (NaN matches NaN, -0 is stored as +0), and insertion order
-//! is preserved (the backing Array). `size` is a METHOD (`set.size()`), not the spec accessor:
-//! this subset models no getters. `Set(...)` without `new` is rejected (NotCallable) since the
-//! constructor carries no call handler, and `s instanceof Set` is false (op_instanceof needs a
-//! closure right-hand side) - the same core gaps Date has.
+//! is preserved (the backing Array). `Set(...)` without `new` is rejected (NotCallable) since
+//! the constructor carries no call handler, and `s instanceof Set` is false (op_instanceof needs
+//! a closure right-hand side) - the same core gaps Date has.
 //!
-//! The constructor accepts an ARRAY argument as its iterable (the subset has no for-of / iterator
-//! protocol a host object could drive), populating the set from the array's elements; any other
-//! argument builds an empty set.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -141,13 +137,46 @@ fn set_clear(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.undef;
 }
 
-// Set.prototype.size(): the element count. A METHOD in this subset (no getters), so it is called
-// `set.size()` rather than read `set.size`.
+// Set.prototype.size accessor: the element count.
 fn set_size(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const arr = data_array_or_throw(host, this) orelse return Value.undef;
     assert(arr.items.len <= limits.array_len_max);
     return Value.num(@floatFromInt(arr.items.len));
+}
+
+fn define_getter(
+    heap: *gc.Heap,
+    obj: *Object,
+    name: []const u8,
+    getter: value.NativeFn,
+) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    const acc = try value.new_accessor(heap, Value.from_native(getter), Value.undef);
+    value.define(
+        heap,
+        obj,
+        key,
+        Value.ref(acc),
+        value.attr_accessor | value.attr_configurable,
+    ) catch |e| {
+        gc.drop(heap, Value.ref(acc));
+        return e;
+    };
+}
+
+fn define_data(
+    heap: *gc.Heap,
+    obj: *Object,
+    name: []const u8,
+    v: Value,
+) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(v);
+    value.define(heap, obj, key, v, value.attr_configurable) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
 }
 
 // Set.prototype.forEach(cb[, thisArg]): call cb(value, value, set) for each element in insertion
@@ -189,9 +218,52 @@ fn set_instance_proto(host: *Host, obj: *Object) gc.Error!void {
     if (proto_v.is(.object)) try value.set_proto(host.heap, obj, proto_v.as(Object));
 }
 
-// `new Set([iterable])`: a fresh instance carrying an ordered elements Array, prototype set to
-// Set.prototype. An ARRAY argument seeds the set (each element added with SameValueZero dedup);
-// any other argument builds an empty set (the subset has no general iterator protocol).
+fn set_seed_iterable(host: *Host, set: Value, iterable: Value) bool {
+    const add_atom = host.heap.atoms.intern(host.heap.gpa, "add") catch return false;
+    const adder = abstract_ops.get(host, set, add_atom) catch return false;
+    defer gc.drop(host.heap, adder);
+    if (!value.is_callable(adder, &host.heap.atoms)) {
+        host.throw_error(.type_error, "Set adder is not callable");
+        return false;
+    }
+    var iter = (abstract_ops.get_iterator(host, iterable) catch return false) orelse {
+        host.throw_error(.type_error, "Set constructor source is not iterable");
+        return false;
+    };
+    defer iter.deinit(host.heap);
+    const direct = adder.is(.native) and adder.as_native() == &set_add;
+    const arr = if (direct) data_array(host, set) orelse return false else null;
+    var i: usize = 0;
+    while (i < limits.array_len_max) : (i += 1) {
+        const maybe_value = abstract_ops.iterator_next_value(host, &iter) catch {
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        const v = maybe_value orelse return true;
+        if (arr) |a| {
+            const key = normalize_key(v);
+            if (index_of(a, key) == null) {
+                arr_push(host.heap, a, key) catch {
+                    gc.drop(host.heap, v);
+                    abstract_ops.iterator_close_abrupt(host, &iter);
+                    return false;
+                };
+            }
+            gc.drop(host.heap, v);
+            continue;
+        }
+        const r = host.call_with_this(adder, set, &.{v}) catch {
+            gc.drop(host.heap, v);
+            abstract_ops.iterator_close_abrupt(host, &iter);
+            return false;
+        };
+        gc.drop(host.heap, r);
+        gc.drop(host.heap, v);
+    }
+    abstract_ops.iterator_close_abrupt(host, &iter);
+    return false;
+}
+
 fn js_set_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const obj = value.new_object(host.heap) catch return Value.undef;
@@ -208,14 +280,10 @@ fn js_set_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
         gc.drop(host.heap, Value.ref(obj));
         return Value.undef;
     };
-    if (args.len >= 1 and args[0].is(.array)) {
-        for (args[0].as(Array).items) |elem| {
-            const key = normalize_key(elem);
-            if (index_of(arr, key) != null) continue;
-            arr_push(host.heap, arr, key) catch {
-                gc.drop(host.heap, Value.ref(obj)); // drops the data array + its elements
-                return Value.undef;
-            };
+    if (args.len >= 1 and !args[0].is(.undef)) {
+        if (!set_seed_iterable(host, Value.ref(obj), args[0])) {
+            gc.drop(host.heap, Value.ref(obj));
+            return Value.undef;
         }
     }
     return Value.ref(obj);
@@ -228,7 +296,7 @@ pub fn build_set_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "has", Value.from_native(&set_has));
     try p.set_named(heap, "delete", Value.from_native(&set_delete));
     try p.set_named(heap, "clear", Value.from_native(&set_clear));
-    try p.set_named(heap, "size", Value.from_native(&set_size));
+    try define_getter(heap, p, "size", &set_size);
     try p.set_named(heap, "forEach", Value.from_native(&set_for_each));
     assert(p.shape.prop_count == 6);
     return p;
@@ -241,7 +309,15 @@ pub fn build_set_proto(heap: *gc.Heap) gc.Error!*Object {
 pub fn build_set(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, o, fp);
     try o.set_named(heap, value.construct_handler_key, Value.from_native(&js_set_construct));
+    try define_data(heap, o, "length", Value.num(0));
+    const name = try value.new_string(heap, "Set");
+    define_data(heap, o, "name", Value.ref(name)) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
+    gc.drop(heap, Value.ref(name));
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on Set.prototype
     o.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
         gc.drop(heap, Value.ref(proto));
@@ -252,7 +328,7 @@ pub fn build_set(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(o));
         return e;
     };
-    assert(o.shape.prop_count == 2);
+    assert(o.shape.prop_count == 4);
     return o;
 }
 
@@ -302,40 +378,50 @@ test "Set: the constructor + core methods match the oracle on both backends" {
     // Each case ends in a string; both backends must agree and the heap returns to baseline.
     const cases = [_][2][]const u8{
         .{ "String(typeof new Set())", "object" },
-        .{ "var s=new Set(); String(s.size())", "0" },
-        .{ "var s=new Set(); s.add(1); s.add(2); String(s.size())", "2" },
-        .{ "var s=new Set(); s.add(1); s.add(1); String(s.size())", "1" }, // dedup
+        .{ "typeof Set", "function" },
+        .{ "Set.name", "Set" },
+        .{ "String(Set.length)", "0" },
+        .{ "String(Object.getPrototypeOf(Set)===Function.prototype)", "true" },
+        .{ "var s=new Set(); String(s.size)", "0" },
+        .{ "var s=new Set(); s.add(1); s.add(2); String(s.size)", "2" },
+        .{ "var s=new Set(); s.add(1); s.add(1); String(s.size)", "1" }, // dedup
         .{ "var s=new Set(); s.add(1); String(s.has(1))", "true" },
         .{ "var s=new Set(); String(s.has(1))", "false" },
         .{ "var s=new Set(); s.add(1); String(s.delete(1))", "true" },
         .{ "var s=new Set(); String(s.delete(1))", "false" },
-        .{ "var s=new Set(); s.add(1); s.delete(1); String(s.size())", "0" },
-        .{ "var s=new Set(); s.add(1); s.add(2); s.clear(); String(s.size())", "0" },
+        .{ "var s=new Set(); s.add(1); s.delete(1); String(s.size)", "0" },
+        .{ "var s=new Set(); s.add(1); s.add(2); s.clear(); String(s.size)", "0" },
         // add returns the receiver, so calls chain.
         .{ "var s=new Set(); String(s.add(1)===s)", "true" },
         // NaN matches NaN under SameValueZero; -0 is stored and found as +0.
-        .{ "var s=new Set(); s.add(Number.NaN); s.add(Number.NaN); String(s.size())", "1" },
+        .{ "var s=new Set(); s.add(Number.NaN); s.add(Number.NaN); String(s.size)", "1" },
         .{ "var s=new Set(); s.add(Number.NaN); String(s.has(Number.NaN))", "true" },
         .{ "var s=new Set(); s.add(-0); String(s.has(0))", "true" },
         // objects compare by identity.
-        .{ "var o={}; var s=new Set(); s.add(o); s.add(o); String(s.size())", "1" },
-        .{ "var s=new Set(); s.add({}); s.add({}); String(s.size())", "2" },
+        .{ "var o={}; var s=new Set(); s.add(o); s.add(o); String(s.size)", "1" },
+        .{ "var s=new Set(); s.add({}); s.add({}); String(s.size)", "2" },
         // an array argument seeds the set (with dedup).
-        .{ "String(new Set([1,2,2,3]).size())", "3" },
+        .{ "String(new Set([1,2,2,3]).size)", "3" },
         .{ "String(new Set([1,2,3]).has(2))", "true" },
+        .{
+            "(function(){var c=0;var a=Set.prototype.add;" ++
+                "Set.prototype.add=function(v){c=c+1;return a.call(this,v)};" ++
+                "new Set([1,2]);Set.prototype.add=a;return String(c)})()",
+            "2",
+        },
         // strings are distinct from numbers (===).
         .{ "var s=new Set(); s.add(1); String(s.has(\"1\"))", "false" },
         .{ "String(Set.prototype.constructor===Set)", "true" },
         // a re-add after delete works (the slot was reusable).
         .{ "var s=new Set(); s.add(1); s.delete(1); s.add(1); String(s.has(1))", "true" },
         // add returns the receiver, so the calls chain.
-        .{ "String(new Set().add(1).add(2).add(2).size())", "2" },
+        .{ "String(new Set().add(1).add(2).add(2).size)", "2" },
         // generic receivers via Function.prototype.call on the now-first-class native methods:
         // a prototype method invoked with an explicit Set `this` (Set.prototype.add.call(s, v)).
         .{ "var s=new Set(); Set.prototype.add.call(s,1); String(s.has(1))", "true" },
         .{ "var s=new Set([1,2,3]); String(Set.prototype.has.call(s,2))", "true" },
-        .{ "var s=new Set([1,2,3]); Set.prototype.delete.call(s,2); String(s.size())", "2" },
-        .{ "var s=new Set([1,2,3]); String(Set.prototype.size.call(s))", "3" },
+        .{ "var s=new Set([1,2,3]); Set.prototype.delete.call(s,2); String(s.size)", "2" },
+        .{ "var s=new Set([1,2,3]); String(s.size)", "3" },
         // bind fixes the Set receiver, so the bound method mutates it on a later bare call.
         .{ "var s=new Set(); var add=s.add.bind(s); add(7); String(s.has(7))", "true" },
     };

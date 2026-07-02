@@ -226,6 +226,24 @@ pub const Host = struct {
         return self.vm.call_with_this(callee, this_val, args);
     }
 
+    /// Like call_with_this, but preserves a user-thrown value for native surfaces whose spec
+    /// operation must rethrow it (for example Reflect.construct running a script constructor).
+    pub fn call_with_this_preserve_throw(
+        self: *Host,
+        callee: Value,
+        this_val: Value,
+        args: []const Value,
+    ) !Value {
+        const r = if (self.vm_reg) |vr|
+            vr.call_with_this_preserve_throw(callee, this_val, args)
+        else
+            self.vm.call_with_this_preserve_throw(callee, this_val, args);
+        if (r) |val| return val else |e| {
+            self.stage_thrown(e);
+            return e;
+        }
+    }
+
     /// ToPrimitive(v, hint) routed to the active backend's re-entrant coercion: it runs a user
     /// valueOf/toString in spec order and PRESERVES a thrown value (a throwing valueOf propagates
     /// its value, not a generic error). The returned primitive is OWNED by the caller. This is the
@@ -249,6 +267,24 @@ pub const Host = struct {
             vr.get_property(obj, atom)
         else
             self.vm.get_property(obj, atom);
+        if (r) |val| return val else |e| {
+            self.stage_thrown(e);
+            return e;
+        }
+    }
+
+    /// Read a previously resolved ordinary-object property slot, preserving the backend's
+    /// accessor dispatch and throw bridging. The caller supplies the original receiver for
+    /// getter `this`.
+    pub fn get_known_object_property(
+        self: *Host,
+        hit: value.ProtoHit,
+        receiver: Value,
+    ) !Value {
+        const r = if (self.vm_reg) |vr|
+            vr.proto_get(hit, receiver)
+        else
+            self.vm.proto_get(hit, receiver);
         if (r) |val| return val else |e| {
             self.stage_thrown(e);
             return e;

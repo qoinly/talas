@@ -300,6 +300,111 @@ pub fn analyze_boxed(
     return boxed.items;
 }
 
+fn name_is_arguments(name: []const u8) bool {
+    return std.mem.eql(u8, name, "arguments");
+}
+
+pub fn names_contain_arguments(names: []const []const u8) bool {
+    for (names) |name| if (name_is_arguments(name)) return true;
+    return false;
+}
+
+pub fn references_arguments_stmts(stmts: []const ast.Stmt, d: u32) Error!bool {
+    if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+    for (stmts) |stmt| if (try references_arguments_stmt(stmt, d)) return true;
+    return false;
+}
+
+fn references_arguments_stmt(stmt: ast.Stmt, d: u32) Error!bool {
+    if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+    return switch (stmt) {
+        .var_decl => |decl| if (decl.value) |v| references_arguments_expr(v, d + 1) else false,
+        .expr => |e| references_arguments_expr(e, d + 1),
+        .block => |stmts| references_arguments_stmts(stmts, d + 1),
+        .while_ => |w| (try references_arguments_expr(w.cond, d + 1)) or
+            (try references_arguments_stmt(w.body.*, d + 1)),
+        .do_while => |dw| (try references_arguments_stmt(dw.body.*, d + 1)) or
+            (try references_arguments_expr(dw.cond, d + 1)),
+        .for_ => |f| (if (f.init) |i| try references_arguments_stmt(i.*, d + 1) else false) or
+            (if (f.cond) |c| try references_arguments_expr(c, d + 1) else false) or
+            (if (f.update) |u| try references_arguments_expr(u, d + 1) else false) or
+            (try references_arguments_stmt(f.body.*, d + 1)),
+        .if_ => |i| (try references_arguments_expr(i.cond, d + 1)) or
+            (try references_arguments_stmt(i.then.*, d + 1)) or
+            (if (i.else_) |e| try references_arguments_stmt(e.*, d + 1) else false),
+        .return_ => |v| if (v) |e| references_arguments_expr(e, d + 1) else false,
+        .throw_ => |e| references_arguments_expr(e, d + 1),
+        .try_ => |t| (try references_arguments_stmts(t.block, d + 1)) or
+            (if (t.catch_block) |cb| try references_arguments_stmts(cb, d + 1) else false) or
+            (if (t.finally_block) |fb| try references_arguments_stmts(fb, d + 1) else false),
+        .switch_ => |sw| blk: {
+            if (try references_arguments_expr(sw.disc, d + 1)) break :blk true;
+            for (sw.cases) |case| {
+                if (case.test_) |t| if (try references_arguments_expr(t, d + 1)) break :blk true;
+                if (try references_arguments_stmts(case.body, d + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .fn_decl, .break_, .continue_ => false,
+    };
+}
+
+fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
+    if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+    return switch (expr.*) {
+        .ident => |name| name_is_arguments(name),
+        .number, .string, .boolean, .null_, .undefined_, .this_ => false,
+        .array => |elems| blk: {
+            for (elems) |e| if (try references_arguments_expr(e, d + 1)) break :blk true;
+            break :blk false;
+        },
+        .object => |props| blk: {
+            for (props) |p| if (try references_arguments_expr(p.value, d + 1)) break :blk true;
+            break :blk false;
+        },
+        .arrow => |a| blk: {
+            for (a.params) |p| if (name_is_arguments(p)) break :blk false;
+            break :blk switch (a.body) {
+                .expr => |e| try references_arguments_expr(e, d + 1),
+                .block => |stmts| try references_arguments_stmts(stmts, d + 1),
+            };
+        },
+        .func => false,
+        .assign => |a| name_is_arguments(a.name) or try references_arguments_expr(a.value, d + 1),
+        .set_prop => |sp| (try references_arguments_expr(sp.object, d + 1)) or
+            (try references_arguments_expr(sp.value, d + 1)),
+        .unary => |u| references_arguments_expr(u.operand, d + 1),
+        .member => |m| references_arguments_expr(m.object, d + 1),
+        .index => |x| (try references_arguments_expr(x.object, d + 1)) or
+            (try references_arguments_expr(x.key, d + 1)),
+        .call => |c| blk: {
+            if (try references_arguments_expr(c.callee, d + 1)) break :blk true;
+            for (c.args) |a| if (try references_arguments_expr(a, d + 1)) break :blk true;
+            break :blk false;
+        },
+        .binary => |b| (try references_arguments_expr(b.left, d + 1)) or
+            (try references_arguments_expr(b.right, d + 1)),
+        .ternary => |t| (try references_arguments_expr(t.cond, d + 1)) or
+            (try references_arguments_expr(t.then_, d + 1)) or
+            (try references_arguments_expr(t.else_, d + 1)),
+        .update => |u| name_is_arguments(u.target),
+        .yield_ => |e| references_arguments_expr(e, d + 1),
+        .await_ => |e| references_arguments_expr(e, d + 1),
+        .sequence => |exprs| blk: {
+            for (exprs) |e| if (try references_arguments_expr(e, d + 1)) break :blk true;
+            break :blk false;
+        },
+        .array_rest => |ar| references_arguments_expr(ar.source, d + 1),
+        .obj_rest => |src| references_arguments_expr(src, d + 1),
+        .destructure_assign => |da| references_arguments_expr(da.value, d + 1),
+        .new_ => |n| blk: {
+            if (try references_arguments_expr(n.callee, d + 1)) break :blk true;
+            for (n.args) |a| if (try references_arguments_expr(a, d + 1)) break :blk true;
+            break :blk false;
+        },
+    };
+}
+
 fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
     return switch (op) {
         .add => .add,
@@ -307,6 +412,12 @@ fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
         .mul => .mul,
         .div => .div,
         .mod => .mod,
+        .bit_or => .bit_or,
+        .bit_xor => .bit_xor,
+        .bit_and => .bit_and,
+        .shl => .shl,
+        .shr => .shr,
+        .ushr => .ushr,
         .lt => .lt,
         .gt => .gt,
         .le => .le,
@@ -1098,6 +1209,7 @@ const Compiler = struct {
                 switch (u.op) {
                     .not => try self.emit(.not, 0),
                     .neg => try self.emit(.neg, 0),
+                    .bit_not => try self.emit(.bit_not, 0),
                     .typeof_ => try self.emit(.type_of, 0),
                     .delete_, .void_ => unreachable, // handled above
                 }
@@ -1125,6 +1237,12 @@ const Compiler = struct {
                 .mul,
                 .div,
                 .mod,
+                .bit_or,
+                .bit_xor,
+                .bit_and,
+                .shl,
+                .shr,
+                .ushr,
                 .lt,
                 .gt,
                 .le,
@@ -1258,6 +1376,12 @@ const Compiler = struct {
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
         sub.boxed_names = try analyze_boxed(self.arena, func.params, func.body, null);
         for (func.params) |param| _ = try sub.declare_local(param, false);
+        const arguments_slot = if (!is_gen and !func.is_async and
+            !names_contain_arguments(func.params) and
+            try references_arguments_stmts(func.body, 0))
+            try sub.declare_local("arguments", false)
+        else
+            std.math.maxInt(u32);
         try sub.box_params_prologue(@intCast(func.params.len)); // box captured params at entry
         try sub.hoist_fn_decls(func.body, depth + 1); // bind hoisted declarations first
         for (func.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
@@ -1268,6 +1392,7 @@ const Compiler = struct {
             .chunk = try sub.finish(),
             .param_count = @intCast(func.params.len),
             .capture_count = @intCast(sub.captures.items.len),
+            .arguments_slot = arguments_slot,
             .is_generator = is_gen,
             .is_async = func.is_async,
         };

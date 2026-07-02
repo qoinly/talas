@@ -26,33 +26,38 @@ pub const Error = error{
 
 const BinInfo = struct { prec: u8, op: ast.Expr.BinaryOp, right_assoc: bool = false };
 
-// Tightest-binding last: `||` < `&&` < equality < relational < additive <
-// multiplicative < exponent. So `*` `/` `%` (prec 6) bind tighter than `+` `-` (prec 5),
-// and `**` (prec 7, right-associative) tighter still.
+// Tightest-binding last: `||` < `&&` < `|` < `^` < `&` < equality < relational < shift <
+// additive < multiplicative < exponent. `**` is right-associative.
 fn binop_info(kind: TokenKind) ?BinInfo {
     return switch (kind) {
         .or_or => .{ .prec = 1, .op = .or_ },
         .and_and => .{ .prec = 2, .op = .and_ },
-        .eq => .{ .prec = 3, .op = .eq },
-        .ne => .{ .prec = 3, .op = .ne },
-        .strict_eq => .{ .prec = 3, .op = .strict_eq },
-        .strict_ne => .{ .prec = 3, .op = .strict_ne },
-        .lt => .{ .prec = 4, .op = .lt },
-        .gt => .{ .prec = 4, .op = .gt },
-        .le => .{ .prec = 4, .op = .le },
-        .ge => .{ .prec = 4, .op = .ge },
+        .pipe => .{ .prec = 3, .op = .bit_or },
+        .caret => .{ .prec = 4, .op = .bit_xor },
+        .amp => .{ .prec = 5, .op = .bit_and },
+        .eq => .{ .prec = 6, .op = .eq },
+        .ne => .{ .prec = 6, .op = .ne },
+        .strict_eq => .{ .prec = 6, .op = .strict_eq },
+        .strict_ne => .{ .prec = 6, .op = .strict_ne },
+        .lt => .{ .prec = 7, .op = .lt },
+        .gt => .{ .prec = 7, .op = .gt },
+        .le => .{ .prec = 7, .op = .le },
+        .ge => .{ .prec = 7, .op = .ge },
         // `instanceof` and `in` bind at the relational band: `a + b instanceof C` is
         // `(a + b) instanceof C`, and `x in obj && y` is `(x in obj) && y`.
-        .kw_instanceof => .{ .prec = 4, .op = .instanceof },
-        .kw_in => .{ .prec = 4, .op = .in_ },
-        .plus => .{ .prec = 5, .op = .add },
-        .minus => .{ .prec = 5, .op = .sub },
-        .star => .{ .prec = 6, .op = .mul },
-        .slash => .{ .prec = 6, .op = .div },
-        .percent => .{ .prec = 6, .op = .mod },
+        .kw_instanceof => .{ .prec = 7, .op = .instanceof },
+        .kw_in => .{ .prec = 7, .op = .in_ },
+        .lt_lt => .{ .prec = 8, .op = .shl },
+        .gt_gt => .{ .prec = 8, .op = .shr },
+        .gt_gt_gt => .{ .prec = 8, .op = .ushr },
+        .plus => .{ .prec = 9, .op = .add },
+        .minus => .{ .prec = 9, .op = .sub },
+        .star => .{ .prec = 10, .op = .mul },
+        .slash => .{ .prec = 10, .op = .div },
+        .percent => .{ .prec = 10, .op = .mod },
         // `**` binds tighter than the multiplicatives and is RIGHT-associative, so
         // `2 ** 3 ** 2` parses as `2 ** (3 ** 2)`.
-        .star_star => .{ .prec = 7, .op = .exp, .right_assoc = true },
+        .star_star => .{ .prec = 11, .op = .exp, .right_assoc = true },
         else => null,
     };
 }
@@ -62,9 +67,16 @@ fn compound_op(kind: TokenKind) ?ast.Expr.BinaryOp {
     return switch (kind) {
         .plus_eq => .add,
         .minus_eq => .sub,
+        .star_star_eq => .exp,
         .star_eq => .mul,
         .slash_eq => .div,
         .percent_eq => .mod,
+        .pipe_eq => .bit_or,
+        .caret_eq => .bit_xor,
+        .amp_eq => .bit_and,
+        .lt_lt_eq => .shl,
+        .gt_gt_eq => .shr,
+        .gt_gt_gt_eq => .ushr,
         else => null,
     };
 }
@@ -762,6 +774,11 @@ const Parser = struct {
             _ = self.advance();
             const operand = try self.parse_unary(depth + 1);
             return self.new_expr(.{ .unary = .{ .op = .neg, .operand = operand } });
+        }
+        if (self.peek().kind == .tilde) {
+            _ = self.advance();
+            const operand = try self.parse_unary(depth + 1);
+            return self.new_expr(.{ .unary = .{ .op = .bit_not, .operand = operand } });
         }
         if (self.peek().kind == .kw_typeof) {
             _ = self.advance();

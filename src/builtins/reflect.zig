@@ -2,10 +2,6 @@
 //! method forwards to the same value.zig primitives the `Object` statics use (own_atoms,
 //! set_proto, object_proto_lookup), so Reflect adds no new object semantics - only the
 //! method-style surface. Opt-in, like Math/JSON. NOT callable and carries no prototype.
-//!
-//! apply/construct/deleteProperty are not provided: a native cannot bind a custom `this`
-//! on a call re-entry (call_value binds undefined), cannot trigger [[Construct]], and the
-//! add-only shape model has no property deletion.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -43,7 +39,8 @@ fn read_key(host: *Host, key_val: Value) ?u32 {
 
 // ToPropertyKey(key_val) resolved to an interned atom for a WRITE (set/defineProperty): like
 // read_key, but the coerced string arm is INTERNED, since a write legitimately introduces a new
-// key. Null on a symbol key (unsupported - the caller rejects with false), a thrown coercion, or OOM.
+// key. Null on a symbol key (unsupported - the caller rejects with false), a thrown coercion, or
+// OOM.
 fn write_key(host: *Host, key_val: Value) ?u32 {
     const key = abstract_ops.to_property_key(host, key_val) catch |e| {
         // A non-coercible key object is the spec's ToPrimitive TypeError; stage it (the host
@@ -83,7 +80,9 @@ fn reflect_get(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn resolved_writable(heap: *gc.Heap, obj: *const Object, key: u32) bool {
     if (obj.shape.find_slot_flags(key)) |sf| return sf.flags & value.attr_writable != 0;
     if (value.object_proto_lookup(heap, obj, key)) |hit| {
-        if (hit.holder.shape.find_slot_flags(key)) |hsf| return hsf.flags & value.attr_writable != 0;
+        if (hit.holder.shape.find_slot_flags(key)) |hsf| {
+            return hsf.flags & value.attr_writable != 0;
+        }
     }
     return true;
 }
@@ -105,7 +104,7 @@ fn reflect_set(ctx: *anyopaque, _: Value, args: []const Value) Value {
     if (args.len < 3) return Value.from_bool(false);
     const target = args[0].as(Object);
     assert(target.slots.len >= target.shape.prop_count);
-    // ToPropertyKey(args[1]) via the shared sec.7.1.19 op (so `Reflect.set(o, 0, v)` writes o["0"]);
+    // ToPropertyKey(args[1]) via the shared sec.7.1.19 op (so Reflect.set(o,0,v) writes o["0"]);
     // a symbol key (no string atom here) rejects with false.
     const key = write_key(host, args[1]) orelse return Value.from_bool(false);
     // The target's resolved data descriptor: a non-writable property cannot be set.
@@ -142,6 +141,23 @@ fn reflect_has(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const obj = args[0].as(Object);
     const key = read_key(host, args[1]) orelse return Value.from_bool(false);
     return Value.from_bool(abstract_ops.has_property(host.heap, obj, key)); // sec.7.3.12
+}
+
+// Reflect.deleteProperty(target, key): ordinary [[Delete]] over own string-named properties. A
+// non-object target is a TypeError; an absent key, including an unsupported symbol key, succeeds.
+fn reflect_delete_property(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    if (args.len < 1 or !args[0].is(.object)) {
+        host.throw_error(.type_error, "Reflect.deleteProperty called on non-object");
+        return Value.undef;
+    }
+    if (args.len < 2) return Value.from_bool(true);
+    const key = read_key(host, args[1]) orelse {
+        if (!host.pending_error.is(.undef)) return Value.undef;
+        return Value.from_bool(true);
+    };
+    return Value.from_bool(value.delete_key(host.heap, args[0].as(Object), key) catch false);
 }
 
 // Drop the first `built` elements of a partly-filled items slice and free it, returning
@@ -200,7 +216,11 @@ fn reflect_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     }
     const obj = args[0].as(Object);
     assert(obj.slots.len >= obj.shape.prop_count);
-    const proto = obj.shape.proto orelse host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    const intrinsic = host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    const proto = if (intrinsic != null and obj == intrinsic.?)
+        null
+    else
+        value.object_prototype(host.heap, obj);
     if (proto) |p| {
         gc.dup(Value.ref(p)); // the returned reference is owned by the caller
         return Value.ref(p);
@@ -225,7 +245,10 @@ fn reflect_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     else if (proto_arg.is(.nul))
         null
     else {
-        host.throw_error(.type_error, "Reflect.setPrototypeOf: prototype must be an object or null");
+        host.throw_error(
+            .type_error,
+            "Reflect.setPrototypeOf: prototype must be an object or null",
+        );
         return Value.undef;
     };
     // Object.prototype is an immutable-prototype exotic object (spec 9.4.7.1): its [[Prototype]] is
@@ -236,6 +259,9 @@ fn reflect_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     if (intrinsic_obj_proto != null and obj == intrinsic_obj_proto.?) {
         return Value.from_bool(new_proto == null);
     }
+    const cur = value.object_prototype(host.heap, obj);
+    if (new_proto == cur) return Value.from_bool(true);
+    if (!obj.extensible) return Value.from_bool(false);
     // OrdinarySetPrototypeOf: re-rooting onto a prototype whose chain already passes through obj
     // forms a cycle, which returns false (and must not be applied, or later proto walks loop).
     if (new_proto) |np| {
@@ -325,6 +351,87 @@ fn reflect_apply(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return host.call_with_this(target, this_arg, items) catch Value.undef;
 }
 
+fn is_constructor(host: *Host, v: Value) bool {
+    return switch (v.kind()) {
+        .closure => blk: {
+            const proto = v.as(value.Closure).proto;
+            break :blk !proto.is_async and !proto.is_generator;
+        },
+        .object => value.object_construct_handler(v.as(Object), &host.heap.atoms) != null,
+        else => false,
+    };
+}
+
+fn constructor_prototype(host: *Host, ctor: Value) gc.Error!?*Object {
+    if (ctor.is(.closure)) return try value.closure_prototype(host.heap, ctor.as(value.Closure));
+    if (ctor.is(.object)) {
+        const proto = ctor.as(Object).get_named(&host.heap.atoms, "prototype");
+        if (proto.is(.object)) return proto.as(Object);
+    }
+    return host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+}
+
+fn construct_closure(host: *Host, target: Value, new_target: Value, argv: []const Value) Value {
+    const obj = value.construct_object(host.heap, target.as(value.Closure)) catch
+        return Value.undef;
+    const proto_or_null = constructor_prototype(host, new_target) catch {
+        gc.drop(host.heap, Value.ref(obj));
+        return Value.undef;
+    };
+    if (proto_or_null) |proto| {
+        value.set_proto(host.heap, obj, proto) catch {
+            gc.drop(host.heap, Value.ref(obj));
+            return Value.undef;
+        };
+    }
+    const this_val = Value.ref(obj);
+    const result = host.call_with_this_preserve_throw(target, this_val, argv) catch {
+        gc.drop(host.heap, this_val);
+        return Value.undef;
+    };
+    if (value.is_object_like(result.kind())) {
+        gc.drop(host.heap, this_val);
+        return result;
+    }
+    gc.drop(host.heap, result);
+    return this_val;
+}
+
+// Reflect.construct(target, argumentsList[, newTarget]): construct a closure or host constructor.
+// The subset accepts a real Array as argumentsList (its only array-like representation) and caps
+// the spread at the VM call-argument bound. newTarget affects the instance prototype for closures;
+// host constructors keep their own native allocation path.
+fn reflect_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const target = common.arg_at(args, 0);
+    if (!is_constructor(host, target)) {
+        host.throw_error(.type_error, "Reflect.construct target is not a constructor");
+        return Value.undef;
+    }
+    const list = common.arg_at(args, 1);
+    if (!list.is(.array)) {
+        host.throw_error(.type_error, "Reflect.construct argumentsList is not array-like");
+        return Value.undef;
+    }
+    const new_target = if (args.len > 2) args[2] else target;
+    if (!is_constructor(host, new_target)) {
+        host.throw_error(.type_error, "Reflect.construct newTarget is not a constructor");
+        return Value.undef;
+    }
+    const argv = list.as(value.Array).items;
+    if (argv.len > limits.call_args_max) {
+        host.throw_error(.range_error, "Reflect.construct argument count exceeds the limit");
+        return Value.undef;
+    }
+    if (target.is(.object)) {
+        const handler = value.object_construct_handler(target.as(Object), &host.heap.atoms).?;
+        const result = handler(@ptrCast(host), Value.undef, argv);
+        return result;
+    }
+    return construct_closure(host, target, new_target, argv);
+}
+
 // Reflect.isExtensible(target): the target's extensibility bit. A non-object target is a TypeError
 // (raised natively); an array is always extensible in this model.
 fn reflect_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
@@ -361,15 +468,21 @@ pub fn build_reflect(heap: *gc.Heap) gc.Error!*Object {
     try o.set_named(heap, "get", Value.from_native(&reflect_get));
     try o.set_named(heap, "set", Value.from_native(&reflect_set));
     try o.set_named(heap, "has", Value.from_native(&reflect_has));
+    try o.set_named(heap, "deleteProperty", Value.from_native(&reflect_delete_property));
     try o.set_named(heap, "ownKeys", Value.from_native(&reflect_own_keys));
     try o.set_named(heap, "getPrototypeOf", Value.from_native(&reflect_get_proto));
     try o.set_named(heap, "setPrototypeOf", Value.from_native(&reflect_set_proto));
     try o.set_named(heap, "defineProperty", Value.from_native(&reflect_define_property));
-    try o.set_named(heap, "getOwnPropertyDescriptor", Value.from_native(&reflect_get_own_descriptor));
+    try o.set_named(
+        heap,
+        "getOwnPropertyDescriptor",
+        Value.from_native(&reflect_get_own_descriptor),
+    );
     try o.set_named(heap, "apply", Value.from_native(&reflect_apply));
+    try o.set_named(heap, "construct", Value.from_native(&reflect_construct));
     try o.set_named(heap, "isExtensible", Value.from_native(&reflect_is_extensible));
     try o.set_named(heap, "preventExtensions", Value.from_native(&reflect_prevent_extensions));
-    assert(o.shape.prop_count == 11);
+    assert(o.shape.prop_count == 13);
     return o;
 }
 
@@ -393,6 +506,8 @@ test "Reflect: the reflection battery matches the oracle on both backends" {
         .{ "String(Reflect.get({a: 5}, \"b\"))", "undefined" },
         .{ "String(Reflect.get({}, \"toString\") === Object.prototype.toString)", "true" },
         .{ "var o = {}; String(Reflect.set(o, \"x\", 9)) + \":\" + String(o.x)", "true:9" },
+        .{ "var o = {a: 1}; String(Reflect.deleteProperty(o, \"a\"))" ++
+            " + \":\" + String(\"a\" in o)", "true:false" },
         .{ "String(Reflect.ownKeys({a: 1, b: 2}))", "a,b" },
         .{ "String(Reflect.ownKeys({a: 1, b: 2}).length)", "2" },
         .{ "String(Reflect.ownKeys({}).length)", "0" },
@@ -405,31 +520,82 @@ test "Reflect: the reflection battery matches the oracle on both backends" {
         .{ "String(Reflect.setPrototypeOf({}, null))", "true" },
         .{ "var o = {}; String(Reflect.defineProperty(o, \"k\", {value: 7}))" ++
             " + \":\" + String(o.k)", "true:7" },
+        .{ "String(Reflect.construct(Array, [3]).length)", "3" },
+        .{ "String(Reflect.construct(Object, [{a: 1}]).a)", "1" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Reflect.construct calls script constructors on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_]struct { src: []const u8, want: f64 }{
+        .{ .src = "function F(a){this.x=a} Reflect.construct(F, [7]).x", .want = 7 },
+        .{
+            .src = "function F(){return 3} Reflect.construct(F, []).constructor===F ? 1 : 0",
+            .want = 1,
+        },
+        .{ .src = "function F(){return {x:9}} Reflect.construct(F, []).x", .want = 9 },
+        .{ .src = "function F(){return [4]} Reflect.construct(F, [])[0]", .want = 4 },
+        .{
+            .src = "var r=0; try{ Reflect.construct(function(){throw 5}, []) }" ++
+                " catch(e){ r=e } r",
+            .want = 5,
+        },
+    };
+    for (cases) |c| try engine_mod.expect_fn_num(ta, c.src, c.want);
 }
 
 test "Reflect: a non-object target (or bad proto) is a catchable TypeError on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
     // Every Reflect method requires an object target; a primitive target is a TypeError, as is a
-    // setPrototypeOf proto that is neither object nor null. Each is caught and its `name` taken (a
-    // string completion), so both backends agree and the heap returns to baseline.
+    // setPrototypeOf proto that is neither object nor null. Each is caught and its `name` taken
+    // (a string completion), so both backends agree and the heap returns to baseline.
     const cases = [_][2][]const u8{
         .{ "var r=''; try { Reflect.get(5, \"x\") } catch(e){ r = e.name } r", "TypeError" },
         .{ "var r=''; try { Reflect.set(5, \"x\", 9) } catch(e){ r = e.name } r", "TypeError" },
         .{ "var r=''; try { Reflect.has(5, \"x\") } catch(e){ r = e.name } r", "TypeError" },
+        .{
+            "var r=''; try { Reflect.deleteProperty(5, \"x\") } catch(e){ r = e.name } r",
+            "TypeError",
+        },
         .{ "var r=''; try { Reflect.ownKeys(5) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Reflect.getPrototypeOf(\"x\") } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Reflect.setPrototypeOf(5, null) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Reflect.defineProperty(5, \"k\", {value: 7}) } catch(e){ r = e.name } r", "TypeError" },
+        .{
+            "var r=''; try { Reflect.getPrototypeOf(\"x\") } catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Reflect.setPrototypeOf(5, null) } catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Reflect.defineProperty(5, \"k\", {value: 7}) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
         // a proto argument that is neither an object nor null -> TypeError.
-        .{ "var r=''; try { Reflect.setPrototypeOf({}, 5) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Reflect.setPrototypeOf({}, undefined) } catch(e){ r = e.name } r", "TypeError" },
+        .{
+            "var r=''; try { Reflect.setPrototypeOf({}, 5) } catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Reflect.setPrototypeOf({}, undefined) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
         // a genuine instance, not just a name match.
-        .{ "var r=false; try { Reflect.ownKeys(true) } catch(e){ r = e instanceof TypeError } String(r)", "true" },
+        .{
+            "var r=false; try { Reflect.ownKeys(true) }" ++
+                " catch(e){ r = e instanceof TypeError } String(r)",
+            "true",
+        },
         // a valid call still works (no throw shadows the success path).
-        .{ "var r=''; try { r = String(Reflect.has({a:1}, \"a\")) } catch(e){ r = e.name } r", "true" },
+        .{
+            "var r=''; try { r = String(Reflect.has({a:1}, \"a\")) }" ++
+                " catch(e){ r = e.name } r",
+            "true",
+        },
         .{ "String(Reflect.setPrototypeOf({}, null))", "true" }, // null proto is valid
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);

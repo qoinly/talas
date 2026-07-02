@@ -107,6 +107,25 @@ pub fn build_boolean_proto(heap: *gc.Heap) gc.Error!*Object {
     return p;
 }
 
+fn define_ctor_data(heap: *gc.Heap, obj: *Object, name: []const u8, v: Value) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(v);
+    value.define(heap, obj, key, v, value.attr_configurable) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
+}
+
+fn define_boolean_ctor_data(heap: *gc.Heap, obj: *Object) gc.Error!void {
+    try define_ctor_data(heap, obj, "length", Value.num(1));
+    const name = try value.new_string(heap, "Boolean");
+    define_ctor_data(heap, obj, "name", Value.ref(name)) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
+    gc.drop(heap, Value.ref(name));
+}
+
 // Builds the `Boolean` namespace object: the reserved call/construct handlers (so `Boolean(x)`
 // is a ToBoolean coercion and `new Boolean(x)` a wrapper object), the constructor arity, a
 // `prototype` link to `proto` (dup'd - kind_proto owns the other ref), and the
@@ -114,9 +133,10 @@ pub fn build_boolean_proto(heap: *gc.Heap) gc.Error!*Object {
 pub fn build_boolean(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, o, fp);
     try o.set_named(heap, value.call_handler_key, Value.from_native(&js_boolean));
     try o.set_named(heap, value.construct_handler_key, Value.from_native(&boolean_construct));
-    try o.set_named(heap, "length", Value.num(1)); // the constructor's arity
+    try define_boolean_ctor_data(heap, o);
     gc.dup(Value.ref(proto)); // the `prototype` slot owns its own ref
     o.set_named(heap, "prototype", Value.ref(proto)) catch |err| {
         gc.drop(heap, Value.ref(proto)); // set keeps the caller's ref on its error path
@@ -129,7 +149,7 @@ pub fn build_boolean(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(o));
         return err;
     };
-    assert(o.shape.prop_count == 4);
+    assert(o.shape.prop_count == 5);
     return o;
 }
 
@@ -220,10 +240,24 @@ test "Boolean: the callable/constructable/prototype battery matches the oracle o
         .{ "String(new Boolean(true).constructor === Boolean)", "true" },
         .{ "String((true).constructor === Boolean)", "true" },
         .{ "String(Boolean.length)", "1" }, // the constructor's arity
+        .{ "Boolean.name", "Boolean" },
+        .{ "String(Object.getPrototypeOf(Boolean)===Function.prototype)", "true" },
         // a prototype method on a non-Boolean `this` is a catchable TypeError.
-        .{ "var r=''; try { Boolean.prototype.toString.call({}) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Boolean.prototype.valueOf.call(5) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=false; try { Boolean.prototype.valueOf.call(\"x\") } catch(e){ r = e instanceof TypeError } String(r)", "true" },
+        .{
+            "var r=''; try { Boolean.prototype.toString.call({}) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Boolean.prototype.valueOf.call(5) }" ++
+                " catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=false; try { Boolean.prototype.valueOf.call(\"x\") }" ++
+                " catch(e){ r = e instanceof TypeError } String(r)",
+            "true",
+        },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

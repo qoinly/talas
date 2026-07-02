@@ -4,9 +4,8 @@
 //! host object - an object carrying a reserved native call handler - so `Symbol(d)` invokes
 //! while `Symbol.for` / `Symbol.iterator` read as ordinary properties. Opt-in, like Math.
 //!
-//! Property keys are string atoms, so a symbol value cannot key a property: the well-known
-//! symbols exist as distinct values but are not usable as object keys, and nothing iterates
-//! over them.
+//! Property keys are still stored as string atoms. Built-in well-known symbols carry a hidden
+//! atom name for computed lookup; user-created symbols do not key properties yet.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -24,10 +23,8 @@ const Globals = host_iface.Globals;
 
 const arg_at = common.arg_at;
 
-// The well-known symbols, each a distinct unique symbol value hung off the Symbol global. They
-// are values only; a string-atom key model cannot use a symbol as a property key. The list is
-// the complete standard set (including `matchAll` and the resource-management `dispose`/
-// `asyncDispose`); nothing in the subset iterates or keys on them.
+// The well-known symbols, each a distinct unique symbol value hung off the Symbol global. The list
+// is the complete standard set, including `matchAll` and the resource-management symbols.
 const well_known = [_][]const u8{
     "iterator",    "asyncIterator", "hasInstance",  "toPrimitive",
     "toStringTag", "species",       "match",        "matchAll",
@@ -186,6 +183,7 @@ pub fn build_symbol(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         var buf: [32]u8 = undefined;
         const desc = std.fmt.bufPrint(&buf, "Symbol.{s}", .{name}) catch unreachable;
         const sym = try value.new_symbol(heap, desc); // ref 1, transferred to the slot
+        value.mark_well_known_symbol(sym, sym.desc.?);
         o.set_named(heap, name, Value.ref(sym)) catch |err| {
             gc.drop(heap, Value.ref(sym));
             return err;
@@ -233,6 +231,9 @@ test "Symbol: well-known values and prototype methods match the oracle on both b
         .{ "Symbol(\"d\").description()", "d" }, // the method approximation of the accessor
         .{ "typeof Symbol.prototype.valueOf", "function" },
         .{ "typeof Symbol(\"x\").valueOf()", "symbol" },
+        .{ "String(Array.prototype[Symbol.iterator] === Array.prototype.values)", "true" },
+        .{ "String([7][Symbol.iterator]().next().value)", "7" },
+        .{ "typeof Array.prototype[Symbol(\"Symbol.iterator\")]", "undefined" },
         // valueOf returns the primitive itself; Symbol.for gives a stable identity to compare.
         .{ "String(Symbol.for(\"k\").valueOf() === Symbol.for(\"k\"))", "true" },
         .{ "String(Symbol.prototype.constructor === Symbol)", "true" },

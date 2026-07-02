@@ -33,47 +33,26 @@ fn reflect_object(v: Value) ?*Object {
     };
 }
 
-// ToPrimitive(obj, hint string): invoke the object's user toString then valueOf by re-entering the
-// VM (host.call_with_this), returning the first PRIMITIVE result (OWNED by the caller). An error
-// when neither is callable-and-primitive-yielding, or a probed method itself threw; the thrown
-// value is already released at the call boundary (the VM drops it), so the caller falls back to a
-// default coercion. `obj`'s ref is borrowed (call_with_this dups what it keeps).
-fn to_primitive_string(host: *Host, obj: *Object) !Value {
-    const recv = Value.ref(obj); // BORROWED by call_with_this; not dropped here
-    for (value.to_primitive_methods(.string)) |name| {
-        const k = try host.heap.atoms.intern(host.heap.gpa, name);
-        const method = value.get_method(host.heap, obj, k);
-        if (!value.is_callable(method, &host.heap.atoms)) continue;
-        const r = try host.call_with_this(method, recv, &.{});
-        if (value.is_primitive(r)) return r; // owned
-        gc.drop(host.heap, r); // an object result: try the next method
-    }
-    return error.NotPrimitive;
+fn array_has_own_key(host: *Host, arr: *const value.Array, name: []const u8) bool {
+    if (std.mem.eql(u8, name, "length")) return true;
+    if (canonical_index(name)) |idx| return idx < arr.items.len;
+    const atom = host.heap.atoms.lookup(name) orelse return false;
+    const props = arr.props orelse return false;
+    return props.shape.find_slot(atom) != null;
 }
 
-// ToPropertyKey(arg) reduced to its string name (this subset has no symbol keys). A string passes
-// through; a number/boolean/null/undefined coerces by ToString; an OBJECT key is run through
-// ToPrimitive(string) - its user toString/valueOf invoked via a VM re-entry - then ToString'd. The
-// returned slice lives in host.arena. A re-entry failure falls back to a plain ToString.
-fn to_property_key(host: *Host, key: Value) std.mem.Allocator.Error![]const u8 {
-    if (key.is(.object)) {
-        if (to_primitive_string(host, key.as(Object))) |prim| {
-            defer gc.drop(host.heap, prim);
-            // value.to_string BORROWS a string primitive's bytes; copy into the arena so the
-            // returned slice outlives the drop of `prim` on the deferred line above.
-            const s = try value.to_string(host.arena, prim);
-            return host.arena.dupe(u8, s);
-        } else |err| if (err == error.NotPrimitive) {
-            // Neither toString nor valueOf yielded a primitive: the spec "Cannot convert object to
-            // primitive value" TypeError. Stage it and signal the caller (via an error) to return
-            // its no-key default; the VM drains the staged throw and raises it. (A user method that
-            // THREW already had its exception dropped at the re-entry boundary, so that case cannot
-            // be re-raised here and falls through to a default coercion below.)
+fn to_property_key(host: *Host, key: Value) ![]const u8 {
+    if (value.well_known_symbol_key(key)) |name| return name;
+    if (value.is_primitive(key)) return value.to_string(host.arena, key);
+    const prop = abstract_ops.to_property_key(host, key) catch |e| {
+        if (e == error.TypeError and host.pending_error.is(.undef))
             host.throw_error(.type_error, "Cannot convert object to primitive value");
-            return error.OutOfMemory; // a stop signal; the staged TypeError is the real throw
-        }
-    }
-    return value.to_string(host.arena, key);
+        return e;
+    };
+    defer gc.drop(host.heap, prop);
+    if (value.well_known_symbol_key(prop)) |name| return name;
+    const s = try value.to_string(host.arena, prop);
+    return host.arena.dupe(u8, s);
 }
 
 fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
@@ -81,15 +60,21 @@ fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
     // ToObject(this): a null/undefined receiver is the spec TypeError (reachable via
     // hasOwnProperty.call(undefined, ...)); a primitive boxes to a wrapper with no own key here.
     if (this.is(.undef) or this.is(.nul)) {
-        host.throw_error(.type_error, "Object.prototype.hasOwnProperty called on null or undefined");
+        host.throw_error(
+            .type_error,
+            "Object.prototype.hasOwnProperty called on null or undefined",
+        );
         return Value.undef;
     }
-    const obj = reflect_object(this) orelse return Value.from_bool(false);
     // ToPropertyKey: coerce a non-string key to its string form. lookup (not intern): a
     // never-seen key is a property of no object, and an adversarial computed key must not grow
     // the atom table.
     const name = to_property_key(host, common.arg_at(args, 0)) catch
         return Value.from_bool(false);
+    if (this.is(.array)) {
+        return Value.from_bool(array_has_own_key(host, this.as(value.Array), name));
+    }
+    const obj = reflect_object(this) orelse return Value.from_bool(false);
     const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
     return Value.from_bool(abstract_ops.has_own_property(obj, key)); // sec.7.3.13
 }
@@ -122,16 +107,17 @@ fn has_internal_slot(host: *Host, o: *const Object, key: []const u8) bool {
 }
 
 // The builtinTag of a plain-object receiver for Object.prototype.toString, per the spec's [[Class]]
-// detection by internal slot: a callable host object is Function; a boxed primitive or a Date
-// reports its brand via the reserved data slot the wrapper carries (the Boolean/Number/String
-// wrappers and Date set one). [[ErrorData]] and [[RegExpMatcher]] carry no detectable slot here, so
-// an Error/RegExp falls through to the default Object tag.
+// detection by internal slot: a callable host object is Function; a boxed primitive, Date,
+// RegExp, or Arguments reports its brand via the reserved data slot the built-in stores.
+// [[ErrorData]] carries no detectable slot here, so Error falls through to the default Object tag.
 fn object_brand_tag(host: *Host, o: *const Object) []const u8 {
     if (value.object_call_handler(o, &host.heap.atoms) != null) return "[object Function]";
     if (has_internal_slot(host, o, "\x00boolean_data")) return "[object Boolean]";
     if (has_internal_slot(host, o, "\x00number_data")) return "[object Number]";
     if (has_internal_slot(host, o, "\x00string_data")) return "[object String]";
     if (has_internal_slot(host, o, "\x00date")) return "[object Date]";
+    if (has_internal_slot(host, o, "\x00regexp")) return "[object RegExp]";
+    if (has_internal_slot(host, o, value.arguments_data_key)) return "[object Arguments]";
     return "[object Object]";
 }
 
@@ -148,7 +134,10 @@ fn object_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value
     // The spec body is `this.toString()`: a null/undefined receiver reads `toString` off
     // undefined - a TypeError (reachable via toLocaleString.call(undefined)).
     if (this.is(.undef) or this.is(.nul)) {
-        host.throw_error(.type_error, "Object.prototype.toLocaleString called on null or undefined");
+        host.throw_error(
+            .type_error,
+            "Object.prototype.toLocaleString called on null or undefined",
+        );
         return Value.undef;
     }
     const s = value.new_string(host.heap, object_tag(host, this)) catch return Value.undef;
@@ -173,37 +162,22 @@ fn object_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.ref(obj);
 }
 
-/// Object.prototype.isPrototypeOf(v): is `this` anywhere on v's prototype chain? Walks v's
-/// `shape.proto` links with the same intrinsic-Object.prototype fall-through as a normal
-/// property lookup (value.object_proto_lookup), bounded by proto_chain_max. A non-object `this`
-/// or `v` is false (no boxing, no chain).
+/// Object.prototype.isPrototypeOf(v): is `this` anywhere on v's prototype chain? Uses the shared
+/// kind-aware chain walker, so arrays/functions/promises start at their intrinsic prototypes just
+/// like property lookup and `instanceof`. A primitive `v` is false (no boxing here).
 fn object_is_prototype_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     // Spec order: a non-object argument V short-circuits to false BEFORE ToObject(this), so
     // isPrototypeOf.call(null, primitive) is false (not a throw); only an object V reaches the
     // ToObject(this) step, where a null/undefined receiver is the TypeError.
     const v = common.arg_at(args, 0);
-    if (!v.is(.object)) return Value.from_bool(false);
+    if (value.is_primitive(v)) return Value.from_bool(false);
     if (this.is(.undef) or this.is(.nul)) {
         host.throw_error(.type_error, "Object.prototype.isPrototypeOf called on null or undefined");
         return Value.undef;
     }
     if (!this.is(.object)) return Value.from_bool(false);
-    const target = this.as(Object);
-    const intrinsic = host.heap.kind_proto[@intFromEnum(value.Kind.object)];
-    var holder = v.as(Object).shape.proto orelse intrinsic orelse return Value.from_bool(false);
-    var depth: u32 = 0;
-    while (true) {
-        assert(depth < limits.proto_chain_max);
-        depth += 1;
-        if (holder == target) return Value.from_bool(true);
-        if (holder.shape.proto) |next| {
-            holder = next;
-        } else if (intrinsic) |i| {
-            if (holder == i) return Value.from_bool(false); // chain ended at Object.prototype
-            holder = i; // end of the user chain -> consult Object.prototype once
-        } else return Value.from_bool(false);
-    }
+    return Value.from_bool(value.instance_of(host.heap, v, this.as(Object)));
 }
 
 /// Object.prototype.propertyIsEnumerable(key): is `key` an OWN enumerable property of `this`?
@@ -214,7 +188,10 @@ fn object_property_is_enumerable(ctx: *anyopaque, this: Value, args: []const Val
     const host: *Host = @ptrCast(@alignCast(ctx));
     // ToObject(this): null/undefined throw (reachable via .call(undefined, key)).
     if (this.is(.undef) or this.is(.nul)) {
-        host.throw_error(.type_error, "Object.prototype.propertyIsEnumerable called on null or undefined");
+        host.throw_error(
+            .type_error,
+            "Object.prototype.propertyIsEnumerable called on null or undefined",
+        );
         return Value.undef;
     }
     const obj = reflect_object(this) orelse return Value.from_bool(false);
@@ -223,6 +200,159 @@ fn object_property_is_enumerable(ctx: *anyopaque, this: Value, args: []const Val
     const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
     const sf = obj.shape.find_slot_flags(key) orelse return Value.from_bool(false);
     return Value.from_bool(sf.flags & value.attr_enumerable != 0);
+}
+
+fn annex_define_accessor(
+    host: *Host,
+    this: Value,
+    key_v: Value,
+    func: Value,
+    is_getter: bool,
+) Value {
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Object.prototype accessor helper called on null");
+        return Value.undef;
+    }
+    if (!value.is_callable(func, &host.heap.atoms)) {
+        host.throw_error(.type_error, "accessor must be callable");
+        return Value.undef;
+    }
+    const obj = if (this.is(.closure))
+        value.closure_props(host.heap, this.as(value.Closure)) catch return Value.undef
+    else
+        reflect_object(this) orelse return Value.undef;
+    const name = to_property_key(host, key_v) catch return Value.undef;
+    const key = host.heap.atoms.intern(host.heap.gpa, name) catch return Value.undef;
+    gc.dup(func);
+    var dd = common.DataDescriptor{
+        .has_value = false,
+        .value = Value.undef,
+        .present = value.attr_enumerable | value.attr_configurable,
+        .flags = value.attr_enumerable | value.attr_configurable,
+    };
+    if (is_getter) {
+        dd.has_get = true;
+        dd.get = func;
+    } else {
+        dd.has_set = true;
+        dd.set = func;
+    }
+    defer common.drop_descriptor(host.heap, dd);
+    const ok = common.validate_and_apply_descriptor(host.heap, obj, key, dd) catch
+        return Value.undef;
+    if (!ok) {
+        host.throw_error(.type_error, "Cannot define accessor");
+        return Value.undef;
+    }
+    return Value.undef;
+}
+
+fn object_define_getter(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return annex_define_accessor(
+        host,
+        this,
+        common.arg_at(args, 0),
+        common.arg_at(args, 1),
+        true,
+    );
+}
+
+fn object_define_setter(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return annex_define_accessor(
+        host,
+        this,
+        common.arg_at(args, 0),
+        common.arg_at(args, 1),
+        false,
+    );
+}
+
+fn lookup_accessor_in_hit(hit: value.ProtoHit, want_getter: bool) Value {
+    if (hit.flags & value.attr_accessor == 0) return Value.undef;
+    const acc = hit.holder.slots[hit.slot].as(value.Accessor);
+    const out = if (want_getter) acc.get else acc.set;
+    gc.dup(out);
+    return out;
+}
+
+fn lookup_accessor_from_proto(
+    heap: *gc.Heap,
+    start: ?*Object,
+    key: u32,
+    want_getter: bool,
+) Value {
+    const intrinsic = heap.kind_proto[@intFromEnum(value.Kind.object)];
+    var holder = start orelse return Value.undef;
+    var depth: u32 = 0;
+    while (true) {
+        if (depth >= limits.proto_chain_max) return Value.undef;
+        depth += 1;
+        if (holder.shape.find_slot_flags(key)) |sf| {
+            const hit = value.ProtoHit{ .holder = holder, .slot = sf.slot, .flags = sf.flags };
+            return lookup_accessor_in_hit(hit, want_getter);
+        }
+        if (holder.shape.proto) |next| {
+            holder = next;
+        } else if (intrinsic) |obj_proto| {
+            if (holder == obj_proto) return Value.undef;
+            holder = obj_proto;
+        } else return Value.undef;
+    }
+}
+
+fn annex_lookup_accessor(
+    host: *Host,
+    this: Value,
+    key_v: Value,
+    want_getter: bool,
+) Value {
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Object.prototype accessor lookup called on null");
+        return Value.undef;
+    }
+    const name = to_property_key(host, key_v) catch return Value.undef;
+    const key = host.heap.atoms.lookup(name) orelse return Value.undef;
+    if (this.is(.closure)) {
+        if (this.as(value.Closure).props) |props| {
+            if (props.shape.find_slot_flags(key)) |sf| {
+                const hit = value.ProtoHit{ .holder = props, .slot = sf.slot, .flags = sf.flags };
+                return lookup_accessor_in_hit(hit, want_getter);
+            }
+        }
+        return lookup_accessor_from_proto(
+            host.heap,
+            host.heap.kind_proto[@intFromEnum(value.Kind.closure)],
+            key,
+            want_getter,
+        );
+    }
+    if (this.is(.native)) {
+        return lookup_accessor_from_proto(
+            host.heap,
+            host.heap.kind_proto[@intFromEnum(value.Kind.closure)],
+            key,
+            want_getter,
+        );
+    }
+    const obj = reflect_object(this) orelse return Value.undef;
+    if (obj.shape.find_slot_flags(key)) |sf| {
+        const hit = value.ProtoHit{ .holder = obj, .slot = sf.slot, .flags = sf.flags };
+        return lookup_accessor_in_hit(hit, want_getter);
+    }
+    const hit = value.object_proto_lookup(host.heap, obj, key) orelse return Value.undef;
+    return lookup_accessor_in_hit(hit, want_getter);
+}
+
+fn object_lookup_getter(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return annex_lookup_accessor(host, this, common.arg_at(args, 0), true);
+}
+
+fn object_lookup_setter(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    return annex_lookup_accessor(host, this, common.arg_at(args, 0), false);
 }
 
 pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
@@ -238,7 +368,18 @@ pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
         "propertyIsEnumerable",
         Value.from_native(&object_property_is_enumerable),
     );
-    assert(p.shape.prop_count == 6);
+    try p.set_named(heap, "__defineGetter__", Value.from_native(&object_define_getter));
+    try p.set_named(heap, "__defineSetter__", Value.from_native(&object_define_setter));
+    try p.set_named(heap, "__lookupGetter__", Value.from_native(&object_lookup_getter));
+    try p.set_named(heap, "__lookupSetter__", Value.from_native(&object_lookup_setter));
+    try define_accessor(
+        heap,
+        p,
+        "__proto__",
+        Value.from_native(&object_proto_get),
+        Value.from_native(&object_proto_set),
+    );
+    assert(p.shape.prop_count == 11);
     return p;
 }
 
@@ -633,7 +774,7 @@ fn object_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
             if (obj == kp[@intFromEnum(value.Kind.object)]) break :blk null;
             if (value.object_call_handler(obj, &host.heap.atoms) != null)
                 break :blk kp[@intFromEnum(value.Kind.closure)];
-            break :blk kp[@intFromEnum(value.Kind.object)];
+            break :blk value.object_prototype(host.heap, obj);
         },
         .array => kp[@intFromEnum(value.Kind.array)],
         .string => kp[@intFromEnum(value.Kind.string)],
@@ -680,9 +821,9 @@ fn proto_chain_contains(heap: *gc.Heap, start: *Object, target: *Object) bool {
     }
 }
 
-/// Object.setPrototypeOf(o, p): p must be an object or null. Re-roots o's shape chain onto p (see
-/// value.set_proto). A non-extensible o whose [[Prototype]] would actually change is a TypeError, as
-/// is a change that would make o's chain cyclic; setting the SAME prototype is always allowed.
+/// Object.setPrototypeOf(o, p): p must be an object or null. Re-roots o's shape chain onto p.
+/// A non-extensible o whose [[Prototype]] would actually change is a TypeError, as is a change
+/// that would make o's chain cyclic; setting the SAME prototype is always allowed.
 fn object_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const o = common.arg_at(args, 0);
@@ -707,7 +848,7 @@ fn object_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     // Object.prototype is an immutable-prototype exotic object (spec 9.4.7.1 / 19.1.3): its
     // [[Prototype]] is null and cannot change. SameValue(V, null) is a no-op success; any other V
     // makes [[SetPrototypeOf]] return false, so Object.setPrototypeOf throws. Re-rooting it onto a
-    // plain object forms an intrinsic-fall-through cycle that unbounds later prototype walks.
+    // plain object forms an intrinsic-fall-through cycle that unbounds subsequent walks.
     const intrinsic_obj_proto = host.heap.kind_proto[@intFromEnum(value.Kind.object)];
     if (intrinsic_obj_proto != null and obj == intrinsic_obj_proto.?) {
         if (new_proto == null) return object_return_self(args);
@@ -716,7 +857,7 @@ fn object_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     }
     // SameValue(new_proto, current [[Prototype]]): a no-op (allowed even on a non-extensible o). A
     // plain object's null shape.proto means it inherits the intrinsic Object.prototype.
-    const cur: ?*Object = obj.shape.proto orelse host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    const cur: ?*Object = value.object_prototype(host.heap, obj);
     if (new_proto == cur) return object_return_self(args);
     if (!obj.extensible) {
         host.throw_error(.type_error, "Object is not extensible");
@@ -728,6 +869,45 @@ fn object_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     value.set_proto(host.heap, obj, new_proto) catch {};
     return object_return_self(args);
+}
+
+fn object_proto_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    return object_get_proto(ctx, Value.undef, &.{this});
+}
+
+fn object_proto_set(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (this.is(.undef) or this.is(.nul)) {
+        host.throw_error(.type_error, "Object.prototype.__proto__ setter called on null");
+        return Value.undef;
+    }
+    const p = common.arg_at(args, 0);
+    const new_proto: ?*Object = if (p.is(.object))
+        p.as(Object)
+    else if (p.is(.nul))
+        null
+    else
+        return Value.undef;
+    if (!this.is(.object)) return Value.undef;
+    const obj = this.as(Object);
+    const intrinsic_obj_proto = host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    if (intrinsic_obj_proto != null and obj == intrinsic_obj_proto.?) {
+        if (new_proto == null) return Value.undef;
+        host.throw_error(.type_error, "Immutable prototype object's prototype cannot be changed");
+        return Value.undef;
+    }
+    const cur: ?*Object = value.object_prototype(host.heap, obj);
+    if (new_proto == cur) return Value.undef;
+    if (!obj.extensible) {
+        host.throw_error(.type_error, "Object is not extensible");
+        return Value.undef;
+    }
+    if (new_proto) |np| if (proto_chain_contains(host.heap, np, obj)) {
+        host.throw_error(.type_error, "Cyclic prototype value");
+        return Value.undef;
+    };
+    value.set_proto(host.heap, obj, new_proto) catch {};
+    return Value.undef;
 }
 
 // Copy each own enumerable property of `src` into `target`, dup'ing the value (the source
@@ -785,8 +965,8 @@ fn object_copy_indexed_into(host: *Host, target: *Object, src: Value) gc.Error!v
 }
 
 /// Object.assign(target, ...sources): copy own enumerable props from each source into target
-/// (later sources win), skipping null/undefined, and return target. An object source copies its
-/// own keys; an array or string source copies its index properties (ToObject of the primitive);
+/// (subsequent sources win), skipping null/undefined, and return target. An object source copies
+/// its own keys; an array or string source copies its index properties (ToObject of the primitive);
 /// a number/boolean/symbol source has no own enumerable property and is skipped. Values are
 /// dup'd (target owns its copies).
 fn object_assign(ctx: *anyopaque, _: Value, args: []const Value) Value {
@@ -829,28 +1009,63 @@ fn assign_sources(host: *Host, target: *Object, args: []const Value) gc.Error!vo
     }
 }
 
-// Read each own enumerable property of the descriptor map `descs` through [[Get]], parse it as a
-// property descriptor, and define it on `target`. For Object.create's second argument and
-// Object.defineProperties. An incompatible redefinition stages a TypeError and stops.
-fn object_define_from(host: *Host, target: *Object, descs: *Object) gc.Error!void {
+const StagedDescriptor = struct {
+    key: u32,
+    descriptor: common.DataDescriptor,
+};
+
+fn drop_staged_descriptors(host: *Host, staged: []const StagedDescriptor) void {
+    for (staged) |s| common.drop_descriptor(host.heap, s.descriptor);
+}
+
+// Read every own enumerable descriptor before defining any key. A throwing getter in a subsequent
+// descriptor must leave `target` unchanged; a define failure may leave preceding defines.
+fn object_define_from(host: *Host, target: Value, descs: *Object) !void {
     const n = descs.shape.prop_count;
     if (n == 0) return;
+    assert(target.is(.object) or target.is(.array));
     assert(n <= limits.property_count_max);
     assert(descs.slots.len >= n);
     const scratch = host.arena.alloc(u32, n) catch return error.OutOfMemory;
     const raw = value.own_enum_atoms(descs, scratch);
     const count = strip_internal_atoms(host, scratch[0..raw]);
+    const staged = host.arena.alloc(StagedDescriptor, count) catch return error.OutOfMemory;
+    var staged_count: u32 = 0;
+    defer drop_staged_descriptors(host, staged[0..staged_count]);
     for (scratch[0..count]) |a| {
         const desc = abstract_ops.get(host, Value.ref(descs), a) catch return;
-        defer gc.drop(host.heap, desc);
         if (is_primitive(desc)) {
+            gc.drop(host.heap, desc);
             host.throw_error(.type_error, "Property description must be an object");
             return;
         }
-        const dd = common.to_property_descriptor(host, desc) catch return;
-        defer common.drop_descriptor(host.heap, dd);
-        if (!validate_descriptor(host, dd)) return; // staged a TypeError
-        const ok = try common.validate_and_apply_descriptor(host.heap, target, a, dd);
+        const dd = common.to_property_descriptor(host, desc) catch {
+            gc.drop(host.heap, desc);
+            return;
+        };
+        gc.drop(host.heap, desc);
+        if (!validate_descriptor(host, dd)) {
+            common.drop_descriptor(host.heap, dd);
+            return;
+        }
+        staged[staged_count] = .{ .key = a, .descriptor = dd };
+        staged_count += 1;
+    }
+    for (staged[0..staged_count]) |s| {
+        const ok = if (target.is(.array))
+            try array_define_property(
+                host,
+                target.as(value.Array),
+                host.heap.atoms.name(s.key),
+                s.descriptor,
+            )
+        else
+            try common.validate_and_apply_descriptor(
+                host.heap,
+                target.as(Object),
+                s.key,
+                s.descriptor,
+            );
         if (!ok) {
             host.throw_error(.type_error, "Cannot define property");
             return;
@@ -875,12 +1090,12 @@ fn object_create(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const obj = value.new_object(host.heap) catch return Value.undef;
     // A Value-returning native cannot use errdefer (no error propagates out), so each
     // failure drops the half-built object explicitly.
-    if (proto) |p| value.set_proto(host.heap, obj, p) catch {
+    value.set_proto(host.heap, obj, proto) catch {
         gc.drop(host.heap, Value.ref(obj));
         return Value.undef;
     };
-    // ObjectDefineProperties(obj, Properties) runs only when Properties is supplied (not undefined);
-    // ToObject(Properties) then throws on null, and a primitive boxes to a wrapper with no own keys.
+    // ObjectDefineProperties(obj, Properties) runs only when Properties is supplied.
+    // ToObject(Properties) throws on null; a primitive boxes to a wrapper with no own keys.
     const props = common.arg_at(args, 1);
     if (args.len >= 2 and !props.is(.undef)) {
         if (props.is(.nul)) {
@@ -889,7 +1104,7 @@ fn object_create(ctx: *anyopaque, _: Value, args: []const Value) Value {
             return Value.undef;
         }
         if (props.is(.object)) {
-            object_define_from(host, obj, props.as(Object)) catch {
+            object_define_from(host, Value.ref(obj), props.as(Object)) catch {
                 gc.drop(host.heap, Value.ref(obj));
                 return Value.undef;
             };
@@ -907,6 +1122,58 @@ fn is_primitive(v: Value) bool {
         .undef, .nul, .number, .boolean, .string, .symbol => true,
         else => false,
     };
+}
+
+fn array_descriptor_length(host: *Host, v: Value) !usize {
+    const n = try abstract_ops.to_number(host, v);
+    if (!std.math.isFinite(n) or n < 0 or @trunc(n) != n or n > 4294967295.0) {
+        host.throw_error(.range_error, "Invalid array length");
+        return error.InvalidArrayLength;
+    }
+    if (n > @as(f64, @floatFromInt(limits.array_len_max))) {
+        host.throw_error(.range_error, "Array length exceeds implementation limit");
+        return error.InvalidArrayLength;
+    }
+    return @intFromFloat(n);
+}
+
+fn array_define_property(
+    host: *Host,
+    arr: *value.Array,
+    name: []const u8,
+    dd: common.DataDescriptor,
+) !bool {
+    if (std.mem.eql(u8, name, "length")) {
+        if (common.descriptor_is_accessor(dd)) return false;
+        if (!dd.has_value) return true;
+        const n = try array_descriptor_length(host, dd.value);
+        try value.resize_array(host.heap, arr, n);
+        return true;
+    }
+    if (canonical_index(name)) |idx| {
+        if (common.descriptor_is_accessor(dd) and
+            (dd.present & value.attr_configurable == 0 or
+                dd.flags & value.attr_configurable == 0)) return false;
+        if (idx >= limits.array_len_max) {
+            host.throw_error(.range_error, "Array length exceeds implementation limit");
+            return error.InvalidArrayLength;
+        }
+        if (idx >= arr.items.len) try value.resize_array(host.heap, arr, idx + 1);
+        if (common.descriptor_is_accessor(dd)) {
+            const props = try value.array_props(host.heap, arr);
+            const key = try host.heap.atoms.intern(host.heap.gpa, name);
+            return common.validate_and_apply_descriptor(host.heap, props, key, dd);
+        }
+        const v = if (dd.has_value) dd.value else Value.undef;
+        gc.dup(v);
+        const old = arr.items[idx];
+        arr.items[idx] = v;
+        gc.drop(host.heap, old);
+        return true;
+    }
+    const props = try value.array_props(host.heap, arr);
+    const key = try host.heap.atoms.intern(host.heap.gpa, name);
+    return common.validate_and_apply_descriptor(host.heap, props, key, dd);
 }
 
 /// Object.defineProperty(o, key, desc): define `key` as a data property from `desc` (its value
@@ -929,9 +1196,23 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
         host.throw_error(.type_error, "Property description must be an object");
         return Value.undef;
     }
+    // ToPropertyKey: coerce a non-string key (number/boolean/object via toString...) to its form.
+    const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
+    const dd = common.to_property_descriptor(host, desc_v) catch return Value.undef;
+    defer common.drop_descriptor(host.heap, dd);
+    if (!validate_descriptor(host, dd)) return Value.undef; // staged a TypeError
+    if (o.is(.array)) {
+        const ok = array_define_property(host, o.as(value.Array), name, dd) catch
+            return Value.undef;
+        if (!ok) {
+            host.throw_error(.type_error, "Cannot redefine property");
+            return Value.undef;
+        }
+        return object_return_self(args);
+    }
     // The definable property object behind O: a plain object is itself; a function defines on its
-    // own-property object (vivified here); any other kind (an array) carries no definable named
-    // slots in this subset, so it is a no-op.
+    // own-property object (vivified here); any other kind carries no definable named slots in this
+    // subset, so it is a no-op.
     const obj: *Object = if (o.is(.object))
         o.as(Object)
     else if (o.is(.closure))
@@ -939,12 +1220,7 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     else
         return object_return_self(args);
     assert(obj.slots.len >= obj.shape.prop_count);
-    // ToPropertyKey: coerce a non-string key (number/boolean/object via toString...) to its form.
-    const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
     const key = host.heap.atoms.intern(host.heap.gpa, name) catch return Value.undef;
-    const dd = common.to_property_descriptor(host, desc_v) catch return Value.undef;
-    defer common.drop_descriptor(host.heap, dd);
-    if (!validate_descriptor(host, dd)) return Value.undef; // staged a TypeError
     const ok = common.validate_and_apply_descriptor(host.heap, obj, key, dd) catch
         return Value.undef;
     if (!ok) {
@@ -972,6 +1248,89 @@ fn object_descriptor_of(host: *Host, v: Value, flags: u8) gc.Error!Value {
     return common.from_property_descriptor(host, v, flags);
 }
 
+fn array_descriptor_of(host: *Host, arr: *value.Array, name: []const u8) gc.Error!?Value {
+    if (std.mem.eql(u8, name, "length")) {
+        return try object_descriptor_of(
+            host,
+            Value.num(@floatFromInt(arr.items.len)),
+            value.attr_writable,
+        );
+    }
+    if (canonical_index(name)) |idx| {
+        if (idx >= arr.items.len) return null;
+        return try object_descriptor_of(host, arr.items[idx], value.attr_default);
+    }
+    const props = arr.props orelse return null;
+    const key = host.heap.atoms.lookup(name) orelse return null;
+    const sf = props.shape.find_slot_flags(key) orelse return null;
+    assert(sf.slot < props.slots.len);
+    return try object_descriptor_of(host, props.slots[sf.slot], sf.flags);
+}
+
+fn string_descriptor_of(host: *Host, s: *value.String, name: []const u8) gc.Error!?Value {
+    if (std.mem.eql(u8, name, "length")) {
+        return try object_descriptor_of(
+            host,
+            Value.num(@floatFromInt(s.bytes.len)),
+            0,
+        );
+    }
+    if (canonical_index(name)) |idx| {
+        if (idx >= s.bytes.len) return null;
+        const ch = try value.new_string(host.heap, s.bytes[idx .. idx + 1]);
+        defer gc.drop(host.heap, Value.ref(ch));
+        return try object_descriptor_of(host, Value.ref(ch), value.attr_enumerable);
+    }
+    return null;
+}
+
+fn set_descriptor_value(host: *Host, out: *Object, key: u32, desc: Value) gc.Error!void {
+    out.set(host.heap, key, desc) catch |e| {
+        gc.drop(host.heap, desc);
+        return e;
+    };
+}
+
+fn string_own_descriptors(host: *Host, s: *value.String) Value {
+    const out = value.new_object(host.heap) catch return Value.undef;
+    if (s.bytes.len + 1 > limits.property_count_max) {
+        gc.drop(host.heap, Value.ref(out));
+        return Value.undef;
+    }
+    var buf: [20]u8 = undefined;
+    for (s.bytes, 0..) |_, i| {
+        const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch {
+            gc.drop(host.heap, Value.ref(out));
+            return Value.undef;
+        };
+        const key = host.heap.atoms.intern(host.heap.gpa, name) catch {
+            gc.drop(host.heap, Value.ref(out));
+            return Value.undef;
+        };
+        const desc = string_descriptor_of(host, s, name) catch {
+            gc.drop(host.heap, Value.ref(out));
+            return Value.undef;
+        };
+        set_descriptor_value(host, out, key, desc.?) catch {
+            gc.drop(host.heap, Value.ref(out));
+            return Value.undef;
+        };
+    }
+    const len_key = host.heap.atoms.intern(host.heap.gpa, "length") catch {
+        gc.drop(host.heap, Value.ref(out));
+        return Value.undef;
+    };
+    const len_desc = string_descriptor_of(host, s, "length") catch {
+        gc.drop(host.heap, Value.ref(out));
+        return Value.undef;
+    };
+    set_descriptor_value(host, out, len_key, len_desc.?) catch {
+        gc.drop(host.heap, Value.ref(out));
+        return Value.undef;
+    };
+    return Value.ref(out);
+}
+
 /// Object.getOwnPropertyDescriptor(o, key): for an own data property, a fresh descriptor
 /// {value, writable, enumerable, configurable} reporting the key's real attribute bits;
 /// undefined when the key is not an own property.
@@ -988,11 +1347,19 @@ fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Val
     // Object.getOwnPropertyDescriptor(this, k) working at top level; once a global object lands,
     // this should rejoin the null branch and throw. A primitive likewise boxes to a wrapper with
     // no readable own DATA property here (string index slots are unmodelled): undefined.
+    // ToPropertyKey: coerce a non-string key (object via toString...) to its string form.
+    const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
+    if (o.is(.array)) {
+        const desc = array_descriptor_of(host, o.as(value.Array), name) catch return Value.undef;
+        return desc orelse Value.undef;
+    }
+    if (o.is(.string)) {
+        const desc = string_descriptor_of(host, o.as(value.String), name) catch return Value.undef;
+        return desc orelse Value.undef;
+    }
     // ToObject for the read: a plain object reads its own slots, a function its own-property
     // object; a primitive (or undefined top-level `this`) has no readable own data property here.
     const obj = reflect_object(o) orelse return Value.undef;
-    // ToPropertyKey: coerce a non-string key (object via toString...) to its string form.
-    const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
     const key = host.heap.atoms.lookup(name) orelse return Value.undef;
     const sf = obj.shape.find_slot_flags(key) orelse return Value.undef;
     assert(sf.slot < obj.slots.len);
@@ -1007,9 +1374,13 @@ fn object_get_own_descriptors(ctx: *anyopaque, _: Value, args: []const Value) Va
     const host: *Host = @ptrCast(@alignCast(ctx));
     const a0 = common.arg_at(args, 0);
     if (a0.is(.undef) or a0.is(.nul)) {
-        host.throw_error(.type_error, "Object.getOwnPropertyDescriptors called on null or undefined");
+        host.throw_error(
+            .type_error,
+            "Object.getOwnPropertyDescriptors called on null or undefined",
+        );
         return Value.undef;
     }
+    if (a0.is(.string)) return string_own_descriptors(host, a0.as(value.String));
     if (!a0.is(.object)) {
         const empty = value.new_object(host.heap) catch return Value.undef;
         return Value.ref(empty);
@@ -1059,10 +1430,11 @@ fn object_has_own_static(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Object.hasOwn called on null or undefined");
         return Value.undef;
     }
-    const obj = reflect_object(o) orelse return Value.from_bool(false);
     // ToPropertyKey: coerce a non-string key (object via toString...); looked up, never interned.
     const name = to_property_key(host, common.arg_at(args, 1)) catch
         return Value.from_bool(false);
+    if (o.is(.array)) return Value.from_bool(array_has_own_key(host, o.as(value.Array), name));
+    const obj = reflect_object(o) orelse return Value.from_bool(false);
     const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
     return Value.from_bool(obj.shape.find_slot(key) != null);
 }
@@ -1090,11 +1462,36 @@ fn object_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
 
 /// Object.getOwnPropertySymbols(o): the own symbol-keyed property names of `o`. Property keys
 /// are string atoms in this subset, so NO object ever carries a symbol key, and the answer is
-/// always a fresh empty array (spec-correct here, not a stub). A non-object yields an empty
-/// array too (the spec ToObject of a primitive likewise has no symbol keys).
+/// always a fresh empty array (spec-correct here, not backed by stored symbol keys). A non-object
+/// yields an empty array too (the spec ToObject of a primitive likewise has no symbol keys).
 fn object_get_own_symbols(ctx: *anyopaque, _: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     return object_empty_array(host.heap);
+}
+
+fn define_accessor(
+    heap: *gc.Heap,
+    obj: *Object,
+    name: []const u8,
+    get: Value,
+    set: Value,
+) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    const acc = value.new_accessor(heap, get, set) catch |e| {
+        gc.drop(heap, get);
+        gc.drop(heap, set);
+        return e;
+    };
+    value.define(
+        heap,
+        obj,
+        key,
+        Value.ref(acc),
+        value.attr_accessor | value.attr_configurable,
+    ) catch |e| {
+        gc.drop(heap, Value.ref(acc));
+        return e;
+    };
 }
 
 fn set_integrity_level(host: *Host, obj: *Object, freeze: bool) gc.Error!bool {
@@ -1207,11 +1604,53 @@ fn object_is(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.from_bool(same_value(common.arg_at(args, 0), common.arg_at(args, 1)));
 }
 
-/// Object.fromEntries(entries): an object built from an array of [key, value] pairs. Each pair
-/// is itself an array; its first element is coerced to a string key, its second is dup'd in as
-/// the value (a missing element reads undefined). A non-array argument or non-array pair yields
-/// undefined / is skipped (the spec iterates any iterable and throws on a non-object entry,
-/// neither of which a Value-returning native can do in this subset).
+fn entry_index_value(host: *Host, entry: Value, index: u8) ?Value {
+    if (value.is_primitive(entry)) {
+        host.throw_error(.type_error, "Object.fromEntries iterator value is not an object");
+        return null;
+    }
+    if (entry.is(.array)) {
+        const items = entry.as(value.Array).items;
+        const i: usize = index;
+        if (i < items.len) {
+            const v = items[i];
+            gc.dup(v);
+            return v;
+        }
+        return Value.undef;
+    }
+    var buf: [1]u8 = undefined;
+    buf[0] = '0' + index;
+    const key = host.heap.atoms.intern(host.heap.gpa, buf[0..]) catch return null;
+    return abstract_ops.get(host, entry, key) catch return null;
+}
+
+fn add_from_entry(host: *Host, obj: *Object, entry: Value) bool {
+    const keyv = entry_index_value(host, entry, 0) orelse return false;
+    defer gc.drop(host.heap, keyv);
+    const valv = entry_index_value(host, entry, 1) orelse return false;
+    defer gc.drop(host.heap, valv);
+    const name = to_property_key(host, keyv) catch return false;
+    const key = host.heap.atoms.intern(host.heap.gpa, name) catch return false;
+    gc.dup(valv); // the object's slot owns its own ref; set transfers it in
+    obj.set(host.heap, key, valv) catch {
+        gc.drop(host.heap, valv);
+        return false;
+    };
+    return true;
+}
+
+fn add_array_entries(host: *Host, obj: *Object, entries: *value.Array) bool {
+    for (entries.items) |entry| {
+        if (!add_from_entry(host, obj, entry)) return false;
+    }
+    return true;
+}
+
+fn close_entries_iterator(host: *Host, iter: *const abstract_ops.IteratorRecord) void {
+    abstract_ops.iterator_close_abrupt(host, iter);
+}
+
 fn object_from_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const arg = common.arg_at(args, 0);
@@ -1220,36 +1659,47 @@ fn object_from_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Object.fromEntries called on null or undefined");
         return Value.undef;
     }
-    if (!arg.is(.array)) return Value.undef; // a non-array iterable (Set/Map) is out of subset
-    const entries = arg.as(value.Array);
     const obj = value.new_object(host.heap) catch return Value.undef;
-    for (entries.items) |pair| {
-        // Each iterated entry must be an object; a primitive entry (e.g. fromEntries(['ab'])) is
-        // the spec TypeError. A non-array object entry needs index [[Get]] this subset lacks, so it
-        // is skipped rather than mis-read.
-        if (is_primitive(pair)) {
-            host.throw_error(.type_error, "Object.fromEntries iterator value is not an object");
+    if (abstract_ops.get_iterator(host, arg)) |maybe_iter| {
+        if (maybe_iter) |iter_record| {
+            var iter = iter_record;
+            defer iter.deinit(host.heap);
+            var i: usize = 0;
+            while (i < limits.array_len_max) : (i += 1) {
+                const maybe_entry = abstract_ops.iterator_next_value(host, &iter) catch {
+                    close_entries_iterator(host, &iter);
+                    gc.drop(host.heap, Value.ref(obj));
+                    return Value.undef;
+                };
+                const entry = maybe_entry orelse {
+                    assert(obj.header.ref_count == 1);
+                    return Value.ref(obj);
+                };
+                if (!add_from_entry(host, obj, entry)) {
+                    gc.drop(host.heap, entry);
+                    close_entries_iterator(host, &iter);
+                    gc.drop(host.heap, Value.ref(obj));
+                    return Value.undef;
+                }
+                gc.drop(host.heap, entry);
+            }
+            close_entries_iterator(host, &iter);
             gc.drop(host.heap, Value.ref(obj));
             return Value.undef;
         }
-        if (!pair.is(.array)) continue;
-        const p = pair.as(value.Array);
-        const keyv = if (p.items.len >= 1) p.items[0] else Value.undef;
-        const valv = if (p.items.len >= 2) p.items[1] else Value.undef;
-        const name = to_property_key(host, keyv) catch {
+    } else |_| {
+        gc.drop(host.heap, Value.ref(obj));
+        return Value.undef;
+    }
+    if (arg.is(.array)) {
+        if (!add_array_entries(host, obj, arg.as(value.Array))) {
             gc.drop(host.heap, Value.ref(obj));
             return Value.undef;
-        };
-        const key = host.heap.atoms.intern(host.heap.gpa, name) catch {
-            gc.drop(host.heap, Value.ref(obj));
-            return Value.undef;
-        };
-        gc.dup(valv); // the object's slot owns its own ref; set transfers it in
-        obj.set(host.heap, key, valv) catch {
-            gc.drop(host.heap, valv);
-            gc.drop(host.heap, Value.ref(obj));
-            return Value.undef;
-        };
+        }
+    } else {
+        host.throw_error(.type_error, "Object.fromEntries source is not iterable");
+        gc.drop(host.heap, Value.ref(obj));
+        return Value.undef;
     }
     assert(obj.header.ref_count == 1);
     return Value.ref(obj);
@@ -1271,12 +1721,12 @@ fn object_define_properties(ctx: *anyopaque, _: Value, args: []const Value) Valu
         host.throw_error(.type_error, "Cannot convert undefined or null to object");
         return Value.undef;
     }
-    // The definable property object behind O: a plain object is itself, a function its own-property
-    // object; any other kind (an array) has no definable named slots here, so it is a no-op.
-    const target: *Object = if (o.is(.object))
-        o.as(Object)
+    const target: Value = if (o.is(.object))
+        o
+    else if (o.is(.array))
+        o
     else if (o.is(.closure))
-        value.closure_props(host.heap, o.as(value.Closure)) catch return Value.undef
+        Value.ref(value.closure_props(host.heap, o.as(value.Closure)) catch return Value.undef)
     else
         return object_return_self(args);
     if (props.is(.object)) {
@@ -1330,6 +1780,25 @@ fn js_object(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return box_primitive(host, ctx, a);
 }
 
+fn define_ctor_data(heap: *gc.Heap, obj: *Object, name: []const u8, v: Value) gc.Error!void {
+    const key = try heap.atoms.intern(heap.gpa, name);
+    gc.dup(v);
+    value.define(heap, obj, key, v, value.attr_configurable) catch |e| {
+        gc.drop(heap, v);
+        return e;
+    };
+}
+
+fn define_object_ctor_data(heap: *gc.Heap, obj: *Object) gc.Error!void {
+    try define_ctor_data(heap, obj, "length", Value.num(1));
+    const name = try value.new_string(heap, "Object");
+    define_ctor_data(heap, obj, "name", Value.ref(name)) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
+    gc.drop(heap, Value.ref(name));
+}
+
 /// Builds the `Object` constructor object on the GC heap: the static reflection methods as
 /// natives, plus a `prototype` property that IS the intrinsic Object.prototype (`proto`) and
 /// the matching `prototype.constructor === Object` back-link. That back-link forms an
@@ -1337,11 +1806,13 @@ fn js_object(ctx: *anyopaque, _: Value, args: []const Value) Value {
 pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const obj = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(obj));
+    if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, obj, fp);
     // The reserved call/construct handlers make `Object(x)` and `new Object(x)` invocable
     // (both dispatch to ToObject); they read as no ordinary property since the lexer cannot
     // produce a leading-NUL key.
     try obj.set_named(heap, value.call_handler_key, Value.from_native(&js_object));
     try obj.set_named(heap, value.construct_handler_key, Value.from_native(&js_object));
+    try define_object_ctor_data(heap, obj);
     try obj.set_named(heap, "is", Value.from_native(&object_is));
     try obj.set_named(heap, "fromEntries", Value.from_native(&object_from_entries));
     try obj.set_named(heap, "defineProperties", Value.from_native(&object_define_properties));
@@ -1387,11 +1858,17 @@ pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     // The `prototype.constructor` back-link is writable + configurable but NON-enumerable.
     const ctor_key = try heap.atoms.intern(heap.gpa, "constructor");
     gc.dup(Value.ref(obj)); // the back-link's `constructor` slot owns a ref on Object
-    value.define(heap, proto, ctor_key, Value.ref(obj), value.attr_writable | value.attr_configurable) catch |e| {
+    value.define(
+        heap,
+        proto,
+        ctor_key,
+        Value.ref(obj),
+        value.attr_writable | value.attr_configurable,
+    ) catch |e| {
         gc.drop(heap, Value.ref(obj));
         return e;
     };
-    assert(obj.shape.prop_count == 25);
+    assert(obj.shape.prop_count == 27);
     return obj;
 }
 
@@ -1451,6 +1928,14 @@ test "engine: the Object constructor global - reflection, prototype, and cycle t
     var engine = try engine_mod.Engine.init(ta);
     defer engine.deinit(); // asserts the Object <-> prototype constructor cycle is reclaimed
     try engine_mod.register_std(&engine);
+    try engine.run("typeof Object;");
+    try std.testing.expectEqualStrings("function", engine.completion().as(value.String).bytes);
+    try engine.run("Object.name;");
+    try std.testing.expectEqualStrings("Object", engine.completion().as(value.String).bytes);
+    try engine.run("Object.length;");
+    try std.testing.expectEqual(@as(f64, 1), engine.completion().as_number());
+    try engine.run("Object.getPrototypeOf(Object) === Function.prototype;");
+    try std.testing.expect(engine.completion().as_bool());
     // keys/values/entries enumerate own enumerable props in insertion order.
     try engine.run("JSON.stringify(Object.keys({a:1,b:2,c:3}));");
     const keys = engine.completion().as(value.String).bytes;
@@ -1460,7 +1945,7 @@ test "engine: the Object constructor global - reflection, prototype, and cycle t
     try engine.run("JSON.stringify(Object.entries({a:1,b:2}));");
     const entries = engine.completion().as(value.String).bytes;
     try std.testing.expectEqualStrings("[[\"a\",1],[\"b\",2]]", entries);
-    // assign copies own enumerable props left-to-right; later sources win.
+    // assign copies own enumerable props left-to-right; subsequent sources win.
     try engine.run("JSON.stringify(Object.assign({}, {a:1}, {a:9, b:2}));");
     const merged = engine.completion().as(value.String).bytes;
     try std.testing.expectEqualStrings("{\"a\":9,\"b\":2}", merged);
@@ -1600,6 +2085,73 @@ test "property attributes: the defineProperty/freeze/seal battery matches the or
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
 
+test "Object.prototype Annex B accessor helpers match both backends" {
+    const engine_mod = @import("../engine.zig");
+    const build_options = @import("build_options");
+    const ta = std.testing.allocator;
+    const T = struct {
+        fn expect(src: []const u8, want: []const u8) !void {
+            var oracle = try engine_mod.Engine.init(ta);
+            defer oracle.deinit();
+            try engine_mod.register_std(&oracle);
+            if (build_options.register_vm) {
+                try oracle.run_register(src);
+            } else {
+                try oracle.run_script(src);
+            }
+            var reg = try engine_mod.Engine.init(ta);
+            defer reg.deinit();
+            try engine_mod.register_std(&reg);
+            try reg.run_register(src);
+            try std.testing.expectEqualStrings(
+                oracle.completion().as(value.String).bytes,
+                reg.completion().as(value.String).bytes,
+            );
+            try std.testing.expectEqualStrings(want, reg.completion().as(value.String).bytes);
+        }
+    };
+    const cases = [_][2][]const u8{
+        .{
+            "var o={};o.__defineGetter__('x',function(){return 7;});String(o.x)",
+            "7",
+        },
+        .{
+            "var o={v:1};o.__defineSetter__('x',function(n){this.v=n;});o.x=9;String(o.v)",
+            "9",
+        },
+        .{
+            "var o={};function g(){return 1;}o.__defineGetter__('x',g);" ++
+                "String(o.__lookupGetter__('x')===g)",
+            "true",
+        },
+        .{
+            "function f(){} Object.prototype.__defineGetter__.call(f,'x'," ++
+                "function(){return 3;});String(f.x)",
+            "3",
+        },
+        .{
+            "function g(){return 4;}Object.defineProperty(Function.prototype,'q'," ++
+                "{get:g,configurable:true});" ++
+                "String(Object.prototype.__lookupGetter__.call(function(){},'q')===g)",
+            "true",
+        },
+        .{
+            "var p={};function s(v){}p.__defineSetter__('x',s);" ++
+                "var o=Object.create(p);String(o.__lookupSetter__('x')===s)",
+            "true",
+        },
+        .{
+            "var o={x:1};String(o.__lookupGetter__('x'))",
+            "undefined",
+        },
+        .{
+            "var r='';try{({}).__defineGetter__('x', 1)}catch(e){r=e.name}r",
+            "TypeError",
+        },
+    };
+    for (cases) |c| try T.expect(c[0], c[1]);
+}
+
 test "Object statics throw a catchable TypeError where the spec demands one (both backends)" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
@@ -1660,6 +2212,141 @@ test "ToPropertyDescriptor reads descriptor fields in spec order" {
         "Object.defineProperty(d,'writable',{get:function(){log=log+'w';return true;}});" ++
         "var o={};Object.defineProperty(o,'x',d);return log+String(o.x);})()";
     try engine_mod.expect_str_method(ta, src, "ecvw3");
+}
+
+test "ToPropertyDescriptor reads function descriptor objects" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "(function(){Function.prototype.configurable=true;" ++
+                "function d(){} d.value=3; var o={};Object.defineProperty(o,'x',d);" ++
+                "var r=String(o.x)+':'+String(delete o.x);" ++
+                "delete Function.prototype.configurable;return r;})()",
+            "3:true",
+        },
+        .{
+            "(function(){Function.prototype.set=function(v){this.hit=v};" ++
+                "function d(){} var o={};Object.defineProperty(o,'x',d);o.x=8;" ++
+                "var r=String(o.hit);delete Function.prototype.set;return r;})()",
+            "8",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object.defineProperty handles array length and index storage" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var a=[0,1];Object.defineProperty(a,'length',{value:3});String(a.length)",
+            "3",
+        },
+        .{
+            "var a=[0,1];Object.defineProperty(a,'length',{value:1});" ++
+                "String(a.length)+':'+String(a.hasOwnProperty('1'))",
+            "1:false",
+        },
+        .{
+            "var a=[];Object.defineProperty(a,'1',{value:7});" ++
+                "String(a.length)+':'+String(a[1])+':'+String(Object.hasOwn(a,'1'))",
+            "2:7:true",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object.defineProperties handles array length and index storage" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var a=[0,1];Object.defineProperties(a,{length:{value:1}});" ++
+                "String(a.length)+':'+String(a.hasOwnProperty('1'))",
+            "1:false",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object.getOwnPropertyDescriptor reports array storage" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var d=Object.getOwnPropertyDescriptor([1,2],'length');" ++
+                "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)",
+            "2:true:false",
+        },
+        .{
+            "var d=Object.getOwnPropertyDescriptor([4],'0');" ++
+                "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+" ++
+                "':'+String(d.configurable)",
+            "4:true:true:true",
+        },
+        .{
+            "var a=[];Object.defineProperty(a,'x',{value:5,enumerable:false});" ++
+                "var d=Object.getOwnPropertyDescriptor(a,'x');" ++
+                "String(d.value)+':'+String(d.enumerable)",
+            "5:false",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object.getOwnPropertyDescriptor reports string exotic storage" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var d=Object.getOwnPropertyDescriptor('foo','0');" ++
+                "d.value+':'+String(d.writable)+':'+String(d.enumerable)+" ++
+                "':'+String(d.configurable)",
+            "f:false:true:false",
+        },
+        .{
+            "var d=Object.getOwnPropertyDescriptor('foo','length');" ++
+                "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+" ++
+                "':'+String(d.configurable)",
+            "3:false:false:false",
+        },
+        .{
+            "var d=Object.getOwnPropertyDescriptor(new String('abc'),'length');" ++
+                "String(d.writable)+':'+String(d.enumerable)+':'+String(d.configurable)",
+            "false:false:false",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object.getOwnPropertyDescriptors reports string exotic storage" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var r=Object.getOwnPropertyDescriptors('a');" ++
+                "Object.keys(r).join(',')+':'+r[0].value+':'+String(r.length.value)",
+            "0,length:a:1",
+        },
+        .{
+            "var r=Object.getOwnPropertyDescriptors('a');" ++
+                "String(r[0].writable)+':'+String(r[0].enumerable)+':'+String(r[0].configurable)",
+            "false:true:false",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object.defineProperties stages descriptors before applying" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const src =
+        "(function(){var o={};var p={};p.a={value:1};var d={};" ++
+        "Object.defineProperty(d,'value',{get:function(){throw 42;}});" ++
+        "p.b=d;var caught=0;try{Object.defineProperties(o,p);}catch(e){caught=e;}" ++
+        "return String(o.a)+':'+String(caught);})()";
+    try engine_mod.expect_str_method(ta, src, "undefined:42");
 }
 
 test "ValidateAndApplyPropertyDescriptor handles generic and kind changes" {
