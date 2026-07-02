@@ -1256,6 +1256,27 @@ const Parser = struct {
         return self.new_expr(.{ .arrow = arrow });
     }
 
+    // A parenless single-parameter arrow: `x => body`, the form `arrow_ahead`/`parse_arrow`
+    // (which require the `(params)` list) do not cover. The lone identifier was already
+    // consumed by parse_primary; the caller has confirmed `=>` is the next token. A single
+    // identifier admits no default or pattern, so there is no body prologue to prepend.
+    fn parse_parenless_arrow(self: *Parser, name: []const u8, depth: u32) Error!*ast.Expr {
+        assert(self.peek().kind == .arrow);
+        self.has_functions = true;
+        const params = try self.arena.alloc([]const u8, 1);
+        params[0] = name;
+        _ = try self.expect(.arrow);
+        const arrow = try self.arena.create(ast.Expr.Arrow);
+        if (self.peek().kind == .lbrace) {
+            const blk = try self.parse_block();
+            arrow.* = .{ .params = params, .body = .{ .block = blk.block } };
+        } else {
+            arrow.* = .{ .params = params, .body = .{ .expr = try self.parse_expr(depth + 1) } };
+        }
+        assert(arrow.params.len == 1);
+        return self.new_expr(.{ .arrow = arrow });
+    }
+
     fn parse_return(self: *Parser) Error!ast.Stmt {
         _ = self.advance();
         // A bare `return`, or one before `}` / `;` / EOF, returns undefined.
@@ -1443,7 +1464,10 @@ const Parser = struct {
             .kw_null => self.new_expr(.null_),
             .kw_undefined => self.new_expr(.undefined_),
             .kw_this => self.new_expr(.this_),
-            .ident => self.new_expr(.{ .ident = token.text }),
+            .ident => if (self.peek().kind == .arrow)
+                try self.parse_parenless_arrow(token.text, depth)
+            else
+                self.new_expr(.{ .ident = token.text }),
             .kw_function => self.parse_function_expr(),
             .kw_async => self.parse_async_function_expr(),
             .lbracket => self.parse_array(depth),
@@ -1588,6 +1612,22 @@ test "parse arrow functions and disambiguate from grouping" {
         const expr = (try parse(a, tokens))[0].expr;
         try std.testing.expect(expr.* == .arrow);
         try std.testing.expectEqual(@as(usize, 2), expr.arrow.params.len);
+    }
+    {
+        // Parenless single-parameter arrow, expression body.
+        const tokens = try lexer.tokenize(a, "x => x + 1");
+        const expr = (try parse(a, tokens))[0].expr;
+        try std.testing.expect(expr.* == .arrow);
+        try std.testing.expectEqual(@as(usize, 1), expr.arrow.params.len);
+        try std.testing.expect(expr.arrow.body == .expr);
+    }
+    {
+        // Parenless single-parameter arrow, block body.
+        const tokens = try lexer.tokenize(a, "x => { return x; }");
+        const expr = (try parse(a, tokens))[0].expr;
+        try std.testing.expect(expr.* == .arrow);
+        try std.testing.expectEqual(@as(usize, 1), expr.arrow.params.len);
+        try std.testing.expect(expr.arrow.body == .block);
     }
 }
 
