@@ -957,6 +957,22 @@ pub fn compile(arena: std.mem.Allocator, parsed: *const Parsed) Error![]const u8
 /// mismatches, out-of-range opcodes, jump targets, save slots, or class indices -
 /// so the matcher can trust every instruction it fetches.
 pub fn view(bytes: []const u8) ?Program {
+    const prog = view_header(bytes) orelse return null;
+    const class_count: u32 = @intCast(prog.classes.len / class_bytes);
+    var pc: u32 = 0;
+    while (pc < prog.inst_count) : (pc += 1) {
+        if (!inst_valid(&prog, pc, class_count)) return null;
+    }
+    assert(prog.inst_count >= 1);
+    return prog;
+}
+
+/// Decode a program with header and length checks only, skipping the
+/// per-instruction walk. For re-reading an instance's cached program on every
+/// exec: the buffer passed full view() validation once at construction and
+/// lives in a non-writable hidden slot no script key can name, so its
+/// instructions cannot have changed since.
+pub fn view_header(bytes: []const u8) ?Program {
     if (bytes.len < prog_header_bytes) return null;
     const inst_count = std.mem.readInt(u32, bytes[0..4], .little);
     const nsave = std.mem.readInt(u32, bytes[4..8], .little);
@@ -967,18 +983,13 @@ pub fn view(bytes: []const u8) ?Program {
     if (class_count > limits.regexp_class_max) return null;
     const want = prog_header_bytes + inst_count * inst_bytes + class_count * class_bytes;
     if (bytes.len != want) return null;
-    const prog = Program{
+    assert(bytes.len >= prog_header_bytes);
+    return .{
         .insts = bytes[prog_header_bytes .. prog_header_bytes + inst_count * inst_bytes],
         .classes = bytes[prog_header_bytes + inst_count * inst_bytes ..],
         .inst_count = inst_count,
         .nsave = nsave,
     };
-    var pc: u32 = 0;
-    while (pc < inst_count) : (pc += 1) {
-        if (!inst_valid(&prog, pc, class_count)) return null;
-    }
-    assert(prog.classes.len == class_count * class_bytes);
-    return prog;
 }
 
 fn inst_valid(prog: *const Program, pc: u32, class_count: u32) bool {
@@ -1253,6 +1264,19 @@ pub const RunError = error{
     Budget,
 };
 
+/// The u32 count of one matcher scratch slab for `prog`: thread lists, capture
+/// rows, seen stamps, the capture scratch, and the closure stack. A caller
+/// looping over one program (a global match) allocates this once and hands it
+/// to every run.
+pub fn scratch_words(prog: *const Program) u32 {
+    assert(prog.inst_count >= 1);
+    assert(prog.nsave >= 2);
+    const n: u32 = prog.inst_count;
+    const k: u32 = prog.nsave;
+    const stack_cap: u32 = 3 * n + 8;
+    return 2 * n + 2 * n * k + 2 * n + k + 2 * stack_cap;
+}
+
 /// Match `prog` against `input` from byte offset `start`: unanchored (each
 /// position seeds a lowest-priority thread) unless `sticky`. On a match, returns
 /// true with `caps_out` (length prog.nsave) holding byte offsets - slots 0/1 are
@@ -1261,8 +1285,9 @@ pub const RunError = error{
 /// All alternatives advance in lockstep one byte at a time; a pc joins a thread
 /// list at most once per position (the seen stamp), so total work is bounded by
 /// program size times input length with no backtracking - a pathological pattern
-/// returns fast instead of hanging. Scratch is one allocation, freed on return;
-/// the per-byte loop allocates nothing.
+/// returns fast instead of hanging. Scratch is `scratch` when provided (sized by
+/// scratch_words, reusable across runs) or one allocation freed on return; the
+/// per-byte loop allocates nothing either way.
 pub fn run(
     gpa: std.mem.Allocator,
     prog: *const Program,
@@ -1270,6 +1295,7 @@ pub fn run(
     start: u32,
     sticky: bool,
     caps_out: []u32,
+    scratch: ?[]u32,
 ) RunError!bool {
     if (input.len > limits.regexp_input_max) return error.InputTooLarge;
     if (start > input.len) return false;
@@ -1278,9 +1304,12 @@ pub fn run(
     const n: u32 = prog.inst_count;
     const k: u32 = prog.nsave;
     const stack_cap: u32 = 3 * n + 8;
-    const slab_words: u32 = 2 * n + 2 * n * k + 2 * n + k + 2 * stack_cap;
-    const slab = try gpa.alloc(u32, slab_words);
-    defer gpa.free(slab);
+    const slab_words: u32 = scratch_words(prog);
+    if (scratch) |s| {
+        if (s.len < slab_words) return error.OutOfMemory;
+    }
+    const slab = if (scratch) |s| s[0..slab_words] else try gpa.alloc(u32, slab_words);
+    defer if (scratch == null) gpa.free(slab);
     var at: u32 = 0;
     var a = List{
         .pcs = carve(slab, &at, n),
@@ -1623,7 +1652,7 @@ fn run_pattern(pattern: []const u8, flags: Flags, input: []const u8) !TestMatch 
     const arena = arena_state.allocator();
     const prog = try compile_pattern(arena, pattern, flags);
     const caps = try arena.alloc(u32, prog.nsave);
-    const ok = try run(testing.allocator, &prog, input, 0, flags.sticky, caps);
+    const ok = try run(testing.allocator, &prog, input, 0, flags.sticky, caps, null);
     var out = TestMatch{ .ok = ok, .caps = @splat(cap_none) };
     for (caps, 0..) |v, i| {
         if (i < out.caps.len) out.caps[i] = v;
@@ -1713,9 +1742,10 @@ test "run: the input cap is a real runtime check" {
     @memset(big, 'b');
     try testing.expectError(
         error.InputTooLarge,
-        run(testing.allocator, &prog, big, 0, false, caps),
+        run(testing.allocator, &prog, big, 0, false, caps, null),
     );
-    const ok = try run(testing.allocator, &prog, big[0..limits.regexp_input_max], 0, false, caps);
+    const ok =
+        try run(testing.allocator, &prog, big[0..limits.regexp_input_max], 0, false, caps, null);
     try testing.expect(!ok);
 }
 
@@ -1731,6 +1761,33 @@ test "compile: view rejects a corrupted program" {
     mangled[prog_header_bytes] = 0xff; // an invalid opcode
     try testing.expect(view(mangled) == null);
     try testing.expect(view(bytes[0..8]) == null); // short header
+    try testing.expect(view_header(bytes) != null);
+    try testing.expect(view_header(bytes[0 .. bytes.len - 1]) == null); // truncated
+    try testing.expect(view_header(bytes[0..8]) == null); // short header
+}
+
+test "run: a reused scratch slab matches fresh-allocation results" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const prog = try compile_pattern(arena, "(a+)b", .{});
+    const caps = try arena.alloc(u32, prog.nsave);
+    const scratch = try testing.allocator.alloc(u32, scratch_words(&prog));
+    defer testing.allocator.free(scratch);
+    // Two runs over one dirty slab: stale stamps from the first must not leak
+    // into the second, and results must equal the allocate-per-run path.
+    try testing.expect(try run(testing.allocator, &prog, "xxaab", 0, false, caps, scratch));
+    try testing.expectEqual(@as(u32, 2), caps[0]);
+    try testing.expect(try run(testing.allocator, &prog, "ab", 0, false, caps, scratch));
+    try testing.expectEqual(@as(u32, 0), caps[0]);
+    try testing.expectEqual(@as(u32, 2), caps[1]);
+    try testing.expect(!try run(testing.allocator, &prog, "zzz", 0, false, caps, scratch));
+    const short = try testing.allocator.alloc(u32, scratch_words(&prog) - 1);
+    defer testing.allocator.free(short);
+    try testing.expectError(
+        error.OutOfMemory,
+        run(testing.allocator, &prog, "ab", 0, false, caps, short),
+    );
 }
 
 test "parse: case folding and dot lower into classes and byte pairs" {

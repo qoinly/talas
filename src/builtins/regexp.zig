@@ -146,6 +146,12 @@ fn compile_and_attach(host: *Host, obj: *Object, pattern: []const u8, flags: []c
     }
     const parse_flags = regexp.flags_from_bytes(flags);
     const prog_bytes = compile_pattern(host, pattern, parse_flags) orelse return false;
+    // The one FULL validation of the program's instructions, as a real runtime
+    // check: every later exec re-reads the buffer through the header-only view.
+    if (regexp.view(prog_bytes) == null) {
+        throw_syntax_error(host, "Invalid regular expression");
+        return false;
+    }
     const heap = host.heap;
     const buffer = value.new_byte_buffer(heap, prog_bytes.len) catch return false;
     @memcpy(buffer.bytes, prog_bytes);
@@ -194,11 +200,12 @@ fn parse_and_compile(
 }
 
 /// The compiled program cached on a RegExp instance, or null when `re` is not
-/// one (a foreign receiver or a corrupted slot).
+/// one (a foreign receiver). The header-only view suffices here: the buffer was
+/// fully validated at construction and its hidden slot is non-writable.
 fn compiled_program(host: *Host, re: *const Object) ?regexp.Program {
     const data = re.get_named(&host.heap.atoms, regexp_data_key);
     if (!data.is(.byte_buffer)) return null;
-    return regexp.view(data.as(value.ByteBuffer).bytes);
+    return regexp.view_header(data.as(value.ByteBuffer).bytes);
 }
 
 fn define_hidden_string(
@@ -603,22 +610,29 @@ fn throw_incompatible(host: *Host) RunStatus {
 pub fn run_at(host: *Host, re: *Object, input: []const u8, start: u32) RunStatus {
     assert(start <= input.len);
     const c = compiled_of(host, re) orelse return throw_incompatible(host);
-    return run_prog(host, &c.prog, c.flags.sticky, input, start);
+    return run_prog(host, &c.prog, c.flags.sticky, input, start, null);
 }
 
 /// Like run_at but never anchored, whatever the pattern's own flags: the @@split
 /// stepper, where "the next separator at or after q" replaces the spec's
 /// one-position-at-a-time sticky loop with an identical outcome.
-fn run_search(host: *Host, re: *Object, input: []const u8, start: u32) RunStatus {
+fn run_search(
+    host: *Host,
+    re: *Object,
+    input: []const u8,
+    start: u32,
+    scratch: ?[]u32,
+) RunStatus {
     assert(start <= input.len);
     const c = compiled_of(host, re) orelse return throw_incompatible(host);
-    return run_prog(host, &c.prog, false, input, start);
+    return run_prog(host, &c.prog, false, input, start, scratch);
 }
 
 /// RegExpBuiltinExec's shared driver: read lastIndex under g/y, run the Pike VM
 /// from there (sticky anchors it), and write lastIndex back - the match end on a
-/// hit, zero on a miss.
-pub fn run_compiled(host: *Host, re: *Object, input: []const u8) RunStatus {
+/// hit, zero on a miss. `scratch` (sized by regexp.scratch_words) lets a global
+/// loop reuse one slab across its runs.
+pub fn run_compiled(host: *Host, re: *Object, input: []const u8, scratch: ?[]u32) RunStatus {
     assert(host.pending_error.is(.undef));
     const c = compiled_of(host, re) orelse return throw_incompatible(host);
     const track = c.flags.global or c.flags.sticky;
@@ -632,7 +646,7 @@ pub fn run_compiled(host: *Host, re: *Object, input: []const u8) RunStatus {
         if (raw > 0) start = @intFromFloat(raw);
     }
     assert(start <= input.len);
-    const outcome = run_prog(host, &c.prog, c.flags.sticky, input, start);
+    const outcome = run_prog(host, &c.prog, c.flags.sticky, input, start, scratch);
     switch (outcome) {
         .fail => {},
         .none => if (track) set_last_index(host, re, 0),
@@ -647,10 +661,19 @@ fn run_prog(
     sticky: bool,
     input: []const u8,
     start: u32,
+    scratch: ?[]u32,
 ) RunStatus {
     assert(start <= input.len);
     const caps = host.arena.alloc(u32, prog.nsave) catch return .fail;
-    const matched = regexp.run(host.heap.gpa, prog, input, start, sticky, caps) catch |e| {
+    const matched = regexp.run(
+        host.heap.gpa,
+        prog,
+        input,
+        start,
+        sticky,
+        caps,
+        scratch,
+    ) catch |e| {
         switch (e) {
             error.OutOfMemory => {},
             error.InputTooLarge => host.throw_error(
@@ -665,6 +688,14 @@ fn run_prog(
     assert(caps[0] != regexp.cap_none);
     assert(caps[1] <= input.len);
     return .{ .hit = caps };
+}
+
+/// One matcher slab for a global loop over `re`, freed by the caller (gpa, so a
+/// re-entrant callback in the loop body cannot alias it).
+fn loop_scratch(host: *Host, c: *const Compiled) ?[]u32 {
+    const words = regexp.scratch_words(&c.prog);
+    assert(words > 0);
+    return host.heap.gpa.alloc(u32, words) catch null;
 }
 
 fn set_last_index(host: *Host, re: *Object, n: f64) void {
@@ -748,7 +779,7 @@ fn regexp_test(ctx: *anyopaque, this: Value, args: []const Value) Value {
     assert(args.len <= limits.call_args_max);
     const re = this_regexp(host, this) orelse return Value.undef;
     const input = to_string_arg(host, common.arg_at(args, 0)) orelse return Value.undef;
-    return switch (run_compiled(host, re, input)) {
+    return switch (run_compiled(host, re, input, null)) {
         .fail => Value.undef,
         .none => Value.from_bool(false),
         .hit => Value.from_bool(true),
@@ -760,7 +791,7 @@ fn regexp_exec(ctx: *anyopaque, this: Value, args: []const Value) Value {
     assert(args.len <= limits.call_args_max);
     const re = this_regexp(host, this) orelse return Value.undef;
     const input = to_string_arg(host, common.arg_at(args, 0)) orelse return Value.undef;
-    return switch (run_compiled(host, re, input)) {
+    return switch (run_compiled(host, re, input, null)) {
         .fail => Value.undef,
         .none => Value.nul,
         .hit => |caps| build_match_array(host, input, caps),
@@ -803,7 +834,7 @@ pub fn match_impl(host: *Host, re: *Object, input: []const u8) Value {
         return Value.undef;
     };
     if (!c.flags.global) {
-        return switch (run_compiled(host, re, input)) {
+        return switch (run_compiled(host, re, input, null)) {
             .fail => Value.undef,
             .none => Value.nul,
             .hit => |caps| build_match_array(host, input, caps),
@@ -811,10 +842,12 @@ pub fn match_impl(host: *Host, re: *Object, input: []const u8) Value {
     }
     const heap = host.heap;
     set_last_index(host, re, 0);
+    const scratch = loop_scratch(host, &c) orelse return Value.undef;
+    defer heap.gpa.free(scratch);
     var items: std.ArrayList(Value) = .empty;
     var rounds: u32 = 0;
     while (rounds <= input.len and items.items.len < limits.array_len_max) : (rounds += 1) {
-        const caps = switch (run_compiled(host, re, input)) {
+        const caps = switch (run_compiled(host, re, input, scratch)) {
             .fail => {
                 unwind_list(heap, &items);
                 return Value.undef;
@@ -915,20 +948,26 @@ pub fn split_impl(host: *Host, re: *Object, input: []const u8, limit: u32) Value
     var items: std.ArrayList(Value) = .empty;
     if (limit == 0) return list_to_array(heap, &items);
     if (input.len == 0) {
-        switch (run_search(host, re, input, 0)) {
+        switch (run_search(host, re, input, 0, null)) {
             .fail => return Value.undef,
             .hit => {},
             .none => if (!append_slice_string(host, &items, "")) return Value.undef,
         }
         return list_to_array(heap, &items);
     }
+    const c = compiled_of(host, re) orelse {
+        _ = throw_incompatible(host);
+        return Value.undef;
+    };
+    const scratch = loop_scratch(host, &c) orelse return Value.undef;
+    defer heap.gpa.free(scratch);
     var piece_start: u32 = 0;
     var q: u32 = 0;
     var rounds: u32 = 0;
     while (q < input.len) {
         if (rounds >= 2 * input.len + 4) break; // structurally unreachable; a real stop
         rounds += 1;
-        const caps = switch (run_search(host, re, input, q)) {
+        const caps = switch (run_search(host, re, input, q, scratch)) {
             .fail => {
                 unwind_list(heap, &items);
                 return Value.undef;
@@ -1101,11 +1140,13 @@ pub fn replace_impl(
         return Value.undef;
     };
     if (c.flags.global) set_last_index(host, re, 0);
+    const scratch = loop_scratch(host, &c) orelse return Value.undef;
+    defer host.heap.gpa.free(scratch);
     var buf: std.ArrayList(u8) = .empty;
     var copied: u32 = 0;
     var rounds: u32 = 0;
     while (rounds <= input.len) : (rounds += 1) {
-        const caps = switch (run_compiled(host, re, input)) {
+        const caps = switch (run_compiled(host, re, input, scratch)) {
             .fail => return Value.undef,
             .none => break,
             .hit => |caps| caps,
@@ -1239,7 +1280,7 @@ fn regexp_iter_next(ctx: *anyopaque, this: Value, _: []const Value) Value {
     if (!re_v.is(.object) or !str_v.is(.string)) return iter_finish(host, it);
     const re = re_v.as(Object);
     const input = str_v.as(value.String).bytes;
-    const caps = switch (run_compiled(host, re, input)) {
+    const caps = switch (run_compiled(host, re, input, null)) {
         .fail => return Value.undef,
         .none => return iter_finish(host, it),
         .hit => |caps| caps,
