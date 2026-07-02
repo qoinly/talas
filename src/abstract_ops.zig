@@ -396,6 +396,56 @@ pub fn destructure_rest(host: *Host, state: Value, idx: u32) Value {
     return Value.ref(arr);
 }
 
+/// One for-of step of an opened source at `index_v` (the desugared loop's
+/// counter): a fresh {value, done} result object whatever the mode - an indexed
+/// read for an array/string, one protocol step otherwise. Errors are staged and
+/// undefined returned, like a native.
+pub fn iterate_step(host: *Host, state: Value, index_v: Value) Value {
+    const raw = value.to_number(index_v);
+    assert(!(raw < 0)); // the desugared counter only counts up from zero
+    if (state.is(.array)) {
+        const items = state.as(value.Array).items;
+        if (!(raw < @as(f64, @floatFromInt(items.len)))) return step_result(host, Value.undef, true);
+        const element = items[@intFromFloat(raw)];
+        gc.dup(element);
+        return step_result(host, element, false);
+    }
+    if (state.is(.string)) {
+        const bytes = state.as(value.String).bytes;
+        if (!(raw < @as(f64, @floatFromInt(bytes.len)))) return step_result(host, Value.undef, true);
+        const i: usize = @intFromFloat(raw);
+        const s = value.new_string(host.heap, bytes[i .. i + 1]) catch return Value.undef;
+        return step_result(host, Value.ref(s), false);
+    }
+    const obj = dstr_state_of(host, state) orelse {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "value is not iterable");
+        }
+        return Value.undef;
+    };
+    const element = dstr_step(host, obj) orelse return Value.undef;
+    const done = obj.get_named(&host.heap.atoms, dstr_done_key).is_truthy();
+    return step_result(host, element, done);
+}
+
+// A fresh {value, done} result object; takes ownership of `v` on every path.
+fn step_result(host: *Host, v: Value, done: bool) Value {
+    const o = value.new_object(host.heap) catch {
+        gc.drop(host.heap, v);
+        return Value.undef;
+    };
+    o.set_named(host.heap, "value", v) catch {
+        gc.drop(host.heap, v); // set keeps the caller's ref on its error path
+        gc.drop(host.heap, Value.ref(o));
+        return Value.undef;
+    };
+    o.set_named(host.heap, "done", Value.from_bool(done)) catch {
+        gc.drop(host.heap, Value.ref(o)); // v already transferred into o
+        return Value.undef;
+    };
+    return Value.ref(o);
+}
+
 // One iterator step against the state: calls the cached next, requires an
 // object result, records done, and returns the OWNED step value (undefined at
 // done). Null when the call or a read threw (already staged).

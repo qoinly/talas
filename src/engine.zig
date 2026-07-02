@@ -4724,3 +4724,22 @@ test "destructuring: an iterable source drains through the iterator protocol" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "for-of: iterates arrays, strings, generators, and map entries" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var s=''; for (var x of [1,2,3]) s+=x; s", "123" },
+        .{ "var s=''; for (var c of 'ab') s+=c; s", "ab" },
+        .{ "function* g(){ yield 5; yield 6; } var s=''; for (var v of g()) s+=v; s", "56" },
+        .{ "var s=''; for (var [k,v] of new Map([[1,2],[3,4]])) s+=k+':'+v+';'; s", "1:2;3:4;" },
+        .{ "var s=''; for (var x of new Set([7,8])) s+=x; s", "78" },
+        .{ "var s=0; for (var x of [1,2,3]) { if (x===2) continue; s+=x; } String(s)", "4" },
+        .{ "var s=''; for (var x of [1,2,3]) { if (x===2) break; s+=x; } s", "1" },
+        .{ "var y; var s=''; for (y of [7,9]) s+=y; s", "79" },
+        .{ "var s='no'; try { for (var q of 5) {} } catch(e){ s=e.name } s", "TypeError" },
+        .{ "var s='no'; try { for (var q of null) {} } catch(e){ s=e.name } s", "TypeError" },
+        .{ "var s=''; for (var x of []) s+='x'; s+'end'", "end" },
+        .{ "var s=''; for (var i=0; i<2; i=i+1) s+=i; s", "01" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}

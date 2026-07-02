@@ -151,6 +151,7 @@ fn b_is_reg(op: ROp) bool {
         .r_yield, .r_await => false,
         // r_array_rest's b is the start index (an immediate); r_obj_rest's b is unused.
         .r_array_rest, .r_obj_rest, .r_dstr_open, .r_dstr_elem, .r_dstr_rest => false,
+        .r_iter_step => true,
         // r_delete_prop's b is the property-IC site carrying the atom; r_delete_index's b is
         // the key register.
         .r_delete_prop => false,
@@ -772,6 +773,13 @@ const RegCompiler = struct {
                 const save = self.free_reg;
                 const s = try self.operand_reg(at.source, null, depth + 1);
                 try self.emit(.r_dstr_rest, dst, s, @intCast(at.start));
+                self.free_to(save);
+            },
+            .iter_step => |at| {
+                const save = self.free_reg;
+                const s = try self.operand_reg(at.state, null, depth + 1);
+                const i = try self.operand_reg(at.index, null, depth + 1);
+                try self.emit(.r_iter_step, dst, s, i);
                 self.free_to(save);
             },
             // A destructuring assignment is lowered to a block at statement position; a residual

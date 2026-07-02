@@ -52,6 +52,9 @@ pub const Expr = union(enum) {
     // The rest of an opened source from start: a slice for an indexed source, a
     // bounded drain of the remaining iterator steps otherwise.
     dstr_rest: *const ArrayRest,
+    // One for-of step of an opened source at a counter index: yields a fresh
+    // {value, done} result object whatever the mode (indexed or protocol).
+    iter_step: *const StepAt,
     // A destructuring assignment held transiently (`[a, b] = rhs`); the statement layer
     // lowers it to a block. The compilers reject a residual one (an unsupported nested use).
     destructure_assign: *const DestructureAssign,
@@ -64,6 +67,7 @@ pub const Expr = union(enum) {
     pub const New = struct { callee: *Expr, args: []const *Expr };
     // `source.slice(start)` for an array-pattern rest element (see the array_rest tag).
     pub const ArrayRest = struct { source: *Expr, start: u32 };
+    pub const StepAt = struct { state: *Expr, index: *Expr };
     pub const Member = struct { object: *Expr, name: []const u8 };
     // The key is borrowed source bytes (an identifier or string literal); the
     // compiler interns it to an atom, so nothing here owns the key.

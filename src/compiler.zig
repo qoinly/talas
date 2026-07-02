@@ -180,6 +180,10 @@ const BoxScan = struct {
             .dstr_open => |src| try self.walk_expr(src, d + 1),
             .dstr_elem => |at| try self.walk_expr(at.source, d + 1),
             .dstr_rest => |at| try self.walk_expr(at.source, d + 1),
+            .iter_step => |at| {
+                try self.walk_expr(at.state, d + 1);
+                try self.walk_expr(at.index, d + 1);
+            },
             .destructure_assign => |da| {
                 try self.walk_expr(da.value, d + 1);
                 try self.walk_pattern(da.pattern, d + 1);
@@ -402,6 +406,8 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         .dstr_open => |src| references_arguments_expr(src, d + 1),
         .dstr_elem => |at| references_arguments_expr(at.source, d + 1),
         .dstr_rest => |at| references_arguments_expr(at.source, d + 1),
+        .iter_step => |at| (try references_arguments_expr(at.state, d + 1)) or
+            (try references_arguments_expr(at.index, d + 1)),
         .destructure_assign => |da| references_arguments_expr(da.value, d + 1),
         .new_ => |n| blk: {
             if (try references_arguments_expr(n.callee, d + 1)) break :blk true;
@@ -1136,6 +1142,11 @@ const Compiler = struct {
             .dstr_rest => |at| {
                 try self.compile_expr(at.source, depth + 1);
                 try self.emit(.dstr_rest, at.start);
+            },
+            .iter_step => |at| {
+                try self.compile_expr(at.state, depth + 1);
+                try self.compile_expr(at.index, depth + 1);
+                try self.emit(.iter_step, 0);
             },
             // A destructuring assignment is lowered to a block at statement position; a residual
             // one (used as a nested sub-expression value) has no codegen.

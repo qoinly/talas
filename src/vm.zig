@@ -592,6 +592,11 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .iter_step => {
+                try self.exec_iter_step();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .obj_rest => {
                 try self.exec_obj_rest();
                 inst = self.step(frame);
@@ -1566,6 +1571,22 @@ pub const Vm = struct {
 
     // `{a, ...r}` rest: pop the source, push a clone of its own enumerable props (the bound keys
     // are deleted afterward by delete_prop). A non-object source is a TypeError; source dropped.
+    // One for-of step: pop the counter and the opened source, push the
+    // {value, done} result; a staged throw re-raises as an exception.
+    fn exec_iter_step(self: *Vm) Error!void {
+        const index = self.pop();
+        const state = self.pop();
+        defer gc.drop(self.heap, state);
+        defer gc.drop(self.heap, index);
+        assert(self.host.pending_error.is(.undef));
+        const out = abstract_ops.iterate_step(self.host, state, index);
+        if (!self.host.pending_error.is(.undef)) {
+            gc.drop(self.heap, out);
+            return self.raise_pending();
+        }
+        self.push(out);
+    }
+
     const DstrKind = enum { open, elem, rest };
 
     // The lazy destructuring reads: open resolves the source (GetIterator for a

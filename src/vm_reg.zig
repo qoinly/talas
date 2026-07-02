@@ -737,6 +737,23 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_iter_step => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // One for-of step of opened source reg[a] at counter reg[b]; a
+                // staged throw re-raises as an exception.
+                const state = self.reg[base + i.a];
+                const index = self.reg[base + i.b];
+                assert(self.host.pending_error.is(.undef));
+                const out = abstract_ops.iterate_step(self.host, state, index);
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, out);
+                    return self.raise_pending();
+                }
+                self.write(base + i.dst, out);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_make_closure => {
                 const i = code[ip];
                 self.fuel -|= 1;
