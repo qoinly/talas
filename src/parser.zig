@@ -1156,21 +1156,16 @@ const Parser = struct {
     }
 
     // An object literal `{ key: value, ... }` at expression position (a `{` at
-    // statement position is a block). Keys are identifiers or string literals; a
-    // trailing comma is allowed.
+    // statement position is a block). Keys are identifiers, string literals, or
+    // numeric literals; shorthand `{x}`, method shorthand `{m(){}}` (with
+    // generator/async modifiers), and `{x = e}` (the destructuring-pattern
+    // reinterpretation form) all parse; a trailing comma is allowed.
     fn parse_object(self: *Parser, depth: u32) Error!*ast.Expr {
         var props: std.ArrayList(ast.Expr.Property) = .empty;
         if (self.peek().kind != .rbrace) {
             while (true) {
                 if (props.items.len >= limits.property_count_max) return error.TooManyProperties;
-                const key_tok = self.advance();
-                if (key_tok.kind != .ident and key_tok.kind != .string) {
-                    self.err_pos = key_tok.pos;
-                    return error.UnexpectedToken;
-                }
-                _ = try self.expect(.colon);
-                const value = try self.parse_assign(depth + 1);
-                try props.append(self.arena, .{ .key = key_tok.text, .value = value });
+                try props.append(self.arena, try self.parse_object_entry(depth));
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
                 if (self.peek().kind == .rbrace) break; // trailing comma
@@ -1178,6 +1173,78 @@ const Parser = struct {
         }
         _ = try self.expect(.rbrace);
         return self.new_expr(.{ .object = props.items });
+    }
+
+    fn parse_object_entry(self: *Parser, depth: u32) Error!ast.Expr.Property {
+        var is_async = false;
+        var is_generator = false;
+        // `async m(){}` - only when `async` is a modifier, not itself the key.
+        if (self.peek().kind == .kw_async and self.peek_at_kind(1) != .colon and
+            self.peek_at_kind(1) != .lparen and self.peek_at_kind(1) != .comma and
+            self.peek_at_kind(1) != .rbrace and self.peek_at_kind(1) != .assign)
+        {
+            _ = self.advance();
+            is_async = true;
+        }
+        if (self.peek().kind == .star) {
+            _ = self.advance();
+            is_generator = true;
+        }
+        const key_tok = self.advance();
+        const key: []const u8 = switch (key_tok.kind) {
+            .ident, .string, .kw_async => key_tok.text,
+            .number => key_tok.text,
+            else => {
+                self.err_pos = key_tok.pos;
+                return error.UnexpectedToken;
+            },
+        };
+        if (self.peek().kind == .lparen) {
+            // Method shorthand: the value is an anonymous function expression
+            // (enumerable like any literal property, per spec).
+            self.has_functions = true;
+            return .{ .key = key, .value = try self.parse_method_value(is_async, is_generator) };
+        }
+        if (is_async or is_generator) return error.UnexpectedToken; // modifiers need a method
+        if (self.peek().kind == .colon) {
+            _ = self.advance();
+            return .{ .key = key, .value = try self.parse_assign(depth + 1) };
+        }
+        if (key_tok.kind != .ident) return error.UnexpectedToken; // shorthand needs an identifier
+        if (self.peek().kind == .assign) {
+            // `{x = e}`: only meaningful reinterpreted as a destructuring pattern
+            // with a default; parsed as an assign-valued entry so expr_to_pattern
+            // reads the default back out.
+            _ = self.advance();
+            const def = try self.parse_assign(depth + 1);
+            return .{ .key = key, .value = try self.mk_assign(key, def) };
+        }
+        // Shorthand `{x}`: the value is the binding named by the key.
+        return .{ .key = key, .value = try self.mk_ident(key) };
+    }
+
+    // The function value of a method-shorthand entry: `(params) { body }` with
+    // the modifiers already consumed; anonymous (a method binds no self-name).
+    fn parse_method_value(self: *Parser, is_async: bool, is_generator: bool) Error!*ast.Expr {
+        _ = try self.expect(.lparen);
+        var prologue: std.ArrayList(ast.Stmt) = .empty;
+        const params = try self.parse_params(&prologue);
+        const block = try self.parse_block();
+        const body = try self.prepend_prologue(prologue, block.block);
+        const func = try self.arena.create(ast.Expr.Func);
+        func.* = .{
+            .params = params,
+            .body = body,
+            .name = null,
+            .is_generator = is_generator,
+            .is_async = is_async,
+        };
+        return self.new_expr(.{ .func = func });
+    }
+
+    fn peek_at_kind(self: *const Parser, ahead: u32) TokenKind {
+        if (self.pos + ahead >= self.tokens.len) return .eof;
+        return self.tokens[self.pos + ahead].kind;
     }
 
     // Decides whether a `(` opens an arrow parameter list or a grouped

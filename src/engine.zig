@@ -4780,3 +4780,20 @@ test "computed member assignment stores through the shared abstract op" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "object literals: shorthand properties and shorthand methods" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var x=1, y=2; var o={x, y}; String(o.x)+String(o.y)", "12" },
+        .{ "var o={m(){ return 3; }, n: 4}; String(o.m())+String(o.n)", "34" },
+        .{ "var o={*g(){ yield 7; }}; String(o.g().next().value)", "7" },
+        .{ "var o={greet(n){ return 'hi ' + n; }}; o.greet('z')", "hi z" },
+        .{ "var o={m(){ return this.v; }, v: 9}; String(o.m())", "9" },
+        .{ "var o={1: 'one'}; o[1]", "one" },
+        .{ "var o={async: 5}; String(o.async)", "5" },
+        .{ "var {x = 9} = {}; String(x)", "9" },
+        .{ "String(Object.keys({m(){}}).length)", "1" },
+        .{ "var o={x}; var x; String(o.x)", "undefined" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
