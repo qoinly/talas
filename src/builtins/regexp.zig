@@ -1242,22 +1242,7 @@ fn regexp_iter_identity(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return this;
 }
 
-fn iter_result(heap: *gc.Heap, v: Value, done: bool) Value {
-    const o = value.new_object(heap) catch {
-        gc.drop(heap, v);
-        return Value.undef;
-    };
-    o.set_named(heap, "value", v) catch {
-        gc.drop(heap, v); // set keeps the caller's ref on its error path
-        gc.drop(heap, Value.ref(o));
-        return Value.undef;
-    };
-    o.set_named(heap, "done", Value.from_bool(done)) catch {
-        gc.drop(heap, Value.ref(o)); // v already transferred into o
-        return Value.undef;
-    };
-    return Value.ref(o);
-}
+const iter_result = common.iter_result;
 
 fn iter_finish(host: *Host, it: *Object) Value {
     it.set_named(host.heap, iter_done_key, Value.from_bool(true)) catch {};

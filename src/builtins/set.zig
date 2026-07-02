@@ -185,6 +185,97 @@ fn define_data(
 // one shifts the cursor - the honest array semantics, identical on both backends. A callback that
 // THROWS stops iteration (the held element ref is released). For Set, the key equals the value, so
 // the second callback argument repeats the first.
+const iter_target_key = "__talas_set_iter_target";
+const iter_index_key = "__talas_set_iter_index";
+const iter_kind_key = "__talas_set_iter_kind";
+const iter_kind_values: f64 = 0;
+const iter_kind_entries: f64 = 1;
+
+// %SetIteratorPrototype%.next: reads the live backing array each call, index-based
+// like the array iterator. keys() is values() per spec; entries yields [v, v].
+fn set_iter_next(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const heap = host.heap;
+    if (!this.is(.object)) return common.iter_result(heap, Value.undef, true);
+    const it = this.as(Object);
+    const target = it.get_named(&heap.atoms, iter_target_key);
+    if (!target.is(.object)) return common.iter_result(heap, Value.undef, true);
+    const arr = data_array(host, target) orelse
+        return common.iter_result(heap, Value.undef, true);
+    const i_f = value.to_number(it.get_named(&heap.atoms, iter_index_key));
+    if (i_f < 0 or i_f >= @as(f64, @floatFromInt(arr.items.len))) {
+        it.set_named(heap, iter_target_key, Value.undef) catch {};
+        return common.iter_result(heap, Value.undef, true);
+    }
+    const i: u32 = @intFromFloat(i_f);
+    assert(i < arr.items.len);
+    assert(i < limits.array_len_max);
+    it.set_named(heap, iter_index_key, Value.num(i_f + 1)) catch {};
+    const kind = value.to_number(it.get_named(&heap.atoms, iter_kind_key));
+    const v = arr.items[i];
+    if (kind == iter_kind_values) {
+        gc.dup(v);
+        return common.iter_result(heap, v, false);
+    }
+    const pair = heap.gpa.alloc(Value, 2) catch
+        return common.iter_result(heap, Value.undef, true);
+    gc.dup(v);
+    gc.dup(v);
+    pair[0] = v;
+    pair[1] = v;
+    const out = value.new_array(heap, pair) catch {
+        gc.drop(heap, v);
+        gc.drop(heap, v);
+        heap.gpa.free(pair);
+        return common.iter_result(heap, Value.undef, true);
+    };
+    return common.iter_result(heap, Value.ref(out), false);
+}
+
+// Build a Set iterator over `target` (a Set instance) for `kind`. The iterator
+// owns a ref on the Set; fresh owned reference, or undefined on OOM.
+fn make_set_iterator(heap: *gc.Heap, target: Value, kind: f64) Value {
+    assert(target.is(.object));
+    assert(kind >= iter_kind_values);
+    assert(kind <= iter_kind_entries);
+    const it = value.new_object(heap) catch return Value.undef;
+    gc.dup(target);
+    it.set_named(heap, iter_target_key, target) catch {
+        gc.drop(heap, target);
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, iter_index_key, Value.num(0)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, iter_kind_key, Value.num(kind)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, "next", Value.from_native(&set_iter_next)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    value.set_well_known(heap, it, .iterator, Value.from_native(&common.iter_identity)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    return Value.ref(it);
+}
+
+fn set_values(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    _ = data_array_or_throw(host, this) orelse return Value.undef;
+    return make_set_iterator(host.heap, this, iter_kind_values);
+}
+
+fn set_entries(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    _ = data_array_or_throw(host, this) orelse return Value.undef;
+    return make_set_iterator(host.heap, this, iter_kind_entries);
+}
+
 fn set_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const arr = data_array_or_throw(host, this) orelse return Value.undef;
@@ -298,7 +389,11 @@ pub fn build_set_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "clear", Value.from_native(&set_clear));
     try define_getter(heap, p, "size", &set_size);
     try p.set_named(heap, "forEach", Value.from_native(&set_for_each));
-    assert(p.shape.prop_count == 6);
+    try p.set_named(heap, "values", Value.from_native(&set_values));
+    try p.set_named(heap, "keys", Value.from_native(&set_values));
+    try p.set_named(heap, "entries", Value.from_native(&set_entries));
+    try value.set_well_known(heap, p, .iterator, Value.from_native(&set_values));
+    assert(p.shape.prop_count == 10);
     return p;
 }
 
@@ -472,4 +567,19 @@ test "Set.prototype.forEach matches the stack oracle on both backends" {
         },
     };
     for (cases) |c| try engine_mod.expect_fn_num(ta, c.src, c.want);
+}
+
+test "Set: iterators walk values in insertion order on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var it=new Set([7,8]).values(); String(it.next().value)", "7" },
+        .{ "var it=new Set([7,8]).keys(); it.next(); String(it.next().value)", "8" },
+        .{ "var e=new Set([9]).entries().next().value; String(e[0])+','+String(e[1])", "9,9" },
+        .{ "var it=new Set([7]).values(); it.next(); String(it.next().done)", "true" },
+        .{ "var s=new Set([5]); String(s[Symbol.iterator]().next().value)", "5" },
+        .{ "String(new Set(new Set([1,2,2])).size)", "2" },
+        .{ "var s='no'; try { new Set().values.call(5) } catch(e) { s=e.name } s", "TypeError" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

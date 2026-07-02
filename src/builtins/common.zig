@@ -423,6 +423,34 @@ pub fn arg_at(args: []const Value, i: usize) Value {
     return if (i < args.len) args[i] else Value.undef;
 }
 
+/// The [Symbol.iterator] of every intrinsic iterator: return the receiver
+/// itself (a fresh owned ref), so an iterator is its own iterable.
+pub fn iter_identity(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    _ = ctx;
+    if (!this.is(.object)) return Value.undef;
+    gc.dup(this);
+    return this;
+}
+
+/// An IteratorResult object {value, done} - the shape every iterator's next()
+/// yields. Takes ownership of `v` (dropped on every failure path).
+pub fn iter_result(heap: *gc.Heap, v: Value, done: bool) Value {
+    const o = value.new_object(heap) catch {
+        gc.drop(heap, v);
+        return Value.undef;
+    };
+    o.set_named(heap, "value", v) catch {
+        gc.drop(heap, v); // set keeps the caller's ref on its error path
+        gc.drop(heap, Value.ref(o));
+        return Value.undef;
+    };
+    o.set_named(heap, "done", Value.from_bool(done)) catch {
+        gc.drop(heap, Value.ref(o)); // v already transferred into o
+        return Value.undef;
+    };
+    return Value.ref(o);
+}
+
 // ToIntegerOrInfinity: ToNumber, then truncate toward zero with NaN mapped to 0. The
 // index coercion every String.prototype method shares; the infinities pass through.
 pub fn str_to_integer(v: Value) f64 {

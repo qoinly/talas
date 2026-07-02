@@ -1916,22 +1916,7 @@ fn iterator_identity(ctx: *anyopaque, this: Value, _: []const Value) Value {
 
 // Build an iterator-result object `{ value, done }`. `v`'s ref transfers into the result on
 // success; on any OOM it is dropped, so `v` is consumed on every path. Fresh owned reference.
-fn iter_result(heap: *gc.Heap, v: Value, done: bool) Value {
-    const o = value.new_object(heap) catch {
-        gc.drop(heap, v);
-        return Value.undef;
-    };
-    o.set_named(heap, "value", v) catch {
-        gc.drop(heap, v); // set keeps the caller's ref on its error path
-        gc.drop(heap, Value.ref(o));
-        return Value.undef;
-    };
-    o.set_named(heap, "done", Value.from_bool(done)) catch {
-        gc.drop(heap, Value.ref(o)); // `v` already transferred into o
-        return Value.undef;
-    };
-    return Value.ref(o);
-}
+const iter_result = common.iter_result;
 
 // %ArrayIteratorPrototype%.next: read the iterator's stored array/index/kind, yield the current
 // element (or {done:true} when exhausted), and advance the stored index. A non-iterator receiver

@@ -227,6 +227,111 @@ fn define_data(
 // order, re-entering the VM through call_with_this. The iterated index re-reads the (possibly
 // mutated) parallel arrays each step - the honest array semantics, identical on both backends. A
 // callback that THROWS stops iteration (the held key/value refs are released).
+const iter_target_key = "__talas_map_iter_target";
+const iter_index_key = "__talas_map_iter_index";
+const iter_kind_key = "__talas_map_iter_kind";
+const iter_kind_keys: f64 = 0;
+const iter_kind_values: f64 = 1;
+const iter_kind_entries: f64 = 2;
+
+// %MapIteratorPrototype%.next: read the live backing arrays each call, so entries
+// added or removed mid-iteration behave like the array iterator (index-based).
+fn map_iter_next(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const heap = host.heap;
+    if (!this.is(.object)) return common.iter_result(heap, Value.undef, true);
+    const it = this.as(Object);
+    const target = it.get_named(&heap.atoms, iter_target_key);
+    if (!target.is(.object)) return common.iter_result(heap, Value.undef, true);
+    const ka = data_array(host, target, map_keys_key) orelse
+        return common.iter_result(heap, Value.undef, true);
+    const va = data_array(host, target, map_vals_key) orelse
+        return common.iter_result(heap, Value.undef, true);
+    const i_f = value.to_number(it.get_named(&heap.atoms, iter_index_key));
+    if (i_f < 0 or i_f >= @as(f64, @floatFromInt(ka.items.len))) {
+        it.set_named(heap, iter_target_key, Value.undef) catch {};
+        return common.iter_result(heap, Value.undef, true);
+    }
+    const i: u32 = @intFromFloat(i_f);
+    assert(i < ka.items.len);
+    assert(i < limits.array_len_max);
+    it.set_named(heap, iter_index_key, Value.num(i_f + 1)) catch {};
+    const kind = value.to_number(it.get_named(&heap.atoms, iter_kind_key));
+    const k = ka.items[i];
+    const v = if (i < va.items.len) va.items[i] else Value.undef;
+    if (kind == iter_kind_keys) {
+        gc.dup(k);
+        return common.iter_result(heap, k, false);
+    }
+    if (kind == iter_kind_values) {
+        gc.dup(v);
+        return common.iter_result(heap, v, false);
+    }
+    const pair = heap.gpa.alloc(Value, 2) catch
+        return common.iter_result(heap, Value.undef, true);
+    gc.dup(k);
+    gc.dup(v);
+    pair[0] = k;
+    pair[1] = v;
+    const arr = value.new_array(heap, pair) catch {
+        gc.drop(heap, k);
+        gc.drop(heap, v);
+        heap.gpa.free(pair);
+        return common.iter_result(heap, Value.undef, true);
+    };
+    return common.iter_result(heap, Value.ref(arr), false);
+}
+
+// Build a Map iterator over `target` (a Map instance) for `kind`. The iterator
+// owns a ref on the Map; fresh owned reference, or undefined on OOM.
+fn make_map_iterator(heap: *gc.Heap, target: Value, kind: f64) Value {
+    assert(target.is(.object));
+    assert(kind >= iter_kind_keys);
+    assert(kind <= iter_kind_entries);
+    const it = value.new_object(heap) catch return Value.undef;
+    gc.dup(target);
+    it.set_named(heap, iter_target_key, target) catch {
+        gc.drop(heap, target);
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, iter_index_key, Value.num(0)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, iter_kind_key, Value.num(kind)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, "next", Value.from_native(&map_iter_next)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    value.set_well_known(heap, it, .iterator, Value.from_native(&common.iter_identity)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    return Value.ref(it);
+}
+
+fn map_keys(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    _ = keys_or_throw(host, this) orelse return Value.undef;
+    return make_map_iterator(host.heap, this, iter_kind_keys);
+}
+
+fn map_values(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    _ = keys_or_throw(host, this) orelse return Value.undef;
+    return make_map_iterator(host.heap, this, iter_kind_values);
+}
+
+fn map_entries(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    _ = keys_or_throw(host, this) orelse return Value.undef;
+    return make_map_iterator(host.heap, this, iter_kind_entries);
+}
+
 fn map_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const ka = keys_or_throw(host, this) orelse return Value.undef;
@@ -401,7 +506,11 @@ pub fn build_map_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "clear", Value.from_native(&map_clear));
     try define_getter(heap, p, "size", &map_size);
     try p.set_named(heap, "forEach", Value.from_native(&map_for_each));
-    assert(p.shape.prop_count == 7);
+    try p.set_named(heap, "keys", Value.from_native(&map_keys));
+    try p.set_named(heap, "values", Value.from_native(&map_values));
+    try p.set_named(heap, "entries", Value.from_native(&map_entries));
+    try value.set_well_known(heap, p, .iterator, Value.from_native(&map_entries));
+    assert(p.shape.prop_count == 11);
     return p;
 }
 
@@ -575,4 +684,19 @@ test "Map.prototype.forEach matches the stack oracle on both backends" {
         },
     };
     for (cases) |c| try engine_mod.expect_fn_num(ta, c.src, c.want);
+}
+
+test "Map: iterators walk entries in insertion order on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var it=new Map([[1,2],[3,4]]).keys(); String(it.next().value)", "1" },
+        .{ "var it=new Map([[1,2],[3,4]]).values(); it.next(); String(it.next().value)", "4" },
+        .{ "var e=new Map([[1,2]]).entries().next().value; String(e[0])+','+String(e[1])", "1,2" },
+        .{ "var it=new Map([[1,2]]).keys(); it.next(); String(it.next().done)", "true" },
+        .{ "var m=new Map([[1,2]]); String(m[Symbol.iterator]().next().value[1])", "2" },
+        .{ "String(new Map(new Map([[1,2],[3,4]])).size)", "2" },
+        .{ "var s='no'; try { new Map().keys.call({}) } catch(e) { s=e.name } s", "TypeError" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
