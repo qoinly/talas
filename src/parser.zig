@@ -533,24 +533,15 @@ const Parser = struct {
         return self.new_expr(.{ .destructure_assign = da });
     }
 
-    // Expand a statement-position destructuring assignment into a block: a synthetic source
-    // temp evaluated once, then the pattern lowered with each leaf an ASSIGNMENT.
     fn peek_next_is_star(self: *const Parser) bool {
         if (self.pos + 1 >= self.tokens.len) return false;
         return self.tokens[self.pos + 1].kind == .star;
     }
 
-    // `yield* e` at statement position (bare, an assignment's value, or a var
-    // initializer): open the delegate, loop plain-yielding each stepped value,
-    // then deliver the delegate's return value to `target_name` (discarded when
-    // null). next/throw/return forwarding INTO the delegate is not modeled - a
-    // sent value lands on the plain yield and is dropped, a documented
-    // divergence from the spec.
-    // `class [name] [extends E] { body }` after the kw_class token. Members
-    // parse fully (methods, accessors, statics, fields); the expander decides
-    // what lowers now versus stays residual.
-    // The kw_class token is already consumed (parse_primary's switch or
-    // parse_class_decl below).
+    // `class [name] [extends E] { body }` after the kw_class token (already
+    // consumed by parse_primary's switch or parse_class_decl). Members parse
+    // fully (methods, accessors, statics, fields); the expander decides what
+    // lowers now versus stays residual.
     fn parse_class_tail(self: *Parser, depth: u32) Error!*const ast.Expr.Class {
         // The class form recurses outside the expression grammar (heritage and
         // member values re-enter it), so it must carry the SAME depth cap as
@@ -892,6 +883,12 @@ const Parser = struct {
 
     const YieldStarTarget = union(enum) { discard, assign: []const u8, declare: []const u8 };
 
+    // `yield* e` at statement position (bare, an assignment's value, or a var
+    // initializer): open the delegate, loop plain-yielding each stepped value,
+    // then deliver the delegate's return value to the target (discarded when
+    // null). next/throw/return forwarding INTO the delegate is not modeled - a
+    // sent value lands on the plain yield and is dropped, a documented
+    // divergence from the spec.
     fn expand_yield_star(
         self: *Parser,
         delegate: *ast.Expr,
@@ -939,6 +936,8 @@ const Parser = struct {
         return .{ .block = out.items };
     }
 
+    // Expand a statement-position destructuring assignment into a block: a synthetic source
+    // temp evaluated once, then the pattern lowered with each leaf an ASSIGNMENT.
     fn expand_destructure_assign(self: *Parser, da: *const ast.DestructureAssign) Error!ast.Stmt {
         var out: std.ArrayList(ast.Stmt) = .empty;
         const src = try self.synth_name();

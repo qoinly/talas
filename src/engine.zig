@@ -2017,9 +2017,8 @@ test "engine: deep expression chains hit the nesting cap, not native recursion" 
     try std.testing.expectError(error.NestingTooDeep, engine.run(buf.items));
 
     // Nested class heritage recurses OUTSIDE the expression grammar (the class
-    // tail re-enters it); it must carry the same cap, never overflow the
-    // native stack (the auditor demonstrated a SIGSEGV before the depth was
-    // threaded through parse_class_tail).
+    // tail re-enters it); it must carry the same cap - unbounded, it overflows
+    // the native stack instead of erroring.
     buf.clearRetainingCapacity();
     try buf.appendSlice(ta, "var z = ");
     i = 0;
