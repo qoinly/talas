@@ -33,26 +33,66 @@ fn reflect_object(v: Value) ?*Object {
     };
 }
 
-fn array_has_own_key(host: *Host, arr: *const value.Array, name: []const u8) bool {
-    if (std.mem.eql(u8, name, "length")) return true;
-    if (canonical_index(name)) |idx| return idx < arr.items.len;
-    const atom = host.heap.atoms.lookup(name) orelse return false;
-    const props = arr.props orelse return false;
-    return props.shape.find_slot(atom) != null;
+fn array_has_own_key(host: *Host, arr: *const value.Array, key: CoercedKey) bool {
+    switch (key) {
+        .name => |name| {
+            if (std.mem.eql(u8, name, "length")) return true;
+            if (canonical_index(name)) |idx| return idx < arr.items.len;
+            const atom = host.heap.atoms.lookup(name) orelse return false;
+            const props = arr.props orelse return false;
+            return props.shape.find_slot(atom) != null;
+        },
+        .id => |id| {
+            assert(value.is_symbol_key(id));
+            const props = arr.props orelse return false;
+            return props.shape.find_slot(id) != null;
+        },
+    }
 }
 
-fn to_property_key(host: *Host, key: Value) ![]const u8 {
-    if (value.well_known_symbol_key(key)) |name| return name;
-    if (value.is_primitive(key)) return value.to_string(host.arena, key);
+/// A coerced property key: a symbol resolves straight to its (tagged) key id, so
+/// no symbol pointer outlives its owning Value; everything else is its string
+/// form (which array paths also classify as an index).
+const CoercedKey = union(enum) { name: []const u8, id: u32 };
+
+/// ToPropertyKey. `mint` on define paths (a fresh symbol key is created);
+/// lookup-only paths pass false and read null for a never-keyed symbol - the
+/// property of nothing, so the caller returns its miss default.
+fn to_property_key(host: *Host, key: Value, mint: bool) !?CoercedKey {
+    if (key.is(.symbol)) return try symbol_coerced_key(host, key.as(value.Symbol), mint);
+    if (value.is_primitive(key)) return .{ .name = try value.to_string(host.arena, key) };
     const prop = abstract_ops.to_property_key(host, key) catch |e| {
         if (e == error.TypeError and host.pending_error.is(.undef))
             host.throw_error(.type_error, "Cannot convert object to primitive value");
         return e;
     };
     defer gc.drop(host.heap, prop);
-    if (value.well_known_symbol_key(prop)) |name| return name;
+    if (prop.is(.symbol)) return try symbol_coerced_key(host, prop.as(value.Symbol), mint);
     const s = try value.to_string(host.arena, prop);
-    return host.arena.dupe(u8, s);
+    return .{ .name = try host.arena.dupe(u8, s) };
+}
+
+fn symbol_coerced_key(host: *Host, sym: *value.Symbol, mint: bool) !?CoercedKey {
+    if (mint) {
+        const id = try host.heap.symbol_keys.intern(host.heap.gpa, sym);
+        assert(value.is_symbol_key(id));
+        return .{ .id = id };
+    }
+    const id = host.heap.symbol_keys.lookup(sym) orelse return null;
+    assert(value.is_symbol_key(id));
+    return .{ .id = id };
+}
+
+/// Resolve a coerced key to its shape key id: a symbol key already is one; a
+/// name goes through the atom table, minting only on define paths.
+fn coerced_key_id(host: *Host, key: CoercedKey, mint: bool) !?u32 {
+    switch (key) {
+        .id => |id| return id,
+        .name => |name| {
+            if (mint) return try host.heap.atoms.intern(host.heap.gpa, name);
+            return host.heap.atoms.lookup(name);
+        },
+    }
 }
 
 fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
@@ -69,13 +109,14 @@ fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
     // ToPropertyKey: coerce a non-string key to its string form. lookup (not intern): a
     // never-seen key is a property of no object, and an adversarial computed key must not grow
     // the atom table.
-    const name = to_property_key(host, common.arg_at(args, 0)) catch
-        return Value.from_bool(false);
+    const ck = (to_property_key(host, common.arg_at(args, 0), false) catch
+        return Value.from_bool(false)) orelse return Value.from_bool(false);
     if (this.is(.array)) {
-        return Value.from_bool(array_has_own_key(host, this.as(value.Array), name));
+        return Value.from_bool(array_has_own_key(host, this.as(value.Array), ck));
     }
     const obj = reflect_object(this) orelse return Value.from_bool(false);
-    const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
+    const key = (coerced_key_id(host, ck, false) catch
+        return Value.from_bool(false)) orelse return Value.from_bool(false);
     return Value.from_bool(abstract_ops.has_own_property(obj, key)); // sec.7.3.13
 }
 
@@ -195,9 +236,10 @@ fn object_property_is_enumerable(ctx: *anyopaque, this: Value, args: []const Val
         return Value.undef;
     }
     const obj = reflect_object(this) orelse return Value.from_bool(false);
-    const name = to_property_key(host, common.arg_at(args, 0)) catch
-        return Value.from_bool(false);
-    const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
+    const ck = (to_property_key(host, common.arg_at(args, 0), false) catch
+        return Value.from_bool(false)) orelse return Value.from_bool(false);
+    const key = (coerced_key_id(host, ck, false) catch
+        return Value.from_bool(false)) orelse return Value.from_bool(false);
     const sf = obj.shape.find_slot_flags(key) orelse return Value.from_bool(false);
     return Value.from_bool(sf.flags & value.attr_enumerable != 0);
 }
@@ -221,8 +263,10 @@ fn annex_define_accessor(
         value.closure_props(host.heap, this.as(value.Closure)) catch return Value.undef
     else
         reflect_object(this) orelse return Value.undef;
-    const name = to_property_key(host, key_v) catch return Value.undef;
-    const key = host.heap.atoms.intern(host.heap.gpa, name) catch return Value.undef;
+    const ck = (to_property_key(host, key_v, true) catch return Value.undef) orelse
+        return Value.undef;
+    const key = ((coerced_key_id(host, ck, true) catch return Value.undef) orelse
+        return Value.undef);
     gc.dup(func);
     var dd = common.DataDescriptor{
         .has_value = false,
@@ -312,8 +356,10 @@ fn annex_lookup_accessor(
         host.throw_error(.type_error, "Object.prototype accessor lookup called on null");
         return Value.undef;
     }
-    const name = to_property_key(host, key_v) catch return Value.undef;
-    const key = host.heap.atoms.lookup(name) orelse return Value.undef;
+    const ck = (to_property_key(host, key_v, false) catch return Value.undef) orelse
+        return Value.undef;
+    const key = (coerced_key_id(host, ck, false) catch return Value.undef) orelse
+        return Value.undef;
     if (this.is(.closure)) {
         if (this.as(value.Closure).props) |props| {
             if (props.shape.find_slot_flags(key)) |sf| {
@@ -522,6 +568,7 @@ fn object_order_keys(host: *Host, atoms: []u32) void {
 fn strip_internal_atoms(host: *Host, atoms: []u32) usize {
     var n: usize = 0;
     for (atoms) |a| {
+        if (value.is_symbol_key(a)) continue; // string-key reflection only
         const nm = host.heap.atoms.name(a);
         if (nm.len != 0 and nm[0] == 0) continue;
         atoms[n] = a;
@@ -1052,11 +1099,15 @@ fn object_define_from(host: *Host, target: Value, descs: *Object) !void {
         staged_count += 1;
     }
     for (staged[0..staged_count]) |s| {
+        const staged_key: CoercedKey = if (value.is_symbol_key(s.key))
+            .{ .id = s.key }
+        else
+            .{ .name = host.heap.atoms.name(s.key) };
         const ok = if (target.is(.array))
             try array_define_property(
                 host,
                 target.as(value.Array),
-                host.heap.atoms.name(s.key),
+                staged_key,
                 s.descriptor,
             )
         else
@@ -1140,9 +1191,16 @@ fn array_descriptor_length(host: *Host, v: Value) !usize {
 fn array_define_property(
     host: *Host,
     arr: *value.Array,
-    name: []const u8,
+    key: CoercedKey,
     dd: common.DataDescriptor,
 ) !bool {
+    const name = switch (key) {
+        .id => |id| {
+            const props = try value.array_props(host.heap, arr);
+            return common.validate_and_apply_descriptor(host.heap, props, id, dd);
+        },
+        .name => |n| n,
+    };
     if (std.mem.eql(u8, name, "length")) {
         if (common.descriptor_is_accessor(dd)) return false;
         if (!dd.has_value) return true;
@@ -1161,8 +1219,8 @@ fn array_define_property(
         if (idx >= arr.items.len) try value.resize_array(host.heap, arr, idx + 1);
         if (common.descriptor_is_accessor(dd)) {
             const props = try value.array_props(host.heap, arr);
-            const key = try host.heap.atoms.intern(host.heap.gpa, name);
-            return common.validate_and_apply_descriptor(host.heap, props, key, dd);
+            const atom = try host.heap.atoms.intern(host.heap.gpa, name);
+            return common.validate_and_apply_descriptor(host.heap, props, atom, dd);
         }
         const v = if (dd.has_value) dd.value else Value.undef;
         gc.dup(v);
@@ -1172,8 +1230,8 @@ fn array_define_property(
         return true;
     }
     const props = try value.array_props(host.heap, arr);
-    const key = try host.heap.atoms.intern(host.heap.gpa, name);
-    return common.validate_and_apply_descriptor(host.heap, props, key, dd);
+    const atom = try host.heap.atoms.intern(host.heap.gpa, name);
+    return common.validate_and_apply_descriptor(host.heap, props, atom, dd);
 }
 
 /// Object.defineProperty(o, key, desc): define `key` as a data property from `desc` (its value
@@ -1197,12 +1255,13 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
         return Value.undef;
     }
     // ToPropertyKey: coerce a non-string key (number/boolean/object via toString...) to its form.
-    const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
+    const ck = (to_property_key(host, common.arg_at(args, 1), true) catch
+        return Value.undef) orelse return Value.undef;
     const dd = common.to_property_descriptor(host, desc_v) catch return Value.undef;
     defer common.drop_descriptor(host.heap, dd);
     if (!validate_descriptor(host, dd)) return Value.undef; // staged a TypeError
     if (o.is(.array)) {
-        const ok = array_define_property(host, o.as(value.Array), name, dd) catch
+        const ok = array_define_property(host, o.as(value.Array), ck, dd) catch
             return Value.undef;
         if (!ok) {
             host.throw_error(.type_error, "Cannot redefine property");
@@ -1220,7 +1279,8 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     else
         return object_return_self(args);
     assert(obj.slots.len >= obj.shape.prop_count);
-    const key = host.heap.atoms.intern(host.heap.gpa, name) catch return Value.undef;
+    const key = ((coerced_key_id(host, ck, true) catch return Value.undef) orelse
+        return Value.undef);
     const ok = common.validate_and_apply_descriptor(host.heap, obj, key, dd) catch
         return Value.undef;
     if (!ok) {
@@ -1248,7 +1308,16 @@ fn object_descriptor_of(host: *Host, v: Value, flags: u8) gc.Error!Value {
     return common.from_property_descriptor(host, v, flags);
 }
 
-fn array_descriptor_of(host: *Host, arr: *value.Array, name: []const u8) gc.Error!?Value {
+fn array_descriptor_of(host: *Host, arr: *value.Array, key: CoercedKey) gc.Error!?Value {
+    const name = switch (key) {
+        .id => |id| {
+            const props = arr.props orelse return null;
+            const sf = props.shape.find_slot_flags(id) orelse return null;
+            assert(sf.slot < props.slots.len);
+            return try object_descriptor_of(host, props.slots[sf.slot], sf.flags);
+        },
+        .name => |n| n,
+    };
     if (std.mem.eql(u8, name, "length")) {
         return try object_descriptor_of(
             host,
@@ -1261,13 +1330,17 @@ fn array_descriptor_of(host: *Host, arr: *value.Array, name: []const u8) gc.Erro
         return try object_descriptor_of(host, arr.items[idx], value.attr_default);
     }
     const props = arr.props orelse return null;
-    const key = host.heap.atoms.lookup(name) orelse return null;
-    const sf = props.shape.find_slot_flags(key) orelse return null;
+    const atom = host.heap.atoms.lookup(name) orelse return null;
+    const sf = props.shape.find_slot_flags(atom) orelse return null;
     assert(sf.slot < props.slots.len);
     return try object_descriptor_of(host, props.slots[sf.slot], sf.flags);
 }
 
-fn string_descriptor_of(host: *Host, s: *value.String, name: []const u8) gc.Error!?Value {
+fn string_descriptor_of(host: *Host, s: *value.String, key: CoercedKey) gc.Error!?Value {
+    const name = switch (key) {
+        .id => return null, // a string carries no symbol-keyed own properties
+        .name => |n| n,
+    };
     if (std.mem.eql(u8, name, "length")) {
         return try object_descriptor_of(
             host,
@@ -1307,7 +1380,7 @@ fn string_own_descriptors(host: *Host, s: *value.String) Value {
             gc.drop(host.heap, Value.ref(out));
             return Value.undef;
         };
-        const desc = string_descriptor_of(host, s, name) catch {
+        const desc = string_descriptor_of(host, s, .{ .name = name }) catch {
             gc.drop(host.heap, Value.ref(out));
             return Value.undef;
         };
@@ -1320,7 +1393,7 @@ fn string_own_descriptors(host: *Host, s: *value.String) Value {
         gc.drop(host.heap, Value.ref(out));
         return Value.undef;
     };
-    const len_desc = string_descriptor_of(host, s, "length") catch {
+    const len_desc = string_descriptor_of(host, s, .{ .name = "length" }) catch {
         gc.drop(host.heap, Value.ref(out));
         return Value.undef;
     };
@@ -1348,19 +1421,21 @@ fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Val
     // this should rejoin the null branch and throw. A primitive likewise boxes to a wrapper with
     // no readable own DATA property here (string index slots are unmodelled): undefined.
     // ToPropertyKey: coerce a non-string key (object via toString...) to its string form.
-    const name = to_property_key(host, common.arg_at(args, 1)) catch return Value.undef;
+    const ck = (to_property_key(host, common.arg_at(args, 1), false) catch
+        return Value.undef) orelse return Value.undef;
     if (o.is(.array)) {
-        const desc = array_descriptor_of(host, o.as(value.Array), name) catch return Value.undef;
+        const desc = array_descriptor_of(host, o.as(value.Array), ck) catch return Value.undef;
         return desc orelse Value.undef;
     }
     if (o.is(.string)) {
-        const desc = string_descriptor_of(host, o.as(value.String), name) catch return Value.undef;
+        const desc = string_descriptor_of(host, o.as(value.String), ck) catch return Value.undef;
         return desc orelse Value.undef;
     }
     // ToObject for the read: a plain object reads its own slots, a function its own-property
     // object; a primitive (or undefined top-level `this`) has no readable own data property here.
     const obj = reflect_object(o) orelse return Value.undef;
-    const key = host.heap.atoms.lookup(name) orelse return Value.undef;
+    const key = (coerced_key_id(host, ck, false) catch return Value.undef) orelse
+        return Value.undef;
     const sf = obj.shape.find_slot_flags(key) orelse return Value.undef;
     assert(sf.slot < obj.slots.len);
     return object_descriptor_of(host, obj.slots[sf.slot], sf.flags) catch Value.undef;
@@ -1431,11 +1506,12 @@ fn object_has_own_static(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     }
     // ToPropertyKey: coerce a non-string key (object via toString...); looked up, never interned.
-    const name = to_property_key(host, common.arg_at(args, 1)) catch
-        return Value.from_bool(false);
-    if (o.is(.array)) return Value.from_bool(array_has_own_key(host, o.as(value.Array), name));
+    const ck = (to_property_key(host, common.arg_at(args, 1), false) catch
+        return Value.from_bool(false)) orelse return Value.from_bool(false);
+    if (o.is(.array)) return Value.from_bool(array_has_own_key(host, o.as(value.Array), ck));
     const obj = reflect_object(o) orelse return Value.from_bool(false);
-    const key = host.heap.atoms.lookup(name) orelse return Value.from_bool(false);
+    const key = (coerced_key_id(host, ck, false) catch
+        return Value.from_bool(false)) orelse return Value.from_bool(false);
     return Value.from_bool(obj.shape.find_slot(key) != null);
 }
 
@@ -1630,8 +1706,8 @@ fn add_from_entry(host: *Host, obj: *Object, entry: Value) bool {
     defer gc.drop(host.heap, keyv);
     const valv = entry_index_value(host, entry, 1) orelse return false;
     defer gc.drop(host.heap, valv);
-    const name = to_property_key(host, keyv) catch return false;
-    const key = host.heap.atoms.intern(host.heap.gpa, name) catch return false;
+    const ck = (to_property_key(host, keyv, true) catch return false) orelse return false;
+    const key = ((coerced_key_id(host, ck, true) catch return false) orelse return false);
     gc.dup(valv); // the object's slot owns its own ref; set transfers it in
     obj.set(host.heap, key, valv) catch {
         gc.drop(host.heap, valv);

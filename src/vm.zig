@@ -53,6 +53,7 @@ pub const Error = error{
     TooManyAtoms,
     PropertyCountExceeded,
     TooManyShapes,
+    TooManySymbolKeys,
     TooManyJobs,
     TooManyReactions,
     OutOfMemory,
@@ -1071,7 +1072,7 @@ pub const Vm = struct {
                 self.err_message = std.fmt.allocPrint(
                     self.arena,
                     "cannot read '{s}' of {s}",
-                    .{ self.heap.atoms.name(ic.atom), obj.type_name() },
+                    .{ value.key_display_name(self.heap, ic.atom), obj.type_name() },
                 ) catch null;
                 return error.TypeError;
             },
@@ -1117,6 +1118,7 @@ pub const Vm = struct {
     }
 
     fn is_length(self: *const Vm, atom: u32) bool {
+        if (value.is_symbol_key(atom)) return false;
         return std.mem.eql(u8, self.heap.atoms.name(atom), "length");
     }
 
@@ -1136,6 +1138,7 @@ pub const Vm = struct {
     }
 
     fn is_named(self: *const Vm, atom: u32, name: []const u8) bool {
+        if (value.is_symbol_key(atom)) return false;
         return std.mem.eql(u8, self.heap.atoms.name(atom), name);
     }
 
@@ -1294,7 +1297,7 @@ pub const Vm = struct {
             self.err_message = std.fmt.allocPrint(
                 self.arena,
                 "cannot set '{s}' of {s}",
-                .{ self.heap.atoms.name(ic.atom), obj.type_name() },
+                .{ value.key_display_name(self.heap, ic.atom), obj.type_name() },
             ) catch null;
             return error.TypeError;
         }
@@ -1827,7 +1830,7 @@ pub const Vm = struct {
     // string in the scratch arena first. Allocation-free for a string key.
     fn key_atom_lookup(self: *Vm, key: Value) Error!?u32 {
         if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
-        if (value.well_known_symbol_key(key)) |name| return self.heap.atoms.lookup(name);
+        if (key.is(.symbol)) return self.heap.symbol_keys.lookup(key.as(value.Symbol));
         const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
         return self.heap.atoms.lookup(s);
     }

@@ -106,6 +106,7 @@ pub const Error = error{
     TooManyAtoms,
     PropertyCountExceeded,
     TooManyShapes,
+    TooManySymbolKeys,
     // Raised by the job/promise machinery an async coroutine drives (await registration,
     // result-promise settlement); kept so vm_reg.Error is a superset of job.Error.
     TooManyJobs,
@@ -1326,7 +1327,7 @@ pub const VmReg = struct {
     // key coerces to a string in the scratch arena first. Mirrors the stack VM's helper.
     fn key_atom_lookup(self: *VmReg, key: Value) Error!?u32 {
         if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
-        if (value.well_known_symbol_key(key)) |name| return self.heap.atoms.lookup(name);
+        if (key.is(.symbol)) return self.heap.symbol_keys.lookup(key.as(value.Symbol));
         const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
         return self.heap.atoms.lookup(s);
     }
@@ -2080,6 +2081,7 @@ pub const VmReg = struct {
     }
 
     fn is_length(self: *const VmReg, atom: u32) bool {
+        if (value.is_symbol_key(atom)) return false;
         return std.mem.eql(u8, self.heap.atoms.name(atom), "length");
     }
 
@@ -2099,6 +2101,7 @@ pub const VmReg = struct {
     }
 
     fn is_named(self: *const VmReg, atom: u32, name: []const u8) bool {
+        if (value.is_symbol_key(atom)) return false;
         return std.mem.eql(u8, self.heap.atoms.name(atom), name);
     }
 
@@ -2426,7 +2429,7 @@ pub const VmReg = struct {
                 self.err_message = std.fmt.allocPrint(
                     self.arena,
                     "cannot read '{s}' of {s}",
-                    .{ self.heap.atoms.name(ic.atom), obj.type_name() },
+                    .{ value.key_display_name(self.heap, ic.atom), obj.type_name() },
                 ) catch null;
                 return error.TypeError;
             },
@@ -2512,7 +2515,7 @@ pub const VmReg = struct {
             self.err_message = std.fmt.allocPrint(
                 self.arena,
                 "cannot set '{s}' of {s}",
-                .{ self.heap.atoms.name(ic.atom), obj.type_name() },
+                .{ value.key_display_name(self.heap, ic.atom), obj.type_name() },
             ) catch null;
             return error.TypeError;
         }

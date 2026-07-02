@@ -1995,7 +1995,7 @@ fn make_array_iterator(heap: *gc.Heap, arr_val: Value, kind: f64) Value {
         gc.drop(heap, Value.ref(it));
         return Value.undef;
     };
-    it.set_named(heap, "Symbol.iterator", Value.from_native(&iterator_identity)) catch {
+    value.set_well_known(heap, it, .iterator, Value.from_native(&iterator_identity)) catch {
         gc.drop(heap, Value.ref(it));
         return Value.undef;
     };
@@ -2151,6 +2151,21 @@ fn array_species(ctx: *anyopaque, this: Value, _: []const Value) Value {
     _ = ctx;
     gc.dup(this);
     return this;
+}
+
+fn define_species_getter(heap: *gc.Heap, obj: *Object, getter: value.NativeFn) gc.Error!void {
+    const key = try value.well_known_key(heap, .species);
+    const acc = try value.new_accessor(heap, Value.from_native(getter), Value.undef);
+    value.define(
+        heap,
+        obj,
+        key,
+        Value.ref(acc),
+        value.attr_accessor | value.attr_configurable,
+    ) catch |e| {
+        gc.drop(heap, Value.ref(acc));
+        return e;
+    };
 }
 
 fn define_getter(
@@ -2423,7 +2438,7 @@ pub fn build_array_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "entries", Value.from_native(&array_entries));
     try p.set_named(heap, "keys", Value.from_native(&array_keys));
     try p.set_named(heap, "values", Value.from_native(&array_values));
-    try p.set_named(heap, "Symbol.iterator", Value.from_native(&array_values));
+    try value.set_well_known(heap, p, .iterator, Value.from_native(&array_values));
     try p.set_named(heap, "toReversed", Value.from_native(&array_to_reversed));
     try p.set_named(heap, "with", Value.from_native(&array_with));
     try p.set_named(heap, "toSorted", Value.from_native(&array_to_sorted));
@@ -2470,7 +2485,7 @@ pub fn build_array(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     try obj.set_named(heap, "isArray", Value.from_native(&array_is_array));
     try obj.set_named(heap, "of", Value.from_native(&js_array_of));
     try obj.set_named(heap, "from", Value.from_native(&js_array_from));
-    try define_getter(heap, obj, "Symbol.species", &array_species);
+    try define_species_getter(heap, obj, &array_species);
     gc.dup(Value.ref(proto)); // the `prototype` slot owns a ref on the intrinsic
     obj.set_named(heap, "prototype", Value.ref(proto)) catch |e| {
         gc.drop(heap, Value.ref(proto)); // the orphaned dup; obj's errdefer drops obj

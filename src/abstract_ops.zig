@@ -192,7 +192,7 @@ pub const IteratorRecord = struct {
 };
 
 pub fn get_iterator(host: *Host, obj: Value) !?IteratorRecord {
-    const iter_atom = try host.heap.atoms.intern(host.heap.gpa, "Symbol.iterator");
+    const iter_atom = try value.well_known_key(host.heap, .iterator);
     const method = try get_method(host, obj, iter_atom);
     if (method.is(.undef)) return null;
     defer gc.drop(host.heap, method);

@@ -341,10 +341,10 @@ fn string_ends_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // method to (RegExp.prototype carries them), null when the argument has none,
 // error.Thrown when the property read throws or the value is not callable (the
 // error is staged). The returned hook is OWNED.
-fn pattern_hook(host: *Host, arg: Value, name: []const u8) error{Thrown}!?Value {
-    assert(name.len > 0);
+fn pattern_hook(host: *Host, arg: Value, which: value.WellKnown) error{Thrown}!?Value {
     if (!arg.is(.object) and !arg.is(.array) and !arg.is(.closure)) return null;
-    const atom = host.heap.atoms.lookup(name) orelse return null;
+    const atom = value.well_known_key_lookup(host.heap, which) orelse return null;
+    assert(value.is_symbol_key(atom));
     const v = host.get_property(arg, atom) catch return error.Thrown;
     if (v.is(.undef) or v.is(.nul)) {
         gc.drop(host.heap, v);
@@ -367,13 +367,13 @@ fn dispatch_pattern_method(
     ctx: *anyopaque,
     this: Value,
     args: []const Value,
-    hook_name: []const u8,
+    which: value.WellKnown,
     comptime fallback: fn (host: *Host, re: *Object, input: []const u8) Value,
 ) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
     const arg = arg_at(args, 0);
-    const hook = pattern_hook(host, arg, hook_name) catch return Value.undef;
+    const hook = pattern_hook(host, arg, which) catch return Value.undef;
     if (hook) |h| {
         defer gc.drop(host.heap, h);
         const out = host.call_with_this_preserve_throw(h, arg, &.{this}) catch return Value.undef;
@@ -386,11 +386,11 @@ fn dispatch_pattern_method(
 }
 
 fn string_search(ctx: *anyopaque, this: Value, args: []const Value) Value {
-    return dispatch_pattern_method(ctx, this, args, "Symbol.search", regexp.search_impl);
+    return dispatch_pattern_method(ctx, this, args, .search, regexp.search_impl);
 }
 
 fn string_match(ctx: *anyopaque, this: Value, args: []const Value) Value {
-    return dispatch_pattern_method(ctx, this, args, "Symbol.match", regexp.match_impl);
+    return dispatch_pattern_method(ctx, this, args, .match, regexp.match_impl);
 }
 
 // String.prototype.matchAll: a regexp argument must be global (the spec
@@ -405,7 +405,7 @@ fn string_match_all(ctx: *anyopaque, this: Value, args: []const Value) Value {
             return Value.undef;
         }
     }
-    if (delegate_to_hook(host, this, args, pattern, "Symbol.matchAll") catch
+    if (delegate_to_hook(host, this, args, pattern, .match_all) catch
         return Value.undef) |out|
     {
         return out;
@@ -683,7 +683,7 @@ fn string_iterator(ctx: *anyopaque, this: Value, _: []const Value) Value {
         gc.drop(host.heap, Value.ref(it));
         return Value.undef;
     };
-    it.set_named(host.heap, "Symbol.iterator", Value.from_native(&string_iterator_identity)) catch {
+    value.set_well_known(host.heap, it, .iterator, Value.from_native(&string_iterator_identity)) catch {
         gc.drop(host.heap, Value.ref(it));
         return Value.undef;
     };
@@ -843,10 +843,10 @@ fn delegate_to_hook(
     this: Value,
     args: []const Value,
     arg: Value,
-    hook_name: []const u8,
+    which: value.WellKnown,
 ) error{Thrown}!?Value {
     assert(args.len <= limits.call_args_max);
-    const hook = try pattern_hook(host, arg, hook_name);
+    const hook = try pattern_hook(host, arg, which);
     const h = hook orelse return null;
     defer gc.drop(host.heap, h);
     const call_args = [_]Value{ this, arg_at(args, 1) };
@@ -861,7 +861,7 @@ fn delegate_to_hook(
 fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const pattern = arg_at(args, 0);
-    if (delegate_to_hook(host, this, args, pattern, "Symbol.replace") catch
+    if (delegate_to_hook(host, this, args, pattern, .replace) catch
         return Value.undef) |out|
     {
         return out;
@@ -896,7 +896,7 @@ fn string_replace_all(ctx: *anyopaque, this: Value, args: []const Value) Value {
             return Value.undef;
         }
     }
-    if (delegate_to_hook(host, this, args, pattern, "Symbol.replace") catch
+    if (delegate_to_hook(host, this, args, pattern, .replace) catch
         return Value.undef) |out|
     {
         return out;
@@ -970,7 +970,7 @@ fn strings_to_array(host: *Host, parts: []const []const u8) Value {
 fn string_split(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const separator = arg_at(args, 0);
-    if (delegate_to_hook(host, this, args, separator, "Symbol.split") catch
+    if (delegate_to_hook(host, this, args, separator, .split) catch
         return Value.undef) |out|
     {
         return out;
@@ -1274,7 +1274,7 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "localeCompare", Value.from_native(&string_locale_compare));
     try p.set_named(heap, "toString", Value.from_native(&string_value_of));
     try p.set_named(heap, "valueOf", Value.from_native(&string_value_of));
-    try p.set_named(heap, "Symbol.iterator", Value.from_native(&string_iterator));
+    try value.set_well_known(heap, p, .iterator, Value.from_native(&string_iterator));
     // Annex B B.2.3 HTML wrapper methods: each returns a string of HTML wrapping the receiver.
     try p.set_named(heap, "anchor", Value.from_native(&string_anchor));
     try p.set_named(heap, "link", Value.from_native(&string_link));

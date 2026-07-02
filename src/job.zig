@@ -27,6 +27,7 @@ pub const Error = error{
     TooManyAtoms,
     PropertyCountExceeded,
     TooManyShapes,
+    TooManySymbolKeys,
     OutOfMemory,
 };
 
@@ -458,6 +459,7 @@ fn error_from(err: gc.Error) Error {
         error.TooManyObjects => error.TooManyObjects,
         error.PropertyCountExceeded => error.PropertyCountExceeded,
         error.TooManyShapes => error.TooManyShapes,
+        error.TooManySymbolKeys => error.TooManySymbolKeys,
     };
 }
 

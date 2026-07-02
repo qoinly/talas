@@ -87,6 +87,8 @@ pub const Error = error{
     // The atom table (hung off the heap) hit atom_count_max while interning a
     // property key; a heap-level resource ceiling alongside TooManyObjects.
     TooManyAtoms,
+    // The symbol-key table hit symbol_key_max distinct symbol property keys.
+    TooManySymbolKeys,
     // Object-model ceilings: one object exceeded property_count_max own properties,
     // or the engine exceeded shape_count_max distinct live shapes.
     PropertyCountExceeded,
@@ -126,6 +128,11 @@ pub const Heap = struct {
     // keyed on each symbol's own description bytes, freed at deinit. Internal, so
     // user_live_count excludes it.
     symbol_registry: std.StringHashMapUnmanaged(*value.Symbol) = .{},
+    // Symbol property keys: pointer-identity Symbol -> tagged u32 key (the table
+    // OWNS one ref each, engine-durable like the registry above), plus the lazily
+    // minted well-known singleton keys. Internal, so user_live_count excludes them.
+    symbol_keys: value.SymbolKeys = .{},
+    well_known: [value.WellKnown.count]?u32 = @splat(null),
     // Object-model state (hung off the heap for the same reason as atoms). The
     // shape_hash is a NON-OWNING transition index (parent_id,key_atom,flags)->child,
     // pruned in free_cell's .shape arm; next_shape_id is monotonic and never reused
@@ -172,7 +179,8 @@ pub const Heap = struct {
     /// objects; a leaked internal cell is caught instead by the live_count == 0 assert
     /// at deinit.
     pub fn user_live_count(self: *const Heap) u32 {
-        const internal = self.shape_count + self.string_pool.count() + self.symbol_registry.count();
+        const internal = self.shape_count + self.string_pool.count() +
+            self.symbol_registry.count() + self.symbol_keys.count();
         assert(self.live_count >= internal);
         return self.live_count - internal;
     }
@@ -221,6 +229,9 @@ pub const Heap = struct {
         // not touched here; the map structure frees after the leak asserts.
         var symit = self.symbol_registry.valueIterator();
         while (symit.next()) |s| drop(self, Value.ref(s.*));
+        // Drop the symbol-key table's ref on each keyed symbol (leaf cells; any
+        // shape still holding a tagged key was itself freed above).
+        for (self.symbol_keys.symbols.items) |s| drop(self, Value.ref(s));
         // The engine-rooted empty shape is the heap's own cell: by here all user
         // objects (and thus their child shapes) are freed, so root is a leaf whose
         // drop reclaims exactly one cell. Drop it before the leak asserts.
@@ -241,6 +252,8 @@ pub const Heap = struct {
         self.shape_hash.deinit(self.gpa);
         self.string_pool.deinit(self.gpa);
         self.symbol_registry.deinit(self.gpa);
+        self.symbol_keys.map.deinit(self.gpa);
+        self.symbol_keys.symbols.deinit(self.gpa);
         self.atoms.deinit(self.gpa);
     }
 
