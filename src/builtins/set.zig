@@ -867,7 +867,8 @@ test "Set: the ES2025 set operations combine and compare set-likes" {
         .{ "String(new Set([1]).union(new Set([1])).size)", "1" },
         .{ "var s='no'; try { new Set([1]).union(5) } catch(e) { s=e.name } s", "TypeError" },
         .{
-            "var s='no'; try { new Set([1]).union({size:NaN,has:function(){}," ++ "keys:function(){}}) } catch(e) { s=e.name } s",
+            "var s='no'; try { new Set([1]).union({size:NaN,has:function(){}," ++
+                "keys:function(){}}) } catch(e) { s=e.name } s",
             "TypeError",
         },
     };

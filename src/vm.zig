@@ -599,18 +599,18 @@ pub const Vm = struct {
             },
             .arr_push => {
                 const v = self.pop();
-                const arr = self.stack[self.sp - 1];
-                if (!arr.is(.array)) {
+                const top = self.stack[self.sp - 1];
+                if (!top.is(.array)) {
                     gc.drop(self.heap, v);
                     self.err_message = "spread target is not an array";
                     return error.TypeError;
                 }
-                value.resize_array(self.heap, arr.as(value.Array), arr.as(value.Array).items.len + 1) catch |e| {
+                const arr = top.as(value.Array);
+                value.resize_array(self.heap, arr, arr.items.len + 1) catch |e| {
                     gc.drop(self.heap, v);
                     return e;
                 };
-                const items = arr.as(value.Array).items;
-                items[items.len - 1] = v;
+                arr.items[arr.items.len - 1] = v;
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },

@@ -110,7 +110,11 @@ test "generators: next drives the coroutine and the protocol on both backends" {
             "2:true",
         },
         .{ "function* g(){ yield 1; } String(g().next().done)", "false" },
-        .{ "function* g(){ return 7; } var r=g().next(); String(r.value)+':'+String(r.done)", "7:true" },
+        .{
+            "function* g(){ return 7; } var r=g().next();" ++
+                " String(r.value)+':'+String(r.done)",
+            "7:true",
+        },
         .{
             "function* g(){ var got = yield 1; yield got + 10; }" ++
                 " var it=g(); it.next(); String(it.next(5).value)",

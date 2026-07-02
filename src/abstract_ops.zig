@@ -409,14 +409,16 @@ pub fn iterate_step(host: *Host, state: Value, index_v: Value) Value {
     assert(!(raw < 0)); // the desugared counter only counts up from zero
     if (state.is(.array)) {
         const items = state.as(value.Array).items;
-        if (!(raw < @as(f64, @floatFromInt(items.len)))) return step_result(host, Value.undef, true);
+        const len: f64 = @floatFromInt(items.len);
+        if (!(raw < len)) return step_result(host, Value.undef, true);
         const element = items[@intFromFloat(raw)];
         gc.dup(element);
         return step_result(host, element, false);
     }
     if (state.is(.string)) {
         const bytes = state.as(value.String).bytes;
-        if (!(raw < @as(f64, @floatFromInt(bytes.len)))) return step_result(host, Value.undef, true);
+        const len: f64 = @floatFromInt(bytes.len);
+        if (!(raw < len)) return step_result(host, Value.undef, true);
         const i: usize = @intFromFloat(raw);
         const s = value.new_string(host.heap, bytes[i .. i + 1]) catch return Value.undef;
         return step_result(host, Value.ref(s), false);

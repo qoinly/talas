@@ -683,7 +683,8 @@ fn string_iterator(ctx: *anyopaque, this: Value, _: []const Value) Value {
         gc.drop(host.heap, Value.ref(it));
         return Value.undef;
     };
-    value.set_well_known(host.heap, it, .iterator, Value.from_native(&string_iterator_identity)) catch {
+    const identity = Value.from_native(&string_iterator_identity);
+    value.set_well_known(host.heap, it, .iterator, identity) catch {
         gc.drop(host.heap, Value.ref(it));
         return Value.undef;
     };
