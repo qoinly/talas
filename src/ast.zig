@@ -85,7 +85,17 @@ pub const Expr = union(enum) {
     pub const Member = struct { object: *Expr, name: []const u8 };
     // The key is borrowed source bytes (an identifier or string literal); the
     // compiler interns it to an atom, so nothing here owns the key.
-    pub const Property = struct { key: []const u8, value: *Expr };
+    // An object-literal entry. `computed` non-null means the key is an
+    // expression (`key` is then unused); kind get/set makes the value an
+    // accessor half rather than a data property.
+    pub const Property = struct {
+        key: []const u8,
+        value: *Expr,
+        kind: Kind = .init,
+        computed: ?*Expr = null,
+
+        pub const Kind = enum { init, get, set };
+    };
     pub const SetProp = struct { object: *Expr, name: []const u8, value: *Expr };
     pub const SetIndex = struct { object: *Expr, key: *Expr, value: *Expr };
     pub const Index = struct { object: *Expr, key: *Expr };

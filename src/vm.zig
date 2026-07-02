@@ -567,6 +567,26 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            // The literal entries that carry a pushed key: DEFINE (computed data)
+            // or accessor-half merge; the object stays on the stack for the next
+            // entry. A staged throw re-raises.
+            .define_index, .init_accessor => |op| {
+                const v = self.pop();
+                const key = self.pop();
+                const target = self.stack[self.sp - 1];
+                defer gc.drop(self.heap, key);
+                defer gc.drop(self.heap, v);
+                assert(self.host.pending_error.is(.undef));
+                if (op == .define_index) {
+                    abstract_ops.define_computed(self.host, target, key, v);
+                } else {
+                    const is_setter = inst.operand == 1;
+                    abstract_ops.define_literal_accessor(self.host, target, key, v, is_setter);
+                }
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .set_prop => {
                 try self.exec_set_prop(frame.chunk, inst.operand);
                 inst = self.step(frame);

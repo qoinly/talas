@@ -53,6 +53,9 @@ pub const Op = enum(u8) {
     delegate_open, // pop a yield* delegate, push its opened iterator state
     delegate_step, // pop an opened delegate, push a {value, done} step keeping the done value
     set_index, // pop value, key, target; store target[key] = value; push the value
+    define_index, // pop value, key; DEFINE target[key] on the object at the top (literal entry)
+    init_accessor, // pop fn, key; merge into the accessor at [key] on the object at the top
+    //              (operand: 0 = getter half, 1 = setter half)
     make_closure, // operand: proto index -> pop captures, push a closure
     call, // operand: argc -> pop argc args + callee, push result or enter a frame
     call_method, // operand: argc -> pop args + method + receiver, call the method
@@ -157,6 +160,9 @@ pub const ROp = enum(u8) {
     r_delegate_open, // reg[dst] = the opened delegate iterator state of reg[a]
     r_delegate_step, // reg[dst] = a {value, done} step of delegate reg[a], keeping the done value
     r_set_index, // store reg[dst][reg[a]] = reg[b] (dst is READ: the target register)
+    r_define_index, // DEFINE reg[dst][reg[a]] = reg[b] (a literal's computed entry)
+    r_init_getter, // merge reg[b] as the getter of accessor reg[dst][reg[a]]
+    r_init_setter, // merge reg[b] as the setter of accessor reg[dst][reg[a]]
     // Calls, returns, closures (the register-window calling convention).
     r_call, // callee=reg[a], args=reg[a+1..a+1+b]; result -> reg[dst] after the callee unwinds
     r_call_method, // recv=reg[a]=this, method=reg[a+1], args=reg[a+2..a+2+b]; result -> reg[dst]

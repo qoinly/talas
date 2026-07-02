@@ -138,7 +138,10 @@ const BoxScan = struct {
             .number, .string, .boolean, .null_, .undefined_, .this_ => {},
             .ident => |name| try self.on_ref(name),
             .array => |elems| for (elems) |e| try self.walk_expr(e, d + 1),
-            .object => |props| for (props) |p| try self.walk_expr(p.value, d + 1),
+            .object => |props| for (props) |p| {
+                if (p.computed) |k| try self.walk_expr(k, d + 1);
+                try self.walk_expr(p.value, d + 1);
+            },
             .arrow => |a| switch (a.body) {
                 .expr => |e| try self.enter_nested(a.params, &.{}, e, d + 1),
                 .block => |stmts| try self.enter_nested(a.params, stmts, null, d + 1),
@@ -375,7 +378,10 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
             break :blk false;
         },
         .object => |props| blk: {
-            for (props) |p| if (try references_arguments_expr(p.value, d + 1)) break :blk true;
+            for (props) |p| {
+                if (p.computed) |k| if (try references_arguments_expr(k, d + 1)) break :blk true;
+                if (try references_arguments_expr(p.value, d + 1)) break :blk true;
+            }
             break :blk false;
         },
         .arrow => |a| blk: {
@@ -1103,6 +1109,18 @@ const Compiler = struct {
         }
     }
 
+    // Push an accessor entry's key as a stack value: the computed expression,
+    // or the literal name as a string constant.
+    fn compile_literal_key(self: *Compiler, p: ast.Expr.Property, depth: u32) Error!void {
+        if (p.computed) |key_expr| {
+            try self.compile_expr(key_expr, depth + 1);
+            return;
+        }
+        assert(p.key.len > 0);
+        const c = try self.add_constant(.{ .bytes = p.key });
+        try self.emit(.make_string, c);
+    }
+
     fn compile_expr(self: *Compiler, expr: *const ast.Expr, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (expr.*) {
@@ -1202,11 +1220,23 @@ const Compiler = struct {
             .object => |props| {
                 // The empty object is presized to the literal's arity, then each
                 // property's value is compiled and folded in (init_prop leaves the
-                // object on the stack).
+                // object on the stack). Computed and accessor entries push their
+                // key as a value and fold through their own define ops.
                 try self.emit(.make_object, @intCast(props.len));
                 for (props) |p| {
-                    try self.compile_expr(p.value, depth + 1);
-                    try self.emit(.init_prop, try self.intern_atom(p.key));
+                    if (p.kind != .init) {
+                        try self.compile_literal_key(p, depth);
+                        try self.compile_expr(p.value, depth + 1);
+                        const setter: u32 = if (p.kind == .set) 1 else 0;
+                        try self.emit(.init_accessor, setter);
+                    } else if (p.computed) |key_expr| {
+                        try self.compile_expr(key_expr, depth + 1);
+                        try self.compile_expr(p.value, depth + 1);
+                        try self.emit(.define_index, 0);
+                    } else {
+                        try self.compile_expr(p.value, depth + 1);
+                        try self.emit(.init_prop, try self.intern_atom(p.key));
+                    }
                 }
             },
             .set_prop => |sp| {
@@ -1220,6 +1250,7 @@ const Compiler = struct {
                 try self.compile_expr(si.value, depth + 1);
                 try self.emit(.set_index, 0);
             },
+
             .arrow => |arrow| try self.compile_arrow(arrow.*, depth),
             .func => |func| try self.compile_func(func.*, depth),
             .yield_ => |operand| {

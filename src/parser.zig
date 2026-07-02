@@ -1190,6 +1190,39 @@ const Parser = struct {
             _ = self.advance();
             is_generator = true;
         }
+        // `get x(){}` / `set x(v){}` - only when get/set is a modifier, not the key.
+        if (!is_async and !is_generator and self.peek().kind == .ident and
+            self.peek_at_kind(1) != .colon and self.peek_at_kind(1) != .lparen and
+            self.peek_at_kind(1) != .comma and self.peek_at_kind(1) != .rbrace and
+            self.peek_at_kind(1) != .assign)
+        {
+            const word = self.peek().text;
+            const accessor_kind: ?ast.Expr.Property.Kind = if (std.mem.eql(u8, word, "get"))
+                .get
+            else if (std.mem.eql(u8, word, "set"))
+                .set
+            else
+                null;
+            if (accessor_kind) |kind| {
+                _ = self.advance();
+                return self.parse_accessor_entry(kind, depth);
+            }
+        }
+        if (self.peek().kind == .lbracket) {
+            // A computed key `[e]`: a data entry or a method.
+            _ = self.advance();
+            const key_expr = try self.parse_expr(depth + 1);
+            _ = try self.expect(.rbracket);
+            if (self.peek().kind == .lparen) {
+                self.has_functions = true;
+                const m = try self.parse_method_value(is_async, is_generator);
+                return .{ .key = "", .value = m, .computed = key_expr };
+            }
+            if (is_async or is_generator) return error.UnexpectedToken;
+            _ = try self.expect(.colon);
+            const v = try self.parse_assign(depth + 1);
+            return .{ .key = "", .value = v, .computed = key_expr };
+        }
         const key_tok = self.advance();
         const key: []const u8 = switch (key_tok.kind) {
             .ident, .string, .kw_async => key_tok.text,
@@ -1221,6 +1254,39 @@ const Parser = struct {
         }
         // Shorthand `{x}`: the value is the binding named by the key.
         return .{ .key = key, .value = try self.mk_ident(key) };
+    }
+
+    // An accessor entry after its get/set modifier: the key (ident, string,
+    // number, or computed), then the method body. The spec's arity (a getter
+    // takes none, a setter exactly one) is enforced at parse.
+    fn parse_accessor_entry(
+        self: *Parser,
+        kind: ast.Expr.Property.Kind,
+        depth: u32,
+    ) Error!ast.Expr.Property {
+        assert(kind == .get or kind == .set);
+        self.has_functions = true;
+        var computed: ?*ast.Expr = null;
+        var key: []const u8 = "";
+        if (self.peek().kind == .lbracket) {
+            _ = self.advance();
+            computed = try self.parse_expr(depth + 1);
+            _ = try self.expect(.rbracket);
+        } else {
+            const key_tok = self.advance();
+            switch (key_tok.kind) {
+                .ident, .string, .number, .kw_async => key = key_tok.text,
+                else => {
+                    self.err_pos = key_tok.pos;
+                    return error.UnexpectedToken;
+                },
+            }
+        }
+        const m = try self.parse_method_value(false, false);
+        const arity = m.func.params.len;
+        if (kind == .get and arity != 0) return error.UnexpectedToken;
+        if (kind == .set and arity != 1) return error.UnexpectedToken;
+        return .{ .key = key, .value = m, .kind = kind, .computed = computed };
     }
 
     // The function value of a method-shorthand entry: `(params) { body }` with

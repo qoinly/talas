@@ -4797,3 +4797,27 @@ test "object literals: shorthand properties and shorthand methods" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "object literals: computed keys and accessors define through F2" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var k='a'+'b'; var o={[k]:5, x:1}; String(o.ab)+String(o.x)", "51" },
+        .{ "var o={get x(){ return 9; }}; String(o.x)", "9" },
+        .{
+            "var o={get x(){ return this._v; }, set x(v){ this._v = v*2; }};" ++
+                " o.x=21; String(o.x)",
+            "42",
+        },
+        .{ "var s=Symbol('q'); var o={[s]: 3}; String(o[s])", "3" },
+        .{ "var o={[1+1]: 'two'}; o[2]", "two" },
+        .{ "var o={get ['c'+'k'](){ return 8; }}; String(o.ck)", "8" },
+        .{ "var o={[('m')](){ return 6; }}; String(o.m())", "6" },
+        .{ "String(Object.keys({get g(){}, a:1}).length)", "2" },
+        .{
+            "var d=Object.getOwnPropertyDescriptor({get x(){ return 1; }},'x');" ++
+                " String(typeof d.get)+':'+String(d.set)",
+            "function:undefined",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}

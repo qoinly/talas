@@ -814,6 +814,37 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            // The literal entries with runtime keys: DEFINE (computed data) or
+            // accessor-half merge on the object being built in reg[dst].
+            .r_define_index, .r_init_getter, .r_init_setter => |op| {
+                const i = code[ip];
+                self.fuel -|= 1;
+                assert(self.host.pending_error.is(.undef));
+                const target = self.reg[base + i.dst];
+                const key = self.reg[base + i.a];
+                const v = self.reg[base + i.b];
+                switch (op) {
+                    .r_define_index => abstract_ops.define_computed(self.host, target, key, v),
+                    .r_init_getter => abstract_ops.define_literal_accessor(
+                        self.host,
+                        target,
+                        key,
+                        v,
+                        false,
+                    ),
+                    .r_init_setter => abstract_ops.define_literal_accessor(
+                        self.host,
+                        target,
+                        key,
+                        v,
+                        true,
+                    ),
+                    else => unreachable,
+                }
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_make_closure => {
                 const i = code[ip];
                 self.fuel -|= 1;

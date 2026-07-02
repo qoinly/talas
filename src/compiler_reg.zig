@@ -976,6 +976,25 @@ const RegCompiler = struct {
         try self.emit(.r_make_object, obj, @intCast(props.len), 0);
         for (props) |p| {
             const vsave = self.free_reg;
+            if (p.kind != .init) {
+                const k = try self.reserve_reg();
+                try self.compile_literal_key_to(p, k, depth);
+                const v = try self.reserve_reg();
+                try self.compile_expr_to(p.value, v, depth + 1);
+                const op: bc.ROp = if (p.kind == .set) .r_init_setter else .r_init_getter;
+                try self.emit(op, obj, k, v);
+                self.free_to(vsave);
+                continue;
+            }
+            if (p.computed) |key_expr| {
+                const k = try self.reserve_reg();
+                try self.compile_expr_to(key_expr, k, depth + 1);
+                const v = try self.reserve_reg();
+                try self.compile_expr_to(p.value, v, depth + 1);
+                try self.emit(.r_define_index, obj, k, v);
+                self.free_to(vsave);
+                continue;
+            }
             const v = try self.reserve_reg();
             try self.compile_expr_to(p.value, v, depth + 1);
             // r_init_prop DUPs reg[v] into the object, so the value survives in reg[v] and
@@ -1077,6 +1096,18 @@ const RegCompiler = struct {
         assert(o != dst); // the object and the just-stored value occupy distinct registers
         try self.emit(.r_set_prop, o, dst, try self.add_prop_site(sp.name));
         self.free_to(save);
+    }
+
+    // An accessor entry's key into reg[k]: the computed expression, or the
+    // literal name as a string constant.
+    fn compile_literal_key_to(self: *RegCompiler, p: ast.Expr.Property, k: u32, depth: u32) Error!void {
+        if (p.computed) |key_expr| {
+            try self.compile_expr_to(key_expr, k, depth + 1);
+            return;
+        }
+        assert(p.key.len > 0);
+        const c = try self.add_constant(.{ .bytes = p.key });
+        try self.emit(.r_make_string, k, c, 0);
     }
 
     // The computed store target[key] = value: object and key into temps, the

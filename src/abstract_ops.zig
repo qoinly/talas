@@ -257,6 +257,64 @@ pub fn set_computed(host: *Host, target: Value, key: Value, v: Value) void {
     }
 }
 
+/// An object literal's computed data entry: DEFINE target[key] = v with default
+/// attributes (never a setter dispatch - CreateDataPropertyOrThrow). The target
+/// is always the literal under construction (an ordinary object).
+pub fn define_computed(host: *Host, target: Value, key: Value, v: Value) void {
+    assert(host.pending_error.is(.undef));
+    if (!target.is(.object)) {
+        host.throw_error(.type_error, "literal define target is not an object");
+        return;
+    }
+    const key_id = computed_key_id(host, key) orelse return;
+    gc.dup(v);
+    value.define(host.heap, target.as(value.Object), key_id, v, value.attr_default) catch {
+        gc.drop(host.heap, v);
+        return;
+    };
+}
+
+/// An object literal's accessor entry: merge `accessor_fn` into the getter or
+/// setter half at target[key] (a get x / set x pair share one Accessor cell),
+/// enumerable and configurable per spec.
+pub fn define_literal_accessor(
+    host: *Host,
+    target: Value,
+    key: Value,
+    accessor_fn: Value,
+    is_setter: bool,
+) void {
+    assert(host.pending_error.is(.undef));
+    if (!target.is(.object)) {
+        host.throw_error(.type_error, "literal define target is not an object");
+        return;
+    }
+    const o = target.as(value.Object);
+    const key_id = computed_key_id(host, key) orelse return;
+    var getter = Value.undef;
+    var setter = Value.undef;
+    if (o.shape.find_slot_flags(key_id)) |sf| {
+        if (sf.flags & value.attr_accessor != 0) {
+            const old = o.slots[sf.slot].as(value.Accessor);
+            getter = old.get; // borrowed; the fresh cell dups its own refs below
+            setter = old.set;
+        }
+    }
+    if (is_setter) setter = accessor_fn else getter = accessor_fn;
+    gc.dup(getter);
+    gc.dup(setter);
+    const cell = value.new_accessor(host.heap, getter, setter) catch {
+        gc.drop(host.heap, getter);
+        gc.drop(host.heap, setter);
+        return;
+    };
+    const flags = value.attr_accessor | value.attr_enumerable | value.attr_configurable;
+    value.define(host.heap, o, key_id, Value.ref(cell), flags) catch {
+        gc.drop(host.heap, Value.ref(cell));
+        return;
+    };
+}
+
 // A non-negative integral number key (the array element fast path), else null.
 fn array_index_of(key: Value) ?u32 {
     if (!key.is(.number)) return null;
