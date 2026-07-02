@@ -1200,7 +1200,8 @@ pub fn closure_prototype(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
     errdefer gc.drop(heap, Value.ref(p)); // unwinds the constructor edge too
     const ctor_atom = try heap.atoms.intern(heap.gpa, "constructor");
     gc.dup(Value.ref(clo)); // the prototype's .constructor owns a ref on the function
-    p.set(heap, ctor_atom, Value.ref(clo)) catch |e| {
+    // Spec: the back-link is writable and configurable but NOT enumerable.
+    define(heap, p, ctor_atom, Value.ref(clo), attr_writable | attr_configurable) catch |e| {
         gc.drop(heap, Value.ref(clo));
         return e;
     };

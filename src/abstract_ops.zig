@@ -533,7 +533,13 @@ fn store_object_keyed(host: *Host, target: Value, key_id: u32, v: Value) void {
 
 // The named-props side store of an array or closure target (its non-index
 // keys), with the same accessor dispatch as the named path.
-fn store_props_keyed(host: *Host, target: Value, comptime kind: value.Kind, key_id: u32, v: Value) void {
+fn store_props_keyed(
+    host: *Host,
+    target: Value,
+    comptime kind: value.Kind,
+    key_id: u32,
+    v: Value,
+) void {
     const props = switch (kind) {
         .array => value.array_props(host.heap, target.as(value.Array)) catch return,
         .closure => value.closure_props(host.heap, target.as(value.Closure)) catch return,

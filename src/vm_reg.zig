@@ -804,10 +804,12 @@ pub const VmReg = struct {
                 const i = code[ip];
                 self.fuel -|= 1;
                 assert(self.host.pending_error.is(.undef));
+                const key = try self.key_to_primitive(self.reg[base + i.a]);
+                defer gc.drop(self.heap, key);
                 abstract_ops.set_computed(
                     self.host,
                     self.reg[base + i.dst],
-                    self.reg[base + i.a],
+                    key,
                     self.reg[base + i.b],
                 );
                 if (!self.host.pending_error.is(.undef)) return self.raise_pending();
@@ -825,10 +827,12 @@ pub const VmReg = struct {
                     .r_class_getter => .getter,
                     else => .setter,
                 };
+                const key = try self.key_to_primitive(self.reg[base + i.a]);
+                defer gc.drop(self.heap, key);
                 abstract_ops.define_class_member(
                     self.host,
                     self.reg[base + i.dst],
-                    self.reg[base + i.a],
+                    key,
                     self.reg[base + i.b],
                     kind,
                 );
@@ -856,7 +860,8 @@ pub const VmReg = struct {
                 self.fuel -|= 1;
                 assert(self.host.pending_error.is(.undef));
                 const target = self.reg[base + i.dst];
-                const key = self.reg[base + i.a];
+                const key = try self.key_to_primitive(self.reg[base + i.a]);
+                defer gc.drop(self.heap, key);
                 const v = self.reg[base + i.b];
                 switch (op) {
                     .r_define_index => abstract_ops.define_computed(self.host, target, key, v),
@@ -1507,8 +1512,30 @@ pub const VmReg = struct {
     fn key_atom_lookup(self: *VmReg, key: Value) Error!?u32 {
         if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
         if (key.is(.symbol)) return self.heap.symbol_keys.lookup(key.as(value.Symbol));
+        if (key.is(.object)) {
+            const prim = try self.key_to_primitive(key);
+            defer gc.drop(self.heap, prim);
+            if (prim.is(.string)) return self.heap.atoms.lookup(prim.as(value.String).bytes);
+            if (prim.is(.symbol)) return self.heap.symbol_keys.lookup(prim.as(value.Symbol));
+            const ps = value.to_string(self.arena, prim) catch return error.OutOfMemory;
+            return self.heap.atoms.lookup(ps);
+        }
         const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
         return self.heap.atoms.lookup(s);
+    }
+
+    // ToPropertyKey's observable half for an OBJECT key: coerce through the
+    // key's own valueOf/toString here at the VM boundary (user code may run;
+    // abstract_ops can never make that call). Returns an OWNED primitive.
+    fn key_to_primitive(self: *VmReg, key: Value) Error!Value {
+        assert(self.host.pending_error.is(.undef));
+        if (!key.is(.object)) {
+            gc.dup(key);
+            return key;
+        }
+        const prim = try self.to_primitive(key, .string);
+        assert(!prim.is(.object)); // to_primitive never yields an object
+        return prim;
     }
 
     // Enters a closure frame: MOVE each arg into a param slot (extras dropped), then blank

@@ -569,12 +569,14 @@ pub const Vm = struct {
             },
             .class_define => {
                 const member = self.pop();
-                const key = self.pop();
+                const raw = self.pop();
                 const target = self.pop();
                 defer gc.drop(self.heap, target);
-                defer gc.drop(self.heap, key);
+                defer gc.drop(self.heap, raw);
                 defer gc.drop(self.heap, member);
                 assert(self.host.pending_error.is(.undef));
+                const key = try self.key_to_primitive(raw);
+                defer gc.drop(self.heap, key);
                 const kind: abstract_ops.ClassMemberKind = switch (inst.operand) {
                     0 => .method,
                     1 => .getter,
@@ -601,11 +603,13 @@ pub const Vm = struct {
             // entry. A staged throw re-raises.
             .define_index, .init_accessor => |op| {
                 const v = self.pop();
-                const key = self.pop();
+                const raw = self.pop();
                 const target = self.stack[self.sp - 1];
-                defer gc.drop(self.heap, key);
+                defer gc.drop(self.heap, raw);
                 defer gc.drop(self.heap, v);
                 assert(self.host.pending_error.is(.undef));
+                const key = try self.key_to_primitive(raw);
+                defer gc.drop(self.heap, key);
                 if (op == .define_index) {
                     abstract_ops.define_computed(self.host, target, key, v);
                 } else {
@@ -1314,11 +1318,16 @@ pub const Vm = struct {
     // the assignment's result. A staged throw re-raises as an exception.
     fn exec_set_index(self: *Vm) Error!void {
         const v = self.pop();
-        const key = self.pop();
+        const raw = self.pop();
         const target = self.pop();
         defer gc.drop(self.heap, target);
-        defer gc.drop(self.heap, key);
+        defer gc.drop(self.heap, raw);
         assert(self.host.pending_error.is(.undef));
+        const key = self.key_to_primitive(raw) catch |e| {
+            gc.drop(self.heap, v);
+            return e;
+        };
+        defer gc.drop(self.heap, key);
         abstract_ops.set_computed(self.host, target, key, v);
         if (!self.host.pending_error.is(.undef)) {
             gc.drop(self.heap, v);
@@ -2043,8 +2052,30 @@ pub const Vm = struct {
     fn key_atom_lookup(self: *Vm, key: Value) Error!?u32 {
         if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
         if (key.is(.symbol)) return self.heap.symbol_keys.lookup(key.as(value.Symbol));
+        if (key.is(.object)) {
+            const prim = try self.key_to_primitive(key);
+            defer gc.drop(self.heap, prim);
+            if (prim.is(.string)) return self.heap.atoms.lookup(prim.as(value.String).bytes);
+            if (prim.is(.symbol)) return self.heap.symbol_keys.lookup(prim.as(value.Symbol));
+            const ps = value.to_string(self.arena, prim) catch return error.OutOfMemory;
+            return self.heap.atoms.lookup(ps);
+        }
         const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
         return self.heap.atoms.lookup(s);
+    }
+
+    // ToPropertyKey's observable half for an OBJECT key: coerce through the
+    // key's own valueOf/toString here at the VM boundary (user code may run;
+    // abstract_ops can never make that call). Returns an OWNED primitive.
+    fn key_to_primitive(self: *Vm, key: Value) Error!Value {
+        assert(self.host.pending_error.is(.undef));
+        if (!key.is(.object)) {
+            gc.dup(key);
+            return key;
+        }
+        const prim = try self.to_primitive(key, .string);
+        assert(!prim.is(.object)); // to_primitive never yields an object
+        return prim;
     }
 
     // `delete obj.atom`: remove the own property and push the result. A configurable (or absent)

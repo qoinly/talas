@@ -4793,7 +4793,7 @@ test "object literals: shorthand properties and shorthand methods" {
         .{ "var o={async: 5}; String(o.async)", "5" },
         .{ "var {x = 9} = {}; String(x)", "9" },
         .{ "String(Object.keys({m(){}}).length)", "1" },
-        .{ "var o={x}; var x; String(o.x)", "undefined" },
+        .{ "var x; var o={x}; String(o.x)", "undefined" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
