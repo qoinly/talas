@@ -274,6 +274,69 @@ pub fn define_computed(host: *Host, target: Value, key: Value, v: Value) void {
     };
 }
 
+/// Wire a derived class onto its parent: C.prototype.[[Prototype]] becomes
+/// parent.prototype (null for `extends null`), and the parent is stashed on the
+/// constructor for super() dispatch. A non-constructor parent is the spec
+/// TypeError. The proto re-rooting walks bounded shape chains only.
+pub fn class_wire_heritage(host: *Host, ctor: Value, parent: Value) void {
+    assert(host.pending_error.is(.undef));
+    if (!ctor.is(.closure)) {
+        host.throw_error(.type_error, "class constructor is not a function");
+        return;
+    }
+    const clo = ctor.as(value.Closure);
+    if (parent.is(.nul)) {
+        const cp = value.closure_prototype(host.heap, clo) catch return;
+        value.set_proto(host.heap, cp, null) catch return;
+        stash_super(host, clo, Value.nul);
+        return;
+    }
+    if (!parent.is(.closure)) {
+        host.throw_error(.type_error, "Class extends value is not a constructor");
+        return;
+    }
+    const cp = value.closure_prototype(host.heap, clo) catch return;
+    const pp = value.closure_prototype(host.heap, parent.as(value.Closure)) catch return;
+    value.set_proto(host.heap, cp, pp) catch return;
+    stash_super(host, clo, parent);
+}
+
+/// The arguments object's elements as a BORROWED slice (each value still owned
+/// by the object), clamped to the call cap - the default derived constructor's
+/// forwarding source. A non-arguments value forwards nothing.
+pub fn arguments_element_slice(
+    atoms: *const @import("atom.zig").AtomTable,
+    args_obj: Value,
+    out: *[limits.call_args_max]Value,
+) u32 {
+    if (!args_obj.is(.object)) return 0;
+    const obj = args_obj.as(value.Object);
+    const raw = value.to_number(obj.get_named(atoms, "length"));
+    const capf: f64 = @floatFromInt(limits.call_args_max);
+    const n: u32 = if (raw > 0) @intFromFloat(@min(raw, capf)) else 0;
+    assert(n <= limits.call_args_max);
+    var buf: [24]u8 = undefined;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return i;
+        out[i] = obj.get_named(atoms, name);
+    }
+    return n;
+}
+
+fn stash_super(host: *Host, clo: *value.Closure, parent: Value) void {
+    const props = value.closure_props(host.heap, clo) catch return;
+    gc.dup(parent);
+    const key = host.heap.atoms.intern(host.heap.gpa, value.super_class_key) catch {
+        gc.drop(host.heap, parent);
+        return;
+    };
+    value.define(host.heap, props, key, parent, 0) catch {
+        gc.drop(host.heap, parent);
+        return;
+    };
+}
+
 pub const ClassMemberKind = enum { method, getter, setter };
 
 /// Define one class-body member on its target - the prototype object (instance

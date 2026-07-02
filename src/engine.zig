@@ -4870,3 +4870,90 @@ test "classes: declarations, expressions, methods, accessors, statics, fields" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "classes: extends wires the prototype chain and super() runs the parent" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "class A { constructor(x){ this.x = x; } m(){ return this.x; } }" ++
+                " class B extends A { constructor(){ super(5); this.y = 1; } }" ++
+                " var b = new B(); String(b.x) + String(b.y) + String(b.m())",
+            "515",
+        },
+        .{
+            "class A {} class B extends A {}" ++
+                " String(new B() instanceof A) + String(new B() instanceof B)",
+            "truetrue",
+        },
+        .{
+            "class A { constructor(a, b){ this.s = a + b; } }" ++
+                " class B extends A {} String(new B(3, 4).s)",
+            "7",
+        },
+        .{
+            "class A { m(){ return 'base'; } } class B extends A {}" ++
+                " new B().m()",
+            "base",
+        },
+        .{
+            "class A { constructor(){ this.a = 1; } } class B extends A { b = 2; }" ++
+                " var o = new B(); String(o.a) + String(o.b)",
+            "12",
+        },
+        .{
+            "class A { constructor(x){ this.x = x; } } class B extends A {}" ++
+                " class C extends B { constructor(){ super(7); this.c = 1; } }" ++
+                " var o = new C(); String(o.x) + String(o.c)",
+            "71",
+        },
+        .{
+            "class A { constructor(){ return { z: 9 }; } }" ++
+                " class B extends A { constructor(){ super(); } } String(new B().z)",
+            "9",
+        },
+        .{
+            "class A { static s(){ return 3; } } class B extends A {}" ++
+                " var r = 'no'; try { B.s(); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "classes: this-TDZ and the super() protocol are real runtime errors" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "class A {} class B extends A { constructor(){" ++
+                " var r = 'no'; try { this.x; } catch (e) { r = e.name; }" ++
+                " super(); this.r = r; } } new B().r",
+            "ReferenceError",
+        },
+        .{
+            "class A {} class B extends A { constructor(){ super();" ++
+                " var r = 'no'; try { super(); } catch (e) { r = e.name; }" ++
+                " this.r = r; } } new B().r",
+            "ReferenceError",
+        },
+        .{
+            "class A {} class B extends A { constructor(){} }" ++
+                " var r = 'no'; try { new B(); } catch (e) { r = e.name; } r",
+            "ReferenceError",
+        },
+        .{
+            "var r = 'no'; try { class B extends 5 {} } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+        .{
+            "class B extends null { constructor(){} }" ++
+                " var r = 'no'; try { new B(); } catch (e) { r = e.name; } r",
+            "ReferenceError",
+        },
+        .{
+            "class B extends null {}" ++
+                " var r = 'no'; try { new B(); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}

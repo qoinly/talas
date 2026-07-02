@@ -134,6 +134,9 @@ const RegFrame = struct {
     // The `this` binding, OWNED by the frame: undefined for a plain call, the receiver for a
     // method call, the fresh instance for a `new`. Dropped once at pop_frame.
     this_val: Value = Value.undef,
+    // A derived-class constructor frame: `this` is unreadable until super()
+    // runs (a REAL runtime check - the spec's this-TDZ ReferenceError).
+    this_locked: bool = false,
     // Set for a `new` frame: a return of a non-object substitutes the instance.
     is_construct: bool = false,
 };
@@ -221,6 +224,7 @@ pub const VmReg = struct {
             .program = program,
             .this_val = this_val,
             .is_construct = is_construct,
+            .this_locked = if (closure) |c| c.proto.is_derived_ctor else false,
         };
         self.fp += 1;
     }
@@ -564,6 +568,11 @@ pub const VmReg = struct {
             .r_load_this => {
                 const i = code[ip];
                 self.fuel -|= 1;
+                if (frame.this_locked) {
+                    self.err_message =
+                        "must call super constructor before accessing 'this'";
+                    return error.ReferenceError;
+                }
                 const v = frame.this_val;
                 gc.dup(v);
                 self.write(base + i.dst, v);
@@ -818,6 +827,35 @@ pub const VmReg = struct {
             },
             // A class-body member define on reg[dst] (the prototype or the
             // constructor), key reg[a], member reg[b].
+            .r_class_heritage => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                assert(self.host.pending_error.is(.undef));
+                abstract_ops.class_wire_heritage(
+                    self.host,
+                    self.reg[base + i.dst],
+                    self.reg[base + i.a],
+                );
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_super_call => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                frame.ip = ip + 1;
+                try self.exec_super_reg(frame, base + i.a, i.b, base + i.dst, false);
+                ip = frame.ip;
+                continue :dispatch code[ip].op;
+            },
+            .r_super_forward => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                frame.ip = ip + 1;
+                try self.exec_super_reg(frame, base + i.a, 0, base + i.dst, true);
+                ip = frame.ip;
+                continue :dispatch code[ip].op;
+            },
             .r_class_method, .r_class_getter, .r_class_setter => |op| {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -941,6 +979,13 @@ pub const VmReg = struct {
                 self.fuel -|= 1;
                 var ret = self.reg[base + i.a];
                 self.reg[base + i.a] = Value.undef; // R8: move the result out before the drop
+                // A derived constructor completing without super() is the spec's
+                // this-TDZ ReferenceError at return (a REAL check).
+                if (frame.this_locked and frame.is_construct) {
+                    gc.drop(self.heap, ret);
+                    self.err_message = "must call super constructor before returning";
+                    return error.ReferenceError;
+                }
                 // A constructor that returns a non-object yields the instance instead; move it
                 // out of the frame so pop_frame's this_val drop cannot double-free it.
                 if (frame.is_construct and !ret.is(.object)) {
@@ -1831,6 +1876,69 @@ pub const VmReg = struct {
         gc.drop(self.heap, awaited);
         self.reg[base + a] = Value.undef; // the placeholder the resume replaces
         try self.exec_yield_reg(frame, a, seg_len);
+    }
+
+    // The current frame's stashed parent class, with every super() precondition
+    // as a REAL runtime check (mirrors the stack VM's super_parent).
+    fn super_parent_reg(self: *VmReg, frame: *RegFrame) Error!*Closure {
+        const clo = frame.closure orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const props = clo.props orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const parent = props.get_named(&self.heap.atoms, value.super_class_key);
+        if (parent.is(.nul)) {
+            self.err_message = "Super constructor null is not a constructor";
+            return error.TypeError;
+        }
+        if (!parent.is(.closure)) {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        }
+        if (!frame.this_locked) {
+            self.err_message = "super constructor may only be called once";
+            return error.ReferenceError;
+        }
+        return parent.as(Closure);
+    }
+
+    // super(args) / the default constructor's forward: run the parent
+    // constructor on this frame's instance at a call boundary, then unlock
+    // `this`. reg[arg_base..arg_base+argc] are the args (forward mode reads the
+    // arguments object in reg[arg_base] instead); dst receives undefined.
+    fn exec_super_reg(
+        self: *VmReg,
+        frame: *RegFrame,
+        arg_base: u32,
+        argc: u16,
+        dst: u32,
+        forward: bool,
+    ) Error!void {
+        assert(argc <= limits.call_args_max);
+        const parent = try self.super_parent_reg(frame);
+        var fwd: [limits.call_args_max]Value = undefined;
+        const args: []const Value = if (forward)
+            fwd[0..abstract_ops.arguments_element_slice(
+                &self.heap.atoms,
+                self.reg[arg_base],
+                &fwd,
+            )]
+        else
+            self.reg[arg_base..][0..argc];
+        frame.this_locked = false;
+        const r = try self.call_with_this(Value.ref(parent), frame.this_val, args);
+        // Spec: a parent constructor returning an object rebinds `this`; a
+        // non-object return leaves the instance (the parent ran on it already).
+        if (r.is(.object)) {
+            gc.drop(self.heap, frame.this_val);
+            frame.this_val = r;
+        } else {
+            gc.drop(self.heap, r);
+        }
+        self.write(dst, Value.undef);
     }
 
     // An async call builds a coroutine owning a fresh result promise, drives it to the first

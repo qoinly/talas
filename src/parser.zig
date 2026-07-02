@@ -181,12 +181,10 @@ const Parser = struct {
                         .{ .assign = expr.assign.name },
                     );
                 }
-                if (expr.* == .class_expr and expr.class_expr.heritage == null) {
+                if (expr.* == .class_expr) {
                     return self.expand_class(expr.class_expr, .discard);
                 }
-                if (expr.* == .assign and expr.assign.value.* == .class_expr and
-                    expr.assign.value.class_expr.heritage == null)
-                {
+                if (expr.* == .assign and expr.assign.value.* == .class_expr) {
                     return self.expand_class(
                         expr.assign.value.class_expr,
                         .{ .assign = expr.assign.name },
@@ -239,7 +237,7 @@ const Parser = struct {
         if (value) |v| if (v.* == .yield_star) {
             return self.expand_yield_star(v.yield_star, .{ .declare = name });
         };
-        if (value) |v| if (v.* == .class_expr and v.class_expr.heritage == null) {
+        if (value) |v| if (v.* == .class_expr) {
             return self.expand_class(v.class_expr, .{ .declare = name });
         };
         return .{ .var_decl = .{ .name = name, .value = value, .is_const = is_const } };
@@ -690,7 +688,6 @@ const Parser = struct {
     // non-enumerable per spec; instance fields prepend `this.key = init` onto
     // the constructor body. Heritage classes stay residual until extends lands.
     fn expand_class(self: *Parser, cls: *const ast.Expr.Class, target: ClassTarget) Error!ast.Stmt {
-        assert(cls.heritage == null);
         const bind_name: []const u8 = switch (target) {
             .declare => |n| n,
             .assign => |n| n,
@@ -705,6 +702,21 @@ const Parser = struct {
             .assign => |n| try out.append(self.arena, .{
                 .expr = try self.mk_assign(n, ctor),
             }),
+        }
+        if (cls.heritage) |parent| {
+            // Wire C.prototype onto parent.prototype and stash the parent for
+            // super dispatch; evaluated once, before any member defines.
+            const cm = try self.arena.create(ast.Expr.ClassMember);
+            cm.* = .{
+                .target = try self.mk_ident(bind_name),
+                .key = "",
+                .computed = parent,
+                .kind = .heritage,
+                .value = try self.new_expr(.undefined_),
+            };
+            try out.append(self.arena, .{
+                .expr = try self.new_expr(.{ .class_member = cm }),
+            });
         }
         for (cls.members) |m| {
             if (m.kind == .field) {
@@ -765,21 +777,50 @@ const Parser = struct {
             const store = try self.mk_set_prop(try self.new_expr(.this_), m.key, m.value);
             try field_inits.append(self.arena, .{ .expr = store });
         }
+        const derived = cls.heritage != null;
         const base = ctor_func orelse blk: {
+            var body: []const ast.Stmt = &.{};
+            if (derived) {
+                // The default derived constructor forwards its arguments to the
+                // parent (the spec's constructor(...args){ super(...args) }).
+                const fwd = try self.arena.create(ast.Stmt);
+                fwd.* = .{
+                    .expr = try self.new_expr(.{
+                        .super_forward = try self.mk_ident("arguments"),
+                    }),
+                };
+                body = fwd[0..1];
+            }
             const f = try self.arena.create(ast.Expr.Func);
             f.* = .{
                 .params = &.{},
-                .body = &.{},
+                .body = body,
                 .name = cls.name,
                 .is_generator = false,
                 .is_async = false,
+                .is_derived_ctor = derived,
             };
             break :blk f;
         };
-        if (field_inits.items.len == 0) return self.new_expr(.{ .func = base });
+        // Instance fields of a DERIVED class initialize after super() returns,
+        // inside the parent-call unlock; prepending them would trip the this
+        // TDZ. They stay folded only for a base class.
+        if (derived and field_inits.items.len > 0 and ctor_func != null) {
+            return error.UnexpectedToken; // residual until post-super field injection lands
+        }
+        if (field_inits.items.len == 0 and !derived) {
+            return self.new_expr(.{ .func = base });
+        }
         var body: std.ArrayList(ast.Stmt) = .empty;
-        try body.appendSlice(self.arena, field_inits.items);
-        try body.appendSlice(self.arena, base.body);
+        if (derived and ctor_func == null) {
+            // Default derived ctor: super_forward first, then the field inits
+            // run with this unlocked.
+            try body.appendSlice(self.arena, base.body);
+            try body.appendSlice(self.arena, field_inits.items);
+        } else {
+            try body.appendSlice(self.arena, field_inits.items);
+            try body.appendSlice(self.arena, base.body);
+        }
         const wrapped = try self.arena.create(ast.Expr.Func);
         wrapped.* = .{
             .params = base.params,
@@ -787,6 +828,7 @@ const Parser = struct {
             .name = base.name,
             .is_generator = base.is_generator,
             .is_async = base.is_async,
+            .is_derived_ctor = derived,
         };
         return self.new_expr(.{ .func = wrapped });
     }
@@ -795,11 +837,6 @@ const Parser = struct {
         _ = self.advance(); // kw_class
         const cls = try self.parse_class_tail();
         if (cls.name == null) return error.UnexpectedToken; // a declaration needs a name
-        if (cls.heritage != null) {
-            // Residual until extends lands: the compiler rejects it cleanly.
-            const node = try self.new_expr(.{ .class_expr = cls });
-            return .{ .expr = node };
-        }
         return self.expand_class(cls, .{ .declare = cls.name.? });
     }
 
@@ -1896,6 +1933,13 @@ const Parser = struct {
             .kw_class => blk: {
                 const cls = try self.parse_class_tail();
                 break :blk self.new_expr(.{ .class_expr = cls });
+            },
+            .kw_super => blk: {
+                // Only the call form lands here; super.member stays residual
+                // until home objects exist (the compiler rejects it cleanly).
+                if (self.peek().kind != .lparen) return error.UnexpectedToken;
+                const args = try self.parse_arg_list(0);
+                break :blk self.new_expr(.{ .super_call = args });
             },
             .ident => if (self.peek().kind == .arrow)
                 try self.parse_parenless_arrow(token.text, depth)

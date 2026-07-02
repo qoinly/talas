@@ -56,6 +56,9 @@ pub const Op = enum(u8) {
     define_index, // pop value, key; DEFINE target[key] on the object at the top (literal entry)
     obj_extend, // pop a source, copy its own enumerables onto the object at the top
     class_define, // pop fn, key, target; define a class member (operand: 0 method, 1 get, 2 set)
+    class_heritage, // pop the parent, peek the ctor: wire C.prototype onto parent.prototype
+    super_call, // pop operand args; run the parent ctor on this frame's instance; unlock this
+    super_forward, // run the parent ctor forwarding this frame's arguments object; unlock this
     init_accessor, // pop fn, key; merge into the accessor at [key] on the object at the top
     //              (operand: 0 = getter half, 1 = setter half)
     make_closure, // operand: proto index -> pop captures, push a closure
@@ -166,6 +169,9 @@ pub const ROp = enum(u8) {
     r_class_method, // define method reg[b] at key reg[a] on target reg[dst], non-enumerable
     r_class_getter, // merge getter reg[b] at key reg[a] on target reg[dst], non-enumerable
     r_class_setter, // merge setter reg[b] at key reg[a] on target reg[dst], non-enumerable
+    r_class_heritage, // wire ctor reg[dst]'s prototype chain onto parent reg[a]
+    r_super_call, // run the parent ctor with args reg[a..a+b] on this frame's instance
+    r_super_forward, // run the parent ctor forwarding the arguments object reg[a]
     r_define_index, // DEFINE reg[dst][reg[a]] = reg[b] (a literal's computed entry)
     r_init_getter, // merge reg[b] as the getter of accessor reg[dst][reg[a]]
     r_init_setter, // merge reg[b] as the setter of accessor reg[dst][reg[a]]
@@ -324,6 +330,8 @@ pub const FnProto = struct {
     // A generator function's call builds a suspendable coroutine instead of
     // running the body; its frame can yield.
     is_generator: bool = false,
+    // A derived-class constructor enters with `this` locked until super() runs.
+    is_derived_ctor: bool = false,
     // An async function's call builds a coroutine + a result promise; its frame
     // can await, and falling off resolves the promise.
     is_async: bool = false,

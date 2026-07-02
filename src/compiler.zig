@@ -193,6 +193,8 @@ const BoxScan = struct {
                 try self.walk_expr(at.index, d + 1);
             },
             .spread => |src| try self.walk_expr(src, d + 1),
+            .super_call => |args| for (args) |a| try self.walk_expr(a, d + 1),
+            .super_forward => |a| try self.walk_expr(a, d + 1),
             .class_expr => |cls| {
                 if (cls.heritage) |h| try self.walk_expr(h, d + 1);
                 for (cls.members) |m| {
@@ -440,6 +442,11 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
             (try references_arguments_expr(at.index, d + 1)),
         .spread => |src| references_arguments_expr(src, d + 1),
         .class_expr => false, // a class body is its own function scope
+        .super_call => |args| blk: {
+            for (args) |a| if (try references_arguments_expr(a, d + 1)) break :blk true;
+            break :blk false;
+        },
+        .super_forward => |a| references_arguments_expr(a, d + 1),
         .class_member => |cm| (try references_arguments_expr(cm.target, d + 1)) or
             (try references_arguments_expr(cm.value, d + 1)),
         .yield_star => |src| references_arguments_expr(src, d + 1),
@@ -1274,6 +1281,12 @@ const Compiler = struct {
             // position the statement lowering cannot reach) has no codegen yet.
             .class_expr => return error.Unimplemented,
             .class_member => |cm| {
+                if (cm.kind == .heritage) {
+                    try self.compile_expr(cm.target, depth + 1);
+                    try self.compile_expr(cm.computed.?, depth + 1);
+                    try self.emit(.class_heritage, 0);
+                    return;
+                }
                 try self.compile_expr(cm.target, depth + 1);
                 if (cm.computed) |key_expr| {
                     try self.compile_expr(key_expr, depth + 1);
@@ -1287,9 +1300,18 @@ const Compiler = struct {
                     .method => 0,
                     .get => 1,
                     .set => 2,
-                    .field => return error.Unimplemented,
+                    .field, .heritage => return error.Unimplemented,
                 };
                 try self.emit(.class_define, kind);
+            },
+            .super_call => |args| {
+                if (args.len > limits.call_args_max) return error.Unimplemented;
+                for (args) |a| try self.compile_expr(a, depth + 1);
+                try self.emit(.super_call, @intCast(args.len));
+            },
+            .super_forward => |args_obj| {
+                try self.compile_expr(args_obj, depth + 1);
+                try self.emit(.super_forward, 0);
             },
 
             .arrow => |arrow| try self.compile_arrow(arrow.*, depth),
@@ -1552,6 +1574,7 @@ const Compiler = struct {
             // paths check is_async first; body lowering keyed on is_gen already ran).
             .is_generator = func.is_generator,
             .is_async = func.is_async,
+            .is_derived_ctor = func.is_derived_ctor,
         };
         const proto_index = try self.add_proto(proto);
         try self.emit_capture_gather(&sub);

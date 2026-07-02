@@ -60,6 +60,13 @@ pub const Expr = union(enum) {
     // `...expr` inside an array literal: the element list splices the iterable
     // in place. Only the array-literal compiler consumes this node.
     spread: *Expr,
+    // `super(args)` inside a derived constructor: run the parent constructor
+    // on the current instance, then unlock `this`.
+    super_call: []const *Expr,
+    // The synthesized default derived constructor's body: forward the incoming
+    // arguments (the carried expression reads the arguments object) to the
+    // parent constructor.
+    super_forward: *Expr,
     // A `class` expression, lowered at statement position (like yield*) into a
     // constructor binding plus class_member defines; residual deeper positions
     // have no codegen.
@@ -102,7 +109,7 @@ pub const Expr = union(enum) {
             is_static: bool = false,
             value: *Expr,
         };
-        pub const Kind = enum { method, get, set, field };
+        pub const Kind = enum { method, get, set, field, heritage };
     };
 
     pub const ClassMember = struct {
@@ -173,6 +180,9 @@ pub const Expr = union(enum) {
         name: ?[]const u8 = null,
         is_generator: bool = false,
         is_async: bool = false,
+        // A derived-class constructor: `this` starts locked (TDZ) until its
+        // super() call returns.
+        is_derived_ctor: bool = false,
     };
     pub const Assign = struct { name: []const u8, value: *Expr };
     pub const Unary = struct { op: UnaryOp, operand: *Expr };

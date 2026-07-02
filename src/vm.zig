@@ -83,6 +83,9 @@ const Frame = struct {
     this_val: Value = Value.undef,
     // Set for a `new` frame: a return of a non-object substitutes the instance.
     is_construct: bool = false,
+    // A derived-class constructor frame: `this` is unreadable until super()
+    // runs (a REAL runtime check - the spec's this-TDZ ReferenceError).
+    this_locked: bool = false,
 };
 
 pub const Vm = struct {
@@ -164,6 +167,7 @@ pub const Vm = struct {
             .program = program,
             .this_val = this_val,
             .is_construct = is_construct,
+            .this_locked = if (closure) |c| c.proto.is_derived_ctor else false,
         };
         self.fp += 1;
     }
@@ -521,6 +525,11 @@ pub const Vm = struct {
             },
             // The frame owns its `this` binding; each load dups it (the frame keeps owning).
             .load_this => {
+                if (frame.this_locked) {
+                    self.err_message =
+                        "must call super constructor before accessing 'this'";
+                    return error.ReferenceError;
+                }
                 const v = frame.this_val;
                 gc.dup(v);
                 self.push(v);
@@ -564,6 +573,28 @@ pub const Vm = struct {
             },
             .set_index => {
                 try self.exec_set_index();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .class_heritage => {
+                const parent = self.pop();
+                const ctor = self.pop();
+                defer gc.drop(self.heap, parent);
+                defer gc.drop(self.heap, ctor);
+                assert(self.host.pending_error.is(.undef));
+                abstract_ops.class_wire_heritage(self.host, ctor, parent);
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                self.push(Value.undef);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .super_call => {
+                try self.exec_super_call(frame, inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .super_forward => {
+                try self.exec_super_forward(frame);
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -897,6 +928,13 @@ pub const Vm = struct {
             .return_ => {
                 var ret = self.pop();
                 while (self.sp > frame.value_base) gc.drop(self.heap, self.pop());
+                // A derived constructor completing without super() is the spec's
+                // this-TDZ ReferenceError at return (a REAL check).
+                if (frame.this_locked and frame.is_construct) {
+                    gc.drop(self.heap, ret);
+                    self.err_message = "must call super constructor before returning";
+                    return error.ReferenceError;
+                }
                 // A constructor that returns a non-object yields the instance instead; move
                 // it out of the frame so pop_frame's this_val drop cannot double-free it.
                 if (frame.is_construct and !ret.is(.object)) {
@@ -1313,6 +1351,90 @@ pub const Vm = struct {
     }
 
     // `obj.name = value`: stores the value and leaves it as the expression's result.
+    // The current frame's stashed parent class, with every super() precondition
+    // as a REAL runtime check: a frame outside a derived constructor, a missing
+    // or non-constructor parent, and a second super() all throw.
+    fn super_parent(self: *Vm, frame: *Frame) Error!*Closure {
+        const clo = frame.closure orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const props = clo.props orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const parent = props.get_named(&self.heap.atoms, value.super_class_key);
+        if (parent.is(.nul)) {
+            self.err_message = "Super constructor null is not a constructor";
+            return error.TypeError;
+        }
+        if (!parent.is(.closure)) {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        }
+        if (!frame.this_locked) {
+            self.err_message = "super constructor may only be called once";
+            return error.ReferenceError;
+        }
+        return parent.as(Closure);
+    }
+
+    // super(args): run the parent constructor on this frame's instance at a
+    // call boundary, then unlock `this`. The result value is undefined.
+    fn exec_super_call(self: *Vm, frame: *Frame, argc: u32) Error!void {
+        assert(argc <= limits.call_args_max);
+        var args: [limits.call_args_max]Value = undefined;
+        var i: u32 = argc;
+        while (i > 0) {
+            i -= 1;
+            args[i] = self.pop();
+        }
+        const parent = self.super_parent(frame) catch |e| {
+            self.drop_slice(args[0..argc]);
+            return e;
+        };
+        frame.this_locked = false;
+        const r = self.call_with_this(
+            Value.ref(parent),
+            frame.this_val,
+            args[0..argc],
+        ) catch |e| {
+            self.drop_slice(args[0..argc]);
+            return e;
+        };
+        self.drop_slice(args[0..argc]);
+        // Spec: a parent constructor returning an object rebinds `this`; a
+        // non-object return leaves the instance (the parent ran on it already).
+        if (r.is(.object)) {
+            gc.drop(self.heap, frame.this_val);
+            frame.this_val = r;
+        } else {
+            gc.drop(self.heap, r);
+        }
+        self.push(Value.undef);
+    }
+
+    // The default derived constructor's forward: pop the arguments object and
+    // super-call the parent with its elements.
+    fn exec_super_forward(self: *Vm, frame: *Frame) Error!void {
+        const args_obj = self.pop();
+        defer gc.drop(self.heap, args_obj);
+        var args: [limits.call_args_max]Value = undefined;
+        const argc = abstract_ops.arguments_element_slice(&self.heap.atoms, args_obj, &args);
+        const parent = try self.super_parent(frame);
+        frame.this_locked = false;
+        const r = try self.call_with_this(Value.ref(parent), frame.this_val, args[0..argc]);
+        // Spec: a parent constructor returning an object rebinds `this`; a
+        // non-object return leaves the instance (the parent ran on it already).
+        if (r.is(.object)) {
+            gc.drop(self.heap, frame.this_val);
+            frame.this_val = r;
+        } else {
+            gc.drop(self.heap, r);
+        }
+        self.push(Value.undef);
+    }
+
     // The computed store target[key] = value, delegated to the shared abstract
     // op (no inline cache - the named path keeps its own); pushes the value as
     // the assignment's result. A staged throw re-raises as an exception.

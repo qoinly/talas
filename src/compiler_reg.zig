@@ -770,6 +770,16 @@ const RegCompiler = struct {
             // position the statement lowering cannot reach) has no codegen yet.
             .class_expr => return error.Unimplemented,
             .class_member => |cm| {
+                if (cm.kind == .heritage) {
+                    const save = self.free_reg;
+                    const t = try self.operand_reg(cm.target, null, depth + 1);
+                    const par = try self.reserve_reg();
+                    try self.compile_expr_to(cm.computed.?, par, depth + 1);
+                    try self.emit(.r_class_heritage, t, par, 0);
+                    self.free_to(save);
+                    try self.emit(.r_undef, dst, 0, 0);
+                    return;
+                }
                 const save = self.free_reg;
                 const t = try self.operand_reg(cm.target, null, depth + 1);
                 const k = try self.reserve_reg();
@@ -786,11 +796,28 @@ const RegCompiler = struct {
                     .method => .r_class_method,
                     .get => .r_class_getter,
                     .set => .r_class_setter,
-                    .field => return error.Unimplemented,
+                    .field, .heritage => return error.Unimplemented,
                 };
                 try self.emit(op, t, k, v);
                 self.free_to(save);
                 if (dst != t) try self.emit(.r_undef, dst, 0, 0);
+            },
+            .super_call => |args| {
+                if (args.len > limits.call_args_max) return error.Unimplemented;
+                const save = self.free_reg;
+                const first = self.free_reg;
+                for (args) |a| {
+                    const r = try self.reserve_reg();
+                    try self.compile_expr_to(a, r, depth + 1);
+                }
+                try self.emit(.r_super_call, dst, first, @intCast(args.len));
+                self.free_to(save);
+            },
+            .super_forward => |args_obj| {
+                const save = self.free_reg;
+                const a = try self.operand_reg(args_obj, null, depth + 1);
+                try self.emit(.r_super_forward, dst, a, 0);
+                self.free_to(save);
             },
             .delegate_open => |source| {
                 const save = self.free_reg;
@@ -1423,6 +1450,7 @@ const RegCompiler = struct {
             std.math.maxInt(u32),
             false,
             false,
+            false,
             dst,
         );
     }
@@ -1483,6 +1511,7 @@ const RegCompiler = struct {
             // function; body lowering still keys on is_gen (async wins there).
             func.is_generator,
             func.is_async,
+            func.is_derived_ctor,
             dst,
         );
     }
@@ -1568,6 +1597,7 @@ const RegCompiler = struct {
         arguments_slot: u32,
         is_generator: bool,
         is_async: bool,
+        is_derived_ctor: bool,
         dst: u32,
     ) Error!void {
         const proto = bc.FnProto{
@@ -1577,6 +1607,7 @@ const RegCompiler = struct {
             .arguments_slot = arguments_slot,
             .is_generator = is_generator,
             .is_async = is_async,
+            .is_derived_ctor = is_derived_ctor,
         };
         const proto_index = try self.add_proto(proto);
         const save = self.free_reg;
