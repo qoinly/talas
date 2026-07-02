@@ -1683,7 +1683,7 @@ test "run: anchors, boundaries, and flags" {
 }
 
 test "run: dot is a code point, not a byte" {
-    const two_wide = try run_pattern("^..$", .{}, "a\xc3\xa9"); // "aé"
+    const two_wide = try run_pattern("^..$", .{}, "a\xc3\xa9"); // "a" + U+00E9
     try testing.expect(two_wide.ok);
     try testing.expect(!(try run_pattern("^.$", .{}, "a\xc3\xa9")).ok);
     try testing.expect(!(try run_pattern(".", .{}, "\n")).ok);
@@ -1711,7 +1711,10 @@ test "run: the input cap is a real runtime check" {
     const big = try testing.allocator.alloc(u8, limits.regexp_input_max + 1);
     defer testing.allocator.free(big);
     @memset(big, 'b');
-    try testing.expectError(error.InputTooLarge, run(testing.allocator, &prog, big, 0, false, caps));
+    try testing.expectError(
+        error.InputTooLarge,
+        run(testing.allocator, &prog, big, 0, false, caps),
+    );
     const ok = try run(testing.allocator, &prog, big[0..limits.regexp_input_max], 0, false, caps);
     try testing.expect(!ok);
 }
