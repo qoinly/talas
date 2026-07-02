@@ -1242,6 +1242,279 @@ const Emitter = struct {
     }
 };
 
+// ---- the Pike VM ----
+
+pub const RunError = error{
+    OutOfMemory,
+    /// The input string is over regexp_input_max.
+    InputTooLarge,
+    /// The weighted visit budget ran out (a defensive ceiling on the already
+    /// linear program-times-input work product).
+    Budget,
+};
+
+/// Match `prog` against `input` from byte offset `start`: unanchored (each
+/// position seeds a lowest-priority thread) unless `sticky`. On a match, returns
+/// true with `caps_out` (length prog.nsave) holding byte offsets - slots 0/1 are
+/// the whole match, 2i/2i+1 group i, cap_none where a group did not participate.
+///
+/// All alternatives advance in lockstep one byte at a time; a pc joins a thread
+/// list at most once per position (the seen stamp), so total work is bounded by
+/// program size times input length with no backtracking - a pathological pattern
+/// returns fast instead of hanging. Scratch is one allocation, freed on return;
+/// the per-byte loop allocates nothing.
+pub fn run(
+    gpa: std.mem.Allocator,
+    prog: *const Program,
+    input: []const u8,
+    start: u32,
+    sticky: bool,
+    caps_out: []u32,
+) RunError!bool {
+    if (input.len > limits.regexp_input_max) return error.InputTooLarge;
+    if (start > input.len) return false;
+    assert(caps_out.len == prog.nsave);
+    assert(prog.inst_count >= 1);
+    const n: u32 = prog.inst_count;
+    const k: u32 = prog.nsave;
+    const stack_cap: u32 = 3 * n + 8;
+    const slab_words: u32 = 2 * n + 2 * n * k + 2 * n + k + 2 * stack_cap;
+    const slab = try gpa.alloc(u32, slab_words);
+    defer gpa.free(slab);
+    var at: u32 = 0;
+    var a = List{
+        .pcs = carve(slab, &at, n),
+        .caps = carve(slab, &at, n * k),
+        .seen = carve(slab, &at, n),
+        .gen = 1,
+    };
+    var b = List{
+        .pcs = carve(slab, &at, n),
+        .caps = carve(slab, &at, n * k),
+        .seen = carve(slab, &at, n),
+        .gen = 2,
+    };
+    var m = Matcher{
+        .prog = prog,
+        .input = input,
+        .cur_caps = carve(slab, &at, k),
+        .stack = carve(slab, &at, 2 * stack_cap),
+        .stack_cap = stack_cap,
+        .visit_cost = 1 + k / 8,
+    };
+    assert(at == slab_words);
+    @memset(a.seen, 0);
+    @memset(b.seen, 0);
+    return m.match_loop(&a, &b, start, sticky, caps_out);
+}
+
+fn carve(slab: []u32, at: *u32, len: u32) []u32 {
+    assert(at.* + len <= slab.len);
+    const out = slab[at.*..][0..len];
+    at.* += len;
+    return out;
+}
+
+const List = struct {
+    pcs: []u32,
+    caps: []u32,
+    seen: []u32,
+    gen: u32,
+    count: u32 = 0,
+};
+
+const closure_restore_bit: u32 = 1 << 31;
+
+const Matcher = struct {
+    prog: *const Program,
+    input: []const u8,
+    cur_caps: []u32,
+    stack: []u32,
+    stack_cap: u32,
+    visit_cost: u64,
+    budget: u64 = 0,
+
+    /// The position loop: seed, scan the current list, swap. Iterations are
+    /// bounded by the input length; each position's work is bounded by the
+    /// closure's once-per-pc stamp.
+    fn match_loop(
+        self: *Matcher,
+        clist: *List,
+        nlist: *List,
+        start: u32,
+        sticky: bool,
+        caps_out: []u32,
+    ) RunError!bool {
+        assert(start <= self.input.len);
+        const len: u32 = @intCast(self.input.len);
+        var matched = false;
+        var next_gen: u32 = 3;
+        var pos = start;
+        while (true) {
+            assert(pos <= len);
+            const seed = !matched and (pos == start or !sticky);
+            if (seed) {
+                @memset(self.cur_caps, cap_none);
+                try self.add_thread(clist, 0, pos);
+            }
+            if (try self.scan_list(clist, nlist, pos, caps_out)) matched = true;
+            if (pos >= len) break;
+            if (nlist.count == 0 and (matched or sticky)) break;
+            const spent = clist.*;
+            clist.* = nlist.*;
+            nlist.* = spent;
+            nlist.count = 0;
+            nlist.gen = next_gen;
+            next_gen += 1;
+            pos += 1;
+        }
+        assert(pos <= len);
+        return matched;
+    }
+
+    /// Advance every thread over the byte at `pos`, in priority order. A match
+    /// thread records its captures and cuts the lower-priority rest of the list;
+    /// higher-priority continuations already in `nlist` may still override it on
+    /// a later position.
+    fn scan_list(
+        self: *Matcher,
+        clist: *const List,
+        nlist: *List,
+        pos: u32,
+        caps_out: []u32,
+    ) RunError!bool {
+        assert(clist.count <= self.prog.inst_count);
+        const k = self.prog.nsave;
+        const c: u8 = if (pos < self.input.len) self.input[pos] else 0;
+        var i: u32 = 0;
+        while (i < clist.count) : (i += 1) {
+            const pc = clist.pcs[i];
+            const inst = self.prog.inst_at(pc);
+            const eat = switch (inst.op) {
+                .byte => pos < self.input.len and c == inst.a,
+                .byte2 => pos < self.input.len and (c == inst.a or c == @as(u8, @truncate(inst.b))),
+                .range => pos < self.input.len and c >= inst.a and c <= @as(u8, @truncate(inst.b)),
+                .class => pos < self.input.len and self.prog.class_has(inst.b, c),
+                .match => {
+                    @memcpy(caps_out, clist.caps[i * k ..][0..k]);
+                    return true;
+                },
+                // The closure appends only consuming or match instructions.
+                .split, .jump, .save, .check => no_eat: {
+                    assert(false);
+                    break :no_eat false;
+                },
+            };
+            if (!eat) continue;
+            @memcpy(self.cur_caps, clist.caps[i * k ..][0..k]);
+            try self.add_thread(nlist, pc + 1, pos + 1);
+        }
+        return false;
+    }
+
+    /// The epsilon closure from `start_pc` at `pos`, appending each reachable
+    /// consuming/match pc to `list` with a copy of the capture context. An
+    /// explicit stack with save-undo entries replaces recursion; the per-list
+    /// generation stamp admits a pc once, which both keeps priority order (the
+    /// first, most-preferred path wins) and bounds the closure to program size.
+    fn add_thread(self: *Matcher, list: *List, start_pc: u32, pos: u32) RunError!void {
+        assert(start_pc < self.prog.inst_count);
+        assert(pos <= self.input.len);
+        const k = self.prog.nsave;
+        var sp: u32 = 0;
+        try self.closure_push(&sp, start_pc, 0);
+        while (sp > 0) {
+            sp -= 1;
+            const tag = self.stack[2 * sp];
+            const val = self.stack[2 * sp + 1];
+            if (tag & closure_restore_bit != 0) {
+                const slot = tag & ~closure_restore_bit;
+                assert(slot < k);
+                self.cur_caps[slot] = val;
+                continue;
+            }
+            const pc = tag;
+            if (list.seen[pc] == list.gen) continue;
+            list.seen[pc] = list.gen;
+            self.budget += self.visit_cost;
+            if (self.budget > limits.regexp_steps_max) return error.Budget;
+            const inst = self.prog.inst_at(pc);
+            switch (inst.op) {
+                .jump => try self.closure_push(&sp, inst.x, 0),
+                .split => {
+                    try self.closure_push(&sp, inst.x, 0);
+                    try self.closure_push(&sp, inst.b, 0); // pops first: the preferred arm
+                },
+                .save => {
+                    const slot: u32 = inst.a;
+                    assert(slot < k);
+                    try self.closure_push(&sp, slot | closure_restore_bit, self.cur_caps[slot]);
+                    self.cur_caps[slot] = if (inst.b == 1) cap_none else pos;
+                    try self.closure_push(&sp, pc + 1, 0);
+                },
+                .check => {
+                    if (self.assertion_holds(@enumFromInt(inst.a), pos)) {
+                        try self.closure_push(&sp, pc + 1, 0);
+                    }
+                },
+                .byte, .byte2, .range, .class, .match => {
+                    assert(list.count < self.prog.inst_count);
+                    list.pcs[list.count] = pc;
+                    @memcpy(list.caps[list.count * k ..][0..k], self.cur_caps);
+                    list.count += 1;
+                },
+            }
+        }
+        assert(sp == 0);
+    }
+
+    /// A push over the closure stack's structural bound (3 per visited pc) means
+    /// a broken invariant; failing with Budget keeps it a real runtime stop.
+    fn closure_push(self: *Matcher, sp: *u32, tag: u32, value: u32) RunError!void {
+        assert(sp.* <= self.stack_cap);
+        if (sp.* >= self.stack_cap) return error.Budget;
+        self.stack[2 * sp.*] = tag;
+        self.stack[2 * sp.* + 1] = value;
+        sp.* += 1;
+    }
+
+    fn assertion_holds(self: *const Matcher, kind: Assertion, pos: u32) bool {
+        assert(pos <= self.input.len);
+        const len = self.input.len;
+        return switch (kind) {
+            .begin => pos == 0,
+            .end => pos == len,
+            .line_begin => pos == 0 or is_line_break(self.input[pos - 1]),
+            .line_end => pos == len or is_line_break(self.input[pos]),
+            .word => self.word_before(pos) != self.word_at(pos),
+            .not_word => self.word_before(pos) == self.word_at(pos),
+        };
+    }
+
+    fn word_before(self: *const Matcher, pos: u32) bool {
+        assert(pos <= self.input.len);
+        if (pos == 0) return false;
+        return is_word_byte(self.input[pos - 1]);
+    }
+
+    fn word_at(self: *const Matcher, pos: u32) bool {
+        assert(pos <= self.input.len);
+        if (pos >= self.input.len) return false;
+        return is_word_byte(self.input[pos]);
+    }
+};
+
+fn is_line_break(c: u8) bool {
+    return c == '\n' or c == '\r';
+}
+
+fn is_word_byte(c: u8) bool {
+    return (c >= '0' and c <= '9') or
+        (c >= 'A' and c <= 'Z') or
+        (c >= 'a' and c <= 'z') or
+        c == '_';
+}
+
 // ---- tests ----
 
 const testing = std.testing;
@@ -1340,6 +1613,107 @@ test "compile: bounded unrolling hits the program cap as TooLarge" {
     try testing.expectError(error.TooLarge, compile_pattern(arena, "(?:a{256}){256}", .{}));
     const ok = try compile_pattern(arena, "a{2,4}", .{});
     try testing.expect(ok.inst_count >= 8);
+}
+
+const TestMatch = struct { ok: bool, caps: [8]u32 };
+
+fn run_pattern(pattern: []const u8, flags: Flags, input: []const u8) !TestMatch {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const prog = try compile_pattern(arena, pattern, flags);
+    const caps = try arena.alloc(u32, prog.nsave);
+    const ok = try run(testing.allocator, &prog, input, 0, flags.sticky, caps);
+    var out = TestMatch{ .ok = ok, .caps = @splat(cap_none) };
+    for (caps, 0..) |v, i| {
+        if (i < out.caps.len) out.caps[i] = v;
+    }
+    return out;
+}
+
+test "run: literals, quantifiers, and alternation follow leftmost-first order" {
+    const hit = try run_pattern("ab", .{}, "xxabyy");
+    try testing.expect(hit.ok);
+    try testing.expectEqual(@as(u32, 2), hit.caps[0]);
+    try testing.expectEqual(@as(u32, 4), hit.caps[1]);
+    const greedy = try run_pattern("a+", .{}, "baaa");
+    try testing.expectEqual(@as(u32, 4), greedy.caps[1]);
+    const lazy = try run_pattern("a+?", .{}, "baaa");
+    try testing.expectEqual(@as(u32, 2), lazy.caps[1]);
+    const first_arm = try run_pattern("a|ab", .{}, "ab");
+    try testing.expectEqual(@as(u32, 1), first_arm.caps[1]); // "a" wins by arm order
+    const miss = try run_pattern("zz", .{}, "xxabyy");
+    try testing.expect(!miss.ok);
+}
+
+test "run: captures record group spans and loop iterations reset them" {
+    const two = try run_pattern("(a+)(b*)", .{}, "xaab");
+    try testing.expect(two.ok);
+    try testing.expectEqual(@as(u32, 1), two.caps[2]);
+    try testing.expectEqual(@as(u32, 3), two.caps[3]);
+    try testing.expectEqual(@as(u32, 3), two.caps[4]);
+    try testing.expectEqual(@as(u32, 4), two.caps[5]);
+    // The spec clears a quantified group's captures each iteration: after the
+    // final 'b' arm, group 1 must read as unset.
+    const cleared = try run_pattern("(?:(a)|b)*", .{}, "ab");
+    try testing.expect(cleared.ok);
+    try testing.expectEqual(@as(u32, 2), cleared.caps[1]);
+    try testing.expectEqual(cap_none, cleared.caps[2]);
+    try testing.expectEqual(cap_none, cleared.caps[3]);
+    const empty_loop = try run_pattern("(a?)*", .{}, "b");
+    try testing.expect(empty_loop.ok);
+    try testing.expectEqual(@as(u32, 0), empty_loop.caps[1]);
+}
+
+test "run: anchors, boundaries, and flags" {
+    try testing.expect((try run_pattern("^ab$", .{}, "ab")).ok);
+    try testing.expect(!(try run_pattern("^ab$", .{}, "xab")).ok);
+    const multi = try run_pattern("^b", .{ .multiline = true }, "a\nb");
+    try testing.expect(multi.ok);
+    try testing.expectEqual(@as(u32, 2), multi.caps[0]);
+    try testing.expect(!(try run_pattern("^b", .{}, "a\nb")).ok);
+    const word = try run_pattern("\\bfoo\\b", .{}, "a foo b");
+    try testing.expectEqual(@as(u32, 2), word.caps[0]);
+    try testing.expect(!(try run_pattern("\\bfoo\\b", .{}, "afoob")).ok);
+    const fold = try run_pattern("aB", .{ .ignore_case = true }, "Ab");
+    try testing.expect(fold.ok);
+    const sticky_hit = try run_pattern("b", .{ .sticky = true }, "ba");
+    try testing.expect(sticky_hit.ok);
+    try testing.expect(!(try run_pattern("b", .{ .sticky = true }, "ab")).ok);
+}
+
+test "run: dot is a code point, not a byte" {
+    const two_wide = try run_pattern("^..$", .{}, "a\xc3\xa9"); // "aé"
+    try testing.expect(two_wide.ok);
+    try testing.expect(!(try run_pattern("^.$", .{}, "a\xc3\xa9")).ok);
+    try testing.expect(!(try run_pattern(".", .{}, "\n")).ok);
+    try testing.expect((try run_pattern(".", .{ .dot_all = true }, "\n")).ok);
+    const negated = try run_pattern("^[^a]$", .{}, "\xc3\xa9");
+    try testing.expect(negated.ok); // a negated class spans the whole sequence
+}
+
+test "run: the pathological nested quantifier stays linear and returns" {
+    // The determinism-wedge gate: a backtracking matcher goes exponential here.
+    const input = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!";
+    const miss = try run_pattern("(a+)+$", .{}, input);
+    try testing.expect(!miss.ok);
+    const hit = try run_pattern("(a+)+$", .{}, "aaaa");
+    try testing.expect(hit.ok);
+    try testing.expectEqual(@as(u32, 4), hit.caps[1]);
+}
+
+test "run: the input cap is a real runtime check" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const prog = try compile_pattern(arena, "a", .{});
+    const caps = try arena.alloc(u32, prog.nsave);
+    const big = try testing.allocator.alloc(u8, limits.regexp_input_max + 1);
+    defer testing.allocator.free(big);
+    @memset(big, 'b');
+    try testing.expectError(error.InputTooLarge, run(testing.allocator, &prog, big, 0, false, caps));
+    const ok = try run(testing.allocator, &prog, big[0..limits.regexp_input_max], 0, false, caps);
+    try testing.expect(!ok);
 }
 
 test "compile: view rejects a corrupted program" {
