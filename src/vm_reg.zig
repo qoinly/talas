@@ -1207,11 +1207,25 @@ pub const VmReg = struct {
             },
             .closure => {
                 const clo = method.as(Closure);
-                // A generator or async closure reached as a method would have to return an
-                // iterator or promise; this path enters the callee body directly, so it cannot
-                // build one and rejects with a clean error instead of running a suspendable body
-                // with no coroutine. (A plain-call generator IS handled - it builds a coroutine.)
-                if (clo.proto.is_async or clo.proto.is_generator) return error.Unimplemented;
+                // A generator/async method call re-shapes the window into the plain-call
+                // layout (callee at win, args following; the receiver is dropped - no this
+                // binding rides into a suspendable frame) and builds the coroutine/promise.
+                if (clo.proto.is_async or clo.proto.is_generator) {
+                    gc.drop(self.heap, self.reg[win]);
+                    self.reg[win] = method;
+                    var k: u32 = 0;
+                    while (k < argc) : (k += 1) {
+                        self.reg[win + 1 + k] = self.reg[win + 2 + k];
+                    }
+                    self.reg[win + 1 + argc] = Value.undef;
+                    if (clo.proto.is_async) {
+                        try self.call_async_reg(win, argc, clo, ret_reg);
+                        return;
+                    }
+                    const coro = try self.create_coroutine_reg(win, argc, clo);
+                    self.write(ret_reg, Value.ref(coro));
+                    return;
+                }
                 // The receiver becomes `this` (transferred, not dropped). Null its slot before
                 // its ref becomes this_val so the unwind cannot double-drop it; on an enter error
                 // the frame took nothing, so we drop the receiver manually.
@@ -2250,6 +2264,12 @@ pub const VmReg = struct {
                 }
                 return Value.undef;
             },
+            .coroutine => {
+                if (self.proto_lookup(.coroutine, atom)) |hit| {
+                    return dup_value(hit.holder.slots[hit.slot]);
+                }
+                return Value.undef;
+            },
             .closure => {
                 const clo = obj.as(value.Closure);
                 if (self.is_named(atom, "prototype")) {
@@ -2383,6 +2403,14 @@ pub const VmReg = struct {
             // like the other non-object kinds; a missing property reads undefined.
             .promise => {
                 if (self.proto_lookup(.promise, ic.atom)) |hit| {
+                    return dup_value(hit.holder.slots[hit.slot]);
+                }
+                return Value.undef;
+            },
+            // A generator object resolves next/return/throw the same way, through
+            // its kind prototype.
+            .coroutine => {
+                if (self.proto_lookup(.coroutine, ic.atom)) |hit| {
                     return dup_value(hit.holder.slots[hit.slot]);
                 }
                 return Value.undef;

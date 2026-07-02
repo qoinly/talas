@@ -1029,6 +1029,14 @@ pub const Vm = struct {
                 }
                 self.push(Value.undef);
             },
+            // A generator object resolves next/return/throw the same way, through
+            // its kind prototype.
+            .coroutine => {
+                if (self.proto_lookup(.coroutine, ic.atom)) |hit| {
+                    return self.push_dup(hit.holder.slots[hit.slot]);
+                }
+                self.push(Value.undef);
+            },
             // A function reads `prototype` (auto-vivified) or one of its own statics; an
             // absent static is undefined. The result is borrowed from the closure's props,
             // so push_dup gives the pushed copy its own ref. An accessor static dispatches.
@@ -1472,6 +1480,14 @@ pub const Vm = struct {
                 }
                 return Value.undef;
             },
+            .coroutine => {
+                if (self.proto_lookup(.coroutine, atom)) |hit| {
+                    const v = hit.holder.slots[hit.slot];
+                    gc.dup(v);
+                    return v;
+                }
+                return Value.undef;
+            },
             .closure => {
                 const clo = obj.as(Closure);
                 if (self.is_named(atom, "prototype")) {
@@ -1669,6 +1685,23 @@ pub const Vm = struct {
                 self.push(result);
             },
             .closure => {
+                const clo = method.as(Closure);
+                if (clo.proto.is_generator) {
+                    // A generator method call builds a coroutine exactly like a plain
+                    // call (no this binding rides into the suspendable frame).
+                    gc.drop(self.heap, receiver);
+                    const coro = self.create_coroutine(clo, args[0..argc]) catch |err| {
+                        gc.drop(self.heap, method);
+                        return err;
+                    };
+                    self.push(Value.ref(coro));
+                    return;
+                }
+                if (clo.proto.is_async) {
+                    gc.drop(self.heap, receiver);
+                    try self.call_async(clo, args[0..argc]);
+                    return;
+                }
                 // The receiver becomes `this` (transferred, not dropped); on an enter error
                 // the frame took nothing, so we drop the receiver manually.
                 self.enter_closure(method, args[0..argc], receiver, false) catch |err| {

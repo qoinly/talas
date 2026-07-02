@@ -30,6 +30,7 @@ const boolean_b = @import("builtins/boolean.zig");
 const symbol_b = @import("builtins/symbol.zig");
 const date_b = @import("builtins/date.zig");
 const regexp_b = @import("builtins/regexp.zig");
+const generator_b = @import("builtins/generator.zig");
 const function_b = @import("builtins/function.zig");
 const error_b = @import("builtins/error.zig");
 const set_b = @import("builtins/set.zig");
@@ -2221,6 +2222,10 @@ pub fn register_date(engine: *Engine) !void {
 
 /// Registers the minimal `RegExp` global constructor. Pattern matching is out of subset; the
 /// surface exists so truthy/object identity and prototype checks behave like JS.
+pub fn register_generator(engine: *Engine) !void {
+    try generator_b.register_generator(&engine.heap);
+}
+
 pub fn register_regexp(engine: *Engine) !void {
     try regexp_b.register_regexp(&engine.globals, &engine.heap);
 }
@@ -2303,6 +2308,7 @@ const std_registrars = .{
     register_symbol,
     register_date,
     register_regexp,
+    register_generator,
     register_error,
     register_set,
     register_map,
@@ -4226,19 +4232,14 @@ test "register backend: set_prop evaluates the object before the value (eval ord
     try expect_same_completion(oracle.completion(), reg.completion());
 }
 
-test "register backend: a generator method is rejected cleanly; a plain generator call works" {
+test "register backend: a generator method call builds a coroutine like a plain call" {
     const ta = std.testing.allocator;
-    // A generator/async closure reached as a method (o.gen()) is not built into an iterator by
-    // this backend; it is rejected with a clean NotCallable, never entering a suspendable body
-    // without a coroutine. A plain-call generator IS supported - it builds a coroutine object.
+    // A generator/async closure reached as a method (o.gen()) re-shapes the call window and
+    // builds the coroutine, exactly like a plain call; both spellings yield an iterator object.
     var reg = try Engine.init(ta);
     defer reg.deinit();
-    // run_register surfaces the raw Unimplemented; the comptime-flag run path maps it to the
-    // RunError-typed NotCallable (where the shared job drain cannot carry Unimplemented).
-    try std.testing.expectError(
-        error.Unimplemented,
-        reg.run_register("var o = {gen: function*(){ yield 1; }}; o.gen();"),
-    );
+    try reg.run_register("var o = {gen: function*(){ yield 1; }}; typeof o.gen();");
+    try std.testing.expectEqualStrings("object", reg.completion().as(value.String).bytes);
     var ok = try Engine.init(ta);
     defer ok.deinit();
     try ok.run_register("var g = function*(){ yield 1; }; typeof g();");

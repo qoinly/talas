@@ -27,6 +27,7 @@ test {
     _ = @import("builtins/symbol.zig");
     _ = @import("builtins/map.zig");
     _ = @import("builtins/set.zig");
+    _ = @import("builtins/generator.zig");
     _ = @import("builtins/promise.zig");
     _ = @import("builtins/arraybuffer.zig");
     _ = @import("engine.zig");
