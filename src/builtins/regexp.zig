@@ -1,4 +1,7 @@
-//! Minimal RegExp constructor and prototype surface.
+//! The RegExp constructor and prototype surface. A pattern is parsed and
+//! compiled ONCE at construction (a SyntaxError surfaces there, per spec) into a
+//! flat NFA program cached on the instance in a hidden byte-buffer slot;
+//! test/exec run it through the Pike VM in src/regexp.zig.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -8,6 +11,7 @@ const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
 const abstract_ops = @import("../abstract_ops.zig");
+const regexp = @import("../regexp.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -135,64 +139,71 @@ fn canonical_flags(host: *Host, raw: []const u8) ?[]const u8 {
     return host.arena.dupe(u8, buf[0..n]) catch null;
 }
 
-fn is_decimal(c: u8) bool {
-    return c >= '0' and c <= '9';
-}
-
-fn literal_pattern(pattern: []const u8, flags: []const u8) bool {
-    assert(flags.len <= 8);
+/// Parse and compile `pattern`, attach the serialized program to `obj` in the
+/// hidden non-enumerable data slot, and give the instance its writable
+/// lastIndex. False (with the SyntaxError staged) when the pattern is rejected.
+fn compile_and_attach(host: *Host, obj: *Object, pattern: []const u8, flags: []const u8) bool {
     assert(pattern.len <= limits.source_bytes_max);
-    if (flags.len != 0) return false;
-    for (pattern) |c| {
-        if (c == '\\' or is_syntax_char(c)) return false;
+    assert(flags.len <= 8);
+    if (pattern.len > limits.regexp_pattern_max) {
+        throw_syntax_error(host, "Regular expression too large");
+        return false;
     }
+    const parse_flags = regexp.flags_from_bytes(flags);
+    const prog_bytes = compile_pattern(host, pattern, parse_flags) orelse return false;
+    const heap = host.heap;
+    const buffer = value.new_byte_buffer(heap, prog_bytes.len) catch return false;
+    @memcpy(buffer.bytes, prog_bytes);
+    const data_key = heap.atoms.intern(heap.gpa, regexp_data_key) catch {
+        gc.drop(heap, Value.ref(buffer));
+        return false;
+    };
+    value.define(heap, obj, data_key, Value.ref(buffer), 0) catch {
+        gc.drop(heap, Value.ref(buffer));
+        return false;
+    };
+    const last_index_key = heap.atoms.intern(heap.gpa, "lastIndex") catch return false;
+    value.define(heap, obj, last_index_key, Value.num(0), value.attr_writable) catch return false;
+    assert(obj.get_named(&heap.atoms, regexp_data_key).is(.byte_buffer));
+    assert(obj.get_named(&heap.atoms, "lastIndex").is(.number));
     return true;
 }
 
-fn validate_pattern(host: *Host, pattern: []const u8, flags: []const u8) bool {
-    assert(pattern.len <= limits.source_bytes_max);
-    assert(flags.len <= 8);
-    const unicode_mode = flag_has(flags, 'u') or flag_has(flags, 'v');
-    var i: usize = 0;
-    var escaped = false;
-    while (i < pattern.len) : (i += 1) {
-        const c = pattern[i];
-        if (escaped) {
-            escaped = false;
-            continue;
+fn compile_pattern(host: *Host, pattern: []const u8, flags: regexp.Flags) ?[]const u8 {
+    assert(pattern.len <= limits.regexp_pattern_max);
+    const bytes = parse_and_compile(host.arena, pattern, flags) catch |e| {
+        switch (e) {
+            error.OutOfMemory => {},
+            error.Syntax => throw_syntax_error(host, "Invalid regular expression"),
+            error.Unsupported => throw_syntax_error(
+                host,
+                "Unsupported regular expression construct",
+            ),
+            error.TooLarge => throw_syntax_error(host, "Regular expression too large"),
         }
-        if (c == '\\') {
-            escaped = true;
-            continue;
-        }
-        if (i + 2 < pattern.len and c == '(' and pattern[i + 1] == '?') {
-            switch (pattern[i + 2]) {
-                ':', '=', '!', '<' => {},
-                else => {
-                    var j = i + 2;
-                    while (j < pattern.len and pattern[j] != ')') : (j += 1) {
-                        assert(j >= i + 2);
-                        assert(j < pattern.len);
-                        if (pattern[j] == ':') {
-                            throw_syntax_error(host, "Invalid regular expression modifiers");
-                            return false;
-                        }
-                    }
-                    i = j;
-                    continue;
-                },
-            }
-        }
-        if (unicode_mode and i == 0) {
-            if (c == '*' or c == '+' or c == '?' or (c == '{' and i + 1 < pattern.len and
-                is_decimal(pattern[i + 1])))
-            {
-                throw_syntax_error(host, "Invalid regular expression quantifier");
-                return false;
-            }
-        }
-    }
-    return true;
+        return null;
+    };
+    assert(bytes.len >= regexp.prog_header_bytes);
+    return bytes;
+}
+
+fn parse_and_compile(
+    arena: std.mem.Allocator,
+    pattern: []const u8,
+    flags: regexp.Flags,
+) regexp.Error![]const u8 {
+    assert(pattern.len <= limits.regexp_pattern_max);
+    const parsed = try regexp.parse(arena, pattern, flags);
+    assert(parsed.nodes.len >= 1);
+    return try regexp.compile(arena, &parsed);
+}
+
+/// The compiled program cached on a RegExp instance, or null when `re` is not
+/// one (a foreign receiver or a corrupted slot).
+fn compiled_program(host: *Host, re: *const Object) ?regexp.Program {
+    const data = re.get_named(&host.heap.atoms, regexp_data_key);
+    if (!data.is(.byte_buffer)) return null;
+    return regexp.view(data.as(value.ByteBuffer).bytes);
 }
 
 fn define_hidden_string(
@@ -216,29 +227,58 @@ fn define_hidden_string(
     assert(stored.as(value.String).bytes.len == bytes.len);
 }
 
+const SourceArgs = struct { pattern: []const u8, flags: []const u8 };
+
+/// The (pattern, flags) pair for construction. An existing RegExp argument
+/// contributes its own pattern (and, absent an explicit override, its flags);
+/// anything else coerces through ToString, with undefined reading as "".
+fn construct_args(host: *Host, args: []const Value) ?SourceArgs {
+    assert(args.len <= limits.call_args_max);
+    const pattern_arg = common.arg_at(args, 0);
+    const flags_arg = common.arg_at(args, 1);
+    if (pattern_arg.is(.object)) {
+        const other = pattern_arg.as(Object);
+        const pattern = other.get_named(&host.heap.atoms, regexp_pattern_key);
+        if (pattern.is(.string)) {
+            const own_flags = other.get_named(&host.heap.atoms, regexp_flags_key);
+            assert(pattern.as(value.String).bytes.len <= limits.source_bytes_max);
+            const pattern_copy =
+                host.arena.dupe(u8, pattern.as(value.String).bytes) catch return null;
+            const flags_copy = if (!flags_arg.is(.undef))
+                to_string_arg(host, flags_arg) orelse return null
+            else if (own_flags.is(.string))
+                host.arena.dupe(u8, own_flags.as(value.String).bytes) catch return null
+            else
+                "";
+            return .{ .pattern = pattern_copy, .flags = flags_copy };
+        }
+    }
+    const pattern = if (pattern_arg.is(.undef))
+        ""
+    else
+        to_string_arg(host, pattern_arg) orelse return null;
+    const flags = if (flags_arg.is(.undef))
+        ""
+    else
+        to_string_arg(host, flags_arg) orelse return null;
+    return .{ .pattern = pattern, .flags = flags };
+}
+
 fn regexp_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     assert(args.len <= limits.call_args_max);
     const host: *Host = @ptrCast(@alignCast(ctx));
     const heap = host.heap;
-    const raw_pattern = if (common.arg_at(args, 0).is(.undef))
-        ""
-    else
-        to_string_arg(host, common.arg_at(args, 0)) orelse return Value.undef;
-    const raw_flags = if (common.arg_at(args, 1).is(.undef))
-        ""
-    else
-        to_string_arg(host, common.arg_at(args, 1)) orelse return Value.undef;
-    if (raw_pattern.len > limits.source_bytes_max or raw_flags.len > limits.source_bytes_max) {
+    const src = construct_args(host, args) orelse return Value.undef;
+    if (src.pattern.len > limits.source_bytes_max or src.flags.len > limits.source_bytes_max) {
         host.throw_error(.type_error, "RegExp input exceeds implementation limit");
         return Value.undef;
     }
-    assert(raw_pattern.len <= limits.source_bytes_max);
-    assert(raw_flags.len <= limits.source_bytes_max);
-    const source = escape_source(host, raw_pattern) orelse return Value.undef;
-    const flags = canonical_flags(host, raw_flags) orelse return Value.undef;
+    assert(src.pattern.len <= limits.source_bytes_max);
+    assert(src.flags.len <= limits.source_bytes_max);
+    const source = escape_source(host, src.pattern) orelse return Value.undef;
+    const flags = canonical_flags(host, src.flags) orelse return Value.undef;
     assert(source.len <= limits.source_bytes_max * 2);
     assert(flags.len <= 8);
-    if (!validate_pattern(host, raw_pattern, flags)) return Value.undef;
     const obj = value.new_object(heap) catch return Value.undef;
     if (host.globals.get("RegExp")) |ctor| {
         if (ctor.is(.object)) {
@@ -251,11 +291,7 @@ fn regexp_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
             }
         }
     }
-    obj.set_named(heap, regexp_data_key, Value.undef) catch {
-        gc.drop(heap, Value.ref(obj));
-        return Value.undef;
-    };
-    define_hidden_string(heap, obj, regexp_pattern_key, raw_pattern) catch {
+    define_hidden_string(heap, obj, regexp_pattern_key, src.pattern) catch {
         gc.drop(heap, Value.ref(obj));
         return Value.undef;
     };
@@ -267,8 +303,10 @@ fn regexp_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
         gc.drop(heap, Value.ref(obj));
         return Value.undef;
     };
-    const stored_pattern = obj.get_named(&heap.atoms, regexp_pattern_key).as(value.String).bytes;
-    assert(stored_pattern.len == raw_pattern.len);
+    if (!compile_and_attach(host, obj, src.pattern, flags)) {
+        gc.drop(heap, Value.ref(obj));
+        return Value.undef;
+    }
     assert(obj.get_named(&heap.atoms, regexp_source_key).as(value.String).bytes.len == source.len);
     assert(obj.get_named(&heap.atoms, regexp_flags_key).as(value.String).bytes.len == flags.len);
     return Value.ref(obj);
@@ -427,6 +465,16 @@ fn regexp_string_slot(host: *Host, this: Value, key: []const u8) ?Value {
     return out;
 }
 
+fn literal_pattern(pattern: []const u8, flags: []const u8) bool {
+    assert(flags.len <= 8);
+    assert(pattern.len <= limits.source_bytes_max);
+    if (flags.len != 0) return false;
+    for (pattern) |c| {
+        if (c == '\\' or is_syntax_char(c)) return false;
+    }
+    return true;
+}
+
 pub fn pattern_bytes(host: *Host, re: Value) ?[]const u8 {
     assert(host.pending_error.is(.undef));
     if (!re.is(.object)) return null;
@@ -555,47 +603,157 @@ fn regexp_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.ref(s);
 }
 
+/// The outcome of one driver run: fail = a JS error is staged (the native
+/// returns undefined), none = no match, hit = the capture slots (arena bytes).
+const RunStatus = union(enum) { fail, none, hit: []const u32 };
+
+/// RegExpBuiltinExec's shared driver: read lastIndex under g/y, run the Pike VM
+/// from there (sticky anchors it), and write lastIndex back - the match end on a
+/// hit, zero on a miss.
+pub fn run_compiled(host: *Host, re: *Object, input: []const u8) RunStatus {
+    assert(host.pending_error.is(.undef));
+    const prog = compiled_program(host, re) orelse {
+        host.throw_error(.type_error, "RegExp method called on incompatible receiver");
+        return .fail;
+    };
+    const flags_v = re.get_named(&host.heap.atoms, regexp_flags_key);
+    if (!flags_v.is(.string)) {
+        host.throw_error(.type_error, "RegExp method called on incompatible receiver");
+        return .fail;
+    }
+    const flags = regexp.flags_from_bytes(flags_v.as(value.String).bytes);
+    const track = flags.global or flags.sticky;
+    var start: u32 = 0;
+    if (track) {
+        const raw = value.to_number(re.get_named(&host.heap.atoms, "lastIndex"));
+        if (raw > @as(f64, @floatFromInt(input.len))) {
+            set_last_index(host, re, 0);
+            return .none;
+        }
+        if (raw > 0) start = @intFromFloat(raw);
+    }
+    assert(start <= input.len);
+    const caps = host.arena.alloc(u32, prog.nsave) catch return .fail;
+    const matched = regexp.run(host.heap.gpa, &prog, input, start, flags.sticky, caps) catch |e| {
+        switch (e) {
+            error.OutOfMemory => {},
+            error.InputTooLarge => host.throw_error(
+                .range_error,
+                "RegExp input exceeds implementation limit",
+            ),
+            error.Budget => host.throw_error(.range_error, "RegExp match too complex"),
+        }
+        return .fail;
+    };
+    if (!matched) {
+        if (track) set_last_index(host, re, 0);
+        return .none;
+    }
+    assert(caps[0] != regexp.cap_none);
+    assert(caps[1] != regexp.cap_none);
+    assert(caps[1] <= input.len);
+    if (track) set_last_index(host, re, @floatFromInt(caps[1]));
+    return .{ .hit = caps };
+}
+
+fn set_last_index(host: *Host, re: *Object, n: f64) void {
+    assert(n >= 0);
+    const key = host.heap.atoms.intern(host.heap.gpa, "lastIndex") catch return;
+    // The slot exists on every constructed RegExp, so this writes in place; the
+    // add path only runs for a foreign receiver and may silently stay stale.
+    re.set(host.heap, key, Value.num(n)) catch {};
+}
+
+/// The exec result: [whole, group1, ...] plus index/input/groups, per spec. An
+/// unmatched group reads undefined.
+fn build_match_array(host: *Host, input: []const u8, caps: []const u32) Value {
+    const heap = host.heap;
+    const count = caps.len / 2;
+    assert(count >= 1);
+    assert(count <= limits.regexp_group_max + 1);
+    const items = heap.gpa.alloc(Value, count) catch return Value.undef;
+    var built: u32 = 0;
+    for (0..count) |i| {
+        const s = caps[2 * i];
+        const e = caps[2 * i + 1];
+        if (s == regexp.cap_none or e == regexp.cap_none) {
+            items[i] = Value.undef;
+            continue;
+        }
+        assert(s <= e);
+        assert(e <= input.len);
+        const str = value.new_string(heap, input[s..e]) catch {
+            unwind_items(heap, items, built);
+            return Value.undef;
+        };
+        items[i] = Value.ref(str);
+        built = @intCast(i + 1);
+    }
+    const arr = value.new_array(heap, items) catch {
+        unwind_items(heap, items, built);
+        return Value.undef;
+    };
+    match_array_props(host, arr, input, caps[0]) catch {
+        gc.drop(heap, Value.ref(arr));
+        return Value.undef;
+    };
+    return Value.ref(arr);
+}
+
+fn unwind_items(heap: *gc.Heap, items: []Value, built: u32) void {
+    assert(built <= items.len);
+    var j: u32 = 0;
+    while (j < built) : (j += 1) gc.drop(heap, items[j]);
+    heap.gpa.free(items);
+}
+
+fn match_array_props(host: *Host, arr: *value.Array, input: []const u8, index: u32) gc.Error!void {
+    assert(index <= input.len);
+    const heap = host.heap;
+    const props = try value.array_props(heap, arr);
+    try props.set_named(heap, "index", Value.num(@floatFromInt(index)));
+    const input_str = try value.new_string(heap, input);
+    props.set_named(heap, "input", Value.ref(input_str)) catch |e| {
+        gc.drop(heap, Value.ref(input_str));
+        return e;
+    };
+    try props.set_named(heap, "groups", Value.undef);
+    assert(props.get_named(&heap.atoms, "index").is(.number));
+}
+
+/// The object receiver for a RegExp.prototype method, or null with the
+/// TypeError staged.
+fn this_regexp(host: *Host, this: Value) ?*Object {
+    assert(host.pending_error.is(.undef));
+    if (!this.is(.object)) {
+        host.throw_error(.type_error, "RegExp method called on non-object");
+        return null;
+    }
+    return this.as(Object);
+}
+
 fn regexp_test(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    const pattern = regexp_string_slot(host, this, regexp_pattern_key) orelse return Value.undef;
-    defer gc.drop(host.heap, pattern);
-    const flags = regexp_string_slot(host, this, regexp_flags_key) orelse return Value.undef;
-    defer gc.drop(host.heap, flags);
+    const re = this_regexp(host, this) orelse return Value.undef;
     const input = to_string_arg(host, common.arg_at(args, 0)) orelse return Value.undef;
-    const pat = pattern.as(value.String).bytes;
-    const flag_bytes = flags.as(value.String).bytes;
-    assert(pat.len <= limits.source_bytes_max);
-    assert(flag_bytes.len <= 8);
-    if (!literal_pattern(pat, flag_bytes)) {
-        throw_matcher_not_implemented(host);
-        return Value.undef;
-    }
-    return Value.from_bool(pat.len == 0 or std.mem.indexOf(u8, input, pat) != null);
+    return switch (run_compiled(host, re, input)) {
+        .fail => Value.undef,
+        .none => Value.from_bool(false),
+        .hit => Value.from_bool(true),
+    };
 }
 
 fn regexp_exec(ctx: *anyopaque, this: Value, args: []const Value) Value {
-    assert(args.len <= limits.call_args_max);
-    const matched = regexp_test(ctx, this, args);
-    if (!matched.is(.boolean)) return Value.undef;
-    if (!matched.as_bool()) return Value.nul;
     const host: *Host = @ptrCast(@alignCast(ctx));
-    const pattern = regexp_string_slot(host, this, regexp_pattern_key) orelse return Value.undef;
-    defer gc.drop(host.heap, pattern);
-    gc.dup(pattern);
-    const items = host.heap.gpa.alloc(Value, 1) catch {
-        gc.drop(host.heap, pattern);
-        return Value.undef;
+    assert(args.len <= limits.call_args_max);
+    const re = this_regexp(host, this) orelse return Value.undef;
+    const input = to_string_arg(host, common.arg_at(args, 0)) orelse return Value.undef;
+    return switch (run_compiled(host, re, input)) {
+        .fail => Value.undef,
+        .none => Value.nul,
+        .hit => |caps| build_match_array(host, input, caps),
     };
-    items[0] = pattern;
-    const arr = value.new_array(host.heap, items) catch {
-        gc.drop(host.heap, pattern);
-        host.heap.gpa.free(items);
-        return Value.undef;
-    };
-    assert(arr.items.len == 1);
-    assert(arr.items[0].is(.string));
-    return Value.ref(arr);
 }
 
 fn define_accessor(heap: *gc.Heap, obj: *Object, name: []const u8, get: Value) gc.Error!void {
@@ -706,7 +864,7 @@ test "RegExp: minimal constructor behaves as an object on both backends" {
         .{ "String([1].filter(function(){ return new RegExp(); }).length)", "1" },
         .{ "String(RegExp('ab').test('xxabyy'))", "true" },
         .{ "String(RegExp('ab').exec('xxabyy')[0])", "ab" },
-        .{ "var s='no'; try { RegExp('a+b').test('xa+bx') } catch(e) { s=e.name } s", "TypeError" },
+        .{ "String(RegExp('a+b').test('xaaab'))", "true" },
         .{
             "var s='no'; try { 'xa+bx'.search(RegExp('a+b')) }" ++
                 " catch(e) { s=e.name } s",
@@ -723,4 +881,57 @@ test "RegExp: minimal constructor behaves as an object on both backends" {
         .{ "var s='no'; try { RegExp.escape(1) } catch(e) { s=e.name } s", "TypeError" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "RegExp: the pike vm drives test and exec on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "String(RegExp('^a+$').test('aaa'))", "true" },
+        .{ "String(RegExp('^a+$').test('aab'))", "false" },
+        .{ "RegExp('(a+)(b)').exec('xaab')[0]", "aab" },
+        .{ "RegExp('(a+)(b)').exec('xaab')[1]", "aa" },
+        .{ "String(RegExp('(x)?a').exec('a')[1])", "undefined" },
+        .{ "String(RegExp('ab').exec('xxabyy').index)", "2" },
+        .{ "RegExp('ab').exec('xxabyy').input", "xxabyy" },
+        .{ "String(RegExp('ab').exec('xxabyy').length)", "1" },
+        .{ "String(RegExp('zz').exec('xxabyy'))", "null" },
+        .{ "RegExp('a|ab').exec('ab')[0]", "a" },
+        .{ "RegExp('a+?').exec('aaa')[0]", "a" },
+        .{ "String(RegExp('a','g').lastIndex)", "0" },
+        .{ "var r=RegExp('a','g'); r.exec('banana'); String(r.lastIndex)", "2" },
+        .{ "var r=RegExp('a','g'); r.exec('banana'); r.exec('banana'); String(r.lastIndex)", "4" },
+        .{ "var r=RegExp('a','g'); r.lastIndex=99; String(r.exec('aaa'))", "null" },
+        .{ "var r=RegExp('a','g'); r.lastIndex=99; r.exec('aaa'); String(r.lastIndex)", "0" },
+        .{ "String(RegExp('an','y').test('banana'))", "false" },
+        .{ "var r=RegExp('an','y'); r.lastIndex=1; String(r.test('banana'))", "true" },
+        .{ "String(RegExp('.').test('\\n'))", "false" },
+        .{ "String(RegExp('.','s').test('\\n'))", "true" },
+        .{ "String(RegExp('^b','m').test('a\\nb'))", "true" },
+        .{ "String(RegExp('^b').test('a\\nb'))", "false" },
+        .{ "String(RegExp('AB','i').test('xxabyy'))", "true" },
+        .{ "RegExp('\\\\d+').exec('abc123')[0]", "123" },
+        .{ "RegExp('[a-c]+').exec('zzabcaz')[0]", "abca" },
+        .{ "String(RegExp('\\\\bfoo\\\\b').test('a foo b'))", "true" },
+        .{ "String(RegExp('\\\\bfoo\\\\b').test('afoob'))", "false" },
+        .{ "var r=RegExp(RegExp('ab','g')); r.source + ':' + String(r.global)", "ab:true" },
+        .{ "var s='no'; try { RegExp('(') } catch(e) { s=e.name } s", "SyntaxError" },
+        .{ "var s='no'; try { RegExp('a{2,1}') } catch(e) { s=e.name } s", "SyntaxError" },
+        .{ "var s='no'; try { RegExp('(a)\\\\1') } catch(e) { s=e.name } s", "SyntaxError" },
+        .{ "var s='no'; try { RegExp('(?=a)') } catch(e) { s=e.name } s", "SyntaxError" },
+        .{ "var s='no'; try { RegExp('(?<n>a)') } catch(e) { s=e.name } s", "SyntaxError" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "RegExp: the pathological nested quantifier returns fast through the builtin" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    // The determinism-wedge gate: linear in the Pike VM, exponential under
+    // backtracking. Must return (false), never hang, in every build mode.
+    try engine_mod.expect_str_method(
+        ta,
+        "String(RegExp('(a+)+$').test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!'))",
+        "false",
+    );
 }
