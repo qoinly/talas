@@ -9,6 +9,7 @@ test {
     _ = @import("parser.zig");
     _ = @import("bytecode.zig");
     _ = @import("json.zig");
+    _ = @import("regexp.zig");
     _ = @import("compiler.zig");
     _ = @import("compiler_reg.zig");
     _ = @import("vm.zig");
