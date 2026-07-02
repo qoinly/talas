@@ -24,11 +24,6 @@ const regexp_source_key = "\x00regexp_source";
 const regexp_flags_key = "\x00regexp_flags";
 const lower_hex = "0123456789abcdef";
 
-fn throw_matcher_not_implemented(host: *Host) void {
-    assert(host.pending_error.is(.undef));
-    host.throw_error(.type_error, "RegExp matching is not implemented for this pattern");
-}
-
 fn throw_syntax_error(host: *Host, msg: []const u8) void {
     assert(host.pending_error.is(.undef));
     assert(msg.len > 0);
@@ -465,34 +460,6 @@ fn regexp_string_slot(host: *Host, this: Value, key: []const u8) ?Value {
     return out;
 }
 
-fn literal_pattern(pattern: []const u8, flags: []const u8) bool {
-    assert(flags.len <= 8);
-    assert(pattern.len <= limits.source_bytes_max);
-    if (flags.len != 0) return false;
-    for (pattern) |c| {
-        if (c == '\\' or is_syntax_char(c)) return false;
-    }
-    return true;
-}
-
-pub fn pattern_bytes(host: *Host, re: Value) ?[]const u8 {
-    assert(host.pending_error.is(.undef));
-    if (!re.is(.object)) return null;
-    const obj = re.as(Object);
-    const pattern = obj.get_named(&host.heap.atoms, regexp_pattern_key);
-    const flags = obj.get_named(&host.heap.atoms, regexp_flags_key);
-    if (!pattern.is(.string) or !flags.is(.string)) return null;
-    const pattern_bytes_out = pattern.as(value.String).bytes;
-    const flags_bytes = flags.as(value.String).bytes;
-    assert(pattern_bytes_out.len <= limits.source_bytes_max);
-    assert(flags_bytes.len <= 8);
-    if (!literal_pattern(pattern_bytes_out, flags_bytes)) {
-        throw_matcher_not_implemented(host);
-        return null;
-    }
-    return pattern_bytes_out;
-}
-
 fn flag_has(flags: []const u8, c: u8) bool {
     assert(flags.len <= 8);
     assert(c != 0);
@@ -637,6 +604,15 @@ pub fn run_at(host: *Host, re: *Object, input: []const u8, start: u32) RunStatus
     assert(start <= input.len);
     const c = compiled_of(host, re) orelse return throw_incompatible(host);
     return run_prog(host, &c.prog, c.flags.sticky, input, start);
+}
+
+/// Like run_at but never anchored, whatever the pattern's own flags: the @@split
+/// stepper, where "the next separator at or after q" replaces the spec's
+/// one-position-at-a-time sticky loop with an identical outcome.
+fn run_search(host: *Host, re: *Object, input: []const u8, start: u32) RunStatus {
+    assert(start <= input.len);
+    const c = compiled_of(host, re) orelse return throw_incompatible(host);
+    return run_prog(host, &c.prog, false, input, start);
 }
 
 /// RegExpBuiltinExec's shared driver: read lastIndex under g/y, run the Pike VM
@@ -894,6 +870,277 @@ pub fn search_impl(host: *Host, re: *Object, input: []const u8) Value {
     };
 }
 
+/// Drain `items` into a fresh array (the list is emptied either way; on failure
+/// its values are dropped and undefined returned).
+fn list_to_array(heap: *gc.Heap, items: *std.ArrayList(Value)) Value {
+    assert(items.items.len <= limits.array_len_max);
+    const owned = items.toOwnedSlice(heap.gpa) catch {
+        unwind_list(heap, items);
+        return Value.undef;
+    };
+    assert(items.items.len == 0);
+    const arr = value.new_array(heap, owned) catch {
+        unwind_items(heap, owned, @intCast(owned.len));
+        return Value.undef;
+    };
+    return Value.ref(arr);
+}
+
+fn append_owned(host: *Host, items: *std.ArrayList(Value), v: Value) bool {
+    assert(items.items.len < limits.array_len_max);
+    items.append(host.heap.gpa, v) catch {
+        gc.drop(host.heap, v);
+        unwind_list(host.heap, items);
+        return false;
+    };
+    return true;
+}
+
+fn append_slice_string(host: *Host, items: *std.ArrayList(Value), bytes: []const u8) bool {
+    assert(items.items.len < limits.array_len_max);
+    const s = value.new_string(host.heap, bytes) catch {
+        unwind_list(host.heap, items);
+        return false;
+    };
+    return append_owned(host, items, Value.ref(s));
+}
+
+/// String.prototype.split with a regexp separator, per the @@split algorithm:
+/// each separator match splices a piece plus every capture into the result. The
+/// scan advances q past degenerate matches, so iterations are bounded by the
+/// input length; the result is capped by `limit` and the engine array cap.
+pub fn split_impl(host: *Host, re: *Object, input: []const u8, limit: u32) Value {
+    assert(limit <= limits.array_len_max);
+    const heap = host.heap;
+    var items: std.ArrayList(Value) = .empty;
+    if (limit == 0) return list_to_array(heap, &items);
+    if (input.len == 0) {
+        switch (run_search(host, re, input, 0)) {
+            .fail => return Value.undef,
+            .hit => {},
+            .none => if (!append_slice_string(host, &items, "")) return Value.undef,
+        }
+        return list_to_array(heap, &items);
+    }
+    var piece_start: u32 = 0;
+    var q: u32 = 0;
+    var rounds: u32 = 0;
+    while (q < input.len) {
+        if (rounds >= 2 * input.len + 4) break; // structurally unreachable; a real stop
+        rounds += 1;
+        const caps = switch (run_search(host, re, input, q)) {
+            .fail => {
+                unwind_list(heap, &items);
+                return Value.undef;
+            },
+            .none => break,
+            .hit => |caps| caps,
+        };
+        assert(caps[0] >= q);
+        assert(caps[1] <= input.len);
+        if (caps[1] == piece_start) {
+            q = caps[0] + 1; // a degenerate separator right at the piece start splits nothing
+            continue;
+        }
+        if (!append_slice_string(host, &items, input[piece_start..caps[0]])) return Value.undef;
+        if (items.items.len >= limit) return list_to_array(heap, &items);
+        var group: u32 = 1;
+        while (2 * group + 1 < caps.len) : (group += 1) {
+            const s = caps[2 * group];
+            const e = caps[2 * group + 1];
+            if (s == regexp.cap_none or e == regexp.cap_none) {
+                if (!append_owned(host, &items, Value.undef)) return Value.undef;
+            } else {
+                if (!append_slice_string(host, &items, input[s..e])) return Value.undef;
+            }
+            if (items.items.len >= limit) return list_to_array(heap, &items);
+        }
+        piece_start = caps[1];
+        q = if (caps[1] > caps[0]) caps[1] else caps[0] + 1;
+    }
+    assert(piece_start <= input.len);
+    if (!append_slice_string(host, &items, input[piece_start..])) return Value.undef;
+    return list_to_array(heap, &items);
+}
+
+/// GetSubstitution: expand $$ $& $` $' and $n / $nn into `buf`. A dollar form
+/// that names no group (or $<, with named groups unsupported) copies literally.
+fn append_substitution(
+    host: *Host,
+    buf: *std.ArrayList(u8),
+    input: []const u8,
+    caps: []const u32,
+    repl: []const u8,
+) error{OutOfMemory}!void {
+    assert(caps.len >= 2);
+    assert(caps[1] <= input.len);
+    const group_count: u32 = @intCast(caps.len / 2 - 1);
+    var i: u32 = 0;
+    while (i < repl.len) {
+        const c = repl[i];
+        if (c != '$' or i + 1 >= repl.len) {
+            try buf.append(host.arena, c);
+            i += 1;
+            continue;
+        }
+        const next = repl[i + 1];
+        switch (next) {
+            '$' => {
+                try buf.append(host.arena, '$');
+                i += 2;
+            },
+            '&' => {
+                try buf.appendSlice(host.arena, input[caps[0]..caps[1]]);
+                i += 2;
+            },
+            '`' => {
+                try buf.appendSlice(host.arena, input[0..caps[0]]);
+                i += 2;
+            },
+            '\'' => {
+                try buf.appendSlice(host.arena, input[caps[1]..]);
+                i += 2;
+            },
+            '0'...'9' => {
+                var n: u32 = next - '0';
+                var used: u32 = 2;
+                if (i + 2 < repl.len and repl[i + 2] >= '0' and repl[i + 2] <= '9') {
+                    const two = n * 10 + (repl[i + 2] - '0');
+                    if (two >= 1 and two <= group_count) {
+                        n = two; // the spec prefers the two-digit group when it exists
+                        used = 3;
+                    }
+                }
+                if (n >= 1 and n <= group_count) {
+                    const s = caps[2 * n];
+                    const e = caps[2 * n + 1];
+                    if (s != regexp.cap_none and e != regexp.cap_none) {
+                        try buf.appendSlice(host.arena, input[s..e]);
+                    }
+                } else {
+                    try buf.appendSlice(host.arena, repl[i .. i + used]);
+                }
+                i += used;
+            },
+            else => {
+                try buf.append(host.arena, '$');
+                i += 1;
+            },
+        }
+    }
+    assert(i == repl.len);
+}
+
+/// Call a functional replacer with (matched, captures..., index, input); the
+/// coerced result is appended. Arguments past the VM call cap are dropped (a
+/// pattern that deep keeps its front groups).
+fn append_replacer_call(
+    host: *Host,
+    buf: *std.ArrayList(u8),
+    input: []const u8,
+    caps: []const u32,
+    replacer: Value,
+) bool {
+    assert(caps.len >= 2);
+    assert(value.is_callable(replacer, &host.heap.atoms));
+    const heap = host.heap;
+    const group_count: u32 = @intCast(caps.len / 2 - 1);
+    const passed_groups = @min(group_count, limits.call_args_max - 3);
+    var call_args: [limits.call_args_max]Value = undefined;
+    var arg_count: u32 = 0;
+    var ok = true;
+    for (0..passed_groups + 1) |g| {
+        const s = caps[2 * g];
+        const e = caps[2 * g + 1];
+        if (s == regexp.cap_none or e == regexp.cap_none) {
+            call_args[arg_count] = Value.undef;
+        } else {
+            const str = value.new_string(heap, input[s..e]) catch {
+                ok = false;
+                break;
+            };
+            call_args[arg_count] = Value.ref(str);
+        }
+        arg_count += 1;
+    }
+    if (ok) {
+        call_args[arg_count] = Value.num(@floatFromInt(caps[0]));
+        arg_count += 1;
+        const input_str = value.new_string(heap, input) catch null;
+        if (input_str) |s| {
+            call_args[arg_count] = Value.ref(s);
+            arg_count += 1;
+        } else ok = false;
+    }
+    const out: ?Value = if (ok)
+        host.call_with_this_preserve_throw(replacer, Value.undef, call_args[0..arg_count]) catch
+            null
+    else
+        null;
+    var j: u32 = 0;
+    while (j < arg_count) : (j += 1) gc.drop(heap, call_args[j]);
+    const result = out orelse return false;
+    defer gc.drop(heap, result);
+    const bytes = to_string_arg(host, result) orelse return false;
+    buf.appendSlice(host.arena, bytes) catch return false;
+    return true;
+}
+
+/// String.prototype.replace/replaceAll with a regexp pattern, per @@replace:
+/// non-global replaces the first match; global loops with the empty-match
+/// advance. `replacer` is either a callable or an already-coerced $-template.
+pub fn replace_impl(
+    host: *Host,
+    re: *Object,
+    input: []const u8,
+    replacer: Value,
+    template: ?[]const u8,
+) Value {
+    const c = compiled_of(host, re) orelse {
+        _ = throw_incompatible(host);
+        return Value.undef;
+    };
+    if (c.flags.global) set_last_index(host, re, 0);
+    var buf: std.ArrayList(u8) = .empty;
+    var copied: u32 = 0;
+    var rounds: u32 = 0;
+    while (rounds <= input.len) : (rounds += 1) {
+        const caps = switch (run_compiled(host, re, input)) {
+            .fail => return Value.undef,
+            .none => break,
+            .hit => |caps| caps,
+        };
+        assert(caps[1] >= caps[0]);
+        // A replacer can rewind lastIndex mid-loop; the spec skips a match that
+        // starts before the copied front (nextSourcePosition).
+        if (caps[0] >= copied) {
+            buf.appendSlice(host.arena, input[copied..caps[0]]) catch return Value.undef;
+            if (template) |t| {
+                append_substitution(host, &buf, input, caps, t) catch return Value.undef;
+            } else {
+                if (!append_replacer_call(host, &buf, input, caps, replacer)) return Value.undef;
+            }
+            copied = caps[1];
+        }
+        if (!c.flags.global) break;
+        if (caps[1] == caps[0]) {
+            if (caps[1] >= input.len) break;
+            set_last_index(host, re, @floatFromInt(advance_index(input, caps[1])));
+        }
+    }
+    assert(rounds <= input.len + 1);
+    assert(copied <= input.len);
+    buf.appendSlice(host.arena, input[copied..]) catch return Value.undef;
+    const s = value.new_string(host.heap, buf.items) catch return Value.undef;
+    return Value.ref(s);
+}
+
+/// Whether `re`'s flags include g (String.prototype.replaceAll's precondition).
+pub fn has_global_flag(host: *Host, re: *Object) bool {
+    const c = compiled_of(host, re) orelse return false;
+    return c.flags.global;
+}
+
 fn regexp_symbol_match(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -908,6 +1155,39 @@ fn regexp_symbol_search(ctx: *anyopaque, this: Value, args: []const Value) Value
     const re = this_regexp(host, this) orelse return Value.undef;
     const input = to_string_arg(host, common.arg_at(args, 0)) orelse return Value.undef;
     return search_impl(host, re, input);
+}
+
+/// ToUint32-style limit for @@split, folded onto the engine array cap (the same
+/// clamp the string-separator path applies).
+pub fn split_limit(host: *Host, v: Value) ?u32 {
+    if (v.is(.undef)) return limits.array_len_max;
+    const n = abstract_ops.to_integer_or_infinity(host, v) catch return null;
+    if (n <= 0) return 0;
+    if (n >= @as(f64, @floatFromInt(limits.array_len_max))) return limits.array_len_max;
+    return @intFromFloat(n);
+}
+
+fn regexp_symbol_split(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const re = this_regexp(host, this) orelse return Value.undef;
+    const input = to_string_arg(host, common.arg_at(args, 0)) orelse return Value.undef;
+    const limit = split_limit(host, common.arg_at(args, 1)) orelse return Value.undef;
+    assert(limit <= limits.array_len_max);
+    return split_impl(host, re, input, limit);
+}
+
+fn regexp_symbol_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const re = this_regexp(host, this) orelse return Value.undef;
+    const input = to_string_arg(host, common.arg_at(args, 0)) orelse return Value.undef;
+    const replacer = common.arg_at(args, 1);
+    if (value.is_callable(replacer, &host.heap.atoms)) {
+        return replace_impl(host, re, input, replacer, null);
+    }
+    const template = to_string_arg(host, replacer) orelse return Value.undef;
+    return replace_impl(host, re, input, replacer, template);
 }
 
 fn define_accessor(heap: *gc.Heap, obj: *Object, name: []const u8, get: Value) gc.Error!void {
@@ -942,6 +1222,8 @@ pub fn build_regexp_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "toString", Value.from_native(&regexp_to_string));
     try p.set_named(heap, "Symbol.match", Value.from_native(&regexp_symbol_match));
     try p.set_named(heap, "Symbol.search", Value.from_native(&regexp_symbol_search));
+    try p.set_named(heap, "Symbol.split", Value.from_native(&regexp_symbol_split));
+    try p.set_named(heap, "Symbol.replace", Value.from_native(&regexp_symbol_replace));
     try define_accessor(heap, p, "source", Value.from_native(&regexp_source_get));
     try define_accessor(heap, p, "flags", Value.from_native(&regexp_flags_get));
     try define_accessor(heap, p, "global", Value.from_native(&regexp_global_get));
@@ -952,7 +1234,7 @@ pub fn build_regexp_proto(heap: *gc.Heap) gc.Error!*Object {
     try define_accessor(heap, p, "unicodeSets", Value.from_native(&regexp_unicode_sets_get));
     try define_accessor(heap, p, "sticky", Value.from_native(&regexp_sticky_get));
     try define_accessor(heap, p, "hasIndices", Value.from_native(&regexp_has_indices_get));
-    assert(p.shape.prop_count == 15);
+    assert(p.shape.prop_count == 17);
     return p;
 }
 
@@ -1094,6 +1376,41 @@ test "String.prototype.match and search route through the regexp hooks" {
         .{ "String('a.c'.search('.'))", "0" },
         .{ "var r=RegExp('b','g'); r.lastIndex=9; 'abc'.search(r); String(r.lastIndex)", "9" },
         .{ "var m='abcabc'.match(RegExp('(b)(c)')); m[1]+m[2]+m.index", "bc1" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "String.prototype.replace and split route through the regexp hooks" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "'a-b-c'.replace(RegExp('-'), '+')", "a+b-c" },
+        .{ "'a-b-c'.replace(RegExp('-','g'), '+')", "a+b+c" },
+        .{ "'John Smith'.replace(RegExp('(\\\\w+) (\\\\w+)'), '$2 $1')", "Smith John" },
+        .{ "'abc'.replace(RegExp('b'), '[$&]')", "a[b]c" },
+        .{ "'abc'.replace(RegExp('b'), \"$`|$'\")", "aa|cc" },
+        .{ "'abc'.replace(RegExp('z'), 'x')", "abc" },
+        .{ "'abc'.replace(RegExp('','g'), '-')", "-a-b-c-" },
+        .{ "'a1b2'.replace(RegExp('\\\\d','g'), function(m){ return '<'+m+'>'; })", "a<1>b<2>" },
+        .{
+            "'xabcy'.replace(RegExp('(b)(c)')," ++
+                " function(m,p1,p2,i,s){ return m+p1+p2+i+s.length; })",
+            "xabcbc25y",
+        },
+        .{ "'aaa'.replaceAll(RegExp('a','g'), 'b')", "bbb" },
+        .{
+            "var s='no'; try { 'aaa'.replaceAll(RegExp('a'), 'b') } catch(e) { s=e.name } s",
+            "TypeError",
+        },
+        .{ "'a,b,c'.split(RegExp(',')).join('|')", "a|b|c" },
+        .{ "'a1b2c'.split(RegExp('(\\\\d)')).join('|')", "a|1|b|2|c" },
+        .{ "'ab'.split(RegExp('')).join('|')", "a|b" },
+        .{ "'a,b,c'.split(RegExp(','), 2).join('|')", "a|b" },
+        .{ "String('test'.split(RegExp('x')).length)", "1" },
+        .{ "String(''.split(RegExp(',')).length)", "1" },
+        .{ "String(''.split(RegExp('')).length)", "0" },
+        .{ "String('ab'.split(RegExp('b|(z)'))[1])", "undefined" },
+        .{ "'a,b'.split(',').join('|')", "a|b" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

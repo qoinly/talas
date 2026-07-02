@@ -337,13 +337,6 @@ fn string_ends_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return Value.from_bool(fits and std.mem.endsWith(u8, bytes[0..endp], search));
 }
 
-fn regexp_search_bytes(host: *Host, arg: Value) ?[]const u8 {
-    if (regexp.pattern_bytes(host, arg)) |pat| return pat;
-    if (!host.pending_error.is(.undef)) return null;
-    if (arg.is(.undef)) return "";
-    return arg_string(host, arg);
-}
-
 // GetMethod(arg, @@name): the callable hook to delegate a String.prototype
 // method to (RegExp.prototype carries them), null when the argument has none,
 // error.Thrown when the property read throws or the value is not callable (the
@@ -818,10 +811,38 @@ fn append_replacement(
     }
 }
 
-// String.prototype.replace WITHOUT a regex: replace the FIRST occurrence with $-pattern
-// expansion. A function replacement is not supported - it is ToString'd, not invoked.
+// Dispatch to the pattern argument's @@replace/@@split hook when it has one
+// (a RegExp, or a user object): the hook is called as (pattern, string, extra)
+// per spec. Null when the argument carries no hook (the literal path follows);
+// error when the probe or the hook call itself failed (already staged).
+fn delegate_to_hook(
+    host: *Host,
+    this: Value,
+    args: []const Value,
+    arg: Value,
+    hook_name: []const u8,
+) error{Thrown}!?Value {
+    assert(args.len <= limits.call_args_max);
+    const hook = try pattern_hook(host, arg, hook_name);
+    const h = hook orelse return null;
+    defer gc.drop(host.heap, h);
+    const call_args = [_]Value{ this, arg_at(args, 1) };
+    const out = host.call_with_this_preserve_throw(h, arg, &call_args) catch
+        return error.Thrown;
+    return out;
+}
+
+// String.prototype.replace: a pattern with an @@replace hook (a RegExp)
+// delegates to it; a string pattern replaces the FIRST literal occurrence with
+// $-pattern expansion (a function replacement on the literal path is ToString'd).
 fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    const pattern = arg_at(args, 0);
+    if (delegate_to_hook(host, this, args, pattern, "Symbol.replace") catch
+        return Value.undef) |out|
+    {
+        return out;
+    }
     const src = this_string(host, this) orelse return Value.undef;
     const search = arg_string(host, arg_at(args, 0)) orelse return Value.undef;
     const repl = arg_string(host, arg_at(args, 1)) orelse return Value.undef;
@@ -838,11 +859,25 @@ fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return Value.ref(s);
 }
 
-// String.prototype.replaceAll WITHOUT a regex: replace EVERY non-overlapping occurrence. An
-// empty search inserts the replacement between every character and at both ends, matching the
-// spec's empty-pattern splitter. The advance-by-match loop is bounded by the source length.
+// String.prototype.replaceAll: a global-RegExp pattern delegates to @@replace (a
+// non-global one is the spec TypeError); a string pattern replaces EVERY
+// non-overlapping occurrence. An empty search inserts the replacement between
+// every character and at both ends, matching the spec's empty-pattern splitter.
+// The advance-by-match loop is bounded by the source length.
 fn string_replace_all(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    const pattern = arg_at(args, 0);
+    if (regexp.is_regexp(host, pattern)) {
+        if (!regexp.has_global_flag(host, pattern.as(Object))) {
+            host.throw_error(.type_error, "replaceAll must be called with a global RegExp");
+            return Value.undef;
+        }
+    }
+    if (delegate_to_hook(host, this, args, pattern, "Symbol.replace") catch
+        return Value.undef) |out|
+    {
+        return out;
+    }
     const src = this_string(host, this) orelse return Value.undef;
     const search = arg_string(host, arg_at(args, 0)) orelse return Value.undef;
     const repl = arg_string(host, arg_at(args, 1)) orelse return Value.undef;
@@ -903,12 +938,20 @@ fn strings_to_array(host: *Host, parts: []const []const u8) Value {
     return Value.ref(arr);
 }
 
-// String.prototype.split WITHOUT a regex. An undefined separator yields a single-element array
-// of the whole string; an empty separator splits into characters; otherwise on each occurrence.
-// The result is capped at the array length limit and the optional `limit` argument. The
-// part-collecting loops are bounded by the source length (each advances past its match).
+// String.prototype.split: a separator with an @@split hook (a RegExp) delegates
+// to it. Otherwise: an undefined separator yields a single-element array of the
+// whole string; an empty separator splits into characters; otherwise on each
+// occurrence. The result is capped at the array length limit and the optional
+// `limit` argument. The part-collecting loops are bounded by the source length
+// (each advances past its match).
 fn string_split(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    const separator = arg_at(args, 0);
+    if (delegate_to_hook(host, this, args, separator, "Symbol.split") catch
+        return Value.undef) |out|
+    {
+        return out;
+    }
     const src = this_string(host, this) orelse return Value.undef;
     const limit_arg = arg_at(args, 1);
     const limit: usize = if (limit_arg.is(.undef)) limits.array_len_max else blk: {
@@ -923,7 +966,7 @@ fn string_split(ctx: *anyopaque, this: Value, args: []const Value) Value {
     if (sep_arg.is(.undef)) {
         if (limit > 0) parts.append(host.arena, src) catch return Value.undef;
     } else {
-        const sep = regexp_search_bytes(host, sep_arg) orelse return Value.undef;
+        const sep = arg_string(host, sep_arg) orelse return Value.undef;
         if (sep.len == 0) {
             var k: usize = 0;
             while (k < src.len and parts.items.len < limit) : (k += 1) {
