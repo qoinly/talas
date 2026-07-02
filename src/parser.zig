@@ -169,6 +169,17 @@ const Parser = struct {
                 if (expr.* == .destructure_assign) {
                     return self.expand_destructure_assign(expr.destructure_assign);
                 }
+                // A statement-position `yield* e` (bare, or as an assignment's
+                // value) lowers to a plain-yield loop here.
+                if (expr.* == .yield_star) {
+                    return self.expand_yield_star(expr.yield_star, .discard);
+                }
+                if (expr.* == .assign and expr.assign.value.* == .yield_star) {
+                    return self.expand_yield_star(
+                        expr.assign.value.yield_star,
+                        .{ .assign = expr.assign.name },
+                    );
+                }
                 return .{ .expr = expr };
             },
         }
@@ -213,6 +224,9 @@ const Parser = struct {
             _ = self.advance();
             value = try self.parse_expr(0);
         }
+        if (value) |v| if (v.* == .yield_star) {
+            return self.expand_yield_star(v.yield_star, .{ .declare = name });
+        };
         return .{ .var_decl = .{ .name = name, .value = value, .is_const = is_const } };
     }
 
@@ -353,14 +367,23 @@ const Parser = struct {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (pattern.*) {
             .array => |elems| {
+                // Open the source once (GetIterator for a non-indexed source, per
+                // spec even when the pattern is empty), then read lazily: element
+                // reads step the iterator in index order, so a generator source
+                // is consumed exactly as far as the pattern reaches.
+                const mat = try self.synth_name();
+                try out.append(self.arena, .{
+                    .var_decl = .{ .name = mat, .value = try self.mk_dstr_open(source) },
+                });
                 for (elems, 0..) |elem, i| {
                     if (elem.target == null and !elem.is_rest) continue; // a hole reads nothing
                     const idx: u32 = @intCast(i);
+                    const mat_ref = try self.mk_ident(mat);
                     if (elem.is_rest) {
-                        const rest_expr = try self.mk_array_rest(source, idx);
+                        const rest_expr = try self.mk_dstr_rest(mat_ref, idx);
                         try self.desugar_bind(out, kind, elem.target.?, rest_expr, depth);
                     } else {
-                        var v = try self.mk_index(source, idx);
+                        var v = try self.mk_dstr_elem(mat_ref, idx);
                         if (elem.default) |d| v = try self.mk_default(v, d);
                         try self.desugar_bind(out, kind, elem.target.?, v, depth);
                     }
@@ -438,6 +461,12 @@ const Parser = struct {
                             .target = .{ .ident = a.name },
                             .default = a.value,
                         }),
+                        // `[a, ...r] = x`: a literal spread element reads back as
+                        // the pattern's rest target.
+                        .spread => |inner| try out.append(self.arena, .{
+                            .target = try self.expr_to_target(inner, depth),
+                            .is_rest = true,
+                        }),
                         else => try out.append(self.arena, .{
                             .target = try self.expr_to_target(el, depth),
                         }),
@@ -489,6 +518,66 @@ const Parser = struct {
 
     // Expand a statement-position destructuring assignment into a block: a synthetic source
     // temp evaluated once, then the pattern lowered with each leaf an ASSIGNMENT.
+    fn peek_next_is_star(self: *const Parser) bool {
+        if (self.pos + 1 >= self.tokens.len) return false;
+        return self.tokens[self.pos + 1].kind == .star;
+    }
+
+    // `yield* e` at statement position (bare, an assignment's value, or a var
+    // initializer): open the delegate, loop plain-yielding each stepped value,
+    // then deliver the delegate's return value to `target_name` (discarded when
+    // null). next/throw/return forwarding INTO the delegate is not modeled - a
+    // sent value lands on the plain yield and is dropped, a documented
+    // divergence from the spec.
+    const YieldStarTarget = union(enum) { discard, assign: []const u8, declare: []const u8 };
+
+    fn expand_yield_star(
+        self: *Parser,
+        delegate: *ast.Expr,
+        target: YieldStarTarget,
+    ) Error!ast.Stmt {
+        var out: std.ArrayList(ast.Stmt) = .empty;
+        const state = try self.synth_name();
+        try out.append(self.arena, .{ .var_decl = .{
+            .name = state,
+            .value = try self.new_expr(.{ .delegate_open = delegate }),
+        } });
+        const step = try self.synth_name();
+        try out.append(self.arena, .{ .var_decl = .{ .name = step, .value = try self.mk_num(0) } });
+        var loop: std.ArrayList(ast.Stmt) = .empty;
+        const step_call = try self.new_expr(.{ .delegate_step = try self.mk_ident(state) });
+        try loop.append(self.arena, .{ .expr = try self.mk_assign(step, step_call) });
+        const brk = try self.arena.create(ast.Stmt);
+        brk.* = .break_;
+        try loop.append(self.arena, .{ .if_ = .{
+            .cond = try self.mk_member(try self.mk_ident(step), "done"),
+            .then = brk,
+            .else_ = null,
+        } });
+        const inner_value = try self.mk_member(try self.mk_ident(step), "value");
+        try loop.append(self.arena, .{
+            .expr = try self.new_expr(.{ .yield_ = inner_value }),
+        });
+        const loop_body = try self.arena.create(ast.Stmt);
+        loop_body.* = .{ .block = loop.items };
+        const always = try self.new_expr(.{ .boolean = true });
+        try out.append(self.arena, .{ .while_ = .{ .cond = always, .body = loop_body } });
+        switch (target) {
+            .discard => {},
+            .assign => |n| {
+                const done_value = try self.mk_member(try self.mk_ident(step), "value");
+                try out.append(self.arena, .{ .expr = try self.mk_assign(n, done_value) });
+            },
+            .declare => |n| {
+                const done_value = try self.mk_member(try self.mk_ident(step), "value");
+                try out.append(self.arena, .{
+                    .var_decl = .{ .name = n, .value = done_value },
+                });
+            },
+        }
+        return .{ .block = out.items };
+    }
+
     fn expand_destructure_assign(self: *Parser, da: *const ast.DestructureAssign) Error!ast.Stmt {
         var out: std.ArrayList(ast.Stmt) = .empty;
         const src = try self.synth_name();
@@ -553,6 +642,32 @@ const Parser = struct {
         return self.new_expr(.{ .obj_rest = source });
     }
 
+    fn mk_dstr_open(self: *Parser, source: *ast.Expr) Error!*ast.Expr {
+        return self.new_expr(.{ .dstr_open = source });
+    }
+
+    fn mk_dstr_elem(self: *Parser, source: *ast.Expr, start: u32) Error!*ast.Expr {
+        const at = try self.arena.create(ast.Expr.ArrayRest);
+        at.* = .{ .source = source, .start = start };
+        return self.new_expr(.{ .dstr_elem = at });
+    }
+
+    fn mk_dstr_rest(self: *Parser, source: *ast.Expr, start: u32) Error!*ast.Expr {
+        const at = try self.arena.create(ast.Expr.ArrayRest);
+        at.* = .{ .source = source, .start = start };
+        return self.new_expr(.{ .dstr_rest = at });
+    }
+
+    fn mk_iter_step(self: *Parser, state: *ast.Expr, index: *ast.Expr) Error!*ast.Expr {
+        const at = try self.arena.create(ast.Expr.StepAt);
+        at.* = .{ .state = state, .index = index };
+        return self.new_expr(.{ .iter_step = at });
+    }
+
+    fn mk_num(self: *Parser, n: f64) Error!*ast.Expr {
+        return self.new_expr(.{ .number = n });
+    }
+
     fn mk_delete_member(self: *Parser, obj: *ast.Expr, name: []const u8) Error!*ast.Expr {
         const m = try self.mk_member(obj, name);
         return self.new_expr(.{ .unary = .{ .op = .delete_, .operand = m } });
@@ -606,6 +721,7 @@ const Parser = struct {
     fn parse_for(self: *Parser) Error!ast.Stmt {
         _ = self.advance();
         _ = try self.expect(.lparen);
+        if (try self.parse_for_of()) |stmt| return stmt;
         var init_stmt: ?*ast.Stmt = null;
         if (self.peek().kind != .semicolon) init_stmt = try self.parse_for_init();
         _ = try self.expect(.semicolon);
@@ -617,6 +733,101 @@ const Parser = struct {
         _ = try self.expect(.rparen);
         const body = try self.parse_stmt_ptr();
         return .{ .for_ = .{ .init = init_stmt, .cond = cond, .update = update, .body = body } };
+    }
+
+    // `for ([var] TARGET of EXPR) BODY`, tried after `for (`; null (cursor
+    // rewound) when the header is not the of-form, so the C-form reparses it.
+    // Desugared onto the destructuring machinery: open the source once, then a
+    // fuel-bounded while(true) steps it, binds the value, and runs the body -
+    // `continue` re-enters at the step and `break` exits (IteratorClose is not
+    // run on early exit, a documented divergence).
+    fn parse_for_of(self: *Parser) Error!?ast.Stmt {
+        const save = self.pos;
+        const declares = self.peek().kind == .kw_var;
+        if (declares) _ = self.advance();
+        var ident_name: ?[]const u8 = null;
+        var pattern: ?*const ast.Pattern = null;
+        switch (self.peek().kind) {
+            .ident => ident_name = self.advance().text,
+            .lbracket, .lbrace => pattern = self.parse_pattern(0) catch {
+                self.pos = save;
+                return null;
+            },
+            else => {
+                self.pos = save;
+                return null;
+            },
+        }
+        const of_tok = self.peek();
+        if (of_tok.kind != .ident or !std.mem.eql(u8, of_tok.text, "of")) {
+            self.pos = save;
+            return null;
+        }
+        _ = self.advance();
+        assert(ident_name != null or pattern != null);
+        const iterable = try self.parse_expr(0);
+        _ = try self.expect(.rparen);
+        const body = try self.parse_stmt_ptr();
+        return try self.desugar_for_of(declares, ident_name, pattern, iterable, body);
+    }
+
+    fn desugar_for_of(
+        self: *Parser,
+        declares: bool,
+        ident_name: ?[]const u8,
+        pattern: ?*const ast.Pattern,
+        iterable: *ast.Expr,
+        body: *ast.Stmt,
+    ) Error!ast.Stmt {
+        var out: std.ArrayList(ast.Stmt) = .empty;
+        const state = try self.synth_name();
+        try out.append(self.arena, .{
+            .var_decl = .{ .name = state, .value = try self.mk_dstr_open(iterable) },
+        });
+        const counter = try self.synth_name();
+        try out.append(self.arena, .{
+            .var_decl = .{ .name = counter, .value = try self.mk_num(0) },
+        });
+        const step = try self.synth_name();
+        try out.append(self.arena, .{
+            .var_decl = .{ .name = step, .value = try self.mk_num(0) },
+        });
+        var loop: std.ArrayList(ast.Stmt) = .empty;
+        const step_call = try self.mk_iter_step(
+            try self.mk_ident(state),
+            try self.mk_ident(counter),
+        );
+        try loop.append(self.arena, .{ .expr = try self.mk_assign(step, step_call) });
+        const brk = try self.arena.create(ast.Stmt);
+        brk.* = .break_;
+        try loop.append(self.arena, .{ .if_ = .{
+            .cond = try self.mk_member(try self.mk_ident(step), "done"),
+            .then = brk,
+            .else_ = null,
+        } });
+        const bump = try self.new_expr(.{ .binary = .{
+            .op = .add,
+            .left = try self.mk_ident(counter),
+            .right = try self.mk_num(1),
+        } });
+        try loop.append(self.arena, .{ .expr = try self.mk_assign(counter, bump) });
+        const step_value = try self.mk_member(try self.mk_ident(step), "value");
+        if (ident_name) |n| {
+            if (declares) {
+                try loop.append(self.arena, .{ .var_decl = .{ .name = n, .value = step_value } });
+            } else {
+                try loop.append(self.arena, .{ .expr = try self.mk_assign(n, step_value) });
+            }
+        } else {
+            const bind: BindKind = if (declares) .{ .declare = false } else .assign;
+            try self.desugar_pattern(&loop, bind, pattern.?, step_value, 0);
+        }
+        try loop.append(self.arena, body.*);
+        const loop_body = try self.arena.create(ast.Stmt);
+        loop_body.* = .{ .block = loop.items };
+        const always = try self.new_expr(.{ .boolean = true });
+        try out.append(self.arena, .{ .while_ = .{ .cond = always, .body = loop_body } });
+        return .{ .block = out.items };
     }
 
     // The for-init declaration owns no trailing semicolon; the for loop owns it.
@@ -689,6 +900,12 @@ const Parser = struct {
         // `yield expr` binds loosest, like assignment, and is valid only in a
         // generator (the compiler enforces it). `await` binds tighter (a unary,
         // see parse_unary).
+        if (self.peek().kind == .kw_yield and self.peek_next_is_star()) {
+            _ = self.advance();
+            _ = self.advance();
+            const delegate = try self.parse_expr(0);
+            return self.new_expr(.{ .yield_star = delegate });
+        }
         if (self.peek().kind == .kw_yield) {
             _ = self.advance();
             const value = try self.parse_assign(depth + 1);
@@ -908,7 +1125,13 @@ const Parser = struct {
         if (self.peek().kind != .rbracket) {
             while (true) {
                 if (items.items.len >= limits.array_len_max) return error.TooManyElements;
-                try items.append(self.arena, try self.parse_expr(depth + 1));
+                if (self.peek().kind == .dotdotdot) {
+                    _ = self.advance();
+                    const inner = try self.parse_expr(depth + 1);
+                    try items.append(self.arena, try self.new_expr(.{ .spread = inner }));
+                } else {
+                    try items.append(self.arena, try self.parse_expr(depth + 1));
+                }
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
             }

@@ -23,6 +23,11 @@ pub const switch_case_max: u32 = 1024;
 /// atom table without bound.
 pub const atom_count_max: u32 = 1 << 16;
 
+/// Fail-fast ceiling on distinct SYMBOL property keys. Like atoms they are
+/// engine-durable (the table pins each keyed symbol), so a loop minting fresh
+/// symbol keys hits this instead of growing the table without bound.
+pub const symbol_key_max: u32 = 1 << 12;
+
 /// Ceiling on the engine-durable string-literal pool. A string literal is interned so a
 /// repeated literal reuses one heap String; past this many distinct literals a fresh
 /// uncached String is built (graceful - no error, just no dedup).

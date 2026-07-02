@@ -41,6 +41,32 @@ pub const Expr = union(enum) {
     // shallow copies of `source`'s own enumerable properties. The desugaring then deletes the
     // already-bound keys from it, leaving the remaining own enumerable props.
     obj_rest: *Expr,
+    // Open an array-destructuring source: an array/string/arguments source
+    // passes through; anything else resolves to its iterator object (GetIterator,
+    // called even for an empty pattern - the spec-observable part).
+    dstr_open: *Expr,
+    // The start-th element of an opened source: an indexed read for an
+    // array/string source, ONE iterator step otherwise (the desugaring emits
+    // these strictly in index order, so stepping matches indexing).
+    dstr_elem: *const ArrayRest,
+    // The rest of an opened source from start: a slice for an indexed source, a
+    // bounded drain of the remaining iterator steps otherwise.
+    dstr_rest: *const ArrayRest,
+    // One for-of step of an opened source at a counter index: yields a fresh
+    // {value, done} result object whatever the mode (indexed or protocol).
+    iter_step: *const StepAt,
+    // `...expr` inside an array literal: the element list splices the iterable
+    // in place. Only the array-literal compiler consumes this node.
+    spread: *Expr,
+    // `yield* expr`: delegate to an inner iterable. Lowered to a plain-yield loop
+    // at statement position (like destructure_assign); residual deeper positions
+    // have no codegen.
+    yield_star: *Expr,
+    // The yield_star lowering primitives: open the delegate's iterator (always
+    // the protocol, arrays included) and take one {value, done} step that keeps
+    // the return value at done.
+    delegate_open: *Expr,
+    delegate_step: *Expr,
     // A destructuring assignment held transiently (`[a, b] = rhs`); the statement layer
     // lowers it to a block. The compilers reject a residual one (an unsupported nested use).
     destructure_assign: *const DestructureAssign,
@@ -53,6 +79,7 @@ pub const Expr = union(enum) {
     pub const New = struct { callee: *Expr, args: []const *Expr };
     // `source.slice(start)` for an array-pattern rest element (see the array_rest tag).
     pub const ArrayRest = struct { source: *Expr, start: u32 };
+    pub const StepAt = struct { state: *Expr, index: *Expr };
     pub const Member = struct { object: *Expr, name: []const u8 };
     // The key is borrowed source bytes (an identifier or string literal); the
     // compiler interns it to an atom, so nothing here owns the key.

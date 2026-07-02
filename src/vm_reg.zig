@@ -106,6 +106,7 @@ pub const Error = error{
     TooManyAtoms,
     PropertyCountExceeded,
     TooManyShapes,
+    TooManySymbolKeys,
     // Raised by the job/promise machinery an async coroutine drives (await registration,
     // result-promise settlement); kept so vm_reg.Error is a superset of job.Error.
     TooManyJobs,
@@ -714,6 +715,89 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            // The lazy destructuring reads: open resolves the source (GetIterator
+            // for a non-indexed one), elem/rest step or index it; a staged throw
+            // re-raises as an exception.
+            .r_dstr_open, .r_dstr_elem, .r_dstr_rest => |op| {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const src = self.reg[base + i.a];
+                assert(self.host.pending_error.is(.undef));
+                const out = switch (op) {
+                    .r_dstr_open => abstract_ops.destructure_open(self.host, src),
+                    .r_dstr_elem => abstract_ops.destructure_element(self.host, src, i.b),
+                    .r_dstr_rest => abstract_ops.destructure_rest(self.host, src, i.b),
+                    else => unreachable,
+                };
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, out);
+                    return self.raise_pending();
+                }
+                self.write(base + i.dst, out);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_iter_step => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // One for-of step of opened source reg[a] at counter reg[b]; a
+                // staged throw re-raises as an exception.
+                const state = self.reg[base + i.a];
+                const index = self.reg[base + i.b];
+                assert(self.host.pending_error.is(.undef));
+                const out = abstract_ops.iterate_step(self.host, state, index);
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, out);
+                    return self.raise_pending();
+                }
+                self.write(base + i.dst, out);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            // The array-literal append ops: push one value / splice one iterable
+            // onto the array in reg[a]; a staged throw re-raises.
+            .r_arr_push => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const arr_v = self.reg[base + i.a];
+                if (!arr_v.is(.array)) {
+                    self.err_message = "spread target is not an array";
+                    return error.TypeError;
+                }
+                const arr = arr_v.as(value.Array);
+                try value.resize_array(self.heap, arr, arr.items.len + 1);
+                const v = self.reg[base + i.b];
+                gc.dup(v);
+                arr.items[arr.items.len - 1] = v;
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_arr_extend => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                assert(self.host.pending_error.is(.undef));
+                abstract_ops.array_extend(self.host, self.reg[base + i.a], self.reg[base + i.b]);
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_delegate_open, .r_delegate_step => |op| {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const src = self.reg[base + i.a];
+                assert(self.host.pending_error.is(.undef));
+                const out = if (op == .r_delegate_open)
+                    abstract_ops.delegate_open(self.host, src)
+                else
+                    abstract_ops.delegate_step(self.host, src);
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, out);
+                    return self.raise_pending();
+                }
+                self.write(base + i.dst, out);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_make_closure => {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -1206,11 +1290,25 @@ pub const VmReg = struct {
             },
             .closure => {
                 const clo = method.as(Closure);
-                // A generator or async closure reached as a method would have to return an
-                // iterator or promise; this path enters the callee body directly, so it cannot
-                // build one and rejects with a clean error instead of running a suspendable body
-                // with no coroutine. (A plain-call generator IS handled - it builds a coroutine.)
-                if (clo.proto.is_async or clo.proto.is_generator) return error.Unimplemented;
+                // A generator/async method call re-shapes the window into the plain-call
+                // layout (callee at win, args following; the receiver is dropped - no this
+                // binding rides into a suspendable frame) and builds the coroutine/promise.
+                if (clo.proto.is_async or clo.proto.is_generator) {
+                    gc.drop(self.heap, self.reg[win]);
+                    self.reg[win] = method;
+                    var k: u32 = 0;
+                    while (k < argc) : (k += 1) {
+                        self.reg[win + 1 + k] = self.reg[win + 2 + k];
+                    }
+                    self.reg[win + 1 + argc] = Value.undef;
+                    if (clo.proto.is_async) {
+                        try self.call_async_reg(win, argc, clo, ret_reg);
+                        return;
+                    }
+                    const coro = try self.create_coroutine_reg(win, argc, clo);
+                    self.write(ret_reg, Value.ref(coro));
+                    return;
+                }
                 // The receiver becomes `this` (transferred, not dropped). Null its slot before
                 // its ref becomes this_val so the unwind cannot double-drop it; on an enter error
                 // the frame took nothing, so we drop the receiver manually.
@@ -1326,7 +1424,7 @@ pub const VmReg = struct {
     // key coerces to a string in the scratch arena first. Mirrors the stack VM's helper.
     fn key_atom_lookup(self: *VmReg, key: Value) Error!?u32 {
         if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
-        if (value.well_known_symbol_key(key)) |name| return self.heap.atoms.lookup(name);
+        if (key.is(.symbol)) return self.heap.symbol_keys.lookup(key.as(value.Symbol));
         const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
         return self.heap.atoms.lookup(s);
     }
@@ -1558,7 +1656,9 @@ pub const VmReg = struct {
             gc.drop(self.heap, send); // suspended_start: no suspend expression to receive it
         }
         self.run_until(base_fp) catch |err| {
-            self.drop_pending_exception(); // an uncaught throw escaping the coroutine segment
+            // error.Thrown keeps pending_exception INTACT: the value crosses the
+            // coroutine boundary to whoever resumed (a generator .next() stages it;
+            // an async drive rejects its promise with it).
             while (self.fp > base_fp) self.pop_frame();
             self.locals_top = base_top;
             coro.status = .completed;
@@ -1647,7 +1747,18 @@ pub const VmReg = struct {
     // await reaction now holds it) or completes (resolve its result promise). The
     // settled/returned value is consumed. Mirrors the stack VM's drive_async.
     fn drive_async_reg(self: *VmReg, coro: *value.Coroutine) Error!void {
-        const outcome = try self.resume_coroutine(coro, Value.undef);
+        const outcome = self.resume_coroutine(coro, Value.undef) catch |err| {
+            if (err != error.Thrown) return err;
+            // An async GENERATOR binds its parameters before anything starts, so a
+            // prologue throw surfaces synchronously; an async FUNCTION captures the
+            // throw into its result promise (the call itself succeeds).
+            if (coro.closure.proto.is_generator) return err;
+            const reason = self.pending_exception;
+            self.pending_exception = Value.undef;
+            defer gc.drop(self.heap, reason);
+            try job.reject(self.heap, self.host.jobs, coro.result_promise.?, reason);
+            return;
+        };
         defer gc.drop(self.heap, outcome.value);
         if (outcome.done) {
             try job.resolve(self.heap, self.host.jobs, coro.result_promise.?, outcome.value);
@@ -2080,6 +2191,7 @@ pub const VmReg = struct {
     }
 
     fn is_length(self: *const VmReg, atom: u32) bool {
+        if (value.is_symbol_key(atom)) return false;
         return std.mem.eql(u8, self.heap.atoms.name(atom), "length");
     }
 
@@ -2099,6 +2211,7 @@ pub const VmReg = struct {
     }
 
     fn is_named(self: *const VmReg, atom: u32, name: []const u8) bool {
+        if (value.is_symbol_key(atom)) return false;
         return std.mem.eql(u8, self.heap.atoms.name(atom), name);
     }
 
@@ -2247,6 +2360,12 @@ pub const VmReg = struct {
                 }
                 return Value.undef;
             },
+            .coroutine => {
+                if (self.proto_lookup(.coroutine, atom)) |hit| {
+                    return dup_value(hit.holder.slots[hit.slot]);
+                }
+                return Value.undef;
+            },
             .closure => {
                 const clo = obj.as(value.Closure);
                 if (self.is_named(atom, "prototype")) {
@@ -2384,6 +2503,14 @@ pub const VmReg = struct {
                 }
                 return Value.undef;
             },
+            // A generator object resolves next/return/throw the same way, through
+            // its kind prototype.
+            .coroutine => {
+                if (self.proto_lookup(.coroutine, ic.atom)) |hit| {
+                    return dup_value(hit.holder.slots[hit.slot]);
+                }
+                return Value.undef;
+            },
             // A function reads `prototype` (auto-vivified) or one of its own statics; an
             // absent static is undefined. The result is borrowed from the closure's props,
             // so dup_value hands back an owned copy. An accessor static dispatches.
@@ -2426,7 +2553,7 @@ pub const VmReg = struct {
                 self.err_message = std.fmt.allocPrint(
                     self.arena,
                     "cannot read '{s}' of {s}",
-                    .{ self.heap.atoms.name(ic.atom), obj.type_name() },
+                    .{ value.key_display_name(self.heap, ic.atom), obj.type_name() },
                 ) catch null;
                 return error.TypeError;
             },
@@ -2512,7 +2639,7 @@ pub const VmReg = struct {
             self.err_message = std.fmt.allocPrint(
                 self.arena,
                 "cannot set '{s}' of {s}",
-                .{ self.heap.atoms.name(ic.atom), obj.type_name() },
+                .{ value.key_display_name(self.heap, ic.atom), obj.type_name() },
             ) catch null;
             return error.TypeError;
         }

@@ -336,7 +336,6 @@ pub const String = struct {
 pub const Symbol = struct {
     header: gc.GCHeader align(header_align),
     desc: ?[]const u8 = null,
-    well_known_key: ?[]const u8 = null,
 };
 
 /// The reserved own-key under which a CALLABLE host object stores its native call handler.
@@ -913,7 +912,6 @@ pub fn new_symbol(heap: *gc.Heap, desc: ?[]const u8) gc.Error!*Symbol {
     errdefer if (owned) |o| heap.gpa.free(o);
     const sym = try heap.create(Symbol, .symbol);
     sym.desc = owned;
-    sym.well_known_key = null;
     // create charged the cell; charge the owned description bytes too (freed symmetrically
     // in free_cell) so the GC-heap high-water reflects the real symbol memory.
     if (owned) |o| heap.account_alloc(o.len);
@@ -934,15 +932,160 @@ pub fn new_byte_buffer(heap: *gc.Heap, len: usize) gc.Error!*ByteBuffer {
     return b;
 }
 
-pub fn mark_well_known_symbol(sym: *Symbol, key: []const u8) void {
-    assert(key.len > 0);
-    assert(sym.desc != null);
-    sym.well_known_key = key;
+/// The high bit partitions the u32 property-key space: clear = a string atom
+/// (an AtomTable index), set = a symbol key (a SymbolKeys index). The shape and
+/// transition layers compare keys as opaque u32s, so both kinds flow through one
+/// slot pipeline; only name-decoding consumers branch on the bit.
+pub const symbol_key_bit: u32 = 1 << 31;
+
+pub fn is_symbol_key(key: u32) bool {
+    return key & symbol_key_bit != 0;
 }
 
-pub fn well_known_symbol_key(v: Value) ?[]const u8 {
-    if (!v.is(.symbol)) return null;
-    return v.as(Symbol).well_known_key;
+/// The engine's symbol property keys: a Symbol cell <-> u32 key map keyed by
+/// POINTER IDENTITY, on the AtomTable pattern. Two symbols with equal
+/// descriptions get distinct keys, and a string never aliases a symbol key.
+/// Entries hold a strong ref (engine-durable, dropped wholesale at heap deinit)
+/// and are capped by symbol_key_max so a key flood fails fast.
+pub const SymbolKeys = struct {
+    map: std.AutoHashMapUnmanaged(*Symbol, u32) = .{},
+    symbols: std.ArrayListUnmanaged(*Symbol) = .empty,
+
+    /// The key for `sym`, minting one (and taking a strong ref on the cell) if
+    /// absent. The define/install path; plain reads use lookup and never mint.
+    pub fn intern(self: *SymbolKeys, gpa: std.mem.Allocator, sym: *Symbol) gc.Error!u32 {
+        const gop = try self.map.getOrPut(gpa, sym);
+        if (gop.found_existing) return gop.value_ptr.*;
+        if (self.symbols.items.len >= limits.symbol_key_max) {
+            _ = self.map.remove(sym);
+            return error.TooManySymbolKeys;
+        }
+        self.symbols.append(gpa, sym) catch |err| {
+            _ = self.map.remove(sym);
+            return err;
+        };
+        gc.dup(Value.ref(sym));
+        gop.value_ptr.* = @as(u32, @intCast(self.symbols.items.len - 1)) | symbol_key_bit;
+        assert(self.symbols.items.len == self.map.count());
+        return gop.value_ptr.*;
+    }
+
+    /// The key for `sym` if it was ever used as one, else null - WITHOUT
+    /// minting, so a computed read of a never-keyed symbol is a plain miss.
+    pub fn lookup(self: *const SymbolKeys, sym: *Symbol) ?u32 {
+        return self.map.get(sym);
+    }
+
+    /// The Symbol cell behind a symbol key (borrowed; the table owns it).
+    pub fn at(self: *const SymbolKeys, key: u32) *Symbol {
+        assert(is_symbol_key(key));
+        const index = key & ~symbol_key_bit;
+        assert(index < self.symbols.items.len);
+        return self.symbols.items[index];
+    }
+
+    pub fn count(self: *const SymbolKeys) u32 {
+        return @intCast(self.symbols.items.len);
+    }
+};
+
+/// The spec's well-known symbols, one singleton cell each, created lazily on the
+/// heap (independent of whether the Symbol built-in is registered) so intrinsics
+/// can install symbol-keyed methods with the real cells.
+pub const WellKnown = enum(u8) {
+    iterator,
+    async_iterator,
+    has_instance,
+    to_primitive,
+    to_string_tag,
+    species,
+    match,
+    match_all,
+    replace,
+    search,
+    split,
+    is_concat_spreadable,
+    unscopables,
+    dispose,
+    async_dispose,
+
+    pub const count = @typeInfo(WellKnown).@"enum".fields.len;
+
+    /// The spec description ("Symbol.iterator"), also the name the Symbol
+    /// global exposes it under (minus the "Symbol." prefix).
+    pub fn desc(self: WellKnown) []const u8 {
+        return switch (self) {
+            .iterator => "Symbol.iterator",
+            .async_iterator => "Symbol.asyncIterator",
+            .has_instance => "Symbol.hasInstance",
+            .to_primitive => "Symbol.toPrimitive",
+            .to_string_tag => "Symbol.toStringTag",
+            .species => "Symbol.species",
+            .match => "Symbol.match",
+            .match_all => "Symbol.matchAll",
+            .replace => "Symbol.replace",
+            .search => "Symbol.search",
+            .split => "Symbol.split",
+            .is_concat_spreadable => "Symbol.isConcatSpreadable",
+            .unscopables => "Symbol.unscopables",
+            .dispose => "Symbol.dispose",
+            .async_dispose => "Symbol.asyncDispose",
+        };
+    }
+};
+
+/// The property key of a well-known symbol, minting the singleton cell (and its
+/// key-table entry, which owns the cell for the engine's life) on first use -
+/// independent of whether the Symbol built-in is registered, so intrinsics can
+/// install symbol-keyed methods unconditionally.
+pub fn well_known_key(heap: *gc.Heap, which: WellKnown) gc.Error!u32 {
+    const slot = &heap.well_known[@intFromEnum(which)];
+    if (slot.*) |key| return key;
+    const sym = try new_symbol(heap, which.desc());
+    const key = heap.symbol_keys.intern(heap.gpa, sym) catch |e| {
+        gc.drop(heap, Value.ref(sym));
+        return e;
+    };
+    gc.drop(heap, Value.ref(sym)); // the key table's strong ref keeps it alive
+    assert(is_symbol_key(key));
+    slot.* = key;
+    return key;
+}
+
+/// The singleton cell for a well-known symbol. BORROWED - the key table owns it
+/// for the engine's life; dup before storing it anywhere refcounted.
+pub fn well_known_symbol(heap: *gc.Heap, which: WellKnown) gc.Error!*Symbol {
+    const key = try well_known_key(heap, which);
+    return heap.symbol_keys.at(key);
+}
+
+/// The key of a well-known symbol IF its singleton was ever minted, else null.
+/// The read-side twin of well_known_key: nothing can live under an unminted
+/// key, so a miss is a plain property miss, never an error.
+pub fn well_known_key_lookup(heap: *const gc.Heap, which: WellKnown) ?u32 {
+    return heap.well_known[@intFromEnum(which)];
+}
+
+/// Install `v` under a well-known symbol key with set_named's attribute policy
+/// (a callable is non-enumerable, like every built-in method).
+pub fn set_well_known(heap: *gc.Heap, obj: *Object, which: WellKnown, v: Value) gc.Error!void {
+    const key = try well_known_key(heap, which);
+    assert(is_symbol_key(key));
+    const flags: u8 = if (is_callable(v, &heap.atoms))
+        attr_writable | attr_configurable
+    else
+        attr_default;
+    try define(heap, obj, key, v, flags);
+}
+
+/// A property key's display name for error messages and reflection: the atom
+/// text for a string key, the symbol's description for a symbol key. Never
+/// indexes the atom table with a tagged id (that would read out of bounds).
+pub fn key_display_name(heap: *const gc.Heap, key: u32) []const u8 {
+    if (is_symbol_key(key)) {
+        return heap.symbol_keys.at(key).desc orelse "Symbol()";
+    }
+    return heap.atoms.name(key);
 }
 
 /// The global-registry Symbol for `key` (Symbol.for): the existing registered symbol, or a

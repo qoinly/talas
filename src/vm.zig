@@ -53,6 +53,7 @@ pub const Error = error{
     TooManyAtoms,
     PropertyCountExceeded,
     TooManyShapes,
+    TooManySymbolKeys,
     TooManyJobs,
     TooManyReactions,
     OutOfMemory,
@@ -576,6 +577,64 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .dstr_open => {
+                try self.exec_dstr(.open, 0);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .dstr_elem => {
+                try self.exec_dstr(.elem, inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .dstr_rest => {
+                try self.exec_dstr(.rest, inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .iter_step => {
+                try self.exec_iter_step();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .arr_push => {
+                const v = self.pop();
+                const top = self.stack[self.sp - 1];
+                if (!top.is(.array)) {
+                    gc.drop(self.heap, v);
+                    self.err_message = "spread target is not an array";
+                    return error.TypeError;
+                }
+                const arr = top.as(value.Array);
+                value.resize_array(self.heap, arr, arr.items.len + 1) catch |e| {
+                    gc.drop(self.heap, v);
+                    return e;
+                };
+                arr.items[arr.items.len - 1] = v;
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .arr_extend => {
+                try self.exec_arr_extend();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .delegate_open, .delegate_step => |op| {
+                const src = self.pop();
+                defer gc.drop(self.heap, src);
+                assert(self.host.pending_error.is(.undef));
+                const out = if (op == .delegate_open)
+                    abstract_ops.delegate_open(self.host, src)
+                else
+                    abstract_ops.delegate_step(self.host, src);
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, out);
+                    return self.raise_pending();
+                }
+                self.push(out);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .obj_rest => {
                 try self.exec_obj_rest();
                 inst = self.step(frame);
@@ -1028,6 +1087,14 @@ pub const Vm = struct {
                 }
                 self.push(Value.undef);
             },
+            // A generator object resolves next/return/throw the same way, through
+            // its kind prototype.
+            .coroutine => {
+                if (self.proto_lookup(.coroutine, ic.atom)) |hit| {
+                    return self.push_dup(hit.holder.slots[hit.slot]);
+                }
+                self.push(Value.undef);
+            },
             // A function reads `prototype` (auto-vivified) or one of its own statics; an
             // absent static is undefined. The result is borrowed from the closure's props,
             // so push_dup gives the pushed copy its own ref. An accessor static dispatches.
@@ -1071,7 +1138,7 @@ pub const Vm = struct {
                 self.err_message = std.fmt.allocPrint(
                     self.arena,
                     "cannot read '{s}' of {s}",
-                    .{ self.heap.atoms.name(ic.atom), obj.type_name() },
+                    .{ value.key_display_name(self.heap, ic.atom), obj.type_name() },
                 ) catch null;
                 return error.TypeError;
             },
@@ -1117,6 +1184,7 @@ pub const Vm = struct {
     }
 
     fn is_length(self: *const Vm, atom: u32) bool {
+        if (value.is_symbol_key(atom)) return false;
         return std.mem.eql(u8, self.heap.atoms.name(atom), "length");
     }
 
@@ -1136,6 +1204,7 @@ pub const Vm = struct {
     }
 
     fn is_named(self: *const Vm, atom: u32, name: []const u8) bool {
+        if (value.is_symbol_key(atom)) return false;
         return std.mem.eql(u8, self.heap.atoms.name(atom), name);
     }
 
@@ -1294,7 +1363,7 @@ pub const Vm = struct {
             self.err_message = std.fmt.allocPrint(
                 self.arena,
                 "cannot set '{s}' of {s}",
-                .{ self.heap.atoms.name(ic.atom), obj.type_name() },
+                .{ value.key_display_name(self.heap, ic.atom), obj.type_name() },
             ) catch null;
             return error.TypeError;
         }
@@ -1469,6 +1538,14 @@ pub const Vm = struct {
                 }
                 return Value.undef;
             },
+            .coroutine => {
+                if (self.proto_lookup(.coroutine, atom)) |hit| {
+                    const v = hit.holder.slots[hit.slot];
+                    gc.dup(v);
+                    return v;
+                }
+                return Value.undef;
+            },
             .closure => {
                 const clo = obj.as(Closure);
                 if (self.is_named(atom, "prototype")) {
@@ -1532,6 +1609,55 @@ pub const Vm = struct {
 
     // `{a, ...r}` rest: pop the source, push a clone of its own enumerable props (the bound keys
     // are deleted afterward by delete_prop). A non-object source is a TypeError; source dropped.
+    // Splice an iterable onto the array literal under construction at the top
+    // of the stack; a staged throw re-raises as an exception.
+    fn exec_arr_extend(self: *Vm) Error!void {
+        const iterable = self.pop();
+        defer gc.drop(self.heap, iterable);
+        const arr = self.stack[self.sp - 1];
+        assert(self.host.pending_error.is(.undef));
+        abstract_ops.array_extend(self.host, arr, iterable);
+        if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+    }
+
+    // One for-of step: pop the counter and the opened source, push the
+    // {value, done} result; a staged throw re-raises as an exception.
+    fn exec_iter_step(self: *Vm) Error!void {
+        const index = self.pop();
+        const state = self.pop();
+        defer gc.drop(self.heap, state);
+        defer gc.drop(self.heap, index);
+        assert(self.host.pending_error.is(.undef));
+        const out = abstract_ops.iterate_step(self.host, state, index);
+        if (!self.host.pending_error.is(.undef)) {
+            gc.drop(self.heap, out);
+            return self.raise_pending();
+        }
+        self.push(out);
+    }
+
+    const DstrKind = enum { open, elem, rest };
+
+    // The lazy destructuring reads: open resolves the source (GetIterator for a
+    // non-indexed one), elem/rest step or index it. A staged throw (non-iterable
+    // source, an over-long rest, a throwing next) re-raises as an exception.
+    fn exec_dstr(self: *Vm, kind: DstrKind, idx: u32) Error!void {
+        const src = self.pop();
+        defer gc.drop(self.heap, src);
+        assert(self.host.pending_error.is(.undef));
+        assert(idx < limits.array_len_max);
+        const out = switch (kind) {
+            .open => abstract_ops.destructure_open(self.host, src),
+            .elem => abstract_ops.destructure_element(self.host, src, idx),
+            .rest => abstract_ops.destructure_rest(self.host, src, idx),
+        };
+        if (!self.host.pending_error.is(.undef)) {
+            gc.drop(self.heap, out);
+            return self.raise_pending();
+        }
+        self.push(out);
+    }
+
     fn exec_obj_rest(self: *Vm) Error!void {
         const src = self.pop();
         defer gc.drop(self.heap, src);
@@ -1666,6 +1792,23 @@ pub const Vm = struct {
                 self.push(result);
             },
             .closure => {
+                const clo = method.as(Closure);
+                if (clo.proto.is_generator) {
+                    // A generator method call builds a coroutine exactly like a plain
+                    // call (no this binding rides into the suspendable frame).
+                    gc.drop(self.heap, receiver);
+                    const coro = self.create_coroutine(clo, args[0..argc]) catch |err| {
+                        gc.drop(self.heap, method);
+                        return err;
+                    };
+                    self.push(Value.ref(coro));
+                    return;
+                }
+                if (clo.proto.is_async) {
+                    gc.drop(self.heap, receiver);
+                    try self.call_async(clo, args[0..argc]);
+                    return;
+                }
                 // The receiver becomes `this` (transferred, not dropped); on an enter error
                 // the frame took nothing, so we drop the receiver manually.
                 self.enter_closure(method, args[0..argc], receiver, false) catch |err| {
@@ -1827,7 +1970,7 @@ pub const Vm = struct {
     // string in the scratch arena first. Allocation-free for a string key.
     fn key_atom_lookup(self: *Vm, key: Value) Error!?u32 {
         if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
-        if (value.well_known_symbol_key(key)) |name| return self.heap.atoms.lookup(name);
+        if (key.is(.symbol)) return self.heap.symbol_keys.lookup(key.as(value.Symbol));
         const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
         return self.heap.atoms.lookup(s);
     }
@@ -2202,7 +2345,9 @@ pub const Vm = struct {
         coro.status = .running;
         if (at_yield) self.push(send) else gc.drop(self.heap, send);
         self.run_until(base_fp) catch |err| {
-            self.drop_pending_exception(); // an uncaught throw escaping the coroutine segment
+            // error.Thrown keeps pending_exception INTACT: the value crosses the
+            // coroutine boundary to whoever resumed (a generator .next() stages it;
+            // an async drive rejects its promise with it).
             while (self.sp > base_sp) gc.drop(self.heap, self.pop());
             while (self.fp > base_fp) self.pop_frame();
             coro.status = .completed;
@@ -2277,7 +2422,18 @@ pub const Vm = struct {
     // (suspends, an await reaction now holds it) or completes (resolve its result
     // promise). The settled value is consumed.
     fn drive_async(self: *Vm, coro: *value.Coroutine) Error!void {
-        const outcome = try self.resume_coroutine(coro, Value.undef);
+        const outcome = self.resume_coroutine(coro, Value.undef) catch |err| {
+            if (err != error.Thrown) return err;
+            // An async GENERATOR binds its parameters before anything starts, so a
+            // prologue throw surfaces synchronously; an async FUNCTION captures the
+            // throw into its result promise (the call itself succeeds).
+            if (coro.closure.proto.is_generator) return err;
+            const reason = self.pending_exception;
+            self.pending_exception = Value.undef;
+            defer gc.drop(self.heap, reason);
+            try job.reject(self.heap, self.host.jobs, coro.result_promise.?, reason);
+            return;
+        };
         defer gc.drop(self.heap, outcome.value);
         if (outcome.done) {
             try job.resolve(self.heap, self.host.jobs, coro.result_promise.?, outcome.value);

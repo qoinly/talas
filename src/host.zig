@@ -217,6 +217,28 @@ pub const Host = struct {
         return self.vm.call_value(callee, args);
     }
 
+    /// The outcome of one generator resume, backend-neutral (both VMs declare the
+    /// identical pair). `value` is OWNED by the caller.
+    pub const ResumeOutcome = struct { value: Value, done: bool };
+
+    /// Resume a suspended generator coroutine on the active backend, `send`
+    /// becoming the suspending yield's value (the resume consumes it). A throw
+    /// out of the body is staged like every re-entrant surface and propagates.
+    pub fn resume_generator(self: *Host, coro: *value.Coroutine, send: Value) !ResumeOutcome {
+        if (self.vm_reg) |vr| {
+            const r = vr.resume_coroutine(coro, send) catch |e| {
+                self.stage_thrown(e);
+                return e;
+            };
+            return .{ .value = r.value, .done = r.done };
+        }
+        const r = self.vm.resume_coroutine(coro, send) catch |e| {
+            self.stage_thrown(e);
+            return e;
+        };
+        return .{ .value = r.value, .done = r.done };
+    }
+
     /// Like call_value, but binds an EXPLICIT `this` into the callee's frame (the
     /// Function.prototype.call/apply/bind re-entry) instead of undefined. `this_val` and `args`
     /// are BORROWED (call_with_this dups what it keeps, exactly as call_value does); the returned

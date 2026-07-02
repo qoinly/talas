@@ -185,6 +185,97 @@ fn define_data(
 // one shifts the cursor - the honest array semantics, identical on both backends. A callback that
 // THROWS stops iteration (the held element ref is released). For Set, the key equals the value, so
 // the second callback argument repeats the first.
+const iter_target_key = "__talas_set_iter_target";
+const iter_index_key = "__talas_set_iter_index";
+const iter_kind_key = "__talas_set_iter_kind";
+const iter_kind_values: f64 = 0;
+const iter_kind_entries: f64 = 1;
+
+// %SetIteratorPrototype%.next: reads the live backing array each call, index-based
+// like the array iterator. keys() is values() per spec; entries yields [v, v].
+fn set_iter_next(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const heap = host.heap;
+    if (!this.is(.object)) return common.iter_result(heap, Value.undef, true);
+    const it = this.as(Object);
+    const target = it.get_named(&heap.atoms, iter_target_key);
+    if (!target.is(.object)) return common.iter_result(heap, Value.undef, true);
+    const arr = data_array(host, target) orelse
+        return common.iter_result(heap, Value.undef, true);
+    const i_f = value.to_number(it.get_named(&heap.atoms, iter_index_key));
+    if (i_f < 0 or i_f >= @as(f64, @floatFromInt(arr.items.len))) {
+        it.set_named(heap, iter_target_key, Value.undef) catch {};
+        return common.iter_result(heap, Value.undef, true);
+    }
+    const i: u32 = @intFromFloat(i_f);
+    assert(i < arr.items.len);
+    assert(i < limits.array_len_max);
+    it.set_named(heap, iter_index_key, Value.num(i_f + 1)) catch {};
+    const kind = value.to_number(it.get_named(&heap.atoms, iter_kind_key));
+    const v = arr.items[i];
+    if (kind == iter_kind_values) {
+        gc.dup(v);
+        return common.iter_result(heap, v, false);
+    }
+    const pair = heap.gpa.alloc(Value, 2) catch
+        return common.iter_result(heap, Value.undef, true);
+    gc.dup(v);
+    gc.dup(v);
+    pair[0] = v;
+    pair[1] = v;
+    const out = value.new_array(heap, pair) catch {
+        gc.drop(heap, v);
+        gc.drop(heap, v);
+        heap.gpa.free(pair);
+        return common.iter_result(heap, Value.undef, true);
+    };
+    return common.iter_result(heap, Value.ref(out), false);
+}
+
+// Build a Set iterator over `target` (a Set instance) for `kind`. The iterator
+// owns a ref on the Set; fresh owned reference, or undefined on OOM.
+fn make_set_iterator(heap: *gc.Heap, target: Value, kind: f64) Value {
+    assert(target.is(.object));
+    assert(kind >= iter_kind_values);
+    assert(kind <= iter_kind_entries);
+    const it = value.new_object(heap) catch return Value.undef;
+    gc.dup(target);
+    it.set_named(heap, iter_target_key, target) catch {
+        gc.drop(heap, target);
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, iter_index_key, Value.num(0)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, iter_kind_key, Value.num(kind)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    it.set_named(heap, "next", Value.from_native(&set_iter_next)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    value.set_well_known(heap, it, .iterator, Value.from_native(&common.iter_identity)) catch {
+        gc.drop(heap, Value.ref(it));
+        return Value.undef;
+    };
+    return Value.ref(it);
+}
+
+fn set_values(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    _ = data_array_or_throw(host, this) orelse return Value.undef;
+    return make_set_iterator(host.heap, this, iter_kind_values);
+}
+
+fn set_entries(ctx: *anyopaque, this: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    _ = data_array_or_throw(host, this) orelse return Value.undef;
+    return make_set_iterator(host.heap, this, iter_kind_entries);
+}
+
 fn set_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const arr = data_array_or_throw(host, this) orelse return Value.undef;
@@ -289,6 +380,267 @@ fn js_set_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(obj);
 }
 
+// ---- the ES2025 set operations (union/intersection/difference/...) ----
+
+// The spec's GetSetRecord: the argument must be an object exposing a numeric
+// `size`, a callable `has`, and a callable `keys`. Field values are OWNED.
+const SetLike = struct { size: f64, has: Value, keys: Value };
+
+fn get_set_record(host: *Host, other: Value) ?SetLike {
+    if (!other.is(.object) and !other.is(.array)) {
+        host.throw_error(.type_error, "set operation argument is not set-like");
+        return null;
+    }
+    const atoms = &host.heap.atoms;
+    const size_atom = atoms.intern(host.heap.gpa, "size") catch return null;
+    const size_v = host.get_property(other, size_atom) catch return null;
+    defer gc.drop(host.heap, size_v);
+    const size = value.to_number(size_v);
+    if (std.math.isNan(size) or size < 0) {
+        host.throw_error(.type_error, "set-like size is not a non-negative number");
+        return null;
+    }
+    const has_atom = atoms.intern(host.heap.gpa, "has") catch return null;
+    const has = host.get_property(other, has_atom) catch return null;
+    if (!value.is_callable(has, atoms)) {
+        gc.drop(host.heap, has);
+        host.throw_error(.type_error, "set-like has is not callable");
+        return null;
+    }
+    const keys_atom = atoms.intern(host.heap.gpa, "keys") catch return null;
+    const keys = host.get_property(other, keys_atom) catch {
+        gc.drop(host.heap, has);
+        return null;
+    };
+    if (!value.is_callable(keys, atoms)) {
+        gc.drop(host.heap, has);
+        gc.drop(host.heap, keys);
+        host.throw_error(.type_error, "set-like keys is not callable");
+        return null;
+    }
+    return .{ .size = size, .has = has, .keys = keys };
+}
+
+fn drop_set_record(host: *Host, rec: SetLike) void {
+    gc.drop(host.heap, rec.has);
+    gc.drop(host.heap, rec.keys);
+}
+
+// A fresh empty Set instance plus its backing array (borrowed from its slot).
+fn make_result_set(host: *Host) ?struct { obj: *Object, arr: *Array } {
+    const obj = value.new_object(host.heap) catch return null;
+    set_instance_proto(host, obj) catch {
+        gc.drop(host.heap, Value.ref(obj));
+        return null;
+    };
+    const arr = value.new_array(host.heap, &.{}) catch {
+        gc.drop(host.heap, Value.ref(obj));
+        return null;
+    };
+    obj.set_named(host.heap, set_data_key, Value.ref(arr)) catch {
+        gc.drop(host.heap, Value.ref(arr));
+        gc.drop(host.heap, Value.ref(obj));
+        return null;
+    };
+    return .{ .obj = obj, .arr = arr };
+}
+
+// Call the record's keys() and wrap the returned iterator for stepping. The
+// record fields stay owned by the caller.
+fn open_keys_iterator(host: *Host, other: Value, rec: *const SetLike) ?abstract_ops.IteratorRecord {
+    const it = host.call_with_this_preserve_throw(rec.keys, other, &.{}) catch return null;
+    if (value.is_primitive(it)) {
+        gc.drop(host.heap, it);
+        host.throw_error(.type_error, "set-like keys did not return an iterator");
+        return null;
+    }
+    const next_atom = host.heap.atoms.intern(host.heap.gpa, "next") catch {
+        gc.drop(host.heap, it);
+        return null;
+    };
+    const next = host.get_property(it, next_atom) catch {
+        gc.drop(host.heap, it);
+        return null;
+    };
+    return .{ .iterator = it, .next = next };
+}
+
+// True when other.has(element) is truthy; null when the call threw.
+fn setlike_has(host: *Host, other: Value, rec: *const SetLike, element: Value) ?bool {
+    const r = host.call_with_this_preserve_throw(rec.has, other, &.{element}) catch return null;
+    defer gc.drop(host.heap, r);
+    return r.is_truthy();
+}
+
+fn set_union(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ours = data_array_or_throw(host, this) orelse return Value.undef;
+    const rec = get_set_record(host, arg_at(args, 0)) orelse return Value.undef;
+    defer drop_set_record(host, rec);
+    const out = make_result_set(host) orelse return Value.undef;
+    for (ours.items) |element| {
+        arr_push(host.heap, out.arr, element) catch {
+            gc.drop(host.heap, Value.ref(out.obj));
+            return Value.undef;
+        };
+    }
+    var iter = open_keys_iterator(host, arg_at(args, 0), &rec) orelse {
+        gc.drop(host.heap, Value.ref(out.obj));
+        return Value.undef;
+    };
+    defer iter.deinit(host.heap);
+    var count: u32 = 0;
+    while (count < limits.array_len_max) : (count += 1) {
+        const step = abstract_ops.iterator_next_value(host, &iter) catch {
+            gc.drop(host.heap, Value.ref(out.obj));
+            return Value.undef;
+        };
+        const element = step orelse return Value.ref(out.obj);
+        defer gc.drop(host.heap, element);
+        const canon = normalize_key(element);
+        if (index_of(out.arr, canon) == null) {
+            arr_push(host.heap, out.arr, canon) catch {
+                gc.drop(host.heap, Value.ref(out.obj));
+                return Value.undef;
+            };
+        }
+    }
+    gc.drop(host.heap, Value.ref(out.obj));
+    host.throw_error(.range_error, "set operation exceeds the array length limit");
+    return Value.undef;
+}
+
+fn set_intersection(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ours = data_array_or_throw(host, this) orelse return Value.undef;
+    const rec = get_set_record(host, arg_at(args, 0)) orelse return Value.undef;
+    defer drop_set_record(host, rec);
+    const out = make_result_set(host) orelse return Value.undef;
+    for (ours.items) |element| {
+        const keep = setlike_has(host, arg_at(args, 0), &rec, element) orelse {
+            gc.drop(host.heap, Value.ref(out.obj));
+            return Value.undef;
+        };
+        if (!keep) continue;
+        arr_push(host.heap, out.arr, element) catch {
+            gc.drop(host.heap, Value.ref(out.obj));
+            return Value.undef;
+        };
+    }
+    return Value.ref(out.obj);
+}
+
+fn set_difference(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ours = data_array_or_throw(host, this) orelse return Value.undef;
+    const rec = get_set_record(host, arg_at(args, 0)) orelse return Value.undef;
+    defer drop_set_record(host, rec);
+    const out = make_result_set(host) orelse return Value.undef;
+    for (ours.items) |element| {
+        const drop_it = setlike_has(host, arg_at(args, 0), &rec, element) orelse {
+            gc.drop(host.heap, Value.ref(out.obj));
+            return Value.undef;
+        };
+        if (drop_it) continue;
+        arr_push(host.heap, out.arr, element) catch {
+            gc.drop(host.heap, Value.ref(out.obj));
+            return Value.undef;
+        };
+    }
+    return Value.ref(out.obj);
+}
+
+fn set_symmetric_difference(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ours = data_array_or_throw(host, this) orelse return Value.undef;
+    const rec = get_set_record(host, arg_at(args, 0)) orelse return Value.undef;
+    defer drop_set_record(host, rec);
+    const out = make_result_set(host) orelse return Value.undef;
+    for (ours.items) |element| {
+        arr_push(host.heap, out.arr, element) catch {
+            gc.drop(host.heap, Value.ref(out.obj));
+            return Value.undef;
+        };
+    }
+    var iter = open_keys_iterator(host, arg_at(args, 0), &rec) orelse {
+        gc.drop(host.heap, Value.ref(out.obj));
+        return Value.undef;
+    };
+    defer iter.deinit(host.heap);
+    var count: u32 = 0;
+    while (count < limits.array_len_max) : (count += 1) {
+        const step = abstract_ops.iterator_next_value(host, &iter) catch {
+            gc.drop(host.heap, Value.ref(out.obj));
+            return Value.undef;
+        };
+        const element = step orelse return Value.ref(out.obj);
+        defer gc.drop(host.heap, element);
+        const canon = normalize_key(element);
+        if (index_of(out.arr, canon)) |at| {
+            if (index_of(ours, canon) != null) arr_remove(host.heap, out.arr, at);
+        } else {
+            arr_push(host.heap, out.arr, canon) catch {
+                gc.drop(host.heap, Value.ref(out.obj));
+                return Value.undef;
+            };
+        }
+    }
+    gc.drop(host.heap, Value.ref(out.obj));
+    host.throw_error(.range_error, "set operation exceeds the array length limit");
+    return Value.undef;
+}
+
+fn set_is_subset_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ours = data_array_or_throw(host, this) orelse return Value.undef;
+    const rec = get_set_record(host, arg_at(args, 0)) orelse return Value.undef;
+    defer drop_set_record(host, rec);
+    if (@as(f64, @floatFromInt(ours.items.len)) > rec.size) return Value.from_bool(false);
+    for (ours.items) |element| {
+        const inside = setlike_has(host, arg_at(args, 0), &rec, element) orelse
+            return Value.undef;
+        if (!inside) return Value.from_bool(false);
+    }
+    return Value.from_bool(true);
+}
+
+fn set_is_superset_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ours = data_array_or_throw(host, this) orelse return Value.undef;
+    const rec = get_set_record(host, arg_at(args, 0)) orelse return Value.undef;
+    defer drop_set_record(host, rec);
+    if (@as(f64, @floatFromInt(ours.items.len)) < rec.size) return Value.from_bool(false);
+    var iter = open_keys_iterator(host, arg_at(args, 0), &rec) orelse return Value.undef;
+    defer iter.deinit(host.heap);
+    var count: u32 = 0;
+    while (count < limits.array_len_max) : (count += 1) {
+        const step = abstract_ops.iterator_next_value(host, &iter) catch return Value.undef;
+        const element = step orelse return Value.from_bool(true);
+        defer gc.drop(host.heap, element);
+        if (index_of(ours, normalize_key(element)) == null) return Value.from_bool(false);
+    }
+    host.throw_error(.range_error, "set operation exceeds the array length limit");
+    return Value.undef;
+}
+
+fn set_is_disjoint_from(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const ours = data_array_or_throw(host, this) orelse return Value.undef;
+    const rec = get_set_record(host, arg_at(args, 0)) orelse return Value.undef;
+    defer drop_set_record(host, rec);
+    var iter = open_keys_iterator(host, arg_at(args, 0), &rec) orelse return Value.undef;
+    defer iter.deinit(host.heap);
+    var count: u32 = 0;
+    while (count < limits.array_len_max) : (count += 1) {
+        const step = abstract_ops.iterator_next_value(host, &iter) catch return Value.undef;
+        const element = step orelse return Value.from_bool(true);
+        defer gc.drop(host.heap, element);
+        if (index_of(ours, normalize_key(element)) != null) return Value.from_bool(false);
+    }
+    host.throw_error(.range_error, "set operation exceeds the array length limit");
+    return Value.undef;
+}
+
 pub fn build_set_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
@@ -298,7 +650,18 @@ pub fn build_set_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "clear", Value.from_native(&set_clear));
     try define_getter(heap, p, "size", &set_size);
     try p.set_named(heap, "forEach", Value.from_native(&set_for_each));
-    assert(p.shape.prop_count == 6);
+    try p.set_named(heap, "values", Value.from_native(&set_values));
+    try p.set_named(heap, "keys", Value.from_native(&set_values));
+    try p.set_named(heap, "entries", Value.from_native(&set_entries));
+    try p.set_named(heap, "union", Value.from_native(&set_union));
+    try p.set_named(heap, "intersection", Value.from_native(&set_intersection));
+    try p.set_named(heap, "difference", Value.from_native(&set_difference));
+    try p.set_named(heap, "symmetricDifference", Value.from_native(&set_symmetric_difference));
+    try p.set_named(heap, "isSubsetOf", Value.from_native(&set_is_subset_of));
+    try p.set_named(heap, "isSupersetOf", Value.from_native(&set_is_superset_of));
+    try p.set_named(heap, "isDisjointFrom", Value.from_native(&set_is_disjoint_from));
+    try value.set_well_known(heap, p, .iterator, Value.from_native(&set_values));
+    assert(p.shape.prop_count == 17);
     return p;
 }
 
@@ -472,4 +835,42 @@ test "Set.prototype.forEach matches the stack oracle on both backends" {
         },
     };
     for (cases) |c| try engine_mod.expect_fn_num(ta, c.src, c.want);
+}
+
+test "Set: iterators walk values in insertion order on both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var it=new Set([7,8]).values(); String(it.next().value)", "7" },
+        .{ "var it=new Set([7,8]).keys(); it.next(); String(it.next().value)", "8" },
+        .{ "var e=new Set([9]).entries().next().value; String(e[0])+','+String(e[1])", "9,9" },
+        .{ "var it=new Set([7]).values(); it.next(); String(it.next().done)", "true" },
+        .{ "var s=new Set([5]); String(s[Symbol.iterator]().next().value)", "5" },
+        .{ "String(new Set(new Set([1,2,2])).size)", "2" },
+        .{ "var s='no'; try { new Set().values.call(5) } catch(e) { s=e.name } s", "TypeError" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Set: the ES2025 set operations combine and compare set-likes" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "String([...new Set([1,2]).union(new Set([2,3]))])", "1,2,3" },
+        .{ "String([...new Set([1,2,3]).difference(new Set([2]))])", "1,3" },
+        .{ "String([...new Set([1,2]).intersection(new Set([2,3]))])", "2" },
+        .{ "String([...new Set([1,2]).symmetricDifference(new Set([2,3]))])", "1,3" },
+        .{ "String(new Set([1]).isSubsetOf(new Set([1,2])))", "true" },
+        .{ "String(new Set([1,2]).isSupersetOf(new Set([1])))", "true" },
+        .{ "String(new Set([1]).isDisjointFrom(new Set([2])))", "true" },
+        .{ "String(new Set([1]).isDisjointFrom(new Set([1])))", "false" },
+        .{ "String(new Set([1]).union(new Set([1])).size)", "1" },
+        .{ "var s='no'; try { new Set([1]).union(5) } catch(e) { s=e.name } s", "TypeError" },
+        .{
+            "var s='no'; try { new Set([1]).union({size:NaN,has:function(){}," ++
+                "keys:function(){}}) } catch(e) { s=e.name } s",
+            "TypeError",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

@@ -19,6 +19,7 @@ pub const Error = error{
     TooManyAtoms,
     PropertyCountExceeded,
     TooManyShapes,
+    TooManySymbolKeys,
     OutOfMemory,
 };
 
@@ -338,6 +339,7 @@ fn write_object(
     var i: u32 = 0;
     while (i < n) : (i += 1) {
         if (flags[i] & value.attr_enumerable == 0) continue; // non-enumerable: omitted
+        if (value.is_symbol_key(keys[i])) continue; // symbol-keyed: omitted per spec
         const val = obj.slots[i];
         // An undefined or function-valued own property is omitted (spec behavior).
         if (val.is(.undef) or val.is(.native) or val.is(.closure)) continue;

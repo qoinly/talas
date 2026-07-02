@@ -177,6 +177,17 @@ const BoxScan = struct {
             .sequence => |exprs| for (exprs) |e| try self.walk_expr(e, d + 1),
             .array_rest => |ar| try self.walk_expr(ar.source, d + 1),
             .obj_rest => |src| try self.walk_expr(src, d + 1),
+            .dstr_open => |src| try self.walk_expr(src, d + 1),
+            .dstr_elem => |at| try self.walk_expr(at.source, d + 1),
+            .dstr_rest => |at| try self.walk_expr(at.source, d + 1),
+            .iter_step => |at| {
+                try self.walk_expr(at.state, d + 1);
+                try self.walk_expr(at.index, d + 1);
+            },
+            .spread => |src| try self.walk_expr(src, d + 1),
+            .yield_star => |src| try self.walk_expr(src, d + 1),
+            .delegate_open => |src| try self.walk_expr(src, d + 1),
+            .delegate_step => |src| try self.walk_expr(src, d + 1),
             .destructure_assign => |da| {
                 try self.walk_expr(da.value, d + 1);
                 try self.walk_pattern(da.pattern, d + 1);
@@ -396,6 +407,15 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         },
         .array_rest => |ar| references_arguments_expr(ar.source, d + 1),
         .obj_rest => |src| references_arguments_expr(src, d + 1),
+        .dstr_open => |src| references_arguments_expr(src, d + 1),
+        .dstr_elem => |at| references_arguments_expr(at.source, d + 1),
+        .dstr_rest => |at| references_arguments_expr(at.source, d + 1),
+        .iter_step => |at| (try references_arguments_expr(at.state, d + 1)) or
+            (try references_arguments_expr(at.index, d + 1)),
+        .spread => |src| references_arguments_expr(src, d + 1),
+        .yield_star => |src| references_arguments_expr(src, d + 1),
+        .delegate_open => |src| references_arguments_expr(src, d + 1),
+        .delegate_step => |src| references_arguments_expr(src, d + 1),
         .destructure_assign => |da| references_arguments_expr(da.value, d + 1),
         .new_ => |n| blk: {
             if (try references_arguments_expr(n.callee, d + 1)) break :blk true;
@@ -1096,8 +1116,27 @@ const Compiler = struct {
                 .global => try self.emit(.load_global, try self.add_constant(.{ .bytes = name })),
             },
             .array => |elems| {
-                for (elems) |elem| try self.compile_expr(elem, depth + 1);
-                try self.emit(.make_array, @intCast(elems.len));
+                var has_spread = false;
+                for (elems) |elem| {
+                    if (elem.* == .spread) has_spread = true;
+                }
+                if (!has_spread) {
+                    for (elems) |elem| try self.compile_expr(elem, depth + 1);
+                    try self.emit(.make_array, @intCast(elems.len));
+                } else {
+                    // A spread-bearing literal builds empty then appends per
+                    // element, splicing each spread through the iterator protocol.
+                    try self.emit(.make_array, 0);
+                    for (elems) |elem| {
+                        if (elem.* == .spread) {
+                            try self.compile_expr(elem.spread, depth + 1);
+                            try self.emit(.arr_extend, 0);
+                        } else {
+                            try self.compile_expr(elem, depth + 1);
+                            try self.emit(.arr_push, 0);
+                        }
+                    }
+                }
             },
             .member => |m| {
                 try self.compile_expr(m.object, depth + 1);
@@ -1118,6 +1157,36 @@ const Compiler = struct {
             .obj_rest => |source| {
                 try self.compile_expr(source, depth + 1);
                 try self.emit(.obj_rest, 0);
+            },
+            // A spread element is consumed by the array-literal builder; anywhere
+            // else it is out of the expression grammar.
+            .spread => return error.Unimplemented,
+            // A yield* outside statement position has no lowering context.
+            .yield_star => return error.Unimplemented,
+            .dstr_open => |source| {
+                try self.compile_expr(source, depth + 1);
+                try self.emit(.dstr_open, 0);
+            },
+            .delegate_open => |source| {
+                try self.compile_expr(source, depth + 1);
+                try self.emit(.delegate_open, 0);
+            },
+            .delegate_step => |source| {
+                try self.compile_expr(source, depth + 1);
+                try self.emit(.delegate_step, 0);
+            },
+            .dstr_elem => |at| {
+                try self.compile_expr(at.source, depth + 1);
+                try self.emit(.dstr_elem, at.start);
+            },
+            .dstr_rest => |at| {
+                try self.compile_expr(at.source, depth + 1);
+                try self.emit(.dstr_rest, at.start);
+            },
+            .iter_step => |at| {
+                try self.compile_expr(at.state, depth + 1);
+                try self.compile_expr(at.index, depth + 1);
+                try self.emit(.iter_step, 0);
             },
             // A destructuring assignment is lowered to a block at statement position; a residual
             // one (used as a nested sub-expression value) has no codegen.
@@ -1393,7 +1462,9 @@ const Compiler = struct {
             .param_count = @intCast(func.params.len),
             .capture_count = @intCast(sub.captures.items.len),
             .arguments_slot = arguments_slot,
-            .is_generator = is_gen,
+            // The syntactic flag: an async generator is both (the runtime call
+            // paths check is_async first; body lowering keyed on is_gen already ran).
+            .is_generator = func.is_generator,
             .is_async = func.is_async,
         };
         const proto_index = try self.add_proto(proto);

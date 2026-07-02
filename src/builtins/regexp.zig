@@ -1242,22 +1242,7 @@ fn regexp_iter_identity(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return this;
 }
 
-fn iter_result(heap: *gc.Heap, v: Value, done: bool) Value {
-    const o = value.new_object(heap) catch {
-        gc.drop(heap, v);
-        return Value.undef;
-    };
-    o.set_named(heap, "value", v) catch {
-        gc.drop(heap, v); // set keeps the caller's ref on its error path
-        gc.drop(heap, Value.ref(o));
-        return Value.undef;
-    };
-    o.set_named(heap, "done", Value.from_bool(done)) catch {
-        gc.drop(heap, Value.ref(o)); // v already transferred into o
-        return Value.undef;
-    };
-    return Value.ref(o);
-}
+const iter_result = common.iter_result;
 
 fn iter_finish(host: *Host, it: *Object) Value {
     it.set_named(host.heap, iter_done_key, Value.from_bool(true)) catch {};
@@ -1332,7 +1317,7 @@ pub fn match_all_impl(host: *Host, re: *Object, input: []const u8) Value {
         gc.drop(heap, Value.ref(it));
         return Value.undef;
     };
-    it.set_named(heap, "Symbol.iterator", Value.from_native(&regexp_iter_identity)) catch {
+    value.set_well_known(heap, it, .iterator, Value.from_native(&regexp_iter_identity)) catch {
         gc.drop(heap, Value.ref(it));
         return Value.undef;
     };
@@ -1391,11 +1376,11 @@ pub fn build_regexp_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "exec", Value.from_native(&regexp_exec));
     try p.set_named(heap, "test", Value.from_native(&regexp_test));
     try p.set_named(heap, "toString", Value.from_native(&regexp_to_string));
-    try p.set_named(heap, "Symbol.match", Value.from_native(&regexp_symbol_match));
-    try p.set_named(heap, "Symbol.search", Value.from_native(&regexp_symbol_search));
-    try p.set_named(heap, "Symbol.split", Value.from_native(&regexp_symbol_split));
-    try p.set_named(heap, "Symbol.replace", Value.from_native(&regexp_symbol_replace));
-    try p.set_named(heap, "Symbol.matchAll", Value.from_native(&regexp_symbol_match_all));
+    try value.set_well_known(heap, p, .match, Value.from_native(&regexp_symbol_match));
+    try value.set_well_known(heap, p, .search, Value.from_native(&regexp_symbol_search));
+    try value.set_well_known(heap, p, .split, Value.from_native(&regexp_symbol_split));
+    try value.set_well_known(heap, p, .replace, Value.from_native(&regexp_symbol_replace));
+    try value.set_well_known(heap, p, .match_all, Value.from_native(&regexp_symbol_match_all));
     try define_accessor(heap, p, "source", Value.from_native(&regexp_source_get));
     try define_accessor(heap, p, "flags", Value.from_native(&regexp_flags_get));
     try define_accessor(heap, p, "global", Value.from_native(&regexp_global_get));

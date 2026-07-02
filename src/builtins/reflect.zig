@@ -190,10 +190,21 @@ fn reflect_own_keys(ctx: *anyopaque, _: Value, args: []const Value) Value {
     if (n == 0) return empty_array(host.heap);
     assert(n <= limits.property_count_max);
     const atoms = host.arena.alloc(u32, n) catch return Value.undef; // slot-order scratch
-    _ = value.own_atoms(obj, atoms);
-    const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+    const raw = value.own_atoms(obj, atoms);
+    // String keys only: symbol keys and the NUL-prefixed engine-internal
+    // sentinels are not valid string property names here.
+    var count: u32 = 0;
+    for (atoms[0..raw]) |a| {
+        if (value.is_symbol_key(a)) continue;
+        const nm = host.heap.atoms.name(a);
+        if (nm.len != 0 and nm[0] == 0) continue;
+        atoms[count] = a;
+        count += 1;
+    }
+    if (count == 0) return empty_array(host.heap);
+    const items = host.heap.gpa.alloc(Value, count) catch return Value.undef;
     var built: u32 = 0;
-    for (atoms, 0..) |a, i| {
+    for (atoms[0..count], 0..) |a, i| {
         const s = value.new_string(host.heap, host.heap.atoms.name(a)) catch
             return unwind_items(host.heap, items, built);
         items[i] = Value.ref(s);

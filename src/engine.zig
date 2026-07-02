@@ -30,6 +30,7 @@ const boolean_b = @import("builtins/boolean.zig");
 const symbol_b = @import("builtins/symbol.zig");
 const date_b = @import("builtins/date.zig");
 const regexp_b = @import("builtins/regexp.zig");
+const generator_b = @import("builtins/generator.zig");
 const function_b = @import("builtins/function.zig");
 const error_b = @import("builtins/error.zig");
 const set_b = @import("builtins/set.zig");
@@ -594,6 +595,17 @@ pub const Engine = struct {
             defer self.tick_fuel = vr.fuel;
             gc.dup(arg); // resume_coroutine consumes the sent value
             break :outcome vr.resume_coroutine(coro, arg) catch |err| {
+                if (err == error.Thrown) {
+                    // The awaited body threw: its result promise rejects with the
+                    // carried value; the drain itself continues normally.
+                    const reason = vr.pending_exception;
+                    vr.pending_exception = Value.undef;
+                    defer gc.drop(&self.heap, reason);
+                    if (coro.result_promise) |rp| {
+                        try job.reject(&self.heap, &self.jobs, rp, reason);
+                    }
+                    return;
+                }
                 self.err_message = vr.err_message orelse error_what_reg(err);
                 // A register resume can only reach the Unimplemented edge through an
                 // out-of-subset coroutine method/call_value; surface it as not-callable so
@@ -615,6 +627,15 @@ pub const Engine = struct {
             defer self.tick_fuel = vm.fuel;
             gc.dup(arg); // resume_coroutine consumes the sent value
             break :outcome vm.resume_coroutine(coro, arg) catch |err| {
+                if (err == error.Thrown) {
+                    const reason = vm.pending_exception;
+                    vm.pending_exception = Value.undef;
+                    defer gc.drop(&self.heap, reason);
+                    if (coro.result_promise) |rp| {
+                        try job.reject(&self.heap, &self.jobs, rp, reason);
+                    }
+                    return;
+                }
                 self.err_message = vm.err_message orelse error_what(err);
                 return err;
             };
@@ -2221,6 +2242,10 @@ pub fn register_date(engine: *Engine) !void {
 
 /// Registers the minimal `RegExp` global constructor. Pattern matching is out of subset; the
 /// surface exists so truthy/object identity and prototype checks behave like JS.
+pub fn register_generator(engine: *Engine) !void {
+    try generator_b.register_generator(&engine.heap);
+}
+
 pub fn register_regexp(engine: *Engine) !void {
     try regexp_b.register_regexp(&engine.globals, &engine.heap);
 }
@@ -2303,6 +2328,7 @@ const std_registrars = .{
     register_symbol,
     register_date,
     register_regexp,
+    register_generator,
     register_error,
     register_set,
     register_map,
@@ -4226,19 +4252,14 @@ test "register backend: set_prop evaluates the object before the value (eval ord
     try expect_same_completion(oracle.completion(), reg.completion());
 }
 
-test "register backend: a generator method is rejected cleanly; a plain generator call works" {
+test "register backend: a generator method call builds a coroutine like a plain call" {
     const ta = std.testing.allocator;
-    // A generator/async closure reached as a method (o.gen()) is not built into an iterator by
-    // this backend; it is rejected with a clean NotCallable, never entering a suspendable body
-    // without a coroutine. A plain-call generator IS supported - it builds a coroutine object.
+    // A generator/async closure reached as a method (o.gen()) re-shapes the call window and
+    // builds the coroutine, exactly like a plain call; both spellings yield an iterator object.
     var reg = try Engine.init(ta);
     defer reg.deinit();
-    // run_register surfaces the raw Unimplemented; the comptime-flag run path maps it to the
-    // RunError-typed NotCallable (where the shared job drain cannot carry Unimplemented).
-    try std.testing.expectError(
-        error.Unimplemented,
-        reg.run_register("var o = {gen: function*(){ yield 1; }}; o.gen();"),
-    );
+    try reg.run_register("var o = {gen: function*(){ yield 1; }}; typeof o.gen();");
+    try std.testing.expectEqualStrings("object", reg.completion().as(value.String).bytes);
     var ok = try Engine.init(ta);
     defer ok.deinit();
     try ok.run_register("var g = function*(){ yield 1; }; typeof g();");
@@ -4688,4 +4709,53 @@ test "re-entrant capture through a native method's call is leak-clean on both ba
         .{ .src = "var f=[10,20,30].indexOf.bind([10,20,30]);f(10)+f(20)+f(30)", .want = 3 },
     };
     for (cases) |c| try expect_fn_num(ta, c.src, c.want);
+}
+
+test "destructuring: an iterable source drains through the iterator protocol" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var [a,b] = new Set([7,8]); String(a)+','+String(b)", "7,8" },
+        .{ "var [k] = new Map([[1,2]]).keys(); String(k)", "1" },
+        .{ "var [a,b] = 'xy'; a+b", "xy" },
+        .{ "var [x, ...r] = [1,2,3]; String(x)+':'+String(r.length)", "1:2" },
+        .{ "var [a=9] = new Set([]); String(a)", "9" },
+        .{ "var s='no'; try { var [a] = 5; } catch(e) { s=e.name } s", "TypeError" },
+        .{ "var s='no'; try { var [a] = {}; } catch(e) { s=e.name } s", "TypeError" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "for-of: iterates arrays, strings, generators, and map entries" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var s=''; for (var x of [1,2,3]) s+=x; s", "123" },
+        .{ "var s=''; for (var c of 'ab') s+=c; s", "ab" },
+        .{ "function* g(){ yield 5; yield 6; } var s=''; for (var v of g()) s+=v; s", "56" },
+        .{ "var s=''; for (var [k,v] of new Map([[1,2],[3,4]])) s+=k+':'+v+';'; s", "1:2;3:4;" },
+        .{ "var s=''; for (var x of new Set([7,8])) s+=x; s", "78" },
+        .{ "var s=0; for (var x of [1,2,3]) { if (x===2) continue; s+=x; } String(s)", "4" },
+        .{ "var s=''; for (var x of [1,2,3]) { if (x===2) break; s+=x; } s", "1" },
+        .{ "var y; var s=''; for (y of [7,9]) s+=y; s", "79" },
+        .{ "var s='no'; try { for (var q of 5) {} } catch(e){ s=e.name } s", "TypeError" },
+        .{ "var s='no'; try { for (var q of null) {} } catch(e){ s=e.name } s", "TypeError" },
+        .{ "var s=''; for (var x of []) s+='x'; s+'end'", "end" },
+        .{ "var s=''; for (var i=0; i<2; i=i+1) s+=i; s", "01" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "spread: array literals splice iterables through the protocol" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "String([1, ...[2,3], 4])", "1,2,3,4" },
+        .{ "String([...new Set([7,8])])", "7,8" },
+        .{ "function* g(){ yield 1; yield 2; } String([...g()])", "1,2" },
+        .{ "String([...'ab'])", "a,b" },
+        .{ "String([...[]])", "" },
+        .{ "String([...[1], ...[2]])", "1,2" },
+        .{ "var x, r; [x, ...r] = [1,2,3]; String(x)+':'+String(r)", "1:2,3" },
+        .{ "var s='no'; try { [...5] } catch(e){ s=e.name } s", "TypeError" },
+        .{ "var s='no'; try { [...null] } catch(e){ s=e.name } s", "TypeError" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }

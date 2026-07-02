@@ -295,7 +295,7 @@ pub fn build_function_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "apply", Value.from_native(&function_apply));
     try p.set_named(heap, "bind", Value.from_native(&function_bind));
     try p.set_named(heap, "toString", Value.from_native(&function_to_string));
-    const has_instance = try heap.atoms.intern(heap.gpa, "Symbol.hasInstance");
+    const has_instance = try value.well_known_key(heap, .has_instance);
     try value.define(heap, p, has_instance, Value.from_native(&function_has_instance), 0);
     assert(p.shape.prop_count == 5);
     return p;

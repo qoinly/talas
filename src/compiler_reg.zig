@@ -121,6 +121,8 @@ fn dst_is_reg(op: ROp) bool {
         .r_store_global, .r_jump, .r_jump_if_false, .r_jump_if_true, .r_halt, .r_return => false,
         // r_pop_handler/r_throw carry no dst; r_push_handler's dst IS the catch-binding register.
         .r_pop_handler, .r_throw => false,
+        // The array-append ops mutate reg[a] in place and carry no dst.
+        .r_arr_push, .r_arr_extend => false,
         else => true,
     };
 }
@@ -150,7 +152,10 @@ fn b_is_reg(op: ROp) bool {
         .r_jump_if_false, .r_jump_if_true => false,
         .r_yield, .r_await => false,
         // r_array_rest's b is the start index (an immediate); r_obj_rest's b is unused.
-        .r_array_rest, .r_obj_rest => false,
+        .r_array_rest, .r_obj_rest, .r_dstr_open, .r_dstr_elem, .r_dstr_rest => false,
+        .r_delegate_open, .r_delegate_step => false,
+        .r_iter_step => true,
+        .r_arr_push, .r_arr_extend => true,
         // r_delete_prop's b is the property-IC site carrying the atom; r_delete_index's b is
         // the key register.
         .r_delete_prop => false,
@@ -756,6 +761,48 @@ const RegCompiler = struct {
                 try self.emit(.r_obj_rest, dst, s, 0);
                 self.free_to(save);
             },
+            // A spread element is consumed by the array-literal builder; anywhere
+            // else it is out of the expression grammar.
+            .spread => return error.Unimplemented,
+            // A yield* outside statement position has no lowering context.
+            .yield_star => return error.Unimplemented,
+            .delegate_open => |source| {
+                const save = self.free_reg;
+                const s = try self.operand_reg(source, null, depth + 1);
+                try self.emit(.r_delegate_open, dst, s, 0);
+                self.free_to(save);
+            },
+            .delegate_step => |source| {
+                const save = self.free_reg;
+                const s = try self.operand_reg(source, null, depth + 1);
+                try self.emit(.r_delegate_step, dst, s, 0);
+                self.free_to(save);
+            },
+            .dstr_open => |source| {
+                const save = self.free_reg;
+                const s = try self.operand_reg(source, null, depth + 1);
+                try self.emit(.r_dstr_open, dst, s, 0);
+                self.free_to(save);
+            },
+            .dstr_elem => |at| {
+                const save = self.free_reg;
+                const s = try self.operand_reg(at.source, null, depth + 1);
+                try self.emit(.r_dstr_elem, dst, s, @intCast(at.start));
+                self.free_to(save);
+            },
+            .dstr_rest => |at| {
+                const save = self.free_reg;
+                const s = try self.operand_reg(at.source, null, depth + 1);
+                try self.emit(.r_dstr_rest, dst, s, @intCast(at.start));
+                self.free_to(save);
+            },
+            .iter_step => |at| {
+                const save = self.free_reg;
+                const s = try self.operand_reg(at.state, null, depth + 1);
+                const i = try self.operand_reg(at.index, null, depth + 1);
+                try self.emit(.r_iter_step, dst, s, i);
+                self.free_to(save);
+            },
             // A destructuring assignment is lowered to a block at statement position; a residual
             // one (a nested sub-expression value) has no codegen.
             .destructure_assign => return error.Unimplemented,
@@ -952,6 +999,11 @@ const RegCompiler = struct {
         dst: u32,
         depth: u32,
     ) Error!void {
+        var has_spread = false;
+        for (elems) |elem| {
+            if (elem.* == .spread) has_spread = true;
+        }
+        if (has_spread) return self.compile_array_spread_to(elems, dst, depth);
         const save = self.free_reg;
         if (dst == self.free_reg) _ = try self.reserve_reg();
         const base = self.free_reg;
@@ -963,6 +1015,34 @@ const RegCompiler = struct {
         assert(arr != dst); // a distinct build register, so the closing r_mov to dst is sound
         try self.emit(.r_make_array, arr, base, @intCast(elems.len));
         try self.emit(.r_mov, dst, arr, 0); // drop-old(dst) happens AFTER the build, not before
+        self.free_to(save);
+    }
+
+    // A spread-bearing array literal: build empty into a temp, append per
+    // element (splicing spreads through the iterator protocol), then move to
+    // dst - the same drop-old-after-build discipline as compile_array_to.
+    fn compile_array_spread_to(
+        self: *RegCompiler,
+        elems: []const *ast.Expr,
+        dst: u32,
+        depth: u32,
+    ) Error!void {
+        const save = self.free_reg;
+        if (dst == self.free_reg) _ = try self.reserve_reg();
+        const arr = try self.reserve_reg();
+        try self.emit(.r_make_array, arr, 0, 0);
+        for (elems) |elem| {
+            const vsave = self.free_reg;
+            if (elem.* == .spread) {
+                const v = try self.operand_reg(elem.spread, null, depth + 1);
+                try self.emit(.r_arr_extend, 0, arr, v);
+            } else {
+                const v = try self.operand_reg(elem, null, depth + 1);
+                try self.emit(.r_arr_push, 0, arr, v);
+            }
+            self.free_to(vsave);
+        }
+        try self.emit(.r_mov, dst, arr, 0);
         self.free_to(save);
     }
 
@@ -1303,7 +1383,10 @@ const RegCompiler = struct {
             &sub,
             @intCast(func.params.len),
             arguments_slot,
-            is_gen,
+            // The proto keeps the SYNTACTIC generator flag (an async generator is
+            // both), so the runtime can tell an async generator from an async
+            // function; body lowering still keys on is_gen (async wins there).
+            func.is_generator,
             func.is_async,
             dst,
         );

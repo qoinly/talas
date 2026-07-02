@@ -23,15 +23,6 @@ const Globals = host_iface.Globals;
 
 const arg_at = common.arg_at;
 
-// The well-known symbols, each a distinct unique symbol value hung off the Symbol global. The list
-// is the complete standard set, including `matchAll` and the resource-management symbols.
-const well_known = [_][]const u8{
-    "iterator",    "asyncIterator", "hasInstance",  "toPrimitive",
-    "toStringTag", "species",       "match",        "matchAll",
-    "replace",     "search",        "split",        "isConcatSpreadable",
-    "unscopables", "dispose",       "asyncDispose",
-};
-
 // Symbol(desc): a fresh unique symbol. An undefined description yields a symbol with no
 // description; any other description is ToString-coerced through the shared sec.7.1.17 abstract op
 // (so an object runs its user toString/valueOf in spec order and a throwing one PROPAGATES, where
@@ -179,12 +170,15 @@ pub fn build_symbol(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(proto)); // set keeps the caller's ref on its error path
         return err;
     };
-    for (well_known) |name| {
-        var buf: [32]u8 = undefined;
-        const desc = std.fmt.bufPrint(&buf, "Symbol.{s}", .{name}) catch unreachable;
-        const sym = try value.new_symbol(heap, desc); // ref 1, transferred to the slot
-        value.mark_well_known_symbol(sym, sym.desc.?);
-        o.set_named(heap, name, Value.ref(sym)) catch |err| {
+    inline for (@typeInfo(value.WellKnown).@"enum".fields) |field| {
+        const which: value.WellKnown = @enumFromInt(field.value);
+        // The heap singleton cell, shared with every intrinsic install site, so
+        // Symbol.iterator here IS the key Array.prototype's methods live under.
+        const sym = try value.well_known_symbol(heap, which);
+        const full = which.desc();
+        assert(std.mem.startsWith(u8, full, "Symbol."));
+        gc.dup(Value.ref(sym)); // the Symbol global's slot owns its own ref
+        o.set_named(heap, full["Symbol.".len..], Value.ref(sym)) catch |err| {
             gc.drop(heap, Value.ref(sym));
             return err;
         };
@@ -196,7 +190,7 @@ pub fn build_symbol(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(o));
         return err;
     };
-    assert(o.shape.prop_count == 4 + well_known.len);
+    assert(o.shape.prop_count == 4 + value.WellKnown.count);
     return o;
 }
 
