@@ -593,6 +593,23 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .private_get => {
+                const key = self.pop();
+                const obj = self.pop();
+                defer gc.drop(self.heap, obj);
+                defer gc.drop(self.heap, key);
+                assert(self.host.pending_error.is(.undef));
+                const atom_id = abstract_ops.private_brand(self.host, obj, key) orelse
+                    return self.raise_pending();
+                self.push(try self.get_property(obj, atom_id));
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .private_set => {
+                try self.exec_private_set();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .super_forward => {
                 try self.exec_super_forward(frame);
                 inst = self.step(frame);
@@ -1433,6 +1450,28 @@ pub const Vm = struct {
             gc.drop(self.heap, r);
         }
         self.push(Value.undef);
+    }
+
+    // The brand-checked private store obj.#x = value: the key must already be
+    // branded on the receiver (never created here); pushes the value as the
+    // assignment's result.
+    fn exec_private_set(self: *Vm) Error!void {
+        const v = self.pop();
+        const key = self.pop();
+        const obj = self.pop();
+        defer gc.drop(self.heap, obj);
+        defer gc.drop(self.heap, key);
+        assert(self.host.pending_error.is(.undef));
+        _ = abstract_ops.private_brand(self.host, obj, key) orelse {
+            gc.drop(self.heap, v);
+            return self.raise_pending();
+        };
+        abstract_ops.set_computed(self.host, obj, key, v);
+        if (!self.host.pending_error.is(.undef)) {
+            gc.drop(self.heap, v);
+            return self.raise_pending();
+        }
+        self.push(v);
     }
 
     // The computed store target[key] = value, delegated to the shared abstract

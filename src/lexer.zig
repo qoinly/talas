@@ -20,6 +20,8 @@ pub const Span = struct { kind: TokenKind, start: u32, len: u32 };
 
 pub const TokenKind = enum {
     ident,
+    // A `#name` private identifier (a class-body private member reference).
+    private_name,
     number,
     string,
     kw_var,
@@ -200,6 +202,7 @@ const Lexer = struct {
             '>' => return self.read_gt(),
             '!' => return self.read_bang(),
             '"', '\'' => return self.read_string(c),
+            '#' => return self.read_private(),
             else => {},
         }
         if (std.ascii.isDigit(c)) return self.read_number();
@@ -387,6 +390,19 @@ const Lexer = struct {
             return .{ .kind = .or_or };
         }
         return self.read_op_eq(.pipe, .pipe_eq);
+    }
+
+    // `#name`: a private identifier; the token text is the bare name (no `#`).
+    fn read_private(self: *Lexer) Error!Token {
+        assert(self.source[self.pos] == '#');
+        self.pos += 1;
+        if (self.pos >= self.len or !is_ident_start(self.source[self.pos])) {
+            return error.UnexpectedChar;
+        }
+        const start = self.pos;
+        while (self.pos < self.len and is_ident_part(self.source[self.pos])) self.pos += 1;
+        assert(self.pos > start);
+        return .{ .kind = .private_name, .text = self.source[start..self.pos] };
     }
 
     fn read_ident(self: *Lexer) Token {

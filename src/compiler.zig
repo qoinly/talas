@@ -161,6 +161,11 @@ const BoxScan = struct {
             },
             .unary => |u| try self.walk_expr(u.operand, d + 1),
             .member => |m| try self.walk_expr(m.object, d + 1),
+            .private_member => |m| try self.walk_expr(m.object, d + 1),
+            .private_set => |sp| {
+                try self.walk_expr(sp.object, d + 1);
+                try self.walk_expr(sp.value, d + 1);
+            },
             .index => |x| {
                 try self.walk_expr(x.object, d + 1);
                 try self.walk_expr(x.key, d + 1);
@@ -414,6 +419,9 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
             (try references_arguments_expr(sp.value, d + 1)),
         .unary => |u| references_arguments_expr(u.operand, d + 1),
         .member => |m| references_arguments_expr(m.object, d + 1),
+        .private_member => |m| references_arguments_expr(m.object, d + 1),
+        .private_set => |sp| (try references_arguments_expr(sp.object, d + 1)) or
+            (try references_arguments_expr(sp.value, d + 1)),
         .index => |x| (try references_arguments_expr(x.object, d + 1)) or
             (try references_arguments_expr(x.key, d + 1)),
         .call => |c| blk: {
@@ -1270,6 +1278,17 @@ const Compiler = struct {
                 try self.compile_expr(sp.object, depth + 1);
                 try self.compile_expr(sp.value, depth + 1);
                 try self.emit(.set_prop, try self.add_prop_site(sp.name));
+            },
+            .private_member => |m| {
+                try self.compile_expr(m.object, depth + 1);
+                try self.emit(.make_string, try self.add_constant(.{ .bytes = m.name }));
+                try self.emit(.private_get, 0);
+            },
+            .private_set => |sp| {
+                try self.compile_expr(sp.object, depth + 1);
+                try self.emit(.make_string, try self.add_constant(.{ .bytes = sp.name }));
+                try self.compile_expr(sp.value, depth + 1);
+                try self.emit(.private_set, 0);
             },
             .set_index => |si| {
                 try self.compile_expr(si.object, depth + 1);

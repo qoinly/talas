@@ -98,6 +98,10 @@ const Parser = struct {
     // (a source temp, a nested sub-source, an object-rest scratch). Each name leads with a
     // space, which no lexer identifier can, so it never collides with a user binding.
     synth_count: u32 = 0,
+    // Private-name mangling: each class OCCURRENCE gets a serial at parse time;
+    // private_serial is the enclosing class body's serial (0 = outside any).
+    class_count: u32 = 0,
+    private_serial: u32 = 0,
 
     fn peek(self: *const Parser) Token {
         assert(self.pos < self.tokens.len);
@@ -549,6 +553,10 @@ const Parser = struct {
     // parse_class_decl below).
     fn parse_class_tail(self: *Parser) Error!*const ast.Expr.Class {
         self.has_functions = true;
+        self.class_count += 1;
+        const outer_serial = self.private_serial;
+        self.private_serial = self.class_count;
+        defer self.private_serial = outer_serial;
         var name: ?[]const u8 = null;
         if (self.peek().kind == .ident) name = self.advance().text;
         var heritage: ?*ast.Expr = null;
@@ -629,6 +637,7 @@ const Parser = struct {
             }
             switch (key_tok.kind) {
                 .number, .string, .ident => key = key_tok.text,
+                .private_name => key = try self.private_key(key_tok.text),
                 else => {
                     // A reserved word is a valid member name (`delete(){}`).
                     if (key_tok.text.len == 0) return error.UnexpectedToken;
@@ -671,7 +680,10 @@ const Parser = struct {
                 self.err_pos = key_tok.pos;
                 return error.UnexpectedToken;
             }
-            key = key_tok.text;
+            key = if (key_tok.kind == .private_name)
+                try self.private_key(key_tok.text)
+            else
+                key_tok.text;
         }
         const m = try self.parse_method_value(false, false);
         const arity = m.func.params.len;
@@ -724,7 +736,23 @@ const Parser = struct {
                     // A static field is a plain enumerable-by-default own
                     // property of the constructor (spec: writable/enumerable/
                     // configurable), stored after the methods in source order.
+                    // A PRIVATE static field defines hidden (the brand lives
+                    // on the constructor itself).
                     if (m.computed != null) return error.UnexpectedToken;
+                    if (m.key.len > 0 and m.key[0] == 0) {
+                        const cm = try self.arena.create(ast.Expr.ClassMember);
+                        cm.* = .{
+                            .target = try self.mk_ident(bind_name),
+                            .key = m.key,
+                            .computed = null,
+                            .kind = .method,
+                            .value = m.value,
+                        };
+                        try out.append(self.arena, .{
+                            .expr = try self.new_expr(.{ .class_member = cm }),
+                        });
+                        continue;
+                    }
                     const store = try self.mk_set_prop(
                         try self.mk_ident(bind_name),
                         m.key,
@@ -773,7 +801,24 @@ const Parser = struct {
         var field_inits: std.ArrayList(ast.Stmt) = .empty;
         for (cls.members) |m| {
             if (m.kind != .field or m.is_static) continue;
-            if (m.computed != null) return error.UnexpectedToken; // residual until fields land fully
+            // residual until computed fields land fully
+            if (m.computed != null) return error.UnexpectedToken;
+            if (m.key.len > 0 and m.key[0] == 0) {
+                // A private field is a hidden non-enumerable define on the
+                // instance (the brand), never a plain enumerable store.
+                const cm = try self.arena.create(ast.Expr.ClassMember);
+                cm.* = .{
+                    .target = try self.new_expr(.this_),
+                    .key = m.key,
+                    .computed = null,
+                    .kind = .method,
+                    .value = m.value,
+                };
+                try field_inits.append(self.arena, .{
+                    .expr = try self.new_expr(.{ .class_member = cm }),
+                });
+                continue;
+            }
             const store = try self.mk_set_prop(try self.new_expr(.this_), m.key, m.value);
             try field_inits.append(self.arena, .{ .expr = store });
         }
@@ -899,6 +944,16 @@ const Parser = struct {
 
     // A unique synthetic binding name. The leading space cannot start a lexer identifier, so
     // it never collides with a user binding (and each call's counter keeps them distinct).
+    // The mangled hidden key for `#name` in the CURRENT class body: a NUL
+    // lead byte (unreachable by property lookup on ordinary string keys in
+    // practice) + the per-class-occurrence serial, so two classes' #x never
+    // collide. Outside a class body a private name is a syntax error.
+    fn private_key(self: *Parser, name: []const u8) Error![]const u8 {
+        if (self.private_serial == 0) return error.UnexpectedToken;
+        assert(name.len > 0);
+        return std.fmt.allocPrint(self.arena, "\x00#{d}:{s}", .{ self.private_serial, name });
+    }
+
     fn synth_name(self: *Parser) Error![]const u8 {
         const n = self.synth_count;
         self.synth_count += 1;
@@ -937,6 +992,11 @@ const Parser = struct {
                 const si = try self.arena.create(ast.Expr.SetIndex);
                 si.* = .{ .object = ix.object, .key = ix.key, .value = value };
                 return self.new_expr(.{ .set_index = si });
+            },
+            .private_member => |m| {
+                const sp = try self.arena.create(ast.Expr.SetProp);
+                sp.* = .{ .object = m.object, .name = m.name, .value = value };
+                return self.new_expr(.{ .private_set = sp });
             },
             else => return error.UnexpectedToken,
         }
@@ -1254,7 +1314,7 @@ const Parser = struct {
         }
         if (self.peek().kind == .assign) {
             switch (left.*) {
-                .ident, .member, .index => {},
+                .ident, .member, .index, .private_member => {},
                 // An array/object LHS is a destructuring-assignment pattern, not a plain target.
                 .array, .object => return self.finish_destructure_assign(left, depth),
                 else => return error.UnexpectedToken,
@@ -1269,7 +1329,7 @@ const Parser = struct {
         // operands, a documented divergence.
         if (compound_op(self.peek().kind)) |binop| {
             switch (left.*) {
-                .ident, .member, .index => {},
+                .ident, .member, .index, .private_member => {},
                 else => return error.UnexpectedToken,
             }
             _ = self.advance();
@@ -1383,6 +1443,13 @@ const Parser = struct {
             switch (self.peek().kind) {
                 .dot => {
                     _ = self.advance();
+                    if (self.peek().kind == .private_name) {
+                        const key = try self.private_key(self.advance().text);
+                        expr = try self.new_expr(
+                            .{ .private_member = .{ .object = expr, .name = key } },
+                        );
+                        continue;
+                    }
                     const name = try self.expect_member_name();
                     expr = try self.new_expr(.{ .member = .{ .object = expr, .name = name } });
                 },
@@ -1940,6 +2007,12 @@ const Parser = struct {
                 if (self.peek().kind != .lparen) return error.UnexpectedToken;
                 const args = try self.parse_arg_list(0);
                 break :blk self.new_expr(.{ .super_call = args });
+            },
+            // A bare private name is legal only as `#x in obj` (the brand
+            // test); it lowers to the mangled hidden key as the `in` LHS.
+            .private_name => blk: {
+                if (self.peek().kind != .kw_in) return error.UnexpectedToken;
+                break :blk self.new_expr(.{ .string = try self.private_key(token.text) });
             },
             .ident => if (self.peek().kind == .arrow)
                 try self.parse_parenless_arrow(token.text, depth)

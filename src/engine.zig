@@ -4957,3 +4957,55 @@ test "classes: this-TDZ and the super() protocol are real runtime errors" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "classes: private fields, methods, accessors, statics, and the brand" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "class C { #x = 5; get_x(){ return this.#x; } set_x(v){ this.#x = v; } }" ++
+                " var c = new C(); c.set_x(9); String(c.get_x())",
+            "9",
+        },
+        .{
+            "class C { #x = 1; probe(o){ return #x in o; } } var c = new C();" ++
+                " String(c.probe(c)) + String(c.probe({})) + String(c.probe(new C()))",
+            "truefalsetrue",
+        },
+        .{
+            "class C { #x = 1; read(o){ return o.#x; } }" ++
+                " var r = 'no'; try { new C().read({}); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+        .{
+            "class A { #x = 1; } class B { #x = 2; read(o){ return o.#x; } }" ++
+                " var r = 'no'; try { new B().read(new A()); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+        .{
+            "class C { #m(){ return 42; } call(){ return this.#m(); } } String(new C().call())",
+            "42",
+        },
+        .{ "class C { static #s = 7; static get_s(){ return C.#s; } } String(C.get_s())", "7" },
+        .{
+            "class C { #v = 2; get #d(){ return this.#v * 2; } set #d(x){ this.#v = x / 2; }" ++
+                " m(){ this.#d = 10; return this.#d; } } String(new C().m())",
+            "10",
+        },
+        .{ "class C { #x = 3; } String(Object.keys(new C()).length)", "0" },
+        .{
+            "class C { #x = 1; inc(){ this.#x += 5; return this.#x; } } String(new C().inc())",
+            "6",
+        },
+        .{
+            "class A { #p(){ return 'parent'; } run(){ return this.#p(); } }" ++
+                " class B extends A {} new B().run()",
+            "parent",
+        },
+        .{
+            "class C { write(o){ o.#w = 1; } }" ++
+                " var r = 'no'; try { new C().write({}); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}

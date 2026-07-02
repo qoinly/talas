@@ -863,6 +863,17 @@ const RegCompiler = struct {
             .array => |elems| try self.compile_array_to(elems, dst, depth),
             .set_prop => |sp| try self.compile_set_prop_to(sp.*, dst, depth),
             .set_index => |si| try self.compile_set_index_to(si.*, dst, depth),
+            .private_member => |m| {
+                const save = self.free_reg;
+                const o = try self.operand_reg(m.object, null, depth + 1);
+                const k = try self.reserve_reg();
+                try self.emit(.r_make_string, k, try self.add_constant(.{ .bytes = m.name }), 0);
+                // r_private_get reads both operands before writing dst, so dst
+                // may alias the object register.
+                try self.emit(.r_private_get, dst, o, k);
+                self.free_to(save);
+            },
+            .private_set => |sp| try self.compile_private_set_to(sp.*, dst, depth),
             .ternary => |t| try self.compile_ternary_to(t, dst, depth),
             .assign => |a| try self.compile_assign(a, dst, depth),
             .update => |u| try self.compile_update(u, dst, depth),
@@ -1160,7 +1171,12 @@ const RegCompiler = struct {
 
     // An accessor entry's key into reg[k]: the computed expression, or the
     // literal name as a string constant.
-    fn compile_literal_key_to(self: *RegCompiler, p: ast.Expr.Property, k: u32, depth: u32) Error!void {
+    fn compile_literal_key_to(
+        self: *RegCompiler,
+        p: ast.Expr.Property,
+        k: u32,
+        depth: u32,
+    ) Error!void {
         if (p.computed) |key_expr| {
             try self.compile_expr_to(key_expr, k, depth + 1);
             return;
@@ -1168,6 +1184,31 @@ const RegCompiler = struct {
         assert(p.key.len > 0);
         const c = try self.add_constant(.{ .bytes = p.key });
         try self.emit(.r_make_string, k, c, 0);
+    }
+
+    // The brand-checked private store obj.#x = value: object and key into
+    // temps, the value into dst (the expression result), then one op. Mirrors
+    // compile_set_prop_to's claim-dst discipline.
+    fn compile_private_set_to(
+        self: *RegCompiler,
+        sp: ast.Expr.SetProp,
+        dst: u32,
+        depth: u32,
+    ) Error!void {
+        const save = self.free_reg;
+        if (dst == self.free_reg) _ = try self.reserve_reg();
+        var o = try self.operand_reg(sp.object, sp.value, depth + 1);
+        if (o == dst) {
+            const t = try self.reserve_reg();
+            try self.emit(.r_mov, t, o, 0);
+            o = t;
+        }
+        const k = try self.reserve_reg();
+        try self.emit(.r_make_string, k, try self.add_constant(.{ .bytes = sp.name }), 0);
+        try self.compile_expr_to(sp.value, dst, depth + 1);
+        assert(o != dst and k != dst); // the value register stays distinct
+        try self.emit(.r_private_set, o, k, dst);
+        self.free_to(save);
     }
 
     // The computed store target[key] = value: object and key into temps, the

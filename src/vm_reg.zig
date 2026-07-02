@@ -856,6 +856,37 @@ pub const VmReg = struct {
                 ip = frame.ip;
                 continue :dispatch code[ip].op;
             },
+            .r_private_get => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                assert(self.host.pending_error.is(.undef));
+                const obj = self.reg[base + i.a];
+                const atom_id = abstract_ops.private_brand(
+                    self.host,
+                    obj,
+                    self.reg[base + i.b],
+                ) orelse return self.raise_pending();
+                const result = try self.get_property(obj, atom_id);
+                self.write(base + i.dst, result);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            // The brand-checked private store reg[dst][reg[a]] = reg[b]: the key
+            // must already be branded on the receiver (never created here); the
+            // value stays in its register as the result.
+            .r_private_set => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                assert(self.host.pending_error.is(.undef));
+                const obj = self.reg[base + i.dst];
+                const key = self.reg[base + i.a];
+                _ = abstract_ops.private_brand(self.host, obj, key) orelse
+                    return self.raise_pending();
+                abstract_ops.set_computed(self.host, obj, key, self.reg[base + i.b]);
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_class_method, .r_class_getter, .r_class_setter => |op| {
                 const i = code[ip];
                 self.fuel -|= 1;

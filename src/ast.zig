@@ -74,6 +74,12 @@ pub const Expr = union(enum) {
     // One lowered class-body define: fn/accessor onto the target (the prototype
     // or the constructor), non-enumerable per spec.
     class_member: *const ClassMember,
+    // A `#name` private member read `obj.#x`: the name is the parser-mangled
+    // hidden key (per-class serial). Brand-checked at runtime - a receiver
+    // whose class never declared the name is a REAL TypeError, never undefined.
+    private_member: Member,
+    // The matching brand-checked store `obj.#x = v` (never creates the key).
+    private_set: *const SetProp,
     // `yield* expr`: delegate to an inner iterable. Lowered to a plain-yield loop
     // at statement position (like destructure_assign); residual deeper positions
     // have no codegen.
