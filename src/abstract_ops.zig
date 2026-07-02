@@ -274,6 +274,62 @@ pub fn define_computed(host: *Host, target: Value, key: Value, v: Value) void {
     };
 }
 
+pub const ClassMemberKind = enum { method, getter, setter };
+
+/// Define one class-body member on its target - the prototype object (instance
+/// members) or the constructor closure (statics) - NON-enumerable per spec:
+/// a method is {writable, configurable}, an accessor half merges into one
+/// {configurable} Accessor cell.
+pub fn define_class_member(
+    host: *Host,
+    target: Value,
+    key: Value,
+    member: Value,
+    kind: ClassMemberKind,
+) void {
+    assert(host.pending_error.is(.undef));
+    const obj: *value.Object = switch (target.kind()) {
+        .object => target.as(value.Object),
+        .closure => value.closure_props(host.heap, target.as(value.Closure)) catch return,
+        else => {
+            host.throw_error(.type_error, "class member target is not an object");
+            return;
+        },
+    };
+    const key_id = computed_key_id(host, key) orelse return;
+    if (kind == .method) {
+        gc.dup(member);
+        const flags = value.attr_writable | value.attr_configurable;
+        value.define(host.heap, obj, key_id, member, flags) catch {
+            gc.drop(host.heap, member);
+            return;
+        };
+        return;
+    }
+    var getter = Value.undef;
+    var setter = Value.undef;
+    if (obj.shape.find_slot_flags(key_id)) |sf| {
+        if (sf.flags & value.attr_accessor != 0) {
+            const old = obj.slots[sf.slot].as(value.Accessor);
+            getter = old.get; // borrowed; the fresh cell dups its own refs below
+            setter = old.set;
+        }
+    }
+    if (kind == .setter) setter = member else getter = member;
+    gc.dup(getter);
+    gc.dup(setter);
+    const cell = value.new_accessor(host.heap, getter, setter) catch {
+        gc.drop(host.heap, getter);
+        gc.drop(host.heap, setter);
+        return;
+    };
+    const flags = value.attr_accessor | value.attr_configurable;
+    value.define(host.heap, obj, key_id, Value.ref(cell), flags) catch {
+        gc.drop(host.heap, Value.ref(cell));
+        return;
+    };
+}
+
 /// CopyDataProperties: define every own ENUMERABLE property of `source` (symbol
 /// keys included) onto the literal under construction. An object copies its
 /// slots; an array contributes its elements as index keys plus its named

@@ -766,6 +766,32 @@ const RegCompiler = struct {
             .spread => return error.Unimplemented,
             // A yield* outside statement position has no lowering context.
             .yield_star => return error.Unimplemented,
+            // A residual class expression (heritage, or a deep expression
+            // position the statement lowering cannot reach) has no codegen yet.
+            .class_expr => return error.Unimplemented,
+            .class_member => |cm| {
+                const save = self.free_reg;
+                const t = try self.operand_reg(cm.target, null, depth + 1);
+                const k = try self.reserve_reg();
+                if (cm.computed) |key_expr| {
+                    try self.compile_expr_to(key_expr, k, depth + 1);
+                } else {
+                    assert(cm.key.len > 0);
+                    const c = try self.add_constant(.{ .bytes = cm.key });
+                    try self.emit(.r_make_string, k, c, 0);
+                }
+                const v = try self.reserve_reg();
+                try self.compile_expr_to(cm.value, v, depth + 1);
+                const op: bc.ROp = switch (cm.kind) {
+                    .method => .r_class_method,
+                    .get => .r_class_getter,
+                    .set => .r_class_setter,
+                    .field => return error.Unimplemented,
+                };
+                try self.emit(op, t, k, v);
+                self.free_to(save);
+                if (dst != t) try self.emit(.r_undef, dst, 0, 0);
+            },
             .delegate_open => |source| {
                 const save = self.free_reg;
                 const s = try self.operand_reg(source, null, depth + 1);

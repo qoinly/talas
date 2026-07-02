@@ -193,6 +193,18 @@ const BoxScan = struct {
                 try self.walk_expr(at.index, d + 1);
             },
             .spread => |src| try self.walk_expr(src, d + 1),
+            .class_expr => |cls| {
+                if (cls.heritage) |h| try self.walk_expr(h, d + 1);
+                for (cls.members) |m| {
+                    if (m.computed) |k| try self.walk_expr(k, d + 1);
+                    try self.walk_expr(m.value, d + 1);
+                }
+            },
+            .class_member => |cm| {
+                try self.walk_expr(cm.target, d + 1);
+                if (cm.computed) |k| try self.walk_expr(k, d + 1);
+                try self.walk_expr(cm.value, d + 1);
+            },
             .yield_star => |src| try self.walk_expr(src, d + 1),
             .delegate_open => |src| try self.walk_expr(src, d + 1),
             .delegate_step => |src| try self.walk_expr(src, d + 1),
@@ -427,6 +439,9 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         .iter_step => |at| (try references_arguments_expr(at.state, d + 1)) or
             (try references_arguments_expr(at.index, d + 1)),
         .spread => |src| references_arguments_expr(src, d + 1),
+        .class_expr => false, // a class body is its own function scope
+        .class_member => |cm| (try references_arguments_expr(cm.target, d + 1)) or
+            (try references_arguments_expr(cm.value, d + 1)),
         .yield_star => |src| references_arguments_expr(src, d + 1),
         .delegate_open => |src| references_arguments_expr(src, d + 1),
         .delegate_step => |src| references_arguments_expr(src, d + 1),
@@ -1254,6 +1269,27 @@ const Compiler = struct {
                 try self.compile_expr(si.key, depth + 1);
                 try self.compile_expr(si.value, depth + 1);
                 try self.emit(.set_index, 0);
+            },
+            // A residual class expression (heritage, or a deep expression
+            // position the statement lowering cannot reach) has no codegen yet.
+            .class_expr => return error.Unimplemented,
+            .class_member => |cm| {
+                try self.compile_expr(cm.target, depth + 1);
+                if (cm.computed) |key_expr| {
+                    try self.compile_expr(key_expr, depth + 1);
+                } else {
+                    assert(cm.key.len > 0);
+                    const c = try self.add_constant(.{ .bytes = cm.key });
+                    try self.emit(.make_string, c);
+                }
+                try self.compile_expr(cm.value, depth + 1);
+                const kind: u32 = switch (cm.kind) {
+                    .method => 0,
+                    .get => 1,
+                    .set => 2,
+                    .field => return error.Unimplemented,
+                };
+                try self.emit(.class_define, kind);
             },
 
             .arrow => |arrow| try self.compile_arrow(arrow.*, depth),

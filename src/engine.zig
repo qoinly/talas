@@ -4836,3 +4836,37 @@ test "object literals: spread copies own enumerables through get semantics" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "classes: declarations, expressions, methods, accessors, statics, fields" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "class C { constructor(a){ this.a = a; } m(){ return this.a * 2; } }" ++
+                " String(new C(21).m())",
+            "42",
+        },
+        .{ "class C {} typeof C", "function" },
+        .{ "class C {} typeof new C()", "object" },
+        .{ "class C { m(){ return 1; } } String(C.prototype.constructor === C)", "true" },
+        .{ "class C { m(){ return 1; } } String(Object.keys(C.prototype).length)", "0" },
+        .{ "class C { get x(){ return 7; } } String(new C().x)", "7" },
+        .{
+            "class C { get x(){ return this._x; } set x(v){ this._x = v + 1; } }" ++
+                " var c=new C(); c.x=4; String(c.x)",
+            "5",
+        },
+        .{ "class C { static s(){ return 8; } } String(C.s())", "8" },
+        .{ "class C { static version = 3; } String(C.version)", "3" },
+        .{ "class C { v = 5; m(){ return this.v; } } String(new C().m())", "5" },
+        .{ "class C { v = 5; constructor(){ this.w = this.v + 1; } } String(new C().w)", "6" },
+        .{ "var D = class { m(){ return 9; } }; String(new D().m())", "9" },
+        .{ "var E = class Named { m(){ return 2; } }; String(new E().m())", "2" },
+        .{ "class C { ['c'+'k'](){ return 4; } } String(new C().ck())", "4" },
+        .{ "class C { *g(){ yield 6; } } String(new C().g().next().value)", "6" },
+        .{ "class A {} String(new A() instanceof A)", "true" },
+        .{ "class A {} class B {} String(new A() instanceof B)", "false" },
+        .{ "class C { toString(){ return 'custom'; } } String(new C())", "custom" },
+        .{ "class C { delete(){ return 1; } } String(new C().delete())", "1" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}

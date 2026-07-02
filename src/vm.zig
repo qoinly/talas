@@ -567,6 +567,25 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .class_define => {
+                const member = self.pop();
+                const key = self.pop();
+                const target = self.pop();
+                defer gc.drop(self.heap, target);
+                defer gc.drop(self.heap, key);
+                defer gc.drop(self.heap, member);
+                assert(self.host.pending_error.is(.undef));
+                const kind: abstract_ops.ClassMemberKind = switch (inst.operand) {
+                    0 => .method,
+                    1 => .getter,
+                    else => .setter,
+                };
+                abstract_ops.define_class_member(self.host, target, key, member, kind);
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                self.push(Value.undef);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .obj_extend => {
                 const src = self.pop();
                 defer gc.drop(self.heap, src);

@@ -47,6 +47,9 @@ pub const TokenKind = enum {
     kw_catch,
     kw_finally,
     kw_switch,
+    kw_class,
+    kw_super,
+    kw_extends,
     kw_case,
     kw_default,
     kw_break,
@@ -437,6 +440,7 @@ const Lexer = struct {
             // identifier (the common case) does at most one full compare.
             5 => switch (text[0]) {
                 'w' => if (eql(u8, text, "while")) .kw_while else .ident,
+                's' => if (eql(u8, text, "super")) .kw_super else .ident,
                 'y' => if (eql(u8, text, "yield")) .kw_yield else .ident,
                 'f' => if (eql(u8, text, "false")) .kw_false else .ident,
                 // `const` and `catch` share the first byte; both need a full compare.
@@ -444,6 +448,8 @@ const Lexer = struct {
                     .kw_const
                 else if (eql(u8, text, "catch"))
                     .kw_catch
+                else if (eql(u8, text, "class"))
+                    .kw_class
                 else
                     .ident,
                 'a' => if (eql(u8, text, "async"))
@@ -466,6 +472,7 @@ const Lexer = struct {
             7 => switch (text[0]) {
                 'd' => if (eql(u8, text, "default")) .kw_default else .ident,
                 'f' => if (eql(u8, text, "finally")) .kw_finally else .ident,
+                'e' => if (eql(u8, text, "extends")) .kw_extends else .ident,
                 else => .ident,
             },
             8 => if (eql(u8, text, "function"))

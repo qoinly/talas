@@ -814,6 +814,28 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            // A class-body member define on reg[dst] (the prototype or the
+            // constructor), key reg[a], member reg[b].
+            .r_class_method, .r_class_getter, .r_class_setter => |op| {
+                const i = code[ip];
+                self.fuel -|= 1;
+                assert(self.host.pending_error.is(.undef));
+                const kind: abstract_ops.ClassMemberKind = switch (op) {
+                    .r_class_method => .method,
+                    .r_class_getter => .getter,
+                    else => .setter,
+                };
+                abstract_ops.define_class_member(
+                    self.host,
+                    self.reg[base + i.dst],
+                    self.reg[base + i.a],
+                    self.reg[base + i.b],
+                    kind,
+                );
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_obj_extend => {
                 const i = code[ip];
                 self.fuel -|= 1;

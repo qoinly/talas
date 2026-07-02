@@ -60,6 +60,13 @@ pub const Expr = union(enum) {
     // `...expr` inside an array literal: the element list splices the iterable
     // in place. Only the array-literal compiler consumes this node.
     spread: *Expr,
+    // A `class` expression, lowered at statement position (like yield*) into a
+    // constructor binding plus class_member defines; residual deeper positions
+    // have no codegen.
+    class_expr: *const Class,
+    // One lowered class-body define: fn/accessor onto the target (the prototype
+    // or the constructor), non-enumerable per spec.
+    class_member: *const ClassMember,
     // `yield* expr`: delegate to an inner iterable. Lowered to a plain-yield loop
     // at statement position (like destructure_assign); residual deeper positions
     // have no codegen.
@@ -82,6 +89,29 @@ pub const Expr = union(enum) {
     // `source.slice(start)` for an array-pattern rest element (see the array_rest tag).
     pub const ArrayRest = struct { source: *Expr, start: u32 };
     pub const StepAt = struct { state: *Expr, index: *Expr };
+
+    pub const Class = struct {
+        name: ?[]const u8,
+        heritage: ?*Expr,
+        members: []const Element,
+
+        pub const Element = struct {
+            key: []const u8,
+            computed: ?*Expr = null,
+            kind: Kind,
+            is_static: bool = false,
+            value: *Expr,
+        };
+        pub const Kind = enum { method, get, set, field };
+    };
+
+    pub const ClassMember = struct {
+        target: *Expr,
+        key: []const u8,
+        computed: ?*Expr,
+        kind: Class.Kind,
+        value: *Expr,
+    };
     pub const Member = struct { object: *Expr, name: []const u8 };
     // The key is borrowed source bytes (an identifier or string literal); the
     // compiler interns it to an atom, so nothing here owns the key.

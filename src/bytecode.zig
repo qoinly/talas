@@ -55,6 +55,7 @@ pub const Op = enum(u8) {
     set_index, // pop value, key, target; store target[key] = value; push the value
     define_index, // pop value, key; DEFINE target[key] on the object at the top (literal entry)
     obj_extend, // pop a source, copy its own enumerables onto the object at the top
+    class_define, // pop fn, key, target; define a class member (operand: 0 method, 1 get, 2 set)
     init_accessor, // pop fn, key; merge into the accessor at [key] on the object at the top
     //              (operand: 0 = getter half, 1 = setter half)
     make_closure, // operand: proto index -> pop captures, push a closure
@@ -162,6 +163,9 @@ pub const ROp = enum(u8) {
     r_delegate_step, // reg[dst] = a {value, done} step of delegate reg[a], keeping the done value
     r_set_index, // store reg[dst][reg[a]] = reg[b] (dst is READ: the target register)
     r_obj_extend, // copy source reg[a]'s own enumerables onto the object reg[dst]
+    r_class_method, // define method reg[b] at key reg[a] on target reg[dst], non-enumerable
+    r_class_getter, // merge getter reg[b] at key reg[a] on target reg[dst], non-enumerable
+    r_class_setter, // merge setter reg[b] at key reg[a] on target reg[dst], non-enumerable
     r_define_index, // DEFINE reg[dst][reg[a]] = reg[b] (a literal's computed entry)
     r_init_getter, // merge reg[b] as the getter of accessor reg[dst][reg[a]]
     r_init_setter, // merge reg[b] as the setter of accessor reg[dst][reg[a]]
