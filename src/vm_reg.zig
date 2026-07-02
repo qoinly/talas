@@ -781,6 +781,23 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_delegate_open, .r_delegate_step => |op| {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const src = self.reg[base + i.a];
+                assert(self.host.pending_error.is(.undef));
+                const out = if (op == .r_delegate_open)
+                    abstract_ops.delegate_open(self.host, src)
+                else
+                    abstract_ops.delegate_step(self.host, src);
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, out);
+                    return self.raise_pending();
+                }
+                self.write(base + i.dst, out);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_make_closure => {
                 const i = code[ip];
                 self.fuel -|= 1;

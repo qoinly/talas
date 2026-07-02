@@ -153,6 +153,7 @@ fn b_is_reg(op: ROp) bool {
         .r_yield, .r_await => false,
         // r_array_rest's b is the start index (an immediate); r_obj_rest's b is unused.
         .r_array_rest, .r_obj_rest, .r_dstr_open, .r_dstr_elem, .r_dstr_rest => false,
+        .r_delegate_open, .r_delegate_step => false,
         .r_iter_step => true,
         .r_arr_push, .r_arr_extend => true,
         // r_delete_prop's b is the property-IC site carrying the atom; r_delete_index's b is
@@ -763,6 +764,20 @@ const RegCompiler = struct {
             // A spread element is consumed by the array-literal builder; anywhere
             // else it is out of the expression grammar.
             .spread => return error.Unimplemented,
+            // A yield* outside statement position has no lowering context.
+            .yield_star => return error.Unimplemented,
+            .delegate_open => |source| {
+                const save = self.free_reg;
+                const s = try self.operand_reg(source, null, depth + 1);
+                try self.emit(.r_delegate_open, dst, s, 0);
+                self.free_to(save);
+            },
+            .delegate_step => |source| {
+                const save = self.free_reg;
+                const s = try self.operand_reg(source, null, depth + 1);
+                try self.emit(.r_delegate_step, dst, s, 0);
+                self.free_to(save);
+            },
             .dstr_open => |source| {
                 const save = self.free_reg;
                 const s = try self.operand_reg(source, null, depth + 1);

@@ -58,6 +58,15 @@ pub const Expr = union(enum) {
     // `...expr` inside an array literal: the element list splices the iterable
     // in place. Only the array-literal compiler consumes this node.
     spread: *Expr,
+    // `yield* expr`: delegate to an inner iterable. Lowered to a plain-yield loop
+    // at statement position (like destructure_assign); residual deeper positions
+    // have no codegen.
+    yield_star: *Expr,
+    // The yield_star lowering primitives: open the delegate's iterator (always
+    // the protocol, arrays included) and take one {value, done} step that keeps
+    // the return value at done.
+    delegate_open: *Expr,
+    delegate_step: *Expr,
     // A destructuring assignment held transiently (`[a, b] = rhs`); the statement layer
     // lowers it to a block. The compilers reject a residual one (an unsupported nested use).
     destructure_assign: *const DestructureAssign,

@@ -262,12 +262,16 @@ pub fn destructure_open(host: *Host, v: Value) Value {
         }
         return Value.undef;
     };
+    return wrap_iterator(host, &iter);
+}
+
+// Wrap an iterator record into the hidden stepping-state object; the record's
+// refs MOVE into the state slots (on failure whatever remains ours is dropped).
+fn wrap_iterator(host: *Host, iter: *IteratorRecord) Value {
     const state = value.new_object(host.heap) catch {
         iter.deinit(host.heap);
         return Value.undef;
     };
-    // The record's iterator/next refs MOVE into the state slots (set_named
-    // transfers on success; on failure the record ref is still ours to drop).
     state.set_named(host.heap, dstr_it_key, iter.iterator) catch {
         iter.deinit(host.heap);
         gc.drop(host.heap, Value.ref(state));
@@ -521,6 +525,71 @@ fn step_result(host: *Host, v: Value, done: bool) Value {
         return Value.undef;
     };
     return Value.ref(o);
+}
+
+/// Open a yield* delegate: ALWAYS through the iterator protocol (an array or
+/// string resolves its own [Symbol.iterator]; the arguments object materializes
+/// first), yielding the hidden stepping state. Errors staged like a native.
+pub fn delegate_open(host: *Host, v: Value) Value {
+    var subject = v;
+    var materialized = Value.undef;
+    defer gc.drop(host.heap, materialized);
+    if (v.is(.object)) {
+        if (arguments_to_array(host, v.as(value.Object))) |arr| {
+            materialized = arr;
+            subject = arr;
+        }
+    }
+    var iter = (get_iterator(host, subject) catch {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "value is not iterable");
+        }
+        return Value.undef;
+    }) orelse {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "value is not iterable");
+        }
+        return Value.undef;
+    };
+    return wrap_iterator(host, &iter);
+}
+
+/// One yield* step: a {value, done} result where the done step KEEPS the
+/// delegate's return value (unlike destructuring, which discards it).
+pub fn delegate_step(host: *Host, state: Value) Value {
+    const obj = dstr_state_of(host, state) orelse {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "value is not iterable");
+        }
+        return Value.undef;
+    };
+    const atoms = &host.heap.atoms;
+    if (obj.get_named(atoms, dstr_done_key).is_truthy()) {
+        return step_result(host, Value.undef, true);
+    }
+    const it = obj.get_named(atoms, dstr_it_key);
+    const next = obj.get_named(atoms, dstr_next_key);
+    const result = host.call_with_this_preserve_throw(next, it, &.{}) catch {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "iterator next is not callable");
+        }
+        return Value.undef;
+    };
+    defer gc.drop(host.heap, result);
+    if (value.is_primitive(result)) {
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "iterator next returned a non-object");
+        }
+        return Value.undef;
+    }
+    const done_atom = host.heap.atoms.intern(host.heap.gpa, "done") catch return Value.undef;
+    const done_v = host.get_property(result, done_atom) catch return Value.undef;
+    const is_done = done_v.is_truthy();
+    gc.drop(host.heap, done_v);
+    if (is_done) obj.set_named(host.heap, dstr_done_key, Value.from_bool(true)) catch {};
+    const value_atom = host.heap.atoms.intern(host.heap.gpa, "value") catch return Value.undef;
+    const out = host.get_property(result, value_atom) catch return Value.undef;
+    return step_result(host, out, is_done);
 }
 
 // One iterator step against the state: calls the cached next, requires an

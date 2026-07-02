@@ -619,6 +619,22 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .delegate_open, .delegate_step => |op| {
+                const src = self.pop();
+                defer gc.drop(self.heap, src);
+                assert(self.host.pending_error.is(.undef));
+                const out = if (op == .delegate_open)
+                    abstract_ops.delegate_open(self.host, src)
+                else
+                    abstract_ops.delegate_step(self.host, src);
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, out);
+                    return self.raise_pending();
+                }
+                self.push(out);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .obj_rest => {
                 try self.exec_obj_rest();
                 inst = self.step(frame);

@@ -149,3 +149,29 @@ test "generators: an unbounded generator is fuel-bounded, never a hang" {
     const r = eng.run_register(src);
     try std.testing.expectError(error.FuelExhausted, r);
 }
+
+test "generators: yield* delegates through the iterator protocol" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "function* a(){ yield 1; yield 2; } function* b(){ yield 0; yield* a(); yield 3; }" ++
+                " String([...b()])",
+            "0,1,2,3",
+        },
+        .{
+            "function* a(){ yield 1; return 9; } function* b(){ var r = yield* a(); yield r; }" ++
+                " String([...b()])",
+            "1,9",
+        },
+        .{ "function* b(){ yield* [7,8]; } String([...b()])", "7,8" },
+        .{ "function* b(){ yield* 'ab'; } String([...b()])", "a,b" },
+        .{ "function* b(){ yield* new Set([4,5]); } String([...b()])", "4,5" },
+        .{
+            "function* b(){ yield* 5; } var s='no';" ++
+                " try { b().next() } catch(e){ s=e.name } s",
+            "TypeError",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}

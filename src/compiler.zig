@@ -185,6 +185,9 @@ const BoxScan = struct {
                 try self.walk_expr(at.index, d + 1);
             },
             .spread => |src| try self.walk_expr(src, d + 1),
+            .yield_star => |src| try self.walk_expr(src, d + 1),
+            .delegate_open => |src| try self.walk_expr(src, d + 1),
+            .delegate_step => |src| try self.walk_expr(src, d + 1),
             .destructure_assign => |da| {
                 try self.walk_expr(da.value, d + 1);
                 try self.walk_pattern(da.pattern, d + 1);
@@ -410,6 +413,9 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         .iter_step => |at| (try references_arguments_expr(at.state, d + 1)) or
             (try references_arguments_expr(at.index, d + 1)),
         .spread => |src| references_arguments_expr(src, d + 1),
+        .yield_star => |src| references_arguments_expr(src, d + 1),
+        .delegate_open => |src| references_arguments_expr(src, d + 1),
+        .delegate_step => |src| references_arguments_expr(src, d + 1),
         .destructure_assign => |da| references_arguments_expr(da.value, d + 1),
         .new_ => |n| blk: {
             if (try references_arguments_expr(n.callee, d + 1)) break :blk true;
@@ -1155,9 +1161,19 @@ const Compiler = struct {
             // A spread element is consumed by the array-literal builder; anywhere
             // else it is out of the expression grammar.
             .spread => return error.Unimplemented,
+            // A yield* outside statement position has no lowering context.
+            .yield_star => return error.Unimplemented,
             .dstr_open => |source| {
                 try self.compile_expr(source, depth + 1);
                 try self.emit(.dstr_open, 0);
+            },
+            .delegate_open => |source| {
+                try self.compile_expr(source, depth + 1);
+                try self.emit(.delegate_open, 0);
+            },
+            .delegate_step => |source| {
+                try self.compile_expr(source, depth + 1);
+                try self.emit(.delegate_step, 0);
             },
             .dstr_elem => |at| {
                 try self.compile_expr(at.source, depth + 1);

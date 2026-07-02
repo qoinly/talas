@@ -169,6 +169,17 @@ const Parser = struct {
                 if (expr.* == .destructure_assign) {
                     return self.expand_destructure_assign(expr.destructure_assign);
                 }
+                // A statement-position `yield* e` (bare, or as an assignment's
+                // value) lowers to a plain-yield loop here.
+                if (expr.* == .yield_star) {
+                    return self.expand_yield_star(expr.yield_star, .discard);
+                }
+                if (expr.* == .assign and expr.assign.value.* == .yield_star) {
+                    return self.expand_yield_star(
+                        expr.assign.value.yield_star,
+                        .{ .assign = expr.assign.name },
+                    );
+                }
                 return .{ .expr = expr };
             },
         }
@@ -213,6 +224,9 @@ const Parser = struct {
             _ = self.advance();
             value = try self.parse_expr(0);
         }
+        if (value) |v| if (v.* == .yield_star) {
+            return self.expand_yield_star(v.yield_star, .{ .declare = name });
+        };
         return .{ .var_decl = .{ .name = name, .value = value, .is_const = is_const } };
     }
 
@@ -504,6 +518,66 @@ const Parser = struct {
 
     // Expand a statement-position destructuring assignment into a block: a synthetic source
     // temp evaluated once, then the pattern lowered with each leaf an ASSIGNMENT.
+    fn peek_next_is_star(self: *const Parser) bool {
+        if (self.pos + 1 >= self.tokens.len) return false;
+        return self.tokens[self.pos + 1].kind == .star;
+    }
+
+    // `yield* e` at statement position (bare, an assignment's value, or a var
+    // initializer): open the delegate, loop plain-yielding each stepped value,
+    // then deliver the delegate's return value to `target_name` (discarded when
+    // null). next/throw/return forwarding INTO the delegate is not modeled - a
+    // sent value lands on the plain yield and is dropped, a documented
+    // divergence until abrupt-completion injection lands.
+    const YieldStarTarget = union(enum) { discard, assign: []const u8, declare: []const u8 };
+
+    fn expand_yield_star(
+        self: *Parser,
+        delegate: *ast.Expr,
+        target: YieldStarTarget,
+    ) Error!ast.Stmt {
+        var out: std.ArrayList(ast.Stmt) = .empty;
+        const state = try self.synth_name();
+        try out.append(self.arena, .{ .var_decl = .{
+            .name = state,
+            .value = try self.new_expr(.{ .delegate_open = delegate }),
+        } });
+        const step = try self.synth_name();
+        try out.append(self.arena, .{ .var_decl = .{ .name = step, .value = try self.mk_num(0) } });
+        var loop: std.ArrayList(ast.Stmt) = .empty;
+        const step_call = try self.new_expr(.{ .delegate_step = try self.mk_ident(state) });
+        try loop.append(self.arena, .{ .expr = try self.mk_assign(step, step_call) });
+        const brk = try self.arena.create(ast.Stmt);
+        brk.* = .break_;
+        try loop.append(self.arena, .{ .if_ = .{
+            .cond = try self.mk_member(try self.mk_ident(step), "done"),
+            .then = brk,
+            .else_ = null,
+        } });
+        const inner_value = try self.mk_member(try self.mk_ident(step), "value");
+        try loop.append(self.arena, .{
+            .expr = try self.new_expr(.{ .yield_ = inner_value }),
+        });
+        const loop_body = try self.arena.create(ast.Stmt);
+        loop_body.* = .{ .block = loop.items };
+        const always = try self.new_expr(.{ .boolean = true });
+        try out.append(self.arena, .{ .while_ = .{ .cond = always, .body = loop_body } });
+        switch (target) {
+            .discard => {},
+            .assign => |n| {
+                const done_value = try self.mk_member(try self.mk_ident(step), "value");
+                try out.append(self.arena, .{ .expr = try self.mk_assign(n, done_value) });
+            },
+            .declare => |n| {
+                const done_value = try self.mk_member(try self.mk_ident(step), "value");
+                try out.append(self.arena, .{
+                    .var_decl = .{ .name = n, .value = done_value },
+                });
+            },
+        }
+        return .{ .block = out.items };
+    }
+
     fn expand_destructure_assign(self: *Parser, da: *const ast.DestructureAssign) Error!ast.Stmt {
         var out: std.ArrayList(ast.Stmt) = .empty;
         const src = try self.synth_name();
@@ -826,6 +900,12 @@ const Parser = struct {
         // `yield expr` binds loosest, like assignment, and is valid only in a
         // generator (the compiler enforces it). `await` binds tighter (a unary,
         // see parse_unary).
+        if (self.peek().kind == .kw_yield and self.peek_next_is_star()) {
+            _ = self.advance();
+            _ = self.advance();
+            const delegate = try self.parse_expr(0);
+            return self.new_expr(.{ .yield_star = delegate });
+        }
         if (self.peek().kind == .kw_yield) {
             _ = self.advance();
             const value = try self.parse_assign(depth + 1);
