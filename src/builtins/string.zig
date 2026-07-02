@@ -339,6 +339,7 @@ fn string_ends_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 fn regexp_search_bytes(host: *Host, arg: Value) ?[]const u8 {
     if (regexp.pattern_bytes(host, arg)) |pat| return pat;
+    if (!host.pending_error.is(.undef)) return null;
     if (arg.is(.undef)) return "";
     return arg_string(host, arg);
 }
