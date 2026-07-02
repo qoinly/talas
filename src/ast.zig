@@ -15,6 +15,8 @@ pub const Expr = union(enum) {
     assign: Assign,
     // `obj.name = value`. Boxed: three fields are wider than a pointer.
     set_prop: *const SetProp,
+    // `target[key] = value` - the computed-member store.
+    set_index: *const SetIndex,
     unary: Unary,
     member: Member,
     index: Index,
@@ -85,6 +87,7 @@ pub const Expr = union(enum) {
     // compiler interns it to an atom, so nothing here owns the key.
     pub const Property = struct { key: []const u8, value: *Expr };
     pub const SetProp = struct { object: *Expr, name: []const u8, value: *Expr };
+    pub const SetIndex = struct { object: *Expr, key: *Expr, value: *Expr };
     pub const Index = struct { object: *Expr, key: *Expr };
     pub const Call = struct { callee: *Expr, args: []const *Expr };
     pub const Binary = struct { op: BinaryOp, left: *Expr, right: *Expr };

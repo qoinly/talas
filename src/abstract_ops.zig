@@ -230,6 +230,133 @@ pub fn iterator_next_value(host: *Host, iter: *const IteratorRecord) !?Value {
     return try get(host, result, value_atom);
 }
 
+/// The computed-member store `target[key] = v`, shared by both backends (the
+/// named set_prop op keeps its own inline-cache path; computed stores resolve
+/// the key each time). Mirrors the named store's semantics per kind: an array
+/// index grows the array (capped), "length" resizes, an own or inherited
+/// ACCESSOR dispatches its setter, a non-writable slot is a silent sloppy-mode
+/// no-op, anything else stores as a plain data property. Errors are staged and
+/// nothing returned - the assignment's result value is `v`, which the caller
+/// already holds.
+pub fn set_computed(host: *Host, target: Value, key: Value, v: Value) void {
+    assert(host.pending_error.is(.undef));
+    if (target.is(.array)) {
+        if (array_index_of(key)) |idx| {
+            store_array_index(host, target.as(value.Array), idx, v);
+            return;
+        }
+    }
+    const key_id = computed_key_id(host, key) orelse return;
+    switch (target.kind()) {
+        .object => store_object_keyed(host, target, key_id, v),
+        .array => store_props_keyed(host, target, value.Kind.array, key_id, v),
+        .closure => store_props_keyed(host, target, value.Kind.closure, key_id, v),
+        else => {
+            host.throw_error(.type_error, "cannot set a property of this value");
+        },
+    }
+}
+
+// A non-negative integral number key (the array element fast path), else null.
+fn array_index_of(key: Value) ?u32 {
+    if (!key.is(.number)) return null;
+    const n = key.as_number();
+    if (!(n >= 0) or n != @floor(n)) return null;
+    if (n >= @as(f64, @floatFromInt(limits.array_len_max))) return null;
+    return @intFromFloat(n);
+}
+
+fn store_array_index(host: *Host, arr: *value.Array, idx: u32, v: Value) void {
+    assert(idx < limits.array_len_max);
+    if (idx >= arr.items.len) {
+        value.resize_array(host.heap, arr, idx + 1) catch return;
+    }
+    assert(idx < arr.items.len);
+    const old = arr.items[idx];
+    gc.dup(v);
+    arr.items[idx] = v;
+    gc.drop(host.heap, old);
+}
+
+// Resolve a computed key to a shape key id, MINTING (a store creates the
+// property): a string interns its atom, a symbol its identity key, anything
+// else coerces through its string form.
+fn computed_key_id(host: *Host, key: Value) ?u32 {
+    if (key.is(.string)) {
+        const bytes = key.as(value.String).bytes;
+        if (bytes.len == 0) return null; // an empty key is out of the atom subset
+        return host.heap.atoms.intern(host.heap.gpa, bytes) catch null;
+    }
+    if (key.is(.symbol)) {
+        return host.heap.symbol_keys.intern(host.heap.gpa, key.as(value.Symbol)) catch null;
+    }
+    const s = value.to_string(host.arena, key) catch return null;
+    if (s.len == 0) return null;
+    return host.heap.atoms.intern(host.heap.gpa, s) catch null;
+}
+
+fn store_object_keyed(host: *Host, target: Value, key_id: u32, v: Value) void {
+    const o = target.as(value.Object);
+    if (o.shape.find_slot_flags(key_id)) |sf| {
+        if (sf.flags & value.attr_accessor != 0) {
+            dispatch_setter(host, o.slots[sf.slot], target, v);
+            return;
+        }
+        if (sf.flags & value.attr_writable == 0) return; // sloppy: a silent no-op
+        assert(sf.slot < o.slots.len);
+        const old = o.slots[sf.slot];
+        gc.dup(v);
+        o.slots[sf.slot] = v;
+        gc.drop(host.heap, old);
+        return;
+    }
+    if (value.object_proto_lookup(host.heap, o, key_id)) |hit| {
+        if (hit.flags & value.attr_accessor != 0) {
+            dispatch_setter(host, hit.holder.slots[hit.slot], target, v);
+            return;
+        }
+        if (hit.flags & value.attr_writable == 0) return;
+    }
+    if (!o.extensible) return; // sloppy: adding to a sealed object is a no-op
+    gc.dup(v);
+    o.set(host.heap, key_id, v) catch {
+        gc.drop(host.heap, v);
+        return;
+    };
+}
+
+// The named-props side store of an array or closure target (its non-index
+// keys), with the same accessor dispatch as the named path.
+fn store_props_keyed(host: *Host, target: Value, comptime kind: value.Kind, key_id: u32, v: Value) void {
+    const props = switch (kind) {
+        .array => value.array_props(host.heap, target.as(value.Array)) catch return,
+        .closure => value.closure_props(host.heap, target.as(value.Closure)) catch return,
+        else => unreachable,
+    };
+    if (props.shape.find_slot_flags(key_id)) |sf| {
+        if (sf.flags & value.attr_accessor != 0) {
+            dispatch_setter(host, props.slots[sf.slot], target, v);
+            return;
+        }
+        if (sf.flags & value.attr_writable == 0) return;
+    }
+    gc.dup(v);
+    props.set(host.heap, key_id, v) catch {
+        gc.drop(host.heap, v);
+        return;
+    };
+}
+
+// An Accessor slot's setter, called with the ORIGINAL receiver as this; a
+// missing setter is the sloppy silent no-op.
+fn dispatch_setter(host: *Host, slot: Value, receiver: Value, v: Value) void {
+    assert(slot.is(.accessor));
+    const setter = slot.as(value.Accessor).set;
+    if (setter.is(.undef)) return;
+    const r = host.call_with_this_preserve_throw(setter, receiver, &.{v}) catch return;
+    gc.drop(host.heap, r);
+}
+
 // The lazy array-destructuring state over a non-indexed source: a fresh engine
 // object carrying the iterator, its cached next method, the step position, and
 // the done flag under reserved NUL keys (unreachable from any script name).

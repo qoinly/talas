@@ -798,6 +798,22 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            // The computed store reg[dst][reg[a]] = reg[b] (dst is READ - the
+            // target register); the value stays in its register as the result.
+            .r_set_index => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                assert(self.host.pending_error.is(.undef));
+                abstract_ops.set_computed(
+                    self.host,
+                    self.reg[base + i.dst],
+                    self.reg[base + i.a],
+                    self.reg[base + i.b],
+                );
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_make_closure => {
                 const i = code[ip];
                 self.fuel -|= 1;

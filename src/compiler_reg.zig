@@ -809,6 +809,7 @@ const RegCompiler = struct {
             .object => |props| try self.compile_object_to(props, dst, depth),
             .array => |elems| try self.compile_array_to(elems, dst, depth),
             .set_prop => |sp| try self.compile_set_prop_to(sp.*, dst, depth),
+            .set_index => |si| try self.compile_set_index_to(si.*, dst, depth),
             .ternary => |t| try self.compile_ternary_to(t, dst, depth),
             .assign => |a| try self.compile_assign(a, dst, depth),
             .update => |u| try self.compile_update(u, dst, depth),
@@ -1075,6 +1076,36 @@ const RegCompiler = struct {
         try self.compile_expr_to(sp.value, dst, depth + 1);
         assert(o != dst); // the object and the just-stored value occupy distinct registers
         try self.emit(.r_set_prop, o, dst, try self.add_prop_site(sp.name));
+        self.free_to(save);
+    }
+
+    // The computed store target[key] = value: object and key into temps, the
+    // value into dst (the expression result), then one op. Mirrors
+    // compile_set_prop_to's claim-dst discipline.
+    fn compile_set_index_to(
+        self: *RegCompiler,
+        si: ast.Expr.SetIndex,
+        dst: u32,
+        depth: u32,
+    ) Error!void {
+        const save = self.free_reg;
+        if (dst == self.free_reg) _ = try self.reserve_reg();
+        var o = try self.operand_reg(si.object, si.value, depth + 1);
+        if (o == dst) {
+            const t = try self.reserve_reg();
+            try self.emit(.r_mov, t, o, 0);
+            o = t;
+        }
+        var k = try self.operand_reg(si.key, si.value, depth + 1);
+        if (k == dst) {
+            const t = try self.reserve_reg();
+            try self.emit(.r_mov, t, k, 0);
+            k = t;
+        }
+        try self.compile_expr_to(si.value, dst, depth + 1);
+        assert(o != dst);
+        assert(k != dst);
+        try self.emit(.r_set_index, o, k, dst);
         self.free_to(save);
     }
 

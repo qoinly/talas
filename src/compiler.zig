@@ -151,6 +151,11 @@ const BoxScan = struct {
                 try self.walk_expr(sp.object, d + 1);
                 try self.walk_expr(sp.value, d + 1);
             },
+            .set_index => |si| {
+                try self.walk_expr(si.object, d + 1);
+                try self.walk_expr(si.key, d + 1);
+                try self.walk_expr(si.value, d + 1);
+            },
             .unary => |u| try self.walk_expr(u.operand, d + 1),
             .member => |m| try self.walk_expr(m.object, d + 1),
             .index => |x| {
@@ -382,6 +387,9 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         },
         .func => false,
         .assign => |a| name_is_arguments(a.name) or try references_arguments_expr(a.value, d + 1),
+        .set_index => |si| (try references_arguments_expr(si.object, d + 1)) or
+            (try references_arguments_expr(si.key, d + 1)) or
+            (try references_arguments_expr(si.value, d + 1)),
         .set_prop => |sp| (try references_arguments_expr(sp.object, d + 1)) or
             (try references_arguments_expr(sp.value, d + 1)),
         .unary => |u| references_arguments_expr(u.operand, d + 1),
@@ -1205,6 +1213,12 @@ const Compiler = struct {
                 try self.compile_expr(sp.object, depth + 1);
                 try self.compile_expr(sp.value, depth + 1);
                 try self.emit(.set_prop, try self.add_prop_site(sp.name));
+            },
+            .set_index => |si| {
+                try self.compile_expr(si.object, depth + 1);
+                try self.compile_expr(si.key, depth + 1);
+                try self.compile_expr(si.value, depth + 1);
+                try self.emit(.set_index, 0);
             },
             .arrow => |arrow| try self.compile_arrow(arrow.*, depth),
             .func => |func| try self.compile_func(func.*, depth),

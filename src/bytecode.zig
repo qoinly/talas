@@ -52,6 +52,7 @@ pub const Op = enum(u8) {
     arr_extend, // pop an iterable, splice its elements onto the array at the top
     delegate_open, // pop a yield* delegate, push its opened iterator state
     delegate_step, // pop an opened delegate, push a {value, done} step keeping the done value
+    set_index, // pop value, key, target; store target[key] = value; push the value
     make_closure, // operand: proto index -> pop captures, push a closure
     call, // operand: argc -> pop argc args + callee, push result or enter a frame
     call_method, // operand: argc -> pop args + method + receiver, call the method
@@ -155,6 +156,7 @@ pub const ROp = enum(u8) {
     r_arr_extend, // splice iterable reg[b]'s elements onto the array reg[a]
     r_delegate_open, // reg[dst] = the opened delegate iterator state of reg[a]
     r_delegate_step, // reg[dst] = a {value, done} step of delegate reg[a], keeping the done value
+    r_set_index, // store reg[dst][reg[a]] = reg[b] (dst is READ: the target register)
     // Calls, returns, closures (the register-window calling convention).
     r_call, // callee=reg[a], args=reg[a+1..a+1+b]; result -> reg[dst] after the callee unwinds
     r_call_method, // recv=reg[a]=this, method=reg[a+1], args=reg[a+2..a+2+b]; result -> reg[dst]

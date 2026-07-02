@@ -4759,3 +4759,24 @@ test "spread: array literals splice iterables through the protocol" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "computed member assignment stores through the shared abstract op" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var o={}; o['x']=1; String(o.x)", "1" },
+        .{ "var a=[1]; a[0]=2; a[3]=9; String(a)+':'+String(a.length)", "2,,,9:4" },
+        .{ "var a=[]; for (var i=0;i<4;i=i+1) a[i]=i; String(a)", "0,1,2,3" },
+        .{ "var s=Symbol('k'); var o={}; o[s]=7; String(o[s])+':'+Object.keys(o).length", "7:0" },
+        .{ "var a=[1]; a[0]+=5; String(a[0])", "6" },
+        .{ "var o={x:1}; o.x+=2; String(o.x)", "3" },
+        .{
+            "var o={}; Object.defineProperty(o,'p',{set:function(v){ this.got=v; }});" ++
+                " o['p']=42; String(o.got)",
+            "42",
+        },
+        .{ "var o=Object.freeze({x:1}); o['x']=9; String(o.x)", "1" },
+        .{ "var k={toString:function(){ return 'q'; }}; var o={}; o[k]=3; String(o.q)", "3" },
+        .{ "var o={}; String(o['y']=5)", "5" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}

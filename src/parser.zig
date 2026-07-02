@@ -611,6 +611,26 @@ const Parser = struct {
         return self.new_expr(.{ .assign = .{ .name = name, .value = value } });
     }
 
+    // The store expression for an ident/member/index assignment target.
+    fn mk_store(self: *Parser, target: *ast.Expr, value: *ast.Expr) Error!*ast.Expr {
+        switch (target.*) {
+            .ident => |name| {
+                return self.new_expr(.{ .assign = .{ .name = name, .value = value } });
+            },
+            .member => |m| {
+                const sp = try self.arena.create(ast.Expr.SetProp);
+                sp.* = .{ .object = m.object, .name = m.name, .value = value };
+                return self.new_expr(.{ .set_prop = sp });
+            },
+            .index => |ix| {
+                const si = try self.arena.create(ast.Expr.SetIndex);
+                si.* = .{ .object = ix.object, .key = ix.key, .value = value };
+                return self.new_expr(.{ .set_index = si });
+            },
+            else => return error.UnexpectedToken,
+        }
+    }
+
     fn mk_set_prop(
         self: *Parser,
         object: *ast.Expr,
@@ -923,34 +943,29 @@ const Parser = struct {
         }
         if (self.peek().kind == .assign) {
             switch (left.*) {
-                .ident, .member => {},
+                .ident, .member, .index => {},
                 // An array/object LHS is a destructuring-assignment pattern, not a plain target.
                 .array, .object => return self.finish_destructure_assign(left, depth),
                 else => return error.UnexpectedToken,
             }
             _ = self.advance();
             const value = try self.parse_assign(depth + 1);
-            switch (left.*) {
-                .ident => |name| {
-                    return self.new_expr(.{ .assign = .{ .name = name, .value = value } });
-                },
-                .member => |m| {
-                    const sp = try self.arena.create(ast.Expr.SetProp);
-                    sp.* = .{ .object = m.object, .name = m.name, .value = value };
-                    return self.new_expr(.{ .set_prop = sp });
-                },
-                else => unreachable,
-            }
+            return self.mk_store(left, value);
         }
-        // Compound assignment desugars to `name = name op rhs`, reusing the ident
-        // node `left` as the binary's left operand.
+        // Compound assignment desugars to `target = target op rhs`. An ident target
+        // evaluates once; a member/index target re-evaluates its object (and key)
+        // for the read and the write - observable only with side-effecting
+        // operands, a documented divergence.
         if (compound_op(self.peek().kind)) |binop| {
-            if (left.* != .ident) return error.UnexpectedToken;
+            switch (left.*) {
+                .ident, .member, .index => {},
+                else => return error.UnexpectedToken,
+            }
             _ = self.advance();
             const rhs = try self.parse_assign(depth + 1);
             const combined =
                 try self.new_expr(.{ .binary = .{ .op = binop, .left = left, .right = rhs } });
-            return self.new_expr(.{ .assign = .{ .name = left.ident, .value = combined } });
+            return self.mk_store(left, combined);
         }
         return left;
     }

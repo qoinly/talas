@@ -562,6 +562,11 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .set_index => {
+                try self.exec_set_index();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .set_prop => {
                 try self.exec_set_prop(frame.chunk, inst.operand);
                 inst = self.step(frame);
@@ -1255,6 +1260,24 @@ pub const Vm = struct {
     }
 
     // `obj.name = value`: stores the value and leaves it as the expression's result.
+    // The computed store target[key] = value, delegated to the shared abstract
+    // op (no inline cache - the named path keeps its own); pushes the value as
+    // the assignment's result. A staged throw re-raises as an exception.
+    fn exec_set_index(self: *Vm) Error!void {
+        const v = self.pop();
+        const key = self.pop();
+        const target = self.pop();
+        defer gc.drop(self.heap, target);
+        defer gc.drop(self.heap, key);
+        assert(self.host.pending_error.is(.undef));
+        abstract_ops.set_computed(self.host, target, key, v);
+        if (!self.host.pending_error.is(.undef)) {
+            gc.drop(self.heap, v);
+            return self.raise_pending();
+        }
+        self.push(v);
+    }
+
     fn exec_set_prop(self: *Vm, chunk: *const bc.Chunk, site: u32) Error!void {
         assert(site < chunk.prop_ic.len);
         const ic = &chunk.prop_ic[site];
