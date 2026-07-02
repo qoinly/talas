@@ -843,6 +843,405 @@ fn encode_utf8(cp: u21, out: *[4]u8) u8 {
     return 4;
 }
 
+// ---- the NFA program ----
+
+/// One matcher instruction packed into a u64 word: op(8) | a(8) | b(16) | x(32).
+/// The consuming ops (byte/byte2/range/class) each eat exactly one input byte, so
+/// the Pike VM advances every live thread in lockstep; the rest are zero-width.
+pub const Op = enum(u8) {
+    /// Consume the byte `a`.
+    byte,
+    /// Consume `a` or the low byte of `b` (a case-folded letter).
+    byte2,
+    /// Consume one byte in [a, low(b)] inclusive (a UTF-8 sequence arm).
+    range,
+    /// Consume one byte the class bitmap `b` admits.
+    class,
+    /// Fork: try pc `b` first (preferred), then pc `x`.
+    split,
+    /// Continue at pc `x`.
+    jump,
+    /// Record the current position into capture slot `a`; b=1 clears the slot
+    /// instead (the per-iteration capture reset of a quantified group).
+    save,
+    /// Zero-width assertion `a` (an Assertion value): anchors and \b \B.
+    check,
+    /// The whole pattern matched.
+    match,
+};
+
+pub const Inst = struct { op: Op, a: u8, b: u16, x: u32 };
+
+pub const prog_header_bytes: u32 = 16;
+pub const inst_bytes: u32 = 8;
+pub const class_bytes: u32 = 32;
+
+/// The capture-slot value meaning "not set" (input is capped well below it).
+pub const cap_none: u32 = std.math.maxInt(u32);
+
+fn make_inst(op: Op, a: u8, b: u16, x: u32) u64 {
+    assert(x <= limits.regexp_prog_max or x == 0);
+    return @as(u64, @intFromEnum(op)) |
+        (@as(u64, a) << 8) |
+        (@as(u64, b) << 16) |
+        (@as(u64, x) << 32);
+}
+
+fn unpack_inst(word: u64) Inst {
+    const op_raw: u8 = @truncate(word);
+    assert(op_raw <= @intFromEnum(Op.match));
+    return .{
+        .op = @enumFromInt(op_raw),
+        .a = @truncate(word >> 8),
+        .b = @truncate(word >> 16),
+        .x = @truncate(word >> 32),
+    };
+}
+
+/// A decoded view over a serialized program: header fields plus the instruction
+/// and class regions. Byte offsets only - valid for any alignment.
+pub const Program = struct {
+    insts: []const u8,
+    classes: []const u8,
+    inst_count: u32,
+    nsave: u32,
+
+    pub fn inst_at(self: *const Program, pc: u32) Inst {
+        assert(pc < self.inst_count);
+        const word = std.mem.readInt(u64, self.insts[pc * inst_bytes ..][0..inst_bytes], .little);
+        return unpack_inst(word);
+    }
+
+    fn class_has(self: *const Program, index: u16, c: u8) bool {
+        assert(@as(u32, index) * class_bytes < self.classes.len);
+        const bits = self.classes[@as(u32, index) * class_bytes ..][0..class_bytes];
+        return bits[c >> 3] & (@as(u8, 1) << @intCast(c & 7)) != 0;
+    }
+};
+
+/// Compile a parsed pattern into a serialized program: a 16-byte header, then the
+/// instruction words, then the class bitmaps. Emission is capped by
+/// regexp_prog_max (a real check - bounded {n,m} unrolling multiplies nodes), so
+/// a huge pattern fails fast instead of growing without bound.
+pub fn compile(arena: std.mem.Allocator, parsed: *const Parsed) Error![]const u8 {
+    assert(parsed.group_count <= limits.regexp_group_max);
+    assert(parsed.classes.len <= limits.regexp_class_max);
+    var e = Emitter{ .arena = arena, .parsed = parsed };
+    const nsave: u32 = 2 * (parsed.group_count + 1);
+    _ = try e.emit_inst(.save, 0, 0, 0);
+    try e.emit_node(parsed.root);
+    _ = try e.emit_inst(.save, 1, 0, 0);
+    _ = try e.emit_inst(.match, 0, 0, 0);
+    const inst_count: u32 = @intCast(e.words.items.len);
+    assert(inst_count >= 3);
+    const class_count: u32 = @intCast(parsed.classes.len);
+    const total = prog_header_bytes + inst_count * inst_bytes + class_count * class_bytes;
+    const bytes = try arena.alloc(u8, total);
+    std.mem.writeInt(u32, bytes[0..4], inst_count, .little);
+    std.mem.writeInt(u32, bytes[4..8], nsave, .little);
+    std.mem.writeInt(u32, bytes[8..12], class_count, .little);
+    std.mem.writeInt(u32, bytes[12..16], 0, .little);
+    for (e.words.items, 0..) |word, i| {
+        const at = prog_header_bytes + i * inst_bytes;
+        std.mem.writeInt(u64, bytes[at..][0..inst_bytes], word, .little);
+    }
+    const class_base = prog_header_bytes + inst_count * inst_bytes;
+    for (parsed.classes, 0..) |set, i| {
+        const at = class_base + i * class_bytes;
+        @memcpy(bytes[at..][0..class_bytes], &set.bits);
+    }
+    return bytes;
+}
+
+/// Decode and validate a serialized program. Null on any inconsistency - length
+/// mismatches, out-of-range opcodes, jump targets, save slots, or class indices -
+/// so the matcher can trust every instruction it fetches.
+pub fn view(bytes: []const u8) ?Program {
+    if (bytes.len < prog_header_bytes) return null;
+    const inst_count = std.mem.readInt(u32, bytes[0..4], .little);
+    const nsave = std.mem.readInt(u32, bytes[4..8], .little);
+    const class_count = std.mem.readInt(u32, bytes[8..12], .little);
+    if (inst_count == 0 or inst_count > limits.regexp_prog_max) return null;
+    if (nsave < 2 or nsave > 2 * (limits.regexp_group_max + 1)) return null;
+    if (nsave % 2 != 0) return null;
+    if (class_count > limits.regexp_class_max) return null;
+    const want = prog_header_bytes + inst_count * inst_bytes + class_count * class_bytes;
+    if (bytes.len != want) return null;
+    const prog = Program{
+        .insts = bytes[prog_header_bytes .. prog_header_bytes + inst_count * inst_bytes],
+        .classes = bytes[prog_header_bytes + inst_count * inst_bytes ..],
+        .inst_count = inst_count,
+        .nsave = nsave,
+    };
+    var pc: u32 = 0;
+    while (pc < inst_count) : (pc += 1) {
+        if (!inst_valid(&prog, pc, class_count)) return null;
+    }
+    assert(prog.classes.len == class_count * class_bytes);
+    return prog;
+}
+
+fn inst_valid(prog: *const Program, pc: u32, class_count: u32) bool {
+    assert(pc < prog.inst_count);
+    const word = std.mem.readInt(u64, prog.insts[pc * inst_bytes ..][0..inst_bytes], .little);
+    const op_raw: u8 = @truncate(word);
+    if (op_raw > @intFromEnum(Op.match)) return false;
+    const inst = unpack_inst(word);
+    return switch (inst.op) {
+        .byte, .byte2, .match => true,
+        .range => inst.a <= inst.b and inst.b <= 0xff,
+        .class => inst.b < class_count,
+        .split => inst.b < prog.inst_count and inst.x < prog.inst_count,
+        .jump => inst.x < prog.inst_count,
+        .save => inst.a < prog.nsave and inst.b <= 1,
+        .check => inst.a <= @intFromEnum(Assertion.not_word),
+    };
+}
+
+const Emitter = struct {
+    arena: std.mem.Allocator,
+    parsed: *const Parsed,
+    words: std.ArrayList(u64) = .empty,
+
+    fn here(self: *const Emitter) u32 {
+        return @intCast(self.words.items.len);
+    }
+
+    fn emit_inst(self: *Emitter, op: Op, a: u8, b: u16, x: u32) Error!u32 {
+        if (self.words.items.len >= limits.regexp_prog_max) return error.TooLarge;
+        assert(self.words.items.len < limits.regexp_prog_max);
+        try self.words.append(self.arena, make_inst(op, a, b, x));
+        return @intCast(self.words.items.len - 1);
+    }
+
+    fn patch_b(self: *Emitter, at: u32, target: u32) void {
+        assert(at < self.words.items.len);
+        assert(target <= self.words.items.len);
+        const word = self.words.items[at] & ~(@as(u64, 0xffff) << 16);
+        self.words.items[at] = word | (@as(u64, @as(u16, @intCast(target))) << 16);
+    }
+
+    fn patch_x(self: *Emitter, at: u32, target: u32) void {
+        assert(at < self.words.items.len);
+        assert(target <= self.words.items.len);
+        const word = self.words.items[at] & 0xffffffff;
+        self.words.items[at] = word | (@as(u64, target) << 32);
+    }
+
+    /// Emit `index`'s subtree. Concat and alt chains are walked iteratively along
+    /// their left spines (a long pattern builds a deep chain, which must not
+    /// become native recursion); recursion happens only through group and repeat
+    /// nesting, already depth-capped by the parser.
+    fn emit_node(self: *Emitter, index: NodeIndex) Error!void {
+        assert(index < self.parsed.nodes.len);
+        switch (self.parsed.nodes[index]) {
+            .empty => {},
+            .bytes => |b| {
+                assert(b.len >= 1);
+                assert(b.len <= 4);
+                for (b.data[0..b.len]) |c| _ = try self.emit_inst(.byte, c, 0, 0);
+            },
+            .byte_pair => |bp| _ = try self.emit_inst(.byte2, bp.a, bp.b, 0),
+            .class => |idx| try self.emit_class_ref(idx),
+            .concat => try self.emit_concat_spine(index),
+            .alt => try self.emit_alt_spine(index),
+            .repeat => |r| try self.emit_repeat(r),
+            .group => |g| {
+                assert(g.index >= 1);
+                assert(2 * g.index + 1 < 2 * (limits.regexp_group_max + 1));
+                _ = try self.emit_inst(.save, @intCast(2 * g.index), 0, 0);
+                try self.emit_node(g.child);
+                _ = try self.emit_inst(.save, @intCast(2 * g.index + 1), 0, 0);
+            },
+            .assertion => |kind| _ = try self.emit_inst(.check, @intFromEnum(kind), 0, 0),
+        }
+    }
+
+    /// Children are appended before their parents, so walking down any child edge
+    /// strictly decreases the index - the spine loops below terminate within
+    /// nodes.len steps by construction.
+    fn emit_concat_spine(self: *Emitter, index: NodeIndex) Error!void {
+        assert(self.parsed.nodes[index] == .concat);
+        var rights: std.ArrayList(NodeIndex) = .empty;
+        var cur = index;
+        while (self.parsed.nodes[cur] == .concat) {
+            const pair = self.parsed.nodes[cur].concat;
+            assert(pair.left < cur);
+            assert(pair.right < cur);
+            try rights.append(self.arena, pair.right);
+            cur = pair.left;
+        }
+        try self.emit_node(cur);
+        var i = rights.items.len;
+        while (i > 0) {
+            i -= 1;
+            try self.emit_node(rights.items[i]);
+        }
+    }
+
+    fn emit_alt_spine(self: *Emitter, index: NodeIndex) Error!void {
+        assert(self.parsed.nodes[index] == .alt);
+        var rights: std.ArrayList(NodeIndex) = .empty;
+        var cur = index;
+        while (self.parsed.nodes[cur] == .alt) {
+            const pair = self.parsed.nodes[cur].alt;
+            assert(pair.left < cur);
+            assert(pair.right < cur);
+            try rights.append(self.arena, pair.right);
+            cur = pair.left;
+        }
+        var jumps: std.ArrayList(u32) = .empty;
+        var arm = cur;
+        var remaining = rights.items.len;
+        while (remaining > 0) : (remaining -= 1) {
+            const s = try self.emit_inst(.split, 0, 0, 0);
+            self.patch_b(s, s + 1);
+            try self.emit_node(arm);
+            try jumps.append(self.arena, try self.emit_inst(.jump, 0, 0, 0));
+            self.patch_x(s, self.here());
+            arm = rights.items[remaining - 1];
+        }
+        try self.emit_node(arm);
+        for (jumps.items) |j| self.patch_x(j, self.here());
+        assert(jumps.items.len == rights.items.len);
+    }
+
+    /// A class reference: one class instruction for the ASCII bitmap, plus the
+    /// multi-byte UTF-8 alternation when the class includes every non-ASCII code
+    /// point (dot and negated classes), keeping each op a one-byte consumer.
+    fn emit_class_ref(self: *Emitter, idx: u16) Error!void {
+        assert(idx < self.parsed.classes.len);
+        const set = self.parsed.classes[idx];
+        if (!set.multibyte) {
+            _ = try self.emit_inst(.class, 0, idx, 0);
+            return;
+        }
+        const s = try self.emit_inst(.split, 0, 0, 0);
+        self.patch_b(s, s + 1);
+        _ = try self.emit_inst(.class, 0, idx, 0);
+        const j = try self.emit_inst(.jump, 0, 0, 0);
+        self.patch_x(s, self.here());
+        try self.emit_multibyte();
+        self.patch_x(j, self.here());
+    }
+
+    /// One well-formed multi-byte UTF-8 sequence as three range-chain arms
+    /// (2-, 3-, then 4-byte forms). Overlong and truncated sequences stay
+    /// unmatched, so a negated class can never split a character.
+    fn emit_multibyte(self: *Emitter) Error!void {
+        const s1 = try self.emit_inst(.split, 0, 0, 0);
+        self.patch_b(s1, s1 + 1);
+        _ = try self.emit_inst(.range, 0xc2, 0xdf, 0);
+        _ = try self.emit_inst(.range, 0x80, 0xbf, 0);
+        const j1 = try self.emit_inst(.jump, 0, 0, 0);
+        self.patch_x(s1, self.here());
+        const s2 = try self.emit_inst(.split, 0, 0, 0);
+        self.patch_b(s2, s2 + 1);
+        _ = try self.emit_inst(.range, 0xe0, 0xef, 0);
+        _ = try self.emit_inst(.range, 0x80, 0xbf, 0);
+        _ = try self.emit_inst(.range, 0x80, 0xbf, 0);
+        const j2 = try self.emit_inst(.jump, 0, 0, 0);
+        self.patch_x(s2, self.here());
+        _ = try self.emit_inst(.range, 0xf0, 0xf4, 0);
+        _ = try self.emit_inst(.range, 0x80, 0xbf, 0);
+        _ = try self.emit_inst(.range, 0x80, 0xbf, 0);
+        _ = try self.emit_inst(.range, 0x80, 0xbf, 0);
+        self.patch_x(j1, self.here());
+        self.patch_x(j2, self.here());
+    }
+
+    /// Bounded unrolling: `min` mandatory copies, then either a split loop (no
+    /// upper bound) or `max - min` optional copies that each may bail to the end.
+    /// Every copy re-emits the child, so the emit_inst cap is the real guard
+    /// against multiplied growth. Each iteration first clears the captures of
+    /// every group inside the body, matching the spec's per-iteration reset.
+    fn emit_repeat(self: *Emitter, r: Node.Repeat) Error!void {
+        assert(r.min <= r.max);
+        assert(r.max == repeat_unbounded or r.max <= limits.regexp_repeat_max);
+        const clears = try self.collect_group_slots(r.child);
+        var i: u32 = 0;
+        while (i < r.min) : (i += 1) {
+            try self.emit_clears(clears);
+            try self.emit_node(r.child);
+        }
+        if (r.max == repeat_unbounded) {
+            const loop = self.here();
+            const s = try self.emit_inst(.split, 0, 0, 0);
+            try self.emit_clears(clears);
+            try self.emit_node(r.child);
+            const j = try self.emit_inst(.jump, 0, 0, 0);
+            self.patch_x(j, loop);
+            const done = self.here();
+            if (r.greedy) {
+                self.patch_b(s, s + 1);
+                self.patch_x(s, done);
+            } else {
+                self.patch_b(s, done);
+                self.patch_x(s, s + 1);
+            }
+            return;
+        }
+        var bails: std.ArrayList(u32) = .empty;
+        var extra: u32 = r.min;
+        while (extra < r.max) : (extra += 1) {
+            const s = try self.emit_inst(.split, 0, 0, 0);
+            if (r.greedy) self.patch_b(s, s + 1);
+            try bails.append(self.arena, s);
+            try self.emit_clears(clears);
+            try self.emit_node(r.child);
+        }
+        const done = self.here();
+        for (bails.items) |s| {
+            if (r.greedy) self.patch_x(s, done) else {
+                self.patch_b(s, done);
+                self.patch_x(s, s + 1);
+            }
+        }
+        assert(bails.items.len == r.max - r.min);
+    }
+
+    fn emit_clears(self: *Emitter, slots: []const u8) Error!void {
+        assert(slots.len <= 2 * limits.regexp_group_max);
+        assert(slots.len % 2 == 0);
+        for (slots) |slot| _ = try self.emit_inst(.save, slot, 1, 0);
+    }
+
+    /// The capture slots of every group inside `index`'s subtree, walked with an
+    /// explicit stack (child indices strictly decrease, so nodes.len bounds it).
+    fn collect_group_slots(self: *Emitter, index: NodeIndex) Error![]const u8 {
+        assert(index < self.parsed.nodes.len);
+        var slots: std.ArrayList(u8) = .empty;
+        var stack: std.ArrayList(NodeIndex) = .empty;
+        try stack.append(self.arena, index);
+        var visited: u32 = 0;
+        while (stack.items.len > 0) {
+            if (visited >= node_count_max) return error.TooLarge;
+            visited += 1;
+            const cur = stack.pop() orelse break;
+            switch (self.parsed.nodes[cur]) {
+                .empty, .bytes, .byte_pair, .class, .assertion => {},
+                .concat => |p| {
+                    try stack.append(self.arena, p.left);
+                    try stack.append(self.arena, p.right);
+                },
+                .alt => |p| {
+                    try stack.append(self.arena, p.left);
+                    try stack.append(self.arena, p.right);
+                },
+                .repeat => |rep| try stack.append(self.arena, rep.child),
+                .group => |g| {
+                    assert(2 * g.index + 1 <= 0xff);
+                    try slots.append(self.arena, @intCast(2 * g.index));
+                    try slots.append(self.arena, @intCast(2 * g.index + 1));
+                    try stack.append(self.arena, g.child);
+                },
+            }
+        }
+        assert(visited <= node_count_max);
+        return slots.items;
+    }
+};
+
 // ---- tests ----
 
 const testing = std.testing;
@@ -911,6 +1310,50 @@ test "parse: every cap is a real runtime check" {
     var many_groups: std.ArrayList(u8) = .empty;
     for (0..limits.regexp_group_max + 1) |_| try many_groups.appendSlice(arena, "(a)");
     try testing.expectError(error.TooLarge, parse(arena, many_groups.items, .{}));
+}
+
+fn compile_pattern(arena: std.mem.Allocator, pattern: []const u8, flags: Flags) Error!Program {
+    const parsed = try parse(arena, pattern, flags);
+    const bytes = try compile(arena, &parsed);
+    return view(bytes) orelse error.Syntax;
+}
+
+test "compile: programs serialize, validate, and stay within the cap" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const prog = try compile_pattern(arena, "a(bc|d)*e?", .{});
+    try testing.expect(prog.inst_count >= 10);
+    try testing.expectEqual(@as(u32, 4), prog.nsave);
+    try testing.expectEqual(Op.save, prog.inst_at(0).op);
+    try testing.expectEqual(Op.match, prog.inst_at(prog.inst_count - 1).op);
+    const dot = try compile_pattern(arena, ".", .{});
+    try testing.expect(dot.inst_count > 13); // the class arm plus the UTF-8 alternation
+    try testing.expectEqual(@as(usize, class_bytes), dot.classes.len);
+}
+
+test "compile: bounded unrolling hits the program cap as TooLarge" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // 256 * 256 unrolled copies overflow regexp_prog_max long before overflowing memory.
+    try testing.expectError(error.TooLarge, compile_pattern(arena, "(?:a{256}){256}", .{}));
+    const ok = try compile_pattern(arena, "a{2,4}", .{});
+    try testing.expect(ok.inst_count >= 8);
+}
+
+test "compile: view rejects a corrupted program" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try parse(arena, "a|b", .{});
+    const bytes = try compile(arena, &parsed);
+    try testing.expect(view(bytes) != null);
+    try testing.expect(view(bytes[0 .. bytes.len - 1]) == null); // truncated
+    const mangled = try arena.dupe(u8, bytes);
+    mangled[prog_header_bytes] = 0xff; // an invalid opcode
+    try testing.expect(view(mangled) == null);
+    try testing.expect(view(bytes[0..8]) == null); // short header
 }
 
 test "parse: case folding and dot lower into classes and byte pairs" {
