@@ -344,36 +344,60 @@ fn regexp_search_bytes(host: *Host, arg: Value) ?[]const u8 {
     return arg_string(host, arg);
 }
 
-fn string_search(ctx: *anyopaque, this: Value, args: []const Value) Value {
+// GetMethod(arg, @@name): the callable hook to delegate a String.prototype
+// method to (RegExp.prototype carries them), null when the argument has none,
+// error.Thrown when the property read throws or the value is not callable (the
+// error is staged). The returned hook is OWNED.
+fn pattern_hook(host: *Host, arg: Value, name: []const u8) error{Thrown}!?Value {
+    assert(name.len > 0);
+    if (!arg.is(.object) and !arg.is(.array) and !arg.is(.closure)) return null;
+    const atom = host.heap.atoms.lookup(name) orelse return null;
+    const v = host.get_property(arg, atom) catch return error.Thrown;
+    if (v.is(.undef) or v.is(.nul)) {
+        gc.drop(host.heap, v);
+        return null;
+    }
+    if (!value.is_callable(v, &host.heap.atoms)) {
+        gc.drop(host.heap, v);
+        if (host.pending_error.is(.undef)) {
+            host.throw_error(.type_error, "pattern method is not callable");
+        }
+        return error.Thrown;
+    }
+    return v;
+}
+
+// The shared @@-dispatch of String.prototype match/search: delegate to the
+// argument's hook when it has one (a RegExp, or any object overriding it), else
+// coerce the argument into a fresh RegExp and run `fallback` on it directly.
+fn dispatch_pattern_method(
+    ctx: *anyopaque,
+    this: Value,
+    args: []const Value,
+    hook_name: []const u8,
+    comptime fallback: fn (host: *Host, re: *Object, input: []const u8) Value,
+) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(args.len <= limits.call_args_max);
+    const arg = arg_at(args, 0);
+    const hook = pattern_hook(host, arg, hook_name) catch return Value.undef;
+    if (hook) |h| {
+        defer gc.drop(host.heap, h);
+        const out = host.call_with_this_preserve_throw(h, arg, &.{this}) catch return Value.undef;
+        return out;
+    }
     const src = this_string(host, this) orelse return Value.undef;
-    const search = regexp_search_bytes(host, arg_at(args, 0)) orelse return Value.undef;
-    if (search.len == 0) return Value.num(0);
-    const found = std.mem.indexOf(u8, src, search);
-    return Value.num(if (found) |p| @floatFromInt(p) else -1);
+    const re_v = regexp.construct_for(host, arg) orelse return Value.undef;
+    defer gc.drop(host.heap, re_v);
+    return fallback(host, re_v.as(Object), src);
+}
+
+fn string_search(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    return dispatch_pattern_method(ctx, this, args, "Symbol.search", regexp.search_impl);
 }
 
 fn string_match(ctx: *anyopaque, this: Value, args: []const Value) Value {
-    const host: *Host = @ptrCast(@alignCast(ctx));
-    const src = this_string(host, this) orelse return Value.undef;
-    const search = regexp_search_bytes(host, arg_at(args, 0)) orelse return Value.undef;
-    const pos = if (search.len == 0)
-        0
-    else
-        std.mem.indexOf(u8, src, search) orelse return Value.nul;
-    assert(pos <= src.len);
-    const items = host.heap.gpa.alloc(Value, 1) catch return Value.undef;
-    const s = value.new_string(host.heap, src[pos .. pos + search.len]) catch {
-        host.heap.gpa.free(items);
-        return Value.undef;
-    };
-    items[0] = Value.ref(s);
-    const arr = value.new_array(host.heap, items) catch {
-        gc.drop(host.heap, Value.ref(s));
-        host.heap.gpa.free(items);
-        return Value.undef;
-    };
-    return Value.ref(arr);
+    return dispatch_pattern_method(ctx, this, args, "Symbol.match", regexp.match_impl);
 }
 
 // Is `cp` a JS WhiteSpace or LineTerminator code point? The ASCII set (tab/LF/VT/FF/CR/space)
