@@ -4804,6 +4804,9 @@ test "object literals: shorthand properties and shorthand methods" {
         .{ "var o={m(){ return this.v; }, v: 9}; String(o.m())", "9" },
         .{ "var o={1: 'one'}; o[1]", "one" },
         .{ "var o={async: 5}; String(o.async)", "5" },
+        .{ "var o={return:function(){ return 1; }, if:2}; String(o.return()+o.if)", "3" },
+        .{ "var o={get:1, set:2, static:3, async:4}; String(o.get+o.set+o.static+o.async)", "10" },
+        .{ "var o={if(){ return 5; }}; String(o.if())", "5" },
         .{ "var {x = 9} = {}; String(x)", "9" },
         .{ "String(Object.keys({m(){}}).length)", "1" },
         .{ "var x; var o={x}; String(o.x)", "undefined" },
@@ -4824,6 +4827,7 @@ test "object literals: computed keys and accessors define through F2" {
         .{ "var s=Symbol('q'); var o={[s]: 3}; String(o[s])", "3" },
         .{ "var o={[1+1]: 'two'}; o[2]", "two" },
         .{ "var o={get ['c'+'k'](){ return 8; }}; String(o.ck)", "8" },
+        .{ "var o={get if(){ return 5; }}; String(o.if)", "5" },
         .{ "var o={[('m')](){ return 6; }}; String(o.m())", "6" },
         .{ "String(Object.keys({get g(){}, a:1}).length)", "2" },
         .{

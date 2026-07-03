@@ -1619,8 +1619,8 @@ const Parser = struct {
     }
 
     // An object literal `{ key: value, ... }` at expression position (a `{` at
-    // statement position is a block). Keys are identifiers, string literals, or
-    // numeric literals; shorthand `{x}`, method shorthand `{m(){}}` (with
+    // statement position is a block). Literal keys are identifier names, string
+    // literals, or numeric literals; shorthand `{x}`, method shorthand `{m(){}}` (with
     // generator/async modifiers), and `{x = e}` (the destructuring-pattern
     // reinterpretation form) all parse; a trailing comma is allowed.
     fn parse_object(self: *Parser, depth: u32) Error!*ast.Expr {
@@ -1716,14 +1716,7 @@ const Parser = struct {
         depth: u32,
     ) Error!ast.Expr.Property {
         const key_tok = self.advance();
-        const key: []const u8 = switch (key_tok.kind) {
-            .ident, .string, .kw_async => key_tok.text,
-            .number => key_tok.text,
-            else => {
-                self.err_pos = key_tok.pos;
-                return error.UnexpectedToken;
-            },
-        };
+        const key = try self.literal_property_key(key_tok);
         assert(key_tok.kind != .lbracket); // the computed arm consumed those
         if (self.peek().kind == .lparen) {
             // Method shorthand: the value is an anonymous function expression
@@ -1749,6 +1742,19 @@ const Parser = struct {
         return .{ .key = key, .value = try self.mk_ident(key) };
     }
 
+    fn literal_property_key(self: *Parser, key_tok: Token) Error![]const u8 {
+        assert(key_tok.kind != .lbracket);
+        assert(key_tok.kind != .dotdotdot);
+        switch (key_tok.kind) {
+            .ident, .string, .number => return key_tok.text,
+            else => {
+                if (lexer.is_keyword(key_tok.kind)) return key_tok.text;
+                self.err_pos = key_tok.pos;
+                return error.UnexpectedToken;
+            },
+        }
+    }
+
     // An accessor entry after its get/set modifier: the key (ident, string,
     // number, or computed), then the method body. The spec's arity (a getter
     // takes none, a setter exactly one) is enforced at parse.
@@ -1767,13 +1773,7 @@ const Parser = struct {
             _ = try self.expect(.rbracket);
         } else {
             const key_tok = self.advance();
-            switch (key_tok.kind) {
-                .ident, .string, .number, .kw_async => key = key_tok.text,
-                else => {
-                    self.err_pos = key_tok.pos;
-                    return error.UnexpectedToken;
-                },
-            }
+            key = try self.literal_property_key(key_tok);
         }
         const m = try self.parse_method_value(false, false);
         const arity = m.func.params.len;
@@ -2303,6 +2303,37 @@ test "parse rejects lone commas in arrays calls and params" {
     try std.testing.expectError(
         error.UnexpectedToken,
         parse(a, try lexer.tokenize(a, "function f(,){}")),
+    );
+}
+
+test "parse reserved words as object literal keys only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const obj = (try parse(
+        a,
+        try lexer.tokenize(a, "({ return: f, if: 1, typeof: 2, new: 3 })"),
+    ))[0].expr;
+    try std.testing.expect(obj.* == .object);
+    try std.testing.expectEqual(@as(usize, 4), obj.object.len);
+    try std.testing.expectEqualStrings("return", obj.object[0].key);
+    try std.testing.expectEqualStrings("if", obj.object[1].key);
+    try std.testing.expectEqualStrings("typeof", obj.object[2].key);
+    try std.testing.expectEqualStrings("new", obj.object[3].key);
+
+    const accessors = (try parse(
+        a,
+        try lexer.tokenize(a, "({ get if(){ return 5; } })"),
+    ))[0].expr;
+    try std.testing.expect(accessors.* == .object);
+    try std.testing.expectEqual(@as(usize, 1), accessors.object.len);
+    try std.testing.expectEqualStrings("if", accessors.object[0].key);
+    try std.testing.expect(accessors.object[0].kind == .get);
+
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        parse(a, try lexer.tokenize(a, "({return})")),
     );
 }
 
