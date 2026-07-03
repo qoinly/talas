@@ -164,6 +164,10 @@ const Parser = struct {
             .kw_continue => return self.parse_continue(),
             .kw_class => return self.parse_class_decl(),
             .lbrace => return self.parse_block(),
+            .semicolon => {
+                _ = self.advance();
+                return .{ .block = &.{} };
+            },
             else => {
                 // An expression statement admits the comma operator: `a, b;` evaluates both
                 // and yields b.
@@ -2334,6 +2338,24 @@ test "parse comma-separated var declarations as a block of var_decls" {
     try std.testing.expect(many.block[0].var_decl.value == null);
     try std.testing.expect(many.block[1].var_decl.value != null);
     try std.testing.expectEqualStrings("c", many.block[2].var_decl.name);
+}
+
+test "parse empty statements as empty blocks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tokens = try lexer.tokenize(a, "; class C {}; while (false) ;");
+    const program = try parse(a, tokens);
+    try std.testing.expectEqual(@as(usize, 4), program.len);
+    try std.testing.expect(program[0] == .block);
+    try std.testing.expectEqual(@as(usize, 0), program[0].block.len);
+    try std.testing.expect(program[1] == .block);
+    try std.testing.expect(program[2] == .block);
+    try std.testing.expectEqual(@as(usize, 0), program[2].block.len);
+    try std.testing.expect(program[3] == .while_);
+    try std.testing.expect(program[3].while_.body.* == .block);
+    try std.testing.expectEqual(@as(usize, 0), program[3].while_.body.block.len);
 }
 
 test "parse new, this, and the new-call postfix chain" {
