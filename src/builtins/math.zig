@@ -271,10 +271,48 @@ fn define_math_data(
     };
 }
 
+fn register_math_meta(heap: *gc.Heap) gc.Error!void {
+    try heap.register_native_meta(&math_floor, "floor", 1);
+    try heap.register_native_meta(&math_ceil, "ceil", 1);
+    try heap.register_native_meta(&math_round, "round", 1);
+    try heap.register_native_meta(&math_abs, "abs", 1);
+    try heap.register_native_meta(&math_sqrt, "sqrt", 1);
+    try heap.register_native_meta(&math_pow, "pow", 2);
+    try heap.register_native_meta(&math_min, "min", 2);
+    try heap.register_native_meta(&math_max, "max", 2);
+    try heap.register_native_meta(&math_sin, "sin", 1);
+    try heap.register_native_meta(&math_cos, "cos", 1);
+    try heap.register_native_meta(&math_tan, "tan", 1);
+    try heap.register_native_meta(&math_asin, "asin", 1);
+    try heap.register_native_meta(&math_acos, "acos", 1);
+    try heap.register_native_meta(&math_atan, "atan", 1);
+    try heap.register_native_meta(&math_atan2, "atan2", 2);
+    try heap.register_native_meta(&math_sinh, "sinh", 1);
+    try heap.register_native_meta(&math_cosh, "cosh", 1);
+    try heap.register_native_meta(&math_tanh, "tanh", 1);
+    try heap.register_native_meta(&math_asinh, "asinh", 1);
+    try heap.register_native_meta(&math_acosh, "acosh", 1);
+    try heap.register_native_meta(&math_atanh, "atanh", 1);
+    try heap.register_native_meta(&math_exp, "exp", 1);
+    try heap.register_native_meta(&math_expm1, "expm1", 1);
+    try heap.register_native_meta(&math_log, "log", 1);
+    try heap.register_native_meta(&math_log2, "log2", 1);
+    try heap.register_native_meta(&math_log10, "log10", 1);
+    try heap.register_native_meta(&math_log1p, "log1p", 1);
+    try heap.register_native_meta(&math_cbrt, "cbrt", 1);
+    try heap.register_native_meta(&math_hypot, "hypot", 2);
+    try heap.register_native_meta(&math_sign, "sign", 1);
+    try heap.register_native_meta(&math_trunc, "trunc", 1);
+    try heap.register_native_meta(&math_fround, "fround", 1);
+    try heap.register_native_meta(&math_clz32, "clz32", 1);
+    try heap.register_native_meta(&math_imul, "imul", 2);
+}
+
 /// Builds the `Math` namespace object (floor/ceil/round/abs/sqrt/pow/min/max) on the
 /// GC heap, structurally like the console object: native functions under named
 /// properties, no prototype model.
 pub fn build_math(heap: *gc.Heap) gc.Error!*Object {
+    try register_math_meta(heap);
     const math = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(math));
     try math.set_named(heap, "floor", Value.from_native(&math_floor));
@@ -355,6 +393,37 @@ test "engine: Math namespace functions" {
     // A missing argument is undefined -> NaN.
     try engine.run("Math.floor();");
     try std.testing.expect(std.math.isNan(engine.completion().as_number()));
+}
+
+test "Math native metadata matches both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "Math.floor.name + ':' + String(Math.floor.length)", "floor:1" },
+        .{ "Math.pow.name + ':' + String(Math.pow.length)", "pow:2" },
+        .{ "Math.min.name + ':' + String(Math.min.length)", "min:2" },
+        .{ "Math.max.name + ':' + String(Math.max.length)", "max:2" },
+        .{ "Math.hypot.name + ':' + String(Math.hypot.length)", "hypot:2" },
+        .{ "Math.imul.name + ':' + String(Math.imul.length)", "imul:2" },
+        .{ "Math.clz32.name + ':' + String(Math.clz32.length)", "clz32:1" },
+        .{
+            "var d=Object.getOwnPropertyDescriptor(Math.atan2,'length');" ++
+                "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+':'+ " ++
+                "String(d.configurable)",
+            "2:false:false:true",
+        },
+        .{
+            "Math.sin.length='x'; Math.sin.name='y';" ++
+                "Math.sin.name+':'+String(Math.sin.length)",
+            "sin:1",
+        },
+        .{
+            "delete Math.cos.length; Math.cos.length='x'; Math.cos.length='y';" ++
+                "String(Math.cos.length)+':'+String(Object.keys(Math.cos))",
+            "y:length",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
 
 test "Math: the extended numeric battery matches the stack oracle on both backends" {
