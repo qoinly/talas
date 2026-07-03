@@ -159,7 +159,7 @@ const Lexer = struct {
     }
 
     fn next(self: *Lexer) Error!Token {
-        self.skip_trivia();
+        try self.skip_trivia();
         const start = self.pos;
         if (self.pos >= self.len) return .{ .kind = .eof, .pos = start };
         var tok = try self.scan_token();
@@ -178,8 +178,7 @@ const Lexer = struct {
             '+' => return self.read_plus_minus('+', .plus, .plus_eq, .plus_plus),
             '-' => return self.read_plus_minus('-', .minus, .minus_eq, .minus_minus),
             '*' => return self.read_star(),
-            // A `//` comment was already consumed by skip_trivia, so a `/` here
-            // is the division operator (or `/=`).
+            // Comments were already consumed by skip_trivia, so `/` is division.
             '/' => return self.read_op_eq(.slash, .slash_eq),
             '%' => return self.read_op_eq(.percent, .percent_eq),
             '=' => return self.read_eq(),
@@ -216,7 +215,7 @@ const Lexer = struct {
         return .{ .kind = kind };
     }
 
-    fn skip_trivia(self: *Lexer) void {
+    fn skip_trivia(self: *Lexer) Error!void {
         while (self.pos < self.len) {
             const c = self.source[self.pos];
             if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
@@ -227,8 +226,31 @@ const Lexer = struct {
                 while (self.pos < self.len and self.source[self.pos] != '\n') self.pos += 1;
                 continue;
             }
+            if (c == '/' and self.pos + 1 < self.len and self.source[self.pos + 1] == '*') {
+                try self.skip_block_comment();
+                continue;
+            }
             break;
         }
+    }
+
+    fn skip_block_comment(self: *Lexer) Error!void {
+        assert(self.pos + 1 < self.len);
+        assert(self.source[self.pos] == '/');
+        assert(self.source[self.pos + 1] == '*');
+        const start = self.pos;
+        self.pos += 2;
+        while (self.pos + 1 < self.len) {
+            assert(self.pos <= self.len);
+            if (self.source[self.pos] == '*' and self.source[self.pos + 1] == '/') {
+                self.pos += 2;
+                assert(self.pos <= self.len);
+                return;
+            }
+            self.pos += 1;
+        }
+        self.pos = start;
+        return error.UnexpectedChar;
     }
 
     // `.`: the bare member dot, `...` rest/spread, or a leading-dot number like `.5`.
@@ -760,7 +782,13 @@ pub fn tokenize_spans(source: []const u8, out: []Span) usize {
     };
     var n: usize = 0;
     while (n < out.len) {
-        lexer.skip_trivia();
+        lexer.skip_trivia() catch |err| switch (err) {
+            error.UnexpectedChar => {
+                lexer.pos += 1;
+                continue;
+            },
+            else => break,
+        };
         const start = lexer.pos;
         if (start >= lexer.len) break;
         const tok = lexer.next() catch |err| switch (err) {
@@ -845,6 +873,39 @@ test "tokenize exponent assignment and leading-dot numbers" {
     try std.testing.expectEqual(@as(f64, 0.5), tokens[2].number);
 
     try std.testing.expectError(error.UnexpectedChar, tokenize(a, ".5.6"));
+}
+
+test "tokenize skips block comments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tokens = try tokenize(a, "/*x*/ 1 + 1");
+    const want = [_]TokenKind{ .number, .plus, .number, .eof };
+    try std.testing.expectEqual(want.len, tokens.len);
+    for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+
+    const multiline = try tokenize(a, "var a = 1 /*\n c \n*/ + 2");
+    const want_multiline = [_]TokenKind{
+        .kw_var, .ident, .assign, .number, .plus, .number, .eof,
+    };
+    try std.testing.expectEqual(want_multiline.len, multiline.len);
+    for (want_multiline, 0..) |kind, i| try std.testing.expectEqual(kind, multiline[i].kind);
+
+    const non_nested = try tokenize(a, "/* * / */ 3");
+    try std.testing.expectEqual(TokenKind.number, non_nested[0].kind);
+    try std.testing.expectEqual(@as(f64, 3), non_nested[0].number);
+}
+
+test "tokenize rejects unterminated block comments at the opening slash" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(
+        error.UnexpectedChar,
+        tokenize_diag(arena.allocator(), "var a = 1; /*", &diag),
+    );
+    try std.testing.expectEqual(@as(u32, 11), diag.pos);
 }
 
 test "tokenize decodes string escapes" {

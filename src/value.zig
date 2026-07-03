@@ -473,10 +473,8 @@ pub const Object = struct {
         return self.slots[slot];
     }
 
-    /// Stores `v` under `key` (transferring its ref). An existing key overwrites in
-    /// place (dropping the old value); a new key transitions the shape and grows the
-    /// slots array. The caller still owns `v` on the error path (only the new-key path
-    /// can fail, and it fails before `v` is moved in).
+    /// Stores `v` under `key` (transferring its ref). A same-key flag reshape or
+    /// new-key transition can fail, always before `v` is moved into the slot.
     pub fn set(self: *Object, heap: *gc.Heap, key: u32, v: Value) gc.Error!void {
         // slots.len >= prop_count: an object-literal build presizes the buffer to the
         // literal's arity (slots.len ahead of prop_count); an incrementally grown object
@@ -484,6 +482,8 @@ pub const Object = struct {
         assert(self.slots.len >= self.shape.prop_count);
         if (self.shape.find_slot(key)) |slot| {
             assert(slot < self.slots.len);
+            const sf = self.shape.find_slot_flags(key).?;
+            if (sf.flags != attr_default) try reshape_one(heap, self, key, attr_default);
             const old = self.slots[slot];
             self.slots[slot] = v;
             gc.drop(heap, old);
@@ -2232,5 +2232,23 @@ test "object_proto_lookup walks a user prototype then falls through to Object.pr
     try std.testing.expect(object_proto_lookup(&heap, o, k_atom) == null);
     gc.drop(&heap, Value.ref(o));
     gc.drop(&heap, Value.ref(parent));
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "object set changes an accessor property back to data flags" {
+    var heap = gc.Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const key = try heap.atoms.intern(heap.gpa, "x");
+    const o = try new_object(&heap);
+    const acc = try new_accessor(&heap, Value.undef, Value.undef);
+    try define(&heap, o, key, Value.ref(acc), attr_accessor | attr_enumerable | attr_configurable);
+
+    try o.set(&heap, key, Value.num(7));
+    const sf = o.shape.find_slot_flags(key).?;
+    try std.testing.expectEqual(attr_default, sf.flags);
+    try std.testing.expectEqual(@as(f64, 7), o.slots[sf.slot].as_number());
+
+    gc.drop(&heap, Value.ref(o));
+    gc.collect_cycles(&heap);
     try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
