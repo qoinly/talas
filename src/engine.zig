@@ -4818,8 +4818,8 @@ test "native functions are first-class: call/apply/bind resolve through Function
         .{ .src = "[1,2,3].reduce.call([10,20,30],function(a,b){return a+b;},0)", .want = 60 },
         .{ .src = "typeof Array.prototype.map == \"function\" ? 1 : 0", .want = 1 }, // a native
         .{ .src = "typeof [].push.call == \"function\" ? 1 : 0", .want = 1 }, // .call is a native
-        .{ .src = "Array.prototype.map.length", .want = 0 }, // a native's intrinsic length
-        .{ .src = "Array.prototype.map.name == \"\" ? 1 : 0", .want = 1 }, // no name -> ""
+        .{ .src = "Array.prototype.map.length", .want = 1 }, // registered native metadata
+        .{ .src = "Array.prototype.map.name == \"map\" ? 1 : 0", .want = 1 },
         .{ .src = "typeof Array.prototype.map.prototype == \"undefined\" ? 1 : 0", .want = 1 },
     };
     for (cases) |c| try expect_fn_num(ta, c.src, c.want);

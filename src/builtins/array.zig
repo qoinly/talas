@@ -2386,9 +2386,51 @@ fn js_array_from(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return array_of(host.heap, slice);
 }
 
+fn register_array_proto_meta(heap: *gc.Heap) gc.Error!void {
+    try heap.register_native_meta(&array_push, "push", 1);
+    try heap.register_native_meta(&array_pop, "pop", 0);
+    try heap.register_native_meta(&array_shift, "shift", 0);
+    try heap.register_native_meta(&array_unshift, "unshift", 1);
+    try heap.register_native_meta(&array_reverse, "reverse", 0);
+    try heap.register_native_meta(&array_fill, "fill", 1);
+    try heap.register_native_meta(&array_at, "at", 1);
+    try heap.register_native_meta(&array_index_of, "indexOf", 1);
+    try heap.register_native_meta(&array_last_index_of, "lastIndexOf", 1);
+    try heap.register_native_meta(&array_includes, "includes", 1);
+    try heap.register_native_meta(&array_join, "join", 1);
+    try heap.register_native_meta(&array_slice, "slice", 2);
+    try heap.register_native_meta(&array_concat, "concat", 1);
+    try heap.register_native_meta(&array_flat, "flat", 0);
+    try heap.register_native_meta(&array_for_each, "forEach", 1);
+    try heap.register_native_meta(&array_map, "map", 1);
+    try heap.register_native_meta(&array_filter, "filter", 1);
+    try heap.register_native_meta(&array_reduce, "reduce", 1);
+    try heap.register_native_meta(&array_some, "some", 1);
+    try heap.register_native_meta(&array_every, "every", 1);
+    try heap.register_native_meta(&array_find, "find", 1);
+    try heap.register_native_meta(&array_find_index, "findIndex", 1);
+    try heap.register_native_meta(&array_find_last, "findLast", 1);
+    try heap.register_native_meta(&array_find_last_index, "findLastIndex", 1);
+    try heap.register_native_meta(&array_flat_map, "flatMap", 1);
+    try heap.register_native_meta(&array_reduce_right, "reduceRight", 1);
+    try heap.register_native_meta(&array_copy_within, "copyWithin", 2);
+    try heap.register_native_meta(&array_sort, "sort", 1);
+    try heap.register_native_meta(&array_splice, "splice", 2);
+    try heap.register_native_meta(&array_to_string, "toString", 0);
+    try heap.register_native_meta(&array_to_locale_string, "toLocaleString", 0);
+    try heap.register_native_meta(&array_entries, "entries", 0);
+    try heap.register_native_meta(&array_keys, "keys", 0);
+    try heap.register_native_meta(&array_values, "values", 0);
+    try heap.register_native_meta(&array_to_reversed, "toReversed", 0);
+    try heap.register_native_meta(&array_with, "with", 2);
+    try heap.register_native_meta(&array_to_sorted, "toSorted", 1);
+    try heap.register_native_meta(&array_to_spliced, "toSpliced", 2);
+}
+
 pub fn build_array_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
+    try register_array_proto_meta(heap);
     try p.set_named(heap, "push", Value.from_native(&array_push));
     try p.set_named(heap, "pop", Value.from_native(&array_pop));
     try p.set_named(heap, "shift", Value.from_native(&array_shift));
@@ -2451,6 +2493,12 @@ fn define_array_ctor_data(heap: *gc.Heap, obj: *Object) gc.Error!void {
     gc.drop(heap, Value.ref(name));
 }
 
+fn register_array_static_meta(heap: *gc.Heap) gc.Error!void {
+    try heap.register_native_meta(&array_is_array, "isArray", 1);
+    try heap.register_native_meta(&js_array_of, "of", 0);
+    try heap.register_native_meta(&js_array_from, "from", 1);
+}
+
 /// Builds the `Array` constructor object: the `isArray` static, plus a `prototype` property
 /// that IS the intrinsic Array.prototype (`proto`) and the matching
 /// `prototype.constructor === Array` back-link. That back-link forms an Array <-> prototype
@@ -2467,6 +2515,7 @@ pub fn build_array(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     try obj.set_named(heap, value.call_handler_key, Value.from_native(&js_array));
     try obj.set_named(heap, value.construct_handler_key, Value.from_native(&js_array));
     try define_array_ctor_data(heap, obj);
+    try register_array_static_meta(heap);
     try obj.set_named(heap, "isArray", Value.from_native(&array_is_array));
     try obj.set_named(heap, "of", Value.from_native(&js_array_of));
     try obj.set_named(heap, "from", Value.from_native(&js_array_from));
@@ -2665,6 +2714,30 @@ test "Array: statics and iterators match both backends" {
         },
         // A comparator that sorts numerically still sorts in place (the existing path).
         .{ "[5,3,8,1].sort(function(a,b){return a-b}).join(\",\")", "1,3,5,8" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Array native function metadata matches both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "Array.isArray.name+':'+String(Array.isArray.length)", "isArray:1" },
+        .{ "Array.of.name+':'+String(Array.of.length)", "of:0" },
+        .{ "Array.from.name+':'+String(Array.from.length)", "from:1" },
+        .{ "Array.prototype.map.name+':'+String(Array.prototype.map.length)", "map:1" },
+        .{ "Array.prototype.slice.name+':'+String(Array.prototype.slice.length)", "slice:2" },
+        .{ "Array.prototype.values.name+':'+String(" ++
+            "Array.prototype.values.length)", "values:0" },
+        .{ "String(Object.getOwnPropertyNames(Array.prototype.map))", "length,name" },
+        .{ "var d=Object.getOwnPropertyDescriptor(Array.prototype.map,'length');" ++
+            "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+':'+String(" ++
+            "d.configurable)", "1:false:false:true" },
+        .{ "delete Array.prototype.map.length;String(Object.hasOwn(" ++
+            "Array.prototype.map,'length'))+':'+String(" ++
+            "Array.prototype.map.length)", "false:undefined" },
+        .{ "delete Array.prototype.map.length;Object.defineProperty(" ++
+            "Array.prototype.map,'length',{value:1});String(Array.prototype.map.length)", "1" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
