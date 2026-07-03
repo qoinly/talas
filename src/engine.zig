@@ -4062,6 +4062,9 @@ test "this/new/instanceof: the OOP runtime battery matches the stack oracle on b
         "function f(){ return typeof this; } f()", // a plain call's `this` is undefined
         // a constructor's `this` is an instance of itself (the sta.js guard) -> true
         "function C(){ this.ok = this instanceof C; } new C().ok",
+        "function C(){ this.ok = new.target === C; } new C().ok", // constructor sees itself
+        "function C(){ return typeof new.target; } C()", // plain call has no new target
+        "var o = { m: function(){ return typeof new.target; } }; o.m()", // methods are plain calls
         // a deeper chain: an instance reaches a method two prototypes are irrelevant here, but the
         // instanceof walk and the proto method both resolve through the one prototype -> 12
         "function C(){ this.v = 5; } C.prototype.add = function(n){ return this.v + n; };" ++
@@ -4921,6 +4924,7 @@ test "classes: declarations, expressions, methods, accessors, statics, fields" {
         .{ "class A {} class B {} String(new A() instanceof B)", "false" },
         .{ "class C { toString(){ return 'custom'; } } String(new C())", "custom" },
         .{ "class C { delete(){ return 1; } } String(new C().delete())", "1" },
+        .{ "class C { constructor(){ this.ok = new.target === C; } } String(new C().ok)", "true" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }

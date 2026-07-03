@@ -579,6 +579,18 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_load_new_target => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const v = if (frame.is_construct and frame.closure != null) target: {
+                    const target = Value.ref(frame.closure.?);
+                    gc.dup(target);
+                    break :target target;
+                } else Value.undef;
+                self.write(base + i.dst, v);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_load_global => {
                 const i = code[ip];
                 self.fuel -|= 1;

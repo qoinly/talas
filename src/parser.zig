@@ -1589,6 +1589,12 @@ const Parser = struct {
     // parse_unary, which applies any further postfix chain (`new C().m()`).
     fn parse_new(self: *Parser, depth: u32) Error!*ast.Expr {
         _ = self.advance(); // new
+        if (self.peek().kind == .dot) {
+            _ = self.advance();
+            const target = try self.expect(.ident);
+            if (!std.mem.eql(u8, target.text, "target")) return error.UnexpectedToken;
+            return self.new_expr(.new_target);
+        }
         var callee = try self.parse_primary(depth);
         while (true) {
             switch (self.peek().kind) {
@@ -2513,6 +2519,18 @@ test "parse new, this, and the new-call postfix chain" {
         const expr = (try parse(a, try lexer.tokenize(a, "this")))[0].expr;
         try std.testing.expect(expr.* == .this_);
     }
+    {
+        const expr = (try parse(a, try lexer.tokenize(a, "new.target")))[0].expr;
+        try std.testing.expect(expr.* == .new_target);
+    }
+    {
+        const expr = (try parse(a, try lexer.tokenize(a, "new.target.name")))[0].expr;
+        try std.testing.expect(expr.* == .member);
+        try std.testing.expect(expr.member.object.* == .new_target);
+        try std.testing.expect(std.mem.eql(u8, expr.member.name, "name"));
+    }
+    try std.testing.expectError(error.UnexpectedToken, parse(a, try lexer.tokenize(a, "new.foo")));
+    try std.testing.expectError(error.UnexpectedToken, parse(a, try lexer.tokenize(a, "new.true")));
 }
 
 test "parse instanceof at the relational band" {

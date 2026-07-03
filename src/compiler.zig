@@ -135,7 +135,7 @@ const BoxScan = struct {
     fn walk_expr(self: *BoxScan, expr: *const ast.Expr, d: u32) Error!void {
         if (d >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (expr.*) {
-            .number, .string, .boolean, .null_, .undefined_, .this_ => {},
+            .number, .string, .boolean, .null_, .undefined_, .this_, .new_target => {},
             .ident => |name| try self.on_ref(name),
             .array => |elems| for (elems) |e| try self.walk_expr(e, d + 1),
             .object => |props| for (props) |p| {
@@ -393,7 +393,7 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
     if (d >= limits.parse_depth_max) return error.NestingTooDeep;
     return switch (expr.*) {
         .ident => |name| name_is_arguments(name),
-        .number, .string, .boolean, .null_, .undefined_, .this_ => false,
+        .number, .string, .boolean, .null_, .undefined_, .this_, .new_target => false,
         .array => |elems| blk: {
             for (elems) |e| if (try references_arguments_expr(e, d + 1)) break :blk true;
             break :blk false;
@@ -1499,6 +1499,7 @@ const Compiler = struct {
                 try self.compile_expr(exprs[exprs.len - 1], depth + 1);
             },
             .this_ => try self.emit(.load_this, 0),
+            .new_target => try self.emit(.load_new_target, 0),
             // new evaluates the callee, then each arg, then constructs: callee before args.
             .new_ => |n| {
                 assert(n.args.len <= limits.call_args_max);

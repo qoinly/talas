@@ -99,8 +99,9 @@ pub const Expr = union(enum) {
     // A destructuring assignment held transiently (`[a, b] = rhs`); the statement layer
     // lowers it to a block. The compilers reject a residual one (an unsupported nested use).
     destructure_assign: *const DestructureAssign,
-    // `this` inside a function body; a void tag like null_/undefined_.
+    // `this` inside a function body; void tags like null_/undefined_.
     this_,
+    new_target,
     // `new Callee(args)` / `new Callee`. The callee is the constructed function plus any
     // member/index chain (but no call - the parens bind to `new`); args is empty for `new C`.
     new_: New,

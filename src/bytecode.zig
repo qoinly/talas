@@ -70,6 +70,7 @@ pub const Op = enum(u8) {
     call_method, // operand: argc -> pop args + method + receiver, call the method
     new_op, // operand: argc -> pop argc args + constructor, construct an instance, enter a frame
     load_this, // push a dup of the current frame's `this` binding (undefined in a plain call)
+    load_new_target, // push dup(current constructor closure), or undefined outside `new`
     instance_of, // pop ctor, pop x, push (x's prototype chain reaches ctor.prototype)
     in_op, // pop obj, pop key, push (key in obj, own or inherited); non-object obj -> TypeError
     delete_prop, // operand: property atom -> pop obj, remove the own atom, push true
@@ -188,6 +189,7 @@ pub const ROp = enum(u8) {
     r_call_method, // recv=reg[a]=this, method=reg[a+1], args=reg[a+2..a+2+b]; result -> reg[dst]
     r_new, // ctor=reg[a], args=reg[a+1..a+1+b]; the new instance is `this`; result -> reg[dst]
     r_load_this, // reg[dst] = dup(the current frame's `this`); undefined in a plain call
+    r_load_new_target, // reg[dst] = dup(current constructor closure), or undefined outside `new`
     r_return, // MOVE reg[a] out, pop the frame, deliver it to the caller's result register
     r_make_closure, // reg[dst] = closure(protos[a]); MOVE reg[b..] into the captures (R8)
     // Arithmetic (numeric coercion via ToNumber, except r_add).

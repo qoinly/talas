@@ -536,6 +536,17 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .load_new_target => {
+                if (frame.is_construct and frame.closure != null) {
+                    const v = Value.ref(frame.closure.?);
+                    gc.dup(v);
+                    self.push(v);
+                } else {
+                    self.push(Value.undef);
+                }
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .load_global => {
                 try self.exec_load_global(frame.chunk, inst.operand);
                 inst = self.step(frame);

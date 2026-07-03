@@ -617,7 +617,7 @@ const RegCompiler = struct {
                 self.may_write_local(t.then_, slot, depth + 1) or
                 self.may_write_local(t.else_, slot, depth + 1),
             // Literals/idents cannot store into a slot.
-            .number, .string, .boolean, .null_, .undefined_, .ident => false,
+            .number, .string, .boolean, .null_, .undefined_, .ident, .new_target => false,
             // Unhandled here (and unreachable for a numeric script); be conservative.
             else => true,
         };
@@ -920,6 +920,7 @@ const RegCompiler = struct {
                 try self.compile_expr_to(exprs[exprs.len - 1], dst, depth + 1);
             },
             .this_ => try self.emit(.r_load_this, dst, 0, 0),
+            .new_target => try self.emit(.r_load_new_target, dst, 0, 0),
             .new_ => |n| try self.compile_new_to(n, dst, depth),
         }
     }
