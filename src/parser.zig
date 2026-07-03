@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const lexer = @import("lexer.zig");
 const limits = @import("limits.zig");
+const value_mod = @import("value.zig");
 
 const Token = lexer.Token;
 const TokenKind = lexer.TokenKind;
@@ -365,10 +366,11 @@ const Parser = struct {
                 break; // a rest element is the last element
             }
             const key_tok = self.advance();
-            if (key_tok.kind != .ident and key_tok.kind != .string) {
+            if (key_tok.kind != .ident and key_tok.kind != .string and key_tok.kind != .number) {
                 self.err_pos = key_tok.pos;
                 return error.UnexpectedToken;
             }
+            const key = try self.literal_key_name(key_tok);
             var target: ast.Pattern.Target = undefined;
             if (self.peek().kind == .colon) {
                 _ = self.advance();
@@ -387,7 +389,7 @@ const Parser = struct {
                 def = try self.parse_expr(depth + 1);
             }
             try props.append(self.arena, .{
-                .key = key_tok.text,
+                .key = key,
                 .target = target,
                 .default = def,
             });
@@ -717,7 +719,7 @@ const Parser = struct {
                 return error.UnexpectedToken;
             }
             switch (key_tok.kind) {
-                .number, .string, .ident => key = key_tok.text,
+                .number, .string, .ident => key = try self.literal_key_name(key_tok),
                 .private_name => key = try self.private_key(key_tok.text),
                 else => {
                     // A reserved word is a valid member name (`delete(){}`).
@@ -2012,13 +2014,19 @@ const Parser = struct {
         assert(key_tok.kind != .lbracket);
         assert(key_tok.kind != .dotdotdot);
         switch (key_tok.kind) {
-            .ident, .string, .number => return key_tok.text,
+            .ident, .string, .number => return self.literal_key_name(key_tok),
             else => {
                 if (lexer.is_keyword(key_tok.kind)) return key_tok.text;
                 self.err_pos = key_tok.pos;
                 return error.UnexpectedToken;
             },
         }
+    }
+
+    fn literal_key_name(self: *Parser, key_tok: Token) Error![]const u8 {
+        assert(key_tok.kind == .ident or key_tok.kind == .string or key_tok.kind == .number);
+        if (key_tok.kind == .number) return value_mod.number_to_string(self.arena, key_tok.number);
+        return key_tok.text;
     }
 
     // An accessor entry after its get/set modifier: the key (ident, string,

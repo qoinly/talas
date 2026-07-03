@@ -2812,6 +2812,10 @@ test "register backend: destructuring matches the stack oracle and is leak-clean
         .{ .src = "var {a,...r}={a:1,b:2,c:3}; r.b+r.c", .want = 5 }, // an object rest
         .{ .src = "var [{x}]=[{x:8}]; x", .want = 8 }, // nesting: a pattern element
         .{ .src = "var {a:[b,c]}={a:[1,2]}; b+c", .want = 3 }, // nesting: a pattern property
+        .{ .src = "var {0:x,1:y}={0:4,1:5}; x+y", .want = 9 }, // numeric property keys
+        .{ .src = "var {0:x,...r}={0:4,1:5}; x+r[1]", .want = 9 }, // numeric key plus rest
+        .{ .src = "var {1e0:x}={'1':7}; x", .want = 7 }, // canonical numeric property key
+        .{ .src = "var {0x10:x,...r}={'16':8,y:3}; x+r.y", .want = 11 }, // radix key plus rest
         .{ .src = "var a=0; var b=0; [a,b]=[2,3]; a+b", .want = 5 }, // an assignment target
         .{ .src = "function f([a,b]){return a+b;} f([4,5])", .want = 9 }, // a pattern parameter
         // A pattern parameter alongside a default parameter.
@@ -2833,6 +2837,7 @@ test "register backend: destructuring matches the stack oracle and is leak-clean
     const leak_cases = [_][]const u8{
         "var [a,...r]=[1,2,3]; r.length",
         "var {a,...r}={a:1,b:2,c:3}; r.b+r.c",
+        "var {0:x,...r}={0:4,1:5}; r[1]",
         "var [{x}]=[{x:8}]; x",
     };
     for (leak_cases) |src| {
