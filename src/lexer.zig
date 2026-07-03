@@ -60,6 +60,7 @@ pub const TokenKind = enum {
     kw_in,
     kw_delete,
     kw_void,
+    regex,
     plus,
     minus,
     star,
@@ -127,6 +128,7 @@ pub fn is_keyword(kind: TokenKind) bool {
 pub const Token = struct {
     kind: TokenKind,
     text: []const u8 = "",
+    flags: []const u8 = "",
     number: f64 = 0,
     // Byte offset of the token's start in the original source, for error positions.
     pos: u32 = 0,
@@ -143,6 +145,8 @@ pub const Token = struct {
 pub const Diagnostic = struct { pos: u32 = 0, has_functions: bool = false };
 
 const Lexer = struct {
+    const PendingBody = struct { after_close: bool, paren_depth: u32 };
+
     source: []const u8,
     len: u32,
     pos: u32 = 0,
@@ -150,6 +154,16 @@ const Lexer = struct {
     // The span pass scans strings without decoding (zero allocation), so the
     // per-keystroke highlighter never touches an allocator.
     scan_only: bool = false,
+    regex_allowed: bool = true,
+    prev_kind: ?TokenKind = null,
+    paren_is_control: [limits.parse_depth_max]bool = undefined,
+    paren_depth: u32 = 0,
+    brace_is_block: [limits.parse_depth_max]bool = undefined,
+    brace_depth: u32 = 0,
+    pending_bodies: [limits.parse_depth_max]PendingBody = undefined,
+    pending_body_count: u32 = 0,
+    pending_async_decl: ?bool = null,
+    pending_function_decl: ?bool = null,
 
     fn is_line_terminator(c: u8) bool {
         return c == '\n' or c == '\r';
@@ -176,6 +190,8 @@ const Lexer = struct {
         var tok = try self.scan_token();
         tok.pos = start;
         tok.line_before = line_before;
+        self.regex_allowed = self.regex_allowed_after(tok.kind);
+        self.prev_kind = tok.kind;
         return tok;
     }
 
@@ -190,8 +206,10 @@ const Lexer = struct {
             '+' => return self.read_plus_minus('+', .plus, .plus_eq, .plus_plus),
             '-' => return self.read_plus_minus('-', .minus, .minus_eq, .minus_minus),
             '*' => return self.read_star(),
-            // Comments were already consumed by skip_trivia, so `/` is division.
-            '/' => return self.read_op_eq(.slash, .slash_eq),
+            '/' => return if (self.regex_allowed)
+                self.read_regex()
+            else
+                self.read_op_eq(.slash, .slash_eq),
             '%' => return self.read_op_eq(.percent, .percent_eq),
             '=' => return self.read_eq(),
             '.' => return self.read_dot(),
@@ -432,6 +450,166 @@ const Lexer = struct {
             return .{ .kind = .or_or };
         }
         return self.read_op_eq(.pipe, .pipe_eq);
+    }
+
+    fn read_regex(self: *Lexer) Error!Token {
+        assert(self.source[self.pos] == '/');
+        const pattern_start = self.pos + 1;
+        self.pos += 1;
+        var in_class = false;
+        while (self.pos < self.len) {
+            const c = self.source[self.pos];
+            if (is_line_terminator(c)) return error.UnexpectedEof;
+            if (c == '\\') {
+                if (self.pos + 1 >= self.len) return error.UnexpectedEof;
+                if (is_line_terminator(self.source[self.pos + 1])) return error.UnexpectedChar;
+                self.pos += 2;
+                continue;
+            }
+            if (c == '[') in_class = true;
+            if (c == ']') in_class = false;
+            if (c == '/' and !in_class) {
+                const pattern = self.source[pattern_start..self.pos];
+                self.pos += 1;
+                const flags_start = self.pos;
+                while (self.pos < self.len and is_ident_part(self.source[self.pos])) self.pos += 1;
+                return .{
+                    .kind = .regex,
+                    .text = pattern,
+                    .flags = self.source[flags_start..self.pos],
+                };
+            }
+            self.pos += 1;
+        }
+        self.pos = pattern_start - 1;
+        return error.UnexpectedEof;
+    }
+
+    fn token_allows_regex_after(kind: TokenKind) bool {
+        return switch (kind) {
+            .ident,
+            .private_name,
+            .number,
+            .string,
+            .regex,
+            .kw_true,
+            .kw_false,
+            .kw_null,
+            .kw_undefined,
+            .kw_this,
+            .rparen,
+            .rbracket,
+            .rbrace,
+            .plus_plus,
+            .minus_minus,
+            => false,
+            else => true,
+        };
+    }
+
+    fn regex_allowed_after(self: *Lexer, kind: TokenKind) bool {
+        var allowed = token_allows_regex_after(kind);
+        switch (kind) {
+            .kw_async => self.pending_async_decl = is_declaration_context(self.prev_kind),
+            .kw_function => {
+                self.pending_function_decl = if (self.prev_kind == .kw_async)
+                    (self.pending_async_decl orelse false)
+                else
+                    is_declaration_context(self.prev_kind);
+                self.pending_async_decl = null;
+            },
+            .kw_class => self.push_pending_body(is_declaration_context(self.prev_kind)),
+            .lparen => {
+                self.maybe_push_function_body();
+                self.push_paren(is_control_head(self.prev_kind));
+            },
+            .rparen => {
+                if (self.pop_paren()) allowed = true;
+            },
+            .lbrace => {
+                if (self.pop_pending_body()) |after_close| {
+                    self.push_brace(after_close);
+                } else {
+                    self.push_brace(is_statement_block(self.prev_kind, self.regex_allowed));
+                }
+            },
+            .rbrace => {
+                if (self.pop_brace()) allowed = true;
+            },
+            else => {},
+        }
+        return allowed;
+    }
+
+    fn push_paren(self: *Lexer, is_control: bool) void {
+        if (self.paren_depth >= limits.parse_depth_max) return;
+        self.paren_is_control[self.paren_depth] = is_control;
+        self.paren_depth += 1;
+    }
+
+    fn pop_paren(self: *Lexer) bool {
+        if (self.paren_depth == 0) return false;
+        self.paren_depth -= 1;
+        return self.paren_is_control[self.paren_depth];
+    }
+
+    fn push_brace(self: *Lexer, is_block: bool) void {
+        if (self.brace_depth >= limits.parse_depth_max) return;
+        self.brace_is_block[self.brace_depth] = is_block;
+        self.brace_depth += 1;
+    }
+
+    fn pop_brace(self: *Lexer) bool {
+        if (self.brace_depth == 0) return false;
+        self.brace_depth -= 1;
+        return self.brace_is_block[self.brace_depth];
+    }
+
+    fn push_pending_body(self: *Lexer, after_close: bool) void {
+        if (self.pending_body_count >= limits.parse_depth_max) return;
+        self.pending_bodies[self.pending_body_count] = .{
+            .after_close = after_close,
+            .paren_depth = self.paren_depth,
+        };
+        self.pending_body_count += 1;
+    }
+
+    fn maybe_push_function_body(self: *Lexer) void {
+        const decl = self.pending_function_decl orelse return;
+        const named = self.prev_kind == .ident;
+        const anonymous = self.prev_kind == .kw_function or self.prev_kind == .star;
+        if (!named and !anonymous) return;
+        self.push_pending_body(named and decl);
+        self.pending_function_decl = null;
+    }
+
+    fn pop_pending_body(self: *Lexer) ?bool {
+        if (self.pending_body_count == 0) return null;
+        const i = self.pending_body_count - 1;
+        if (self.pending_bodies[i].paren_depth != self.paren_depth) return null;
+        self.pending_body_count = i;
+        return self.pending_bodies[i].after_close;
+    }
+
+    fn is_control_head(kind: ?TokenKind) bool {
+        const k = kind orelse return false;
+        return k == .kw_if or k == .kw_while or k == .kw_for or
+            k == .kw_switch or k == .kw_catch;
+    }
+
+    fn is_declaration_context(prev: ?TokenKind) bool {
+        const k = prev orelse return true;
+        return k == .semicolon or k == .lbrace or k == .rbrace or k == .kw_else or
+            k == .kw_case or k == .kw_default or k == .rparen;
+    }
+
+    fn is_statement_block(prev: ?TokenKind, expression_start: bool) bool {
+        if (!expression_start) return false;
+        const k = prev orelse return true;
+        return switch (k) {
+            .assign, .colon, .comma, .lparen, .lbracket, .kw_return, .kw_throw => false,
+            else => true,
+        };
     }
 
     // `#name`: a private identifier; the token text is the bare name (no `#`).
@@ -985,6 +1163,126 @@ test "tokenize accepts non-ascii identifier bytes" {
     for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
     try std.testing.expectEqualStrings("\xc2\xb5s", tokens[1].text);
     try std.testing.expectEqualStrings("\xe2\x84\x98", tokens[5].text);
+}
+
+test "tokenize regex literals without stealing division" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const regex = try tokenize(a, "var r = /a\\/b/i; r.test('A/B');");
+    const want_regex = [_]TokenKind{
+        .kw_var, .ident,  .assign, .regex,     .semicolon, .ident, .dot, .ident,
+        .lparen, .string, .rparen, .semicolon, .eof,
+    };
+    try std.testing.expectEqual(want_regex.len, regex.len);
+    for (want_regex, 0..) |kind, i| try std.testing.expectEqual(kind, regex[i].kind);
+    try std.testing.expectEqualStrings("a\\/b", regex[3].text);
+    try std.testing.expectEqualStrings("i", regex[3].flags);
+
+    const div = try tokenize(a, "x / 2 / y");
+    const want_div = [_]TokenKind{ .ident, .slash, .number, .slash, .ident, .eof };
+    try std.testing.expectEqual(want_div.len, div.len);
+    for (want_div, 0..) |kind, i| try std.testing.expectEqual(kind, div[i].kind);
+
+    const after_head = try tokenize(a, "if (ok) /x/.test(s); ({}) / 2;");
+    const want_after_head = [_]TokenKind{
+        .kw_if,  .lparen,    .ident,     .rparen, .regex,  .dot,    .ident,  .lparen,
+        .ident,  .rparen,    .semicolon, .lparen, .lbrace, .rbrace, .rparen, .slash,
+        .number, .semicolon, .eof,
+    };
+    try std.testing.expectEqual(want_after_head.len, after_head.len);
+    for (want_after_head, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, after_head[i].kind);
+    }
+
+    const after_block = try tokenize(a, "{} /x/.test(s); var o = {} / 2;");
+    const want_after_block = [_]TokenKind{
+        .lbrace, .rbrace, .regex,  .dot,    .ident,  .lparen, .ident,  .rparen,    .semicolon,
+        .kw_var, .ident,  .assign, .lbrace, .rbrace, .slash,  .number, .semicolon, .eof,
+    };
+    try std.testing.expectEqual(want_after_block.len, after_block.len);
+    for (want_after_block, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, after_block[i].kind);
+    }
+
+    const after_decl = try tokenize(a, "function f(){} /x/.test(s); class C{} /y/.test(s);");
+    const want_after_decl = [_]TokenKind{
+        .kw_function, .ident,  .lparen, .rparen, .lbrace,    .rbrace,   .regex,  .dot,
+        .ident,       .lparen, .ident,  .rparen, .semicolon, .kw_class, .ident,  .lbrace,
+        .rbrace,      .regex,  .dot,    .ident,  .lparen,    .ident,    .rparen, .semicolon,
+        .eof,
+    };
+    try std.testing.expectEqual(want_after_decl.len, after_decl.len);
+    for (want_after_decl, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, after_decl[i].kind);
+    }
+
+    const expr_bodies = try tokenize(a, "var f = function(){} / 2; var C = class C{} / 3;");
+    const want_expr_bodies = [_]TokenKind{
+        .kw_var, .ident,  .assign,    .kw_function, .lparen,    .rparen, .lbrace,   .rbrace,
+        .slash,  .number, .semicolon, .kw_var,      .ident,     .assign, .kw_class, .ident,
+        .lbrace, .rbrace, .slash,     .number,      .semicolon, .eof,
+    };
+    try std.testing.expectEqual(want_expr_bodies.len, expr_bodies.len);
+    for (want_expr_bodies, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, expr_bodies[i].kind);
+    }
+
+    const param_braces = try tokenize(a, "function f({a}){} /x/.test(s); function g(a = {} / 2){}");
+    const want_param_braces = [_]TokenKind{
+        .kw_function, .ident,  .lparen, .lbrace, .ident,  .rbrace, .rparen, .lbrace,
+        .rbrace,      .regex,  .dot,    .ident,  .lparen, .ident,  .rparen, .semicolon,
+        .kw_function, .ident,  .lparen, .ident,  .assign, .lbrace, .rbrace, .slash,
+        .number,      .rparen, .lbrace, .rbrace, .eof,
+    };
+    try std.testing.expectEqual(want_param_braces.len, param_braces.len);
+    for (want_param_braces, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, param_braces[i].kind);
+    }
+
+    const async_decl = try tokenize(a, "async function f(){} /x/.test(s);");
+    const want_async_decl = [_]TokenKind{
+        .kw_async, .kw_function, .ident,  .lparen, .rparen, .lbrace,    .rbrace, .regex,
+        .dot,      .ident,       .lparen, .ident,  .rparen, .semicolon, .eof,
+    };
+    try std.testing.expectEqual(want_async_decl.len, async_decl.len);
+    for (want_async_decl, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, async_decl[i].kind);
+    }
+
+    const nested_before_body = try tokenize(a, "function f(a = function(){}){} /x/.test(s);");
+    const want_nested_before_body = [_]TokenKind{
+        .kw_function, .ident,  .lparen, .ident,  .assign, .kw_function, .lparen,
+        .rparen,      .lbrace, .rbrace, .rparen, .lbrace, .rbrace,      .regex,
+        .dot,         .ident,  .lparen, .ident,  .rparen, .semicolon,   .eof,
+    };
+    try std.testing.expectEqual(want_nested_before_body.len, nested_before_body.len);
+    for (want_nested_before_body, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, nested_before_body[i].kind);
+    }
+
+    const nested_class = try tokenize(a, "class C extends (class {}) {} /x/.test(s);");
+    const want_nested_class = [_]TokenKind{
+        .kw_class, .ident,  .kw_extends, .lparen, .kw_class, .lbrace, .rbrace,
+        .rparen,   .lbrace, .rbrace,     .regex,  .dot,      .ident,  .lparen,
+        .ident,    .rparen, .semicolon,  .eof,
+    };
+    try std.testing.expectEqual(want_nested_class.len, nested_class.len);
+    for (want_nested_class, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, nested_class[i].kind);
+    }
+
+    const anonymous_exprs = try tokenize(a, "function(){} / 2; async function(){} / 3;");
+    const want_anonymous_exprs = [_]TokenKind{
+        .kw_function, .lparen,      .rparen, .lbrace, .rbrace, .slash,  .number, .semicolon,
+        .kw_async,    .kw_function, .lparen, .rparen, .lbrace, .rbrace, .slash,  .number,
+        .semicolon,   .eof,
+    };
+    try std.testing.expectEqual(want_anonymous_exprs.len, anonymous_exprs.len);
+    for (want_anonymous_exprs, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, anonymous_exprs[i].kind);
+    }
 }
 
 test "tokenize maps the exception/oop/switch keywords, and this vs true" {

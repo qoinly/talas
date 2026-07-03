@@ -22,6 +22,7 @@ const regexp_data_key = "\x00regexp";
 const regexp_pattern_key = "\x00regexp_pattern";
 const regexp_source_key = "\x00regexp_source";
 const regexp_flags_key = "\x00regexp_flags";
+pub const regexp_intrinsic_key = "\x00RegExp";
 const lower_hex = "0123456789abcdef";
 
 fn throw_syntax_error(host: *Host, msg: []const u8) void {
@@ -282,7 +283,7 @@ fn regexp_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     assert(source.len <= limits.source_bytes_max * 2);
     assert(flags.len <= 8);
     const obj = value.new_object(heap) catch return Value.undef;
-    if (host.globals.get("RegExp")) |ctor| {
+    if (host.globals.get(regexp_intrinsic_key) orelse host.globals.get("RegExp")) |ctor| {
         if (ctor.is(.object)) {
             const proto = ctor.as(Object).get_named(&heap.atoms, "prototype");
             if (proto.is(.object)) {
@@ -1439,6 +1440,11 @@ pub fn register_regexp(globals: *Globals, heap: *gc.Heap) !void {
     const proto = try build_regexp_proto(heap);
     errdefer gc.drop(heap, Value.ref(proto));
     const obj = try build_regexp(heap, proto);
+    gc.dup(Value.ref(obj));
+    host_iface.define_global(globals, heap, regexp_intrinsic_key, Value.ref(obj)) catch |e| {
+        gc.drop(heap, Value.ref(obj));
+        return e;
+    };
     try host_iface.define_global(globals, heap, "RegExp", Value.ref(obj));
     gc.drop(heap, Value.ref(proto));
 }
@@ -1462,6 +1468,15 @@ test "RegExp: minimal constructor behaves as an object on both backends" {
         .{ "String(RegExp('a+b').test('xaaab'))", "true" },
         .{ "String('xa+bx'.search(RegExp('a+b')))", "-1" },
         .{ "String('xaaab'.search(RegExp('a+b')))", "1" },
+        .{ "String(/a+b/.test('xa+bx'))", "false" },
+        .{ "String(/a+b/.test('xaaab'))", "true" },
+        .{ "String(/a\\/b/i.test('XA/B'))", "true" },
+        .{ "String((6 / 3) + (/x/.test('x') ? 1 : 0))", "3" },
+        .{
+            "RegExp = function(){ return {test:function(){return false}} };" ++
+                " String(/x/.test('x'))",
+            "true",
+        },
         .{ "RegExp.escape('a+b/c')", "\\x61\\+b\\/c" },
         .{ "RegExp.escape('\\t\\n\\v\\f\\r')", "\\t\\n\\v\\f\\r" },
         .{

@@ -11,6 +11,7 @@ const value_mod = @import("value.zig");
 
 const Token = lexer.Token;
 const TokenKind = lexer.TokenKind;
+const regexp_literal_global = "\x00RegExp";
 
 pub const Error = error{
     UnexpectedToken,
@@ -2391,6 +2392,7 @@ const Parser = struct {
         return switch (token.kind) {
             .number => self.new_expr(.{ .number = token.number }),
             .string => self.new_expr(.{ .string = token.text }),
+            .regex => try self.parse_regex_literal(token),
             .kw_true => self.new_expr(.{ .boolean = true }),
             .kw_false => self.new_expr(.{ .boolean = false }),
             .kw_null => self.new_expr(.null_),
@@ -2458,6 +2460,17 @@ const Parser = struct {
                 break :blk if (token.kind == .eof) error.UnexpectedEof else error.UnexpectedToken;
             },
         };
+    }
+
+    fn parse_regex_literal(self: *Parser, token: Token) Error!*ast.Expr {
+        assert(token.kind == .regex);
+        const callee = try self.new_expr(.{ .ident = regexp_literal_global });
+        const pattern = try self.new_expr(.{ .string = token.text });
+        const flags = try self.new_expr(.{ .string = token.flags });
+        const args = try self.arena.alloc(*ast.Expr, 2);
+        args[0] = pattern;
+        args[1] = flags;
+        return self.new_expr(.{ .call = .{ .callee = callee, .args = args } });
     }
 };
 

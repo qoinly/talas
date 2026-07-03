@@ -2314,12 +2314,12 @@ pub fn register_date(engine: *Engine) !void {
     try date_b.register_date(&engine.globals, &engine.heap);
 }
 
-/// Registers the minimal `RegExp` global constructor. Pattern matching is out of subset; the
-/// surface exists so truthy/object identity and prototype checks behave like JS.
+/// Registers the generator prototype used by generator-function closures.
 pub fn register_generator(engine: *Engine) !void {
     try generator_b.register_generator(&engine.heap);
 }
 
+/// Registers the RegExp global constructor and its bounded Pike-VM matcher.
 pub fn register_regexp(engine: *Engine) !void {
     try regexp_b.register_regexp(&engine.globals, &engine.heap);
 }
