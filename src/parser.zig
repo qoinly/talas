@@ -695,6 +695,53 @@ const Parser = struct {
     // member defines onto C.prototype (instance) or C itself (static),
     // non-enumerable per spec; instance fields prepend `this.key = init` onto
     // the constructor body. Heritage classes stay residual until extends lands.
+    // One lowered class-body define as a statement: target[key] = value with
+    // the member kind's non-enumerable flags (or the heritage wiring).
+    fn mk_class_member_stmt(
+        self: *Parser,
+        member_target: *ast.Expr,
+        key: []const u8,
+        computed: ?*ast.Expr,
+        kind: ast.Expr.Class.Kind,
+        val: *ast.Expr,
+    ) Error!ast.Stmt {
+        assert(kind != .field); // fields lower to stores, never member defines
+        assert(key.len > 0 or computed != null or kind == .heritage);
+        const cm = try self.arena.create(ast.Expr.ClassMember);
+        cm.* = .{
+            .target = member_target,
+            .key = key,
+            .computed = computed,
+            .kind = kind,
+            .value = val,
+        };
+        return .{ .expr = try self.new_expr(.{ .class_member = cm }) };
+    }
+
+    // A static field: a plain enumerable own property of the constructor
+    // (spec: writable/enumerable/configurable), except a PRIVATE static field,
+    // which defines hidden (the brand lives on the constructor itself).
+    fn expand_static_field(
+        self: *Parser,
+        m: ast.Expr.Class.Element,
+        bind_name: []const u8,
+    ) Error!ast.Stmt {
+        assert(m.kind == .field);
+        assert(m.is_static);
+        if (m.computed != null) return error.UnexpectedToken;
+        if (m.key.len > 0 and m.key[0] == 0) {
+            return self.mk_class_member_stmt(
+                try self.mk_ident(bind_name),
+                m.key,
+                null,
+                .method,
+                m.value,
+            );
+        }
+        const store = try self.mk_set_prop(try self.mk_ident(bind_name), m.key, m.value);
+        return .{ .expr = store };
+    }
+
     fn expand_class(self: *Parser, cls: *const ast.Expr.Class, target: ClassTarget) Error!ast.Stmt {
         const bind_name: []const u8 = switch (target) {
             .declare => |n| n,
@@ -714,76 +761,104 @@ const Parser = struct {
         if (cls.heritage) |parent| {
             // Wire C.prototype onto parent.prototype and stash the parent for
             // super dispatch; evaluated once, before any member defines.
-            const cm = try self.arena.create(ast.Expr.ClassMember);
-            cm.* = .{
-                .target = try self.mk_ident(bind_name),
-                .key = "",
-                .computed = parent,
-                .kind = .heritage,
-                .value = try self.new_expr(.undefined_),
-            };
-            try out.append(self.arena, .{
-                .expr = try self.new_expr(.{ .class_member = cm }),
-            });
+            try out.append(self.arena, try self.mk_class_member_stmt(
+                try self.mk_ident(bind_name),
+                "",
+                parent,
+                .heritage,
+                try self.new_expr(.undefined_),
+            ));
         }
         for (cls.members) |m| {
             if (m.kind == .field) {
+                // Instance fields were folded into the constructor.
                 if (m.is_static) {
-                    // A static field is a plain enumerable-by-default own
-                    // property of the constructor (spec: writable/enumerable/
-                    // configurable), stored after the methods in source order.
-                    // A PRIVATE static field defines hidden (the brand lives
-                    // on the constructor itself).
-                    if (m.computed != null) return error.UnexpectedToken;
-                    if (m.key.len > 0 and m.key[0] == 0) {
-                        const cm = try self.arena.create(ast.Expr.ClassMember);
-                        cm.* = .{
-                            .target = try self.mk_ident(bind_name),
-                            .key = m.key,
-                            .computed = null,
-                            .kind = .method,
-                            .value = m.value,
-                        };
-                        try out.append(self.arena, .{
-                            .expr = try self.new_expr(.{ .class_member = cm }),
-                        });
-                        continue;
-                    }
-                    const store = try self.mk_set_prop(
-                        try self.mk_ident(bind_name),
-                        m.key,
-                        m.value,
-                    );
-                    try out.append(self.arena, .{ .expr = store });
+                    try out.append(self.arena, try self.expand_static_field(m, bind_name));
                 }
-                continue; // instance fields were folded into the constructor
+                continue;
             }
             if (m.kind == .method and !m.is_static and m.computed == null and
                 std.mem.eql(u8, m.key, "constructor"))
             {
                 continue; // already the binding itself
             }
-            const cm = try self.arena.create(ast.Expr.ClassMember);
-            cm.* = .{
-                .target = if (m.is_static)
-                    try self.mk_ident(bind_name)
-                else
-                    try self.mk_member(try self.mk_ident(bind_name), "prototype"),
-                .key = m.key,
-                .computed = m.computed,
-                .kind = m.kind,
-                .value = m.value,
-            };
-            try out.append(self.arena, .{
-                .expr = try self.new_expr(.{ .class_member = cm }),
-            });
+            const member_target = if (m.is_static)
+                try self.mk_ident(bind_name)
+            else
+                try self.mk_member(try self.mk_ident(bind_name), "prototype");
+            try out.append(self.arena, try self.mk_class_member_stmt(
+                member_target,
+                m.key,
+                m.computed,
+                m.kind,
+                m.value,
+            ));
         }
         return .{ .block = out.items };
     }
 
+    // The instance-field initializer statements, in source order: a public
+    // field is a plain `this.key = init` store; a PRIVATE field is a hidden
+    // non-enumerable define on the instance (the brand), never a plain store.
+    fn class_field_inits(
+        self: *Parser,
+        cls: *const ast.Expr.Class,
+    ) Error!std.ArrayList(ast.Stmt) {
+        var inits: std.ArrayList(ast.Stmt) = .empty;
+        for (cls.members) |m| {
+            if (m.kind != .field or m.is_static) continue;
+            // residual until computed fields land fully
+            if (m.computed != null) return error.UnexpectedToken;
+            if (m.key.len > 0 and m.key[0] == 0) {
+                try inits.append(self.arena, try self.mk_class_member_stmt(
+                    try self.new_expr(.this_),
+                    m.key,
+                    null,
+                    .method,
+                    m.value,
+                ));
+                continue;
+            }
+            const store = try self.mk_set_prop(try self.new_expr(.this_), m.key, m.value);
+            try inits.append(self.arena, .{ .expr = store });
+        }
+        return inits;
+    }
+
+    // The synthesized default constructor: empty for a base class; a derived
+    // class forwards its arguments to the parent (the spec's
+    // constructor(...args){ super(...args) }).
+    fn default_ctor_func(
+        self: *Parser,
+        cls: *const ast.Expr.Class,
+        derived: bool,
+    ) Error!*const ast.Expr.Func {
+        assert((cls.heritage != null) == derived);
+        var body: []const ast.Stmt = &.{};
+        if (derived) {
+            const fwd = try self.arena.create(ast.Stmt);
+            fwd.* = .{
+                .expr = try self.new_expr(.{
+                    .super_forward = try self.mk_ident("arguments"),
+                }),
+            };
+            body = fwd[0..1];
+        }
+        const f = try self.arena.create(ast.Expr.Func);
+        f.* = .{
+            .params = &.{},
+            .body = body,
+            .name = cls.name,
+            .is_generator = false,
+            .is_async = false,
+            .is_derived_ctor = derived,
+        };
+        return f;
+    }
+
     // The constructor function expression: the body's own constructor member,
-    // or a default empty one; instance field initializers prepend as
-    // `this.key = init` statements, in source order.
+    // or a default one; instance field initializers fold into the body in
+    // source order.
     fn class_constructor(self: *Parser, cls: *const ast.Expr.Class) Error!*ast.Expr {
         var ctor_func: ?*const ast.Expr.Func = null;
         for (cls.members) |m| {
@@ -794,55 +869,9 @@ const Parser = struct {
                 ctor_func = m.value.func;
             }
         }
-        var field_inits: std.ArrayList(ast.Stmt) = .empty;
-        for (cls.members) |m| {
-            if (m.kind != .field or m.is_static) continue;
-            // residual until computed fields land fully
-            if (m.computed != null) return error.UnexpectedToken;
-            if (m.key.len > 0 and m.key[0] == 0) {
-                // A private field is a hidden non-enumerable define on the
-                // instance (the brand), never a plain enumerable store.
-                const cm = try self.arena.create(ast.Expr.ClassMember);
-                cm.* = .{
-                    .target = try self.new_expr(.this_),
-                    .key = m.key,
-                    .computed = null,
-                    .kind = .method,
-                    .value = m.value,
-                };
-                try field_inits.append(self.arena, .{
-                    .expr = try self.new_expr(.{ .class_member = cm }),
-                });
-                continue;
-            }
-            const store = try self.mk_set_prop(try self.new_expr(.this_), m.key, m.value);
-            try field_inits.append(self.arena, .{ .expr = store });
-        }
+        var field_inits = try self.class_field_inits(cls);
         const derived = cls.heritage != null;
-        const base = ctor_func orelse blk: {
-            var body: []const ast.Stmt = &.{};
-            if (derived) {
-                // The default derived constructor forwards its arguments to the
-                // parent (the spec's constructor(...args){ super(...args) }).
-                const fwd = try self.arena.create(ast.Stmt);
-                fwd.* = .{
-                    .expr = try self.new_expr(.{
-                        .super_forward = try self.mk_ident("arguments"),
-                    }),
-                };
-                body = fwd[0..1];
-            }
-            const f = try self.arena.create(ast.Expr.Func);
-            f.* = .{
-                .params = &.{},
-                .body = body,
-                .name = cls.name,
-                .is_generator = false,
-                .is_async = false,
-                .is_derived_ctor = derived,
-            };
-            break :blk f;
-        };
+        const base = ctor_func orelse try self.default_ctor_func(cls, derived);
         // Instance fields of a DERIVED class initialize after super() returns,
         // inside the parent-call unlock; prepending them would trip the this
         // TDZ. They stay folded only for a base class.
@@ -1598,20 +1627,42 @@ const Parser = struct {
             }
         }
         if (self.peek().kind == .lbracket) {
-            // A computed key `[e]`: a data entry or a method.
-            _ = self.advance();
-            const key_expr = try self.parse_expr(depth + 1);
-            _ = try self.expect(.rbracket);
-            if (self.peek().kind == .lparen) {
-                self.has_functions = true;
-                const m = try self.parse_method_value(is_async, is_generator);
-                return .{ .key = "", .value = m, .computed = key_expr };
-            }
-            if (is_async or is_generator) return error.UnexpectedToken;
-            _ = try self.expect(.colon);
-            const v = try self.parse_assign(depth + 1);
-            return .{ .key = "", .value = v, .computed = key_expr };
+            return self.parse_computed_entry(is_async, is_generator, depth);
         }
+        return self.parse_named_entry(is_async, is_generator, depth);
+    }
+
+    // A computed key `[e]`: a data entry or a method.
+    fn parse_computed_entry(
+        self: *Parser,
+        is_async: bool,
+        is_generator: bool,
+        depth: u32,
+    ) Error!ast.Expr.Property {
+        assert(self.peek().kind == .lbracket);
+        _ = self.advance();
+        const key_expr = try self.parse_expr(depth + 1);
+        _ = try self.expect(.rbracket);
+        if (self.peek().kind == .lparen) {
+            self.has_functions = true;
+            const m = try self.parse_method_value(is_async, is_generator);
+            return .{ .key = "", .value = m, .computed = key_expr };
+        }
+        if (is_async or is_generator) return error.UnexpectedToken;
+        _ = try self.expect(.colon);
+        const v = try self.parse_assign(depth + 1);
+        return .{ .key = "", .value = v, .computed = key_expr };
+    }
+
+    // A literally-named entry: a method, a `key: value` pair, a shorthand
+    // `{x}`, or the `{x = e}` assign-valued form a destructuring pattern
+    // reinterprets as a default.
+    fn parse_named_entry(
+        self: *Parser,
+        is_async: bool,
+        is_generator: bool,
+        depth: u32,
+    ) Error!ast.Expr.Property {
         const key_tok = self.advance();
         const key: []const u8 = switch (key_tok.kind) {
             .ident, .string, .kw_async => key_tok.text,
@@ -1621,6 +1672,7 @@ const Parser = struct {
                 return error.UnexpectedToken;
             },
         };
+        assert(key_tok.kind != .lbracket); // the computed arm consumed those
         if (self.peek().kind == .lparen) {
             // Method shorthand: the value is an anonymous function expression
             // (enumerable like any literal property, per spec).
