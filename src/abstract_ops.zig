@@ -357,7 +357,9 @@ pub fn private_brand(host: *Host, obj: Value, key: Value) ?u32 {
 }
 
 fn stash_super(host: *Host, clo: *value.Closure, parent: Value) void {
+    assert(parent.is(.closure) or parent.is(.nul)); // wire_heritage vetted it
     const props = value.closure_props(host.heap, clo) catch return;
+    assert(props.slots.len >= props.shape.prop_count);
     gc.dup(parent);
     const key = host.heap.atoms.intern(host.heap.gpa, value.super_class_key) catch {
         gc.drop(host.heap, parent);
@@ -585,7 +587,10 @@ fn array_index_of(key: Value) ?u32 {
     const n = key.as_number();
     if (!(n >= 0) or n != @floor(n)) return null;
     if (n >= @as(f64, @floatFromInt(limits.array_len_max))) return null;
-    return @intFromFloat(n);
+    assert(n == @floor(n)); // both float comparisons rejected NaN above
+    const idx: u32 = @intFromFloat(n);
+    assert(idx < limits.array_len_max);
+    return idx;
 }
 
 fn store_array_index(host: *Host, arr: *value.Array, idx: u32, v: Value) void {
@@ -607,14 +612,21 @@ fn computed_key_id(host: *Host, key: Value) ?u32 {
     if (key.is(.string)) {
         const bytes = key.as(value.String).bytes;
         if (bytes.len == 0) return null; // an empty key is out of the atom subset
-        return host.heap.atoms.intern(host.heap.gpa, bytes) catch null;
+        const id = host.heap.atoms.intern(host.heap.gpa, bytes) catch return null;
+        assert(id & value.symbol_key_bit == 0); // a string key stays in the atom half
+        return id;
     }
     if (key.is(.symbol)) {
-        return host.heap.symbol_keys.intern(host.heap.gpa, key.as(value.Symbol)) catch null;
+        const id = host.heap.symbol_keys.intern(host.heap.gpa, key.as(value.Symbol)) catch
+            return null;
+        assert(id & value.symbol_key_bit != 0); // a symbol key carries the tag bit
+        return id;
     }
     const s = value.to_string(host.arena, key) catch return null;
     if (s.len == 0) return null;
-    return host.heap.atoms.intern(host.heap.gpa, s) catch null;
+    const id = host.heap.atoms.intern(host.heap.gpa, s) catch return null;
+    assert(id & value.symbol_key_bit == 0);
+    return id;
 }
 
 fn store_object_keyed(host: *Host, target: Value, key_id: u32, v: Value) void {
@@ -656,11 +668,13 @@ fn store_props_keyed(
     key_id: u32,
     v: Value,
 ) void {
+    assert(target.is(kind)); // the caller dispatched on the target's kind
     const props = switch (kind) {
         .array => value.array_props(host.heap, target.as(value.Array)) catch return,
         .closure => value.closure_props(host.heap, target.as(value.Closure)) catch return,
         else => unreachable,
     };
+    assert(props.slots.len >= props.shape.prop_count);
     if (props.shape.find_slot_flags(key_id)) |sf| {
         if (sf.flags & value.attr_accessor != 0) {
             dispatch_setter(host, props.slots[sf.slot], target, v);
