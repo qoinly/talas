@@ -4835,6 +4835,7 @@ test "for-of: iterates arrays, strings, generators, and map entries" {
         .{ "var s='no'; try { for (var q of null) {} } catch(e){ s=e.name } s", "TypeError" },
         .{ "var s=''; for (var x of []) s+='x'; s+'end'", "end" },
         .{ "var s=''; for (var i=0; i<2; i=i+1) s+=i; s", "01" },
+        .{ "var s=''; for (var i=0,j=2; i<2; i=i+1) s+=i+':'+j+';'; s", "0:2;1:2;" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }

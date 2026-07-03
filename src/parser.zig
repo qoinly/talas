@@ -228,21 +228,23 @@ const Parser = struct {
 
     fn parse_var_decl(self: *Parser) Error!ast.Stmt {
         const is_const = self.advance().kind == .kw_const;
+        const stmt = try self.parse_binding_list(is_const);
+        _ = self.eat_semicolon();
+        return stmt;
+    }
+
+    fn parse_binding_list(self: *Parser, is_const: bool) Error!ast.Stmt {
         const first = try self.parse_one_binding(is_const);
         // A single binding (the common case) returns a plain var_decl. A comma list
         // (`var a, b = 1`) collects into a block of var_decls: the subset has no block scoping
         // and `var` hoists to function scope, so a wrapping block is observationally identical.
-        if (self.peek().kind != .comma) {
-            _ = self.eat_semicolon();
-            return first;
-        }
+        if (self.peek().kind != .comma) return first;
         var decls: std.ArrayList(ast.Stmt) = .empty;
         try decls.append(self.arena, first);
         while (self.peek().kind == .comma) {
             _ = self.advance();
             try decls.append(self.arena, try self.parse_one_binding(is_const));
         }
-        _ = self.eat_semicolon();
         return .{ .block = decls.items };
     }
 
@@ -1454,15 +1456,12 @@ const Parser = struct {
     // The for-init declaration owns no trailing semicolon; the for loop owns it.
     fn parse_for_init(self: *Parser) Error!*ast.Stmt {
         const node = try self.arena.create(ast.Stmt);
-        if (self.peek().kind == .kw_var) {
-            _ = self.advance();
-            const name = (try self.expect(.ident)).text;
-            var value: ?*ast.Expr = null;
-            if (self.peek().kind == .assign) {
-                _ = self.advance();
-                value = try self.parse_expr(0);
-            }
-            node.* = .{ .var_decl = .{ .name = name, .value = value } };
+        if (self.peek().kind == .kw_var or
+            self.peek().kind == .kw_let or
+            self.peek().kind == .kw_const)
+        {
+            const is_const = self.advance().kind == .kw_const;
+            node.* = try self.parse_binding_list(is_const);
         } else {
             // A bare for-init admits the comma operator: `for (i = 0, j = 10; ...)`.
             node.* = .{ .expr = try self.parse_sequence(0) };
@@ -2639,6 +2638,17 @@ test "parse comma-separated var declarations as a block of var_decls" {
     try std.testing.expect(many.block[0].var_decl.value == null);
     try std.testing.expect(many.block[1].var_decl.value != null);
     try std.testing.expectEqualStrings("c", many.block[2].var_decl.name);
+
+    const loop_tokens = try lexer.tokenize(a, "for (var i = 0, j = 1; i < 1; i = i + 1) {}");
+    const loop = (try parse(a, loop_tokens))[0];
+    try std.testing.expect(loop == .for_);
+    try std.testing.expect(loop.for_.init != null);
+    try std.testing.expect(loop.for_.init.?.* == .block);
+    try std.testing.expectEqual(@as(usize, 2), loop.for_.init.?.block.len);
+    try std.testing.expectEqualStrings("i", loop.for_.init.?.block[0].var_decl.name);
+    try std.testing.expect(loop.for_.init.?.block[0].var_decl.value != null);
+    try std.testing.expectEqualStrings("j", loop.for_.init.?.block[1].var_decl.name);
+    try std.testing.expect(loop.for_.init.?.block[1].var_decl.value != null);
 }
 
 test "parse empty statements as empty blocks" {
