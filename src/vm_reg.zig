@@ -134,6 +134,9 @@ const RegFrame = struct {
     // The `this` binding, OWNED by the frame: undefined for a plain call, the receiver for a
     // method call, the fresh instance for a `new`. Dropped once at pop_frame.
     this_val: Value = Value.undef,
+    // A derived-class constructor frame: `this` is unreadable until super()
+    // runs (a REAL runtime check - the spec's this-TDZ ReferenceError).
+    this_locked: bool = false,
     // Set for a `new` frame: a return of a non-object substitutes the instance.
     is_construct: bool = false,
 };
@@ -221,6 +224,7 @@ pub const VmReg = struct {
             .program = program,
             .this_val = this_val,
             .is_construct = is_construct,
+            .this_locked = if (closure) |c| c.proto.is_derived_ctor else false,
         };
         self.fp += 1;
     }
@@ -564,6 +568,11 @@ pub const VmReg = struct {
             .r_load_this => {
                 const i = code[ip];
                 self.fuel -|= 1;
+                if (frame.this_locked) {
+                    self.err_message =
+                        "must call super constructor before accessing 'this'";
+                    return error.ReferenceError;
+                }
                 const v = frame.this_val;
                 gc.dup(v);
                 self.write(base + i.dst, v);
@@ -798,6 +807,149 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            // The computed store reg[dst][reg[a]] = reg[b] (dst is READ - the
+            // target register); the value stays in its register as the result.
+            .r_set_index => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                assert(self.host.pending_error.is(.undef));
+                const key = try self.key_to_primitive(self.reg[base + i.a]);
+                defer gc.drop(self.heap, key);
+                abstract_ops.set_computed(
+                    self.host,
+                    self.reg[base + i.dst],
+                    key,
+                    self.reg[base + i.b],
+                );
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            // A class-body member define on reg[dst] (the prototype or the
+            // constructor), key reg[a], member reg[b].
+            .r_class_heritage => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                try self.exec_class_heritage_reg(base + i.dst, base + i.a);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_super_call => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                frame.ip = ip + 1;
+                try self.exec_super_reg(frame, base + i.a, i.b, base + i.dst, false);
+                ip = frame.ip;
+                continue :dispatch code[ip].op;
+            },
+            .r_super_forward => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                frame.ip = ip + 1;
+                try self.exec_super_reg(frame, base + i.a, 0, base + i.dst, true);
+                ip = frame.ip;
+                continue :dispatch code[ip].op;
+            },
+            .r_super_get => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                try self.exec_super_get_reg(frame, base + i.a, base + i.dst);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_private_get => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                try self.exec_private_get_reg(base + i.dst, base + i.a, base + i.b);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_private_set => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                try self.exec_private_set_reg(base + i.dst, base + i.a, base + i.b);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_private_has => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const branded = abstract_ops.private_has(
+                    self.host,
+                    self.reg[base + i.a],
+                    self.reg[base + i.b],
+                );
+                self.write(base + i.dst, Value.from_bool(branded));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_class_method, .r_class_getter, .r_class_setter => |op| {
+                const i = code[ip];
+                self.fuel -|= 1;
+                assert(self.host.pending_error.is(.undef));
+                const kind: abstract_ops.ClassMemberKind = switch (op) {
+                    .r_class_method => .method,
+                    .r_class_getter => .getter,
+                    else => .setter,
+                };
+                const key = try self.key_to_primitive(self.reg[base + i.a]);
+                defer gc.drop(self.heap, key);
+                abstract_ops.define_class_member(
+                    self.host,
+                    self.reg[base + i.dst],
+                    key,
+                    self.reg[base + i.b],
+                    kind,
+                );
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_obj_extend => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                assert(self.host.pending_error.is(.undef));
+                abstract_ops.copy_data_properties(
+                    self.host,
+                    self.reg[base + i.dst],
+                    self.reg[base + i.a],
+                );
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            // The literal entries with runtime keys: DEFINE (computed data) or
+            // accessor-half merge on the object being built in reg[dst].
+            .r_define_index, .r_init_getter, .r_init_setter => |op| {
+                const i = code[ip];
+                self.fuel -|= 1;
+                assert(self.host.pending_error.is(.undef));
+                const target = self.reg[base + i.dst];
+                const key = try self.key_to_primitive(self.reg[base + i.a]);
+                defer gc.drop(self.heap, key);
+                const v = self.reg[base + i.b];
+                switch (op) {
+                    .r_define_index => abstract_ops.define_computed(self.host, target, key, v),
+                    .r_init_getter => abstract_ops.define_literal_accessor(
+                        self.host,
+                        target,
+                        key,
+                        v,
+                        false,
+                    ),
+                    .r_init_setter => abstract_ops.define_literal_accessor(
+                        self.host,
+                        target,
+                        key,
+                        v,
+                        true,
+                    ),
+                    else => unreachable,
+                }
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_make_closure => {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -854,6 +1006,13 @@ pub const VmReg = struct {
                 self.fuel -|= 1;
                 var ret = self.reg[base + i.a];
                 self.reg[base + i.a] = Value.undef; // R8: move the result out before the drop
+                // A derived constructor completing without super() is the spec's
+                // this-TDZ ReferenceError at return (a REAL check).
+                if (frame.this_locked and frame.is_construct) {
+                    gc.drop(self.heap, ret);
+                    self.err_message = "must call super constructor before returning";
+                    return error.ReferenceError;
+                }
                 // A constructor that returns a non-object yields the instance instead; move it
                 // out of the frame so pop_frame's this_val drop cannot double-free it.
                 if (frame.is_construct and !ret.is(.object)) {
@@ -1425,8 +1584,30 @@ pub const VmReg = struct {
     fn key_atom_lookup(self: *VmReg, key: Value) Error!?u32 {
         if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
         if (key.is(.symbol)) return self.heap.symbol_keys.lookup(key.as(value.Symbol));
+        if (key.is(.object)) {
+            const prim = try self.key_to_primitive(key);
+            defer gc.drop(self.heap, prim);
+            if (prim.is(.string)) return self.heap.atoms.lookup(prim.as(value.String).bytes);
+            if (prim.is(.symbol)) return self.heap.symbol_keys.lookup(prim.as(value.Symbol));
+            const ps = value.to_string(self.arena, prim) catch return error.OutOfMemory;
+            return self.heap.atoms.lookup(ps);
+        }
         const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
         return self.heap.atoms.lookup(s);
+    }
+
+    // ToPropertyKey's observable half for an OBJECT key: coerce through the
+    // key's own valueOf/toString here at the VM boundary (user code may run;
+    // abstract_ops can never make that call). Returns an OWNED primitive.
+    fn key_to_primitive(self: *VmReg, key: Value) Error!Value {
+        assert(self.host.pending_error.is(.undef));
+        if (!key.is(.object)) {
+            gc.dup(key);
+            return key;
+        }
+        const prim = try self.to_primitive(key, .string);
+        assert(!prim.is(.object)); // to_primitive never yields an object
+        return prim;
     }
 
     // Enters a closure frame: MOVE each arg into a param slot (extras dropped), then blank
@@ -1722,6 +1903,136 @@ pub const VmReg = struct {
         gc.drop(self.heap, awaited);
         self.reg[base + a] = Value.undef; // the placeholder the resume replaces
         try self.exec_yield_reg(frame, a, seg_len);
+    }
+
+    // The current frame's stashed parent class, with every super() precondition
+    // as a REAL runtime check (mirrors the stack VM's super_parent).
+    fn super_parent_reg(self: *VmReg, frame: *RegFrame) Error!*Closure {
+        const clo = frame.closure orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const props = clo.props orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const parent = props.get_named(&self.heap.atoms, value.super_class_key);
+        if (parent.is(.nul)) {
+            self.err_message = "Super constructor null is not a constructor";
+            return error.TypeError;
+        }
+        if (!parent.is(.closure)) {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        }
+        if (!frame.this_locked) {
+            self.err_message = "super constructor may only be called once";
+            return error.ReferenceError;
+        }
+        return parent.as(Closure);
+    }
+
+    // super(args) / the default constructor's forward: run the parent
+    // constructor on this frame's instance at a call boundary, then unlock
+    // `this`. reg[arg_base..arg_base+argc] are the args (forward mode reads the
+    // arguments object in reg[arg_base] instead); dst receives undefined.
+    fn exec_super_reg(
+        self: *VmReg,
+        frame: *RegFrame,
+        arg_base: u32,
+        argc: u16,
+        dst: u32,
+        forward: bool,
+    ) Error!void {
+        assert(argc <= limits.call_args_max);
+        const parent = try self.super_parent_reg(frame);
+        var fwd: [limits.call_args_max]Value = undefined;
+        const args: []const Value = if (forward)
+            fwd[0..abstract_ops.arguments_element_slice(
+                &self.heap.atoms,
+                self.reg[arg_base],
+                &fwd,
+            )]
+        else
+            self.reg[arg_base..][0..argc];
+        frame.this_locked = false;
+        const r = try self.call_with_this(Value.ref(parent), frame.this_val, args);
+        // Spec: a parent constructor returning an object rebinds `this`; a
+        // non-object return leaves the instance (the parent ran on it already).
+        if (r.is(.object)) {
+            gc.drop(self.heap, frame.this_val);
+            frame.this_val = r;
+        } else {
+            gc.drop(self.heap, r);
+        }
+        self.write(dst, Value.undef);
+    }
+
+    fn exec_class_heritage_reg(self: *VmReg, ctor_reg: u32, parent_reg: u32) Error!void {
+        assert(self.host.pending_error.is(.undef));
+        assert(ctor_reg != parent_reg);
+        abstract_ops.class_wire_heritage(self.host, self.reg[ctor_reg], self.reg[parent_reg]);
+        if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+    }
+
+    // The brand-checked private read reg[dst] = reg[obj].#(reg[key]): a missing
+    // key on the receiver is a REAL TypeError, never undefined.
+    fn exec_private_get_reg(self: *VmReg, dst: u32, obj_reg: u32, key_reg: u32) Error!void {
+        assert(self.host.pending_error.is(.undef));
+        const obj = self.reg[obj_reg];
+        const atom_id = abstract_ops.private_brand(self.host, obj, self.reg[key_reg]) orelse
+            return self.raise_pending();
+        const result = try self.get_property(obj, atom_id);
+        self.write(dst, result);
+    }
+
+    // The brand-checked private store reg[obj].#(reg[key]) = reg[v]: the key
+    // must already be branded on the receiver (never created here); the value
+    // stays in its register as the result.
+    fn exec_private_set_reg(self: *VmReg, obj_reg: u32, key_reg: u32, v_reg: u32) Error!void {
+        assert(self.host.pending_error.is(.undef));
+        const obj = self.reg[obj_reg];
+        const key = self.reg[key_reg];
+        _ = abstract_ops.private_brand(self.host, obj, key) orelse
+            return self.raise_pending();
+        abstract_ops.set_computed(self.host, obj, key, self.reg[v_reg]);
+        if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+    }
+
+    // super.name: read the property one level above the frame's home object
+    // (stashed on the method at definition). Absent outside a class method is
+    // a REAL TypeError; a null prototype or never-interned name reads
+    // undefined, per OrdinaryGet. Mirrors the stack VM's exec_super_get.
+    fn exec_super_get_reg(self: *VmReg, frame: *RegFrame, key_reg: u32, dst: u32) Error!void {
+        const clo = frame.closure orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const props = clo.props orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const home_v = props.get_named(&self.heap.atoms, value.home_object_key);
+        if (!home_v.is(.object)) {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        }
+        const home = home_v.as(value.Object);
+        const kp = self.heap.kind_proto;
+        const proto: ?*value.Object = home.shape.proto orelse blk: {
+            if (home == kp[@intFromEnum(value.Kind.object)]) break :blk null;
+            break :blk value.object_prototype(self.heap, home);
+        };
+        const p = proto orelse {
+            self.write(dst, Value.undef);
+            return;
+        };
+        const atom_id = (try self.key_atom_lookup(self.reg[key_reg])) orelse {
+            self.write(dst, Value.undef);
+            return;
+        };
+        const result = try self.get_property(Value.ref(p), atom_id);
+        self.write(dst, result);
     }
 
     // An async call builds a coroutine owning a fresh result promise, drives it to the first

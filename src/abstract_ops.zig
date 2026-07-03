@@ -230,6 +230,489 @@ pub fn iterator_next_value(host: *Host, iter: *const IteratorRecord) !?Value {
     return try get(host, result, value_atom);
 }
 
+/// The computed-member store `target[key] = v`, shared by both backends (the
+/// named set_prop op keeps its own inline-cache path; computed stores resolve
+/// the key each time). Mirrors the named store's semantics per kind: an array
+/// index grows the array (capped), "length" resizes, an own or inherited
+/// ACCESSOR dispatches its setter, a non-writable slot is a silent sloppy-mode
+/// no-op, anything else stores as a plain data property. Errors are staged and
+/// nothing returned - the assignment's result value is `v`, which the caller
+/// already holds.
+pub fn set_computed(host: *Host, target: Value, key: Value, v: Value) void {
+    assert(host.pending_error.is(.undef));
+    if (target.is(.array)) {
+        if (array_index_of(key)) |idx| {
+            store_array_index(host, target.as(value.Array), idx, v);
+            return;
+        }
+    }
+    const key_id = computed_key_id(host, key) orelse return;
+    switch (target.kind()) {
+        .object => store_object_keyed(host, target, key_id, v),
+        .array => store_props_keyed(host, target, value.Kind.array, key_id, v),
+        .closure => store_props_keyed(host, target, value.Kind.closure, key_id, v),
+        else => {
+            host.throw_error(.type_error, "cannot set a property of this value");
+        },
+    }
+}
+
+/// An object literal's computed data entry: DEFINE target[key] = v with default
+/// attributes (never a setter dispatch - CreateDataPropertyOrThrow). The target
+/// is always the literal under construction (an ordinary object).
+pub fn define_computed(host: *Host, target: Value, key: Value, v: Value) void {
+    assert(host.pending_error.is(.undef));
+    if (!target.is(.object)) {
+        host.throw_error(.type_error, "literal define target is not an object");
+        return;
+    }
+    const key_id = computed_key_id(host, key) orelse return;
+    gc.dup(v);
+    value.define(host.heap, target.as(value.Object), key_id, v, value.attr_default) catch {
+        gc.drop(host.heap, v);
+        return;
+    };
+}
+
+/// Wire a derived class onto its parent: C.prototype.[[Prototype]] becomes
+/// parent.prototype (null for `extends null`), and the parent is stashed on the
+/// constructor for super() dispatch. A non-constructor parent is the spec
+/// TypeError. The proto re-rooting walks bounded shape chains only.
+pub fn class_wire_heritage(host: *Host, ctor: Value, parent: Value) void {
+    assert(host.pending_error.is(.undef));
+    if (!ctor.is(.closure)) {
+        host.throw_error(.type_error, "class constructor is not a function");
+        return;
+    }
+    const clo = ctor.as(value.Closure);
+    if (parent.is(.nul)) {
+        const cp = value.closure_prototype(host.heap, clo) catch return;
+        value.set_proto(host.heap, cp, null) catch return;
+        stash_super(host, clo, Value.nul);
+        return;
+    }
+    if (!parent.is(.closure)) {
+        host.throw_error(.type_error, "Class extends value is not a constructor");
+        return;
+    }
+    const cp = value.closure_prototype(host.heap, clo) catch return;
+    const pp = value.closure_prototype(host.heap, parent.as(value.Closure)) catch return;
+    value.set_proto(host.heap, cp, pp) catch return;
+    stash_super(host, clo, parent);
+}
+
+/// The arguments object's elements as a BORROWED slice (each value still owned
+/// by the object), clamped to the call cap - the default derived constructor's
+/// forwarding source. A non-arguments value forwards nothing.
+pub fn arguments_element_slice(
+    atoms: *const @import("atom.zig").AtomTable,
+    args_obj: Value,
+    out: *[limits.call_args_max]Value,
+) u32 {
+    if (!args_obj.is(.object)) return 0;
+    const obj = args_obj.as(value.Object);
+    const raw = value.to_number(obj.get_named(atoms, "length"));
+    const capf: f64 = @floatFromInt(limits.call_args_max);
+    const n: u32 = if (raw > 0) @intFromFloat(@min(raw, capf)) else 0;
+    assert(n <= limits.call_args_max);
+    var buf: [24]u8 = undefined;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return i;
+        out[i] = obj.get_named(atoms, name);
+    }
+    return n;
+}
+
+/// No-throw private-name resolution on a receiver: a FIELD or a STATIC is an
+/// OWN key of the receiver (an object, or a class constructor's props); a
+/// METHOD/accessor found up the prototype chain counts only when the receiver
+/// itself carries the class's brand MARKER (an own hidden key the constructor
+/// defines) - so an object merely SHARING the prototype (Object.create) is not
+/// branded. Returns the key's atom, or null when the receiver is unbranded.
+pub fn private_lookup(host: *Host, obj: Value, key: Value) ?u32 {
+    assert(key.is(.string));
+    const bytes = key.as(value.String).bytes;
+    assert(bytes.len > 2); // parser-mangled "\x00#N:name"
+    assert(bytes[0] == 0);
+    const holder: *value.Object = switch (obj.kind()) {
+        .object => obj.as(value.Object),
+        .closure => obj.as(value.Closure).props orelse return null,
+        else => return null,
+    };
+    const atom = host.heap.atoms.lookup(bytes) orelse return null;
+    if (holder.shape.find_slot(atom) != null) return atom;
+    if (value.object_proto_lookup(host.heap, holder, atom) == null) return null;
+    const colon = std.mem.indexOfScalar(u8, bytes, ':') orelse return null;
+    const marker = host.heap.atoms.lookup(bytes[0 .. colon + 1]) orelse return null;
+    if (holder.shape.find_slot(marker) == null) return null;
+    return atom;
+}
+
+/// The brand test `#name in obj`: never a throw.
+pub fn private_has(host: *Host, obj: Value, key: Value) bool {
+    assert(key.is(.string));
+    assert(host.pending_error.is(.undef));
+    return private_lookup(host, obj, key) != null;
+}
+
+/// The private-member brand CHECK: an unbranded receiver stages a REAL
+/// TypeError and returns null.
+pub fn private_brand(host: *Host, obj: Value, key: Value) ?u32 {
+    assert(key.is(.string));
+    assert(host.pending_error.is(.undef));
+    return private_lookup(host, obj, key) orelse {
+        host.throw_error(
+            .type_error,
+            "cannot access a private member on an object whose class did not declare it",
+        );
+        return null;
+    };
+}
+
+fn stash_super(host: *Host, clo: *value.Closure, parent: Value) void {
+    assert(parent.is(.closure) or parent.is(.nul)); // wire_heritage vetted it
+    const props = value.closure_props(host.heap, clo) catch return;
+    assert(props.slots.len >= props.shape.prop_count);
+    gc.dup(parent);
+    const key = host.heap.atoms.intern(host.heap.gpa, value.super_class_key) catch {
+        gc.drop(host.heap, parent);
+        return;
+    };
+    value.define(host.heap, props, key, parent, 0) catch {
+        gc.drop(host.heap, parent);
+        return;
+    };
+}
+
+// A defined class-body member remembers its HOME - the prototype (instance
+// members) or the constructor (statics) - so `super.name` inside its body can
+// read one level up the chain. A hidden slot; a non-closure member (never
+// produced by the class lowering) is a no-op, as is an OOM (super.name then
+// reports the missing home as a TypeError, the graceful degradation).
+fn stash_home(host: *Host, member: Value, target: Value) void {
+    assert(!target.is(.undef));
+    if (!member.is(.closure)) return;
+    const props = value.closure_props(host.heap, member.as(value.Closure)) catch return;
+    gc.dup(target);
+    const key = host.heap.atoms.intern(host.heap.gpa, value.home_object_key) catch {
+        gc.drop(host.heap, target);
+        return;
+    };
+    value.define(host.heap, props, key, target, 0) catch {
+        gc.drop(host.heap, target);
+        return;
+    };
+}
+
+pub const ClassMemberKind = enum { method, getter, setter };
+
+/// Define one class-body member on its target - the prototype object (instance
+/// members) or the constructor closure (statics) - NON-enumerable per spec:
+/// a method is {writable, configurable}, an accessor half merges into one
+/// {configurable} Accessor cell.
+pub fn define_class_member(
+    host: *Host,
+    target: Value,
+    key: Value,
+    member: Value,
+    kind: ClassMemberKind,
+) void {
+    assert(host.pending_error.is(.undef));
+    const obj: *value.Object = switch (target.kind()) {
+        .object => target.as(value.Object),
+        .closure => value.closure_props(host.heap, target.as(value.Closure)) catch return,
+        else => {
+            host.throw_error(.type_error, "class member target is not an object");
+            return;
+        },
+    };
+    const key_id = computed_key_id(host, key) orelse return;
+    stash_home(host, member, target);
+    if (kind == .method) {
+        gc.dup(member);
+        const flags = value.attr_writable | value.attr_configurable;
+        value.define(host.heap, obj, key_id, member, flags) catch {
+            gc.drop(host.heap, member);
+            return;
+        };
+        return;
+    }
+    var getter = Value.undef;
+    var setter = Value.undef;
+    if (obj.shape.find_slot_flags(key_id)) |sf| {
+        if (sf.flags & value.attr_accessor != 0) {
+            const old = obj.slots[sf.slot].as(value.Accessor);
+            getter = old.get; // borrowed; the fresh cell dups its own refs below
+            setter = old.set;
+        }
+    }
+    if (kind == .setter) setter = member else getter = member;
+    gc.dup(getter);
+    gc.dup(setter);
+    const cell = value.new_accessor(host.heap, getter, setter) catch {
+        gc.drop(host.heap, getter);
+        gc.drop(host.heap, setter);
+        return;
+    };
+    const flags = value.attr_accessor | value.attr_configurable;
+    value.define(host.heap, obj, key_id, Value.ref(cell), flags) catch {
+        gc.drop(host.heap, Value.ref(cell));
+        return;
+    };
+}
+
+/// CopyDataProperties: define every own ENUMERABLE property of `source` (symbol
+/// keys included) onto the literal under construction. An object copies its
+/// slots; an array contributes its elements as index keys plus its named
+/// enumerables; a string its characters; null/undefined and other primitives
+/// contribute nothing, per spec.
+pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
+    assert(host.pending_error.is(.undef));
+    if (!target.is(.object)) {
+        host.throw_error(.type_error, "literal spread target is not an object");
+        return;
+    }
+    const out = target.as(value.Object);
+    if (source.is(.object)) {
+        copy_enumerable_slots(host, out, source.as(value.Object), source);
+        return;
+    }
+    if (source.is(.array)) {
+        const arr = source.as(value.Array);
+        assert(arr.items.len <= limits.array_len_max);
+        var buf: [24]u8 = undefined;
+        for (arr.items, 0..) |element, i| {
+            const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return;
+            const key_id = host.heap.atoms.intern(host.heap.gpa, name) catch return;
+            gc.dup(element);
+            value.define(host.heap, out, key_id, element, value.attr_default) catch {
+                gc.drop(host.heap, element);
+                return;
+            };
+        }
+        if (arr.props) |props| copy_enumerable_slots(host, out, props, source);
+        return;
+    }
+    if (source.is(.string)) {
+        const bytes = source.as(value.String).bytes;
+        if (bytes.len > limits.property_count_max) {
+            host.throw_error(.range_error, "spread source exceeds the property limit");
+            return;
+        }
+        var buf: [24]u8 = undefined;
+        for (0..bytes.len) |i| {
+            const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return;
+            const key_id = host.heap.atoms.intern(host.heap.gpa, name) catch return;
+            const ch = value.new_string(host.heap, bytes[i .. i + 1]) catch return;
+            value.define(host.heap, out, key_id, Value.ref(ch), value.attr_default) catch {
+                gc.drop(host.heap, Value.ref(ch));
+                return;
+            };
+        }
+        return;
+    }
+    // null / undefined / the remaining primitives contribute nothing.
+}
+
+// Copy `src`'s own enumerable slots onto `out`, reading each through [[Get]]
+// semantics: an accessor slot invokes its getter with `receiver` as this.
+fn copy_enumerable_slots(
+    host: *Host,
+    out: *value.Object,
+    src: *const value.Object,
+    receiver: Value,
+) void {
+    const n = src.shape.prop_count;
+    assert(n <= limits.property_count_max);
+    const keys = host.arena.alloc(u32, n) catch return;
+    const count = value.own_enum_atoms(src, keys);
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        // The reserved NUL-keyed internal slots are not data properties.
+        if (!value.is_symbol_key(keys[i])) {
+            const nm = host.heap.atoms.name(keys[i]);
+            if (nm.len != 0 and nm[0] == 0) continue;
+        }
+        const sf = src.shape.find_slot_flags(keys[i]) orelse continue;
+        var v: Value = undefined;
+        if (sf.flags & value.attr_accessor != 0) {
+            const getter = src.slots[sf.slot].as(value.Accessor).get;
+            if (getter.is(.undef)) {
+                v = Value.undef;
+            } else {
+                v = host.call_with_this_preserve_throw(getter, receiver, &.{}) catch return;
+            }
+        } else {
+            v = src.slots[sf.slot];
+            gc.dup(v);
+        }
+        value.define(host.heap, out, keys[i], v, value.attr_default) catch {
+            gc.drop(host.heap, v);
+            return;
+        };
+    }
+}
+
+/// An object literal's accessor entry: merge `accessor_fn` into the getter or
+/// setter half at target[key] (a get x / set x pair share one Accessor cell),
+/// enumerable and configurable per spec.
+pub fn define_literal_accessor(
+    host: *Host,
+    target: Value,
+    key: Value,
+    accessor_fn: Value,
+    is_setter: bool,
+) void {
+    assert(host.pending_error.is(.undef));
+    if (!target.is(.object)) {
+        host.throw_error(.type_error, "literal define target is not an object");
+        return;
+    }
+    const o = target.as(value.Object);
+    const key_id = computed_key_id(host, key) orelse return;
+    var getter = Value.undef;
+    var setter = Value.undef;
+    if (o.shape.find_slot_flags(key_id)) |sf| {
+        if (sf.flags & value.attr_accessor != 0) {
+            const old = o.slots[sf.slot].as(value.Accessor);
+            getter = old.get; // borrowed; the fresh cell dups its own refs below
+            setter = old.set;
+        }
+    }
+    if (is_setter) setter = accessor_fn else getter = accessor_fn;
+    gc.dup(getter);
+    gc.dup(setter);
+    const cell = value.new_accessor(host.heap, getter, setter) catch {
+        gc.drop(host.heap, getter);
+        gc.drop(host.heap, setter);
+        return;
+    };
+    const flags = value.attr_accessor | value.attr_enumerable | value.attr_configurable;
+    value.define(host.heap, o, key_id, Value.ref(cell), flags) catch {
+        gc.drop(host.heap, Value.ref(cell));
+        return;
+    };
+}
+
+// A non-negative integral number key (the array element fast path), else null.
+fn array_index_of(key: Value) ?u32 {
+    if (!key.is(.number)) return null;
+    const n = key.as_number();
+    if (!(n >= 0) or n != @floor(n)) return null;
+    if (n >= @as(f64, @floatFromInt(limits.array_len_max))) return null;
+    assert(n == @floor(n)); // both float comparisons rejected NaN above
+    const idx: u32 = @intFromFloat(n);
+    assert(idx < limits.array_len_max);
+    return idx;
+}
+
+fn store_array_index(host: *Host, arr: *value.Array, idx: u32, v: Value) void {
+    assert(idx < limits.array_len_max);
+    if (idx >= arr.items.len) {
+        value.resize_array(host.heap, arr, idx + 1) catch return;
+    }
+    assert(idx < arr.items.len);
+    const old = arr.items[idx];
+    gc.dup(v);
+    arr.items[idx] = v;
+    gc.drop(host.heap, old);
+}
+
+// Resolve a computed key to a shape key id, MINTING (a store creates the
+// property): a string interns its atom, a symbol its identity key, anything
+// else coerces through its string form.
+fn computed_key_id(host: *Host, key: Value) ?u32 {
+    if (key.is(.string)) {
+        const bytes = key.as(value.String).bytes;
+        if (bytes.len == 0) return null; // an empty key is out of the atom subset
+        const id = host.heap.atoms.intern(host.heap.gpa, bytes) catch return null;
+        assert(id & value.symbol_key_bit == 0); // a string key stays in the atom half
+        return id;
+    }
+    if (key.is(.symbol)) {
+        const id = host.heap.symbol_keys.intern(host.heap.gpa, key.as(value.Symbol)) catch
+            return null;
+        assert(id & value.symbol_key_bit != 0); // a symbol key carries the tag bit
+        return id;
+    }
+    const s = value.to_string(host.arena, key) catch return null;
+    if (s.len == 0) return null;
+    const id = host.heap.atoms.intern(host.heap.gpa, s) catch return null;
+    assert(id & value.symbol_key_bit == 0);
+    return id;
+}
+
+fn store_object_keyed(host: *Host, target: Value, key_id: u32, v: Value) void {
+    const o = target.as(value.Object);
+    if (o.shape.find_slot_flags(key_id)) |sf| {
+        if (sf.flags & value.attr_accessor != 0) {
+            dispatch_setter(host, o.slots[sf.slot], target, v);
+            return;
+        }
+        if (sf.flags & value.attr_writable == 0) return; // sloppy: a silent no-op
+        assert(sf.slot < o.slots.len);
+        const old = o.slots[sf.slot];
+        gc.dup(v);
+        o.slots[sf.slot] = v;
+        gc.drop(host.heap, old);
+        return;
+    }
+    if (value.object_proto_lookup(host.heap, o, key_id)) |hit| {
+        if (hit.flags & value.attr_accessor != 0) {
+            dispatch_setter(host, hit.holder.slots[hit.slot], target, v);
+            return;
+        }
+        if (hit.flags & value.attr_writable == 0) return;
+    }
+    if (!o.extensible) return; // sloppy: adding to a sealed object is a no-op
+    gc.dup(v);
+    o.set(host.heap, key_id, v) catch {
+        gc.drop(host.heap, v);
+        return;
+    };
+}
+
+// The named-props side store of an array or closure target (its non-index
+// keys), with the same accessor dispatch as the named path.
+fn store_props_keyed(
+    host: *Host,
+    target: Value,
+    comptime kind: value.Kind,
+    key_id: u32,
+    v: Value,
+) void {
+    assert(target.is(kind)); // the caller dispatched on the target's kind
+    const props = switch (kind) {
+        .array => value.array_props(host.heap, target.as(value.Array)) catch return,
+        .closure => value.closure_props(host.heap, target.as(value.Closure)) catch return,
+        else => unreachable,
+    };
+    assert(props.slots.len >= props.shape.prop_count);
+    if (props.shape.find_slot_flags(key_id)) |sf| {
+        if (sf.flags & value.attr_accessor != 0) {
+            dispatch_setter(host, props.slots[sf.slot], target, v);
+            return;
+        }
+        if (sf.flags & value.attr_writable == 0) return;
+    }
+    gc.dup(v);
+    props.set(host.heap, key_id, v) catch {
+        gc.drop(host.heap, v);
+        return;
+    };
+}
+
+// An Accessor slot's setter, called with the ORIGINAL receiver as this; a
+// missing setter is the sloppy silent no-op.
+fn dispatch_setter(host: *Host, slot: Value, receiver: Value, v: Value) void {
+    assert(slot.is(.accessor));
+    const setter = slot.as(value.Accessor).set;
+    if (setter.is(.undef)) return;
+    const r = host.call_with_this_preserve_throw(setter, receiver, &.{v}) catch return;
+    gc.drop(host.heap, r);
+}
+
 // The lazy array-destructuring state over a non-indexed source: a fresh engine
 // object carrying the iterator, its cached next method, the step position, and
 // the done flag under reserved NUL keys (unreachable from any script name).

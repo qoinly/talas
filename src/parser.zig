@@ -98,6 +98,10 @@ const Parser = struct {
     // (a source temp, a nested sub-source, an object-rest scratch). Each name leads with a
     // space, which no lexer identifier can, so it never collides with a user binding.
     synth_count: u32 = 0,
+    // Private-name mangling: each class OCCURRENCE gets a serial at parse time;
+    // private_serial is the enclosing class body's serial (0 = outside any).
+    class_count: u32 = 0,
+    private_serial: u32 = 0,
 
     fn peek(self: *const Parser) Token {
         assert(self.pos < self.tokens.len);
@@ -158,6 +162,7 @@ const Parser = struct {
             .kw_switch => return self.parse_switch(),
             .kw_break => return self.parse_break(),
             .kw_continue => return self.parse_continue(),
+            .kw_class => return self.parse_class_decl(),
             .lbrace => return self.parse_block(),
             else => {
                 // An expression statement admits the comma operator: `a, b;` evaluates both
@@ -177,6 +182,15 @@ const Parser = struct {
                 if (expr.* == .assign and expr.assign.value.* == .yield_star) {
                     return self.expand_yield_star(
                         expr.assign.value.yield_star,
+                        .{ .assign = expr.assign.name },
+                    );
+                }
+                if (expr.* == .class_expr) {
+                    return self.expand_class(expr.class_expr, .discard);
+                }
+                if (expr.* == .assign and expr.assign.value.* == .class_expr) {
+                    return self.expand_class(
+                        expr.assign.value.class_expr,
                         .{ .assign = expr.assign.name },
                     );
                 }
@@ -226,6 +240,9 @@ const Parser = struct {
         }
         if (value) |v| if (v.* == .yield_star) {
             return self.expand_yield_star(v.yield_star, .{ .declare = name });
+        };
+        if (value) |v| if (v.* == .class_expr) {
+            return self.expand_class(v.class_expr, .{ .declare = name });
         };
         return .{ .var_decl = .{ .name = name, .value = value, .is_const = is_const } };
     }
@@ -516,21 +533,437 @@ const Parser = struct {
         return self.new_expr(.{ .destructure_assign = da });
     }
 
-    // Expand a statement-position destructuring assignment into a block: a synthetic source
-    // temp evaluated once, then the pattern lowered with each leaf an ASSIGNMENT.
     fn peek_next_is_star(self: *const Parser) bool {
         if (self.pos + 1 >= self.tokens.len) return false;
         return self.tokens[self.pos + 1].kind == .star;
     }
 
+    // `class [name] [extends E] { body }` after the kw_class token (already
+    // consumed by parse_primary's switch or parse_class_decl). Members parse
+    // fully (methods, accessors, statics, fields); the expander decides what
+    // lowers now versus stays residual.
+    fn parse_class_tail(self: *Parser, depth: u32) Error!*const ast.Expr.Class {
+        // The class form recurses outside the expression grammar (heritage and
+        // member values re-enter it), so it must carry the SAME depth cap as
+        // every expression - hostile `class extends class extends ...` nesting
+        // is a real error, never a native-stack overflow.
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        self.has_functions = true;
+        self.class_count += 1;
+        const outer_serial = self.private_serial;
+        self.private_serial = self.class_count;
+        defer self.private_serial = outer_serial;
+        var name: ?[]const u8 = null;
+        if (self.peek().kind == .ident) name = self.advance().text;
+        var heritage: ?*ast.Expr = null;
+        if (self.peek().kind == .kw_extends) {
+            _ = self.advance();
+            heritage = try self.parse_unary(depth + 1);
+        }
+        _ = try self.expect(.lbrace);
+        var members: std.ArrayList(ast.Expr.Class.Element) = .empty;
+        while (self.peek().kind != .rbrace) {
+            if (members.items.len >= limits.property_count_max) return error.TooManyProperties;
+            if (self.peek().kind == .semicolon) {
+                _ = self.advance();
+                continue;
+            }
+            var is_static = false;
+            if (self.peek().kind == .ident and std.mem.eql(u8, self.peek().text, "static") and
+                self.peek_at_kind(1) != .lparen and self.peek_at_kind(1) != .assign and
+                self.peek_at_kind(1) != .semicolon and self.peek_at_kind(1) != .rbrace)
+            {
+                _ = self.advance();
+                is_static = true;
+            }
+            var member = try self.parse_class_element(depth + 1);
+            member.is_static = is_static;
+            try members.append(self.arena, member);
+        }
+        _ = try self.expect(.rbrace);
+        const cls = try self.arena.create(ast.Expr.Class);
+        cls.* = .{
+            .name = name,
+            .heritage = heritage,
+            .members = members.items,
+            .serial = self.private_serial,
+        };
+        return cls;
+    }
+
+    // One class-body element: a method (with async/generator/get/set modifiers,
+    // computed or literal key - reserved words are valid method names), or a
+    // field `key [= init]`.
+    fn parse_class_element(self: *Parser, depth: u32) Error!ast.Expr.Class.Element {
+        var is_async = false;
+        var is_generator = false;
+        if (self.peek().kind == .kw_async and self.peek_at_kind(1) != .lparen and
+            self.peek_at_kind(1) != .assign and self.peek_at_kind(1) != .semicolon and
+            self.peek_at_kind(1) != .rbrace)
+        {
+            _ = self.advance();
+            is_async = true;
+        }
+        if (self.peek().kind == .star) {
+            _ = self.advance();
+            is_generator = true;
+        }
+        if (!is_async and !is_generator and self.peek().kind == .ident and
+            self.peek_at_kind(1) != .lparen and self.peek_at_kind(1) != .assign and
+            self.peek_at_kind(1) != .semicolon and self.peek_at_kind(1) != .rbrace)
+        {
+            const word = self.peek().text;
+            const accessor_kind: ?ast.Expr.Class.Kind = if (std.mem.eql(u8, word, "get"))
+                .get
+            else if (std.mem.eql(u8, word, "set"))
+                .set
+            else
+                null;
+            if (accessor_kind) |kind| {
+                _ = self.advance();
+                return self.parse_class_accessor(kind, depth);
+            }
+        }
+        var computed: ?*ast.Expr = null;
+        var key: []const u8 = "";
+        if (self.peek().kind == .lbracket) {
+            _ = self.advance();
+            computed = try self.parse_expr(depth + 1);
+            _ = try self.expect(.rbracket);
+        } else {
+            const key_tok = self.advance();
+            if (key_tok.text.len == 0 or key_tok.kind == .string and key_tok.text.len == 0) {
+                self.err_pos = key_tok.pos;
+                return error.UnexpectedToken;
+            }
+            switch (key_tok.kind) {
+                .number, .string, .ident => key = key_tok.text,
+                .private_name => key = try self.private_key(key_tok.text),
+                else => {
+                    // A reserved word is a valid member name (`delete(){}`).
+                    if (key_tok.text.len == 0) return error.UnexpectedToken;
+                    key = key_tok.text;
+                },
+            }
+        }
+        if (self.peek().kind == .lparen) {
+            const m = try self.parse_method_value(is_async, is_generator);
+            return .{ .key = key, .computed = computed, .kind = .method, .value = m };
+        }
+        if (is_async or is_generator) return error.UnexpectedToken;
+        // A field: `key [= init]` with ASI-ish termination.
+        var init_expr: *ast.Expr = undefined;
+        if (self.peek().kind == .assign) {
+            _ = self.advance();
+            init_expr = try self.parse_assign(depth + 1);
+        } else {
+            init_expr = try self.new_expr(.undefined_);
+        }
+        if (self.peek().kind == .semicolon) _ = self.advance();
+        return .{ .key = key, .computed = computed, .kind = .field, .value = init_expr };
+    }
+
+    fn parse_class_accessor(
+        self: *Parser,
+        kind: ast.Expr.Class.Kind,
+        depth: u32,
+    ) Error!ast.Expr.Class.Element {
+        assert(kind == .get or kind == .set);
+        var computed: ?*ast.Expr = null;
+        var key: []const u8 = "";
+        if (self.peek().kind == .lbracket) {
+            _ = self.advance();
+            computed = try self.parse_expr(depth + 1);
+            _ = try self.expect(.rbracket);
+        } else {
+            const key_tok = self.advance();
+            if (key_tok.text.len == 0) {
+                self.err_pos = key_tok.pos;
+                return error.UnexpectedToken;
+            }
+            key = if (key_tok.kind == .private_name)
+                try self.private_key(key_tok.text)
+            else
+                key_tok.text;
+        }
+        const m = try self.parse_method_value(false, false);
+        const arity = m.func.params.len;
+        if (kind == .get and arity != 0) return error.UnexpectedToken;
+        if (kind == .set and arity != 1) return error.UnexpectedToken;
+        return .{ .key = key, .computed = computed, .kind = kind, .value = m };
+    }
+
+    const ClassTarget = union(enum) { discard, assign: []const u8, declare: []const u8 };
+
+    // `class C { ... }` at statement position (a declaration, or the lowered
+    // var/assign-value form): the constructor closure binds first, then each
+    // member defines onto C.prototype (instance) or C itself (static),
+    // non-enumerable per spec; instance fields prepend `this.key = init` onto
+    // the constructor body. Heritage classes stay residual until extends lands.
+    // One lowered class-body define as a statement: target[key] = value with
+    // the member kind's non-enumerable flags (or the heritage wiring).
+    fn mk_class_member_stmt(
+        self: *Parser,
+        member_target: *ast.Expr,
+        key: []const u8,
+        computed: ?*ast.Expr,
+        kind: ast.Expr.Class.Kind,
+        val: *ast.Expr,
+    ) Error!ast.Stmt {
+        assert(kind != .field); // fields lower to stores, never member defines
+        assert(key.len > 0 or computed != null or kind == .heritage);
+        const cm = try self.arena.create(ast.Expr.ClassMember);
+        cm.* = .{
+            .target = member_target,
+            .key = key,
+            .computed = computed,
+            .kind = kind,
+            .value = val,
+        };
+        return .{ .expr = try self.new_expr(.{ .class_member = cm }) };
+    }
+
+    // A static field: a plain enumerable own property of the constructor
+    // (spec: writable/enumerable/configurable), except a PRIVATE static field,
+    // which defines hidden (the brand lives on the constructor itself).
+    fn expand_static_field(
+        self: *Parser,
+        m: ast.Expr.Class.Element,
+        bind_name: []const u8,
+    ) Error!ast.Stmt {
+        assert(m.kind == .field);
+        assert(m.is_static);
+        if (m.computed != null) return error.UnexpectedToken;
+        if (m.key.len > 0 and m.key[0] == 0) {
+            return self.mk_class_member_stmt(
+                try self.mk_ident(bind_name),
+                m.key,
+                null,
+                .method,
+                m.value,
+            );
+        }
+        const store = try self.mk_set_prop(try self.mk_ident(bind_name), m.key, m.value);
+        return .{ .expr = store };
+    }
+
+    fn expand_class(self: *Parser, cls: *const ast.Expr.Class, target: ClassTarget) Error!ast.Stmt {
+        const bind_name: []const u8 = switch (target) {
+            .declare => |n| n,
+            .assign => |n| n,
+            .discard => cls.name orelse try self.synth_name(),
+        };
+        var out: std.ArrayList(ast.Stmt) = .empty;
+        const ctor = try self.class_constructor(cls);
+        switch (target) {
+            .declare, .discard => try out.append(self.arena, .{
+                .var_decl = .{ .name = bind_name, .value = ctor },
+            }),
+            .assign => |n| try out.append(self.arena, .{
+                .expr = try self.mk_assign(n, ctor),
+            }),
+        }
+        if (cls.heritage) |parent| {
+            // Wire C.prototype onto parent.prototype and stash the parent for
+            // super dispatch; evaluated once, before any member defines.
+            try out.append(self.arena, try self.mk_class_member_stmt(
+                try self.mk_ident(bind_name),
+                "",
+                parent,
+                .heritage,
+                try self.new_expr(.undefined_),
+            ));
+        }
+        for (cls.members) |m| {
+            if (m.kind == .field) {
+                // Instance fields were folded into the constructor.
+                if (m.is_static) {
+                    try out.append(self.arena, try self.expand_static_field(m, bind_name));
+                }
+                continue;
+            }
+            if (m.kind == .method and !m.is_static and m.computed == null and
+                std.mem.eql(u8, m.key, "constructor"))
+            {
+                continue; // already the binding itself
+            }
+            const member_target = if (m.is_static)
+                try self.mk_ident(bind_name)
+            else
+                try self.mk_member(try self.mk_ident(bind_name), "prototype");
+            try out.append(self.arena, try self.mk_class_member_stmt(
+                member_target,
+                m.key,
+                m.computed,
+                m.kind,
+                m.value,
+            ));
+        }
+        return .{ .block = out.items };
+    }
+
+    // The instance-field initializer statements, in source order: a public
+    // field is a plain `this.key = init` store; a PRIVATE field is a hidden
+    // non-enumerable define on the instance (the brand), never a plain store.
+    fn class_field_inits(
+        self: *Parser,
+        cls: *const ast.Expr.Class,
+    ) Error!std.ArrayList(ast.Stmt) {
+        var inits: std.ArrayList(ast.Stmt) = .empty;
+        if (try self.brand_marker_init(cls)) |marker| {
+            // The brand FIRST: a later field initializer may already call a
+            // private method on this.
+            try inits.append(self.arena, marker);
+        }
+        for (cls.members) |m| {
+            if (m.kind != .field or m.is_static) continue;
+            // residual until computed fields land fully
+            if (m.computed != null) return error.UnexpectedToken;
+            if (m.key.len > 0 and m.key[0] == 0) {
+                try inits.append(self.arena, try self.mk_class_member_stmt(
+                    try self.new_expr(.this_),
+                    m.key,
+                    null,
+                    .method,
+                    m.value,
+                ));
+                continue;
+            }
+            const store = try self.mk_set_prop(try self.new_expr(.this_), m.key, m.value);
+            try inits.append(self.arena, .{ .expr = store });
+        }
+        return inits;
+    }
+
+    // A class with instance private METHODS or accessors brands each instance
+    // with an own hidden marker key at construction (fields brand by their own
+    // key; statics live on the constructor) - the brand check distinguishes a
+    // real instance from an object merely sharing the prototype.
+    fn brand_marker_init(self: *Parser, cls: *const ast.Expr.Class) Error!?ast.Stmt {
+        assert(cls.serial > 0 or cls.members.len == 0);
+        var branded = false;
+        for (cls.members) |m| {
+            if (m.is_static or m.kind == .field or m.kind == .heritage) continue;
+            if (m.key.len > 0 and m.key[0] == 0) branded = true;
+        }
+        if (!branded) return null;
+        const marker = try std.fmt.allocPrint(self.arena, "\x00#{d}:", .{cls.serial});
+        return try self.mk_class_member_stmt(
+            try self.new_expr(.this_),
+            marker,
+            null,
+            .method,
+            try self.new_expr(.{ .boolean = true }),
+        );
+    }
+
+    // The synthesized default constructor: empty for a base class; a derived
+    // class forwards its arguments to the parent (the spec's
+    // constructor(...args){ super(...args) }).
+    fn default_ctor_func(
+        self: *Parser,
+        cls: *const ast.Expr.Class,
+        derived: bool,
+    ) Error!*const ast.Expr.Func {
+        assert((cls.heritage != null) == derived);
+        var body: []const ast.Stmt = &.{};
+        if (derived) {
+            const fwd = try self.arena.create(ast.Stmt);
+            fwd.* = .{
+                .expr = try self.new_expr(.{
+                    .super_forward = try self.mk_ident("arguments"),
+                }),
+            };
+            body = fwd[0..1];
+        }
+        const f = try self.arena.create(ast.Expr.Func);
+        f.* = .{
+            .params = &.{},
+            .body = body,
+            .name = cls.name,
+            .is_generator = false,
+            .is_async = false,
+            .is_derived_ctor = derived,
+        };
+        return f;
+    }
+
+    // The statement index of a derived constructor body's own super() call
+    // (or the synthesized forward), searched at the top level only.
+    fn top_level_super(body: []const ast.Stmt) ?usize {
+        for (body, 0..) |stmt, i| {
+            if (stmt != .expr) continue;
+            const e = stmt.expr;
+            if (e.* == .super_call or e.* == .super_forward) return i;
+        }
+        return null;
+    }
+
+    // The constructor function expression: the body's own constructor member,
+    // or a default one; instance field initializers fold into the body in
+    // source order.
+    fn class_constructor(self: *Parser, cls: *const ast.Expr.Class) Error!*ast.Expr {
+        var ctor_func: ?*const ast.Expr.Func = null;
+        for (cls.members) |m| {
+            if (m.kind == .method and !m.is_static and m.computed == null and
+                std.mem.eql(u8, m.key, "constructor"))
+            {
+                assert(m.value.* == .func);
+                ctor_func = m.value.func;
+            }
+        }
+        const field_inits = try self.class_field_inits(cls);
+        const derived = cls.heritage != null;
+        const base = ctor_func orelse try self.default_ctor_func(cls, derived);
+        if (field_inits.items.len == 0) {
+            if (!derived) return self.new_expr(.{ .func = base });
+            // An explicit derived ctor still needs the this-TDZ flag carried.
+            const f = try self.arena.create(ast.Expr.Func);
+            f.* = base.*;
+            f.is_derived_ctor = true;
+            return self.new_expr(.{ .func = f });
+        }
+        var body: std.ArrayList(ast.Stmt) = .empty;
+        if (derived) {
+            // Instance fields of a DERIVED class initialize right after super()
+            // returns (the this-TDZ unlock): splice them behind the ctor body's
+            // top-level super statement (the default ctor's forward included).
+            // Fields with a super() nested in control flow stay residual.
+            const at = top_level_super(base.body) orelse return error.UnexpectedToken;
+            try body.appendSlice(self.arena, base.body[0 .. at + 1]);
+            try body.appendSlice(self.arena, field_inits.items);
+            try body.appendSlice(self.arena, base.body[at + 1 ..]);
+        } else {
+            try body.appendSlice(self.arena, field_inits.items);
+            try body.appendSlice(self.arena, base.body);
+        }
+        const wrapped = try self.arena.create(ast.Expr.Func);
+        wrapped.* = .{
+            .params = base.params,
+            .body = body.items,
+            .name = base.name,
+            .is_generator = base.is_generator,
+            .is_async = base.is_async,
+            .is_derived_ctor = derived,
+        };
+        return self.new_expr(.{ .func = wrapped });
+    }
+
+    fn parse_class_decl(self: *Parser) Error!ast.Stmt {
+        _ = self.advance(); // kw_class
+        const cls = try self.parse_class_tail(0);
+        if (cls.name == null) return error.UnexpectedToken; // a declaration needs a name
+        return self.expand_class(cls, .{ .declare = cls.name.? });
+    }
+
+    const YieldStarTarget = union(enum) { discard, assign: []const u8, declare: []const u8 };
+
     // `yield* e` at statement position (bare, an assignment's value, or a var
     // initializer): open the delegate, loop plain-yielding each stepped value,
-    // then deliver the delegate's return value to `target_name` (discarded when
+    // then deliver the delegate's return value to the target (discarded when
     // null). next/throw/return forwarding INTO the delegate is not modeled - a
     // sent value lands on the plain yield and is dropped, a documented
     // divergence from the spec.
-    const YieldStarTarget = union(enum) { discard, assign: []const u8, declare: []const u8 };
-
     fn expand_yield_star(
         self: *Parser,
         delegate: *ast.Expr,
@@ -578,6 +1011,8 @@ const Parser = struct {
         return .{ .block = out.items };
     }
 
+    // Expand a statement-position destructuring assignment into a block: a synthetic source
+    // temp evaluated once, then the pattern lowered with each leaf an ASSIGNMENT.
     fn expand_destructure_assign(self: *Parser, da: *const ast.DestructureAssign) Error!ast.Stmt {
         var out: std.ArrayList(ast.Stmt) = .empty;
         const src = try self.synth_name();
@@ -588,6 +1023,16 @@ const Parser = struct {
 
     // A unique synthetic binding name. The leading space cannot start a lexer identifier, so
     // it never collides with a user binding (and each call's counter keeps them distinct).
+    // The mangled hidden key for `#name` in the CURRENT class body: a NUL
+    // lead byte (unreachable by property lookup on ordinary string keys in
+    // practice) + the per-class-occurrence serial, so two classes' #x never
+    // collide. Outside a class body a private name is a syntax error.
+    fn private_key(self: *Parser, name: []const u8) Error![]const u8 {
+        if (self.private_serial == 0) return error.UnexpectedToken;
+        assert(name.len > 0);
+        return std.fmt.allocPrint(self.arena, "\x00#{d}:{s}", .{ self.private_serial, name });
+    }
+
     fn synth_name(self: *Parser) Error![]const u8 {
         const n = self.synth_count;
         self.synth_count += 1;
@@ -609,6 +1054,31 @@ const Parser = struct {
 
     fn mk_assign(self: *Parser, name: []const u8, value: *ast.Expr) Error!*ast.Expr {
         return self.new_expr(.{ .assign = .{ .name = name, .value = value } });
+    }
+
+    // The store expression for an ident/member/index assignment target.
+    fn mk_store(self: *Parser, target: *ast.Expr, value: *ast.Expr) Error!*ast.Expr {
+        switch (target.*) {
+            .ident => |name| {
+                return self.new_expr(.{ .assign = .{ .name = name, .value = value } });
+            },
+            .member => |m| {
+                const sp = try self.arena.create(ast.Expr.SetProp);
+                sp.* = .{ .object = m.object, .name = m.name, .value = value };
+                return self.new_expr(.{ .set_prop = sp });
+            },
+            .index => |ix| {
+                const si = try self.arena.create(ast.Expr.SetIndex);
+                si.* = .{ .object = ix.object, .key = ix.key, .value = value };
+                return self.new_expr(.{ .set_index = si });
+            },
+            .private_member => |m| {
+                const sp = try self.arena.create(ast.Expr.SetProp);
+                sp.* = .{ .object = m.object, .name = m.name, .value = value };
+                return self.new_expr(.{ .private_set = sp });
+            },
+            else => return error.UnexpectedToken,
+        }
     }
 
     fn mk_set_prop(
@@ -923,34 +1393,29 @@ const Parser = struct {
         }
         if (self.peek().kind == .assign) {
             switch (left.*) {
-                .ident, .member => {},
+                .ident, .member, .index, .private_member => {},
                 // An array/object LHS is a destructuring-assignment pattern, not a plain target.
                 .array, .object => return self.finish_destructure_assign(left, depth),
                 else => return error.UnexpectedToken,
             }
             _ = self.advance();
             const value = try self.parse_assign(depth + 1);
-            switch (left.*) {
-                .ident => |name| {
-                    return self.new_expr(.{ .assign = .{ .name = name, .value = value } });
-                },
-                .member => |m| {
-                    const sp = try self.arena.create(ast.Expr.SetProp);
-                    sp.* = .{ .object = m.object, .name = m.name, .value = value };
-                    return self.new_expr(.{ .set_prop = sp });
-                },
-                else => unreachable,
-            }
+            return self.mk_store(left, value);
         }
-        // Compound assignment desugars to `name = name op rhs`, reusing the ident
-        // node `left` as the binary's left operand.
+        // Compound assignment desugars to `target = target op rhs`. An ident target
+        // evaluates once; a member/index target re-evaluates its object (and key)
+        // for the read and the write - observable only with side-effecting
+        // operands, a documented divergence.
         if (compound_op(self.peek().kind)) |binop| {
-            if (left.* != .ident) return error.UnexpectedToken;
+            switch (left.*) {
+                .ident, .member, .index, .private_member => {},
+                else => return error.UnexpectedToken,
+            }
             _ = self.advance();
             const rhs = try self.parse_assign(depth + 1);
             const combined =
                 try self.new_expr(.{ .binary = .{ .op = binop, .left = left, .right = rhs } });
-            return self.new_expr(.{ .assign = .{ .name = left.ident, .value = combined } });
+            return self.mk_store(left, combined);
         }
         return left;
     }
@@ -1057,6 +1522,13 @@ const Parser = struct {
             switch (self.peek().kind) {
                 .dot => {
                     _ = self.advance();
+                    if (self.peek().kind == .private_name) {
+                        const key = try self.private_key(self.advance().text);
+                        expr = try self.new_expr(
+                            .{ .private_member = .{ .object = expr, .name = key } },
+                        );
+                        continue;
+                    }
                     const name = try self.expect_member_name();
                     expr = try self.new_expr(.{ .member = .{ .object = expr, .name = name } });
                 },
@@ -1141,21 +1613,16 @@ const Parser = struct {
     }
 
     // An object literal `{ key: value, ... }` at expression position (a `{` at
-    // statement position is a block). Keys are identifiers or string literals; a
-    // trailing comma is allowed.
+    // statement position is a block). Keys are identifiers, string literals, or
+    // numeric literals; shorthand `{x}`, method shorthand `{m(){}}` (with
+    // generator/async modifiers), and `{x = e}` (the destructuring-pattern
+    // reinterpretation form) all parse; a trailing comma is allowed.
     fn parse_object(self: *Parser, depth: u32) Error!*ast.Expr {
         var props: std.ArrayList(ast.Expr.Property) = .empty;
         if (self.peek().kind != .rbrace) {
             while (true) {
                 if (props.items.len >= limits.property_count_max) return error.TooManyProperties;
-                const key_tok = self.advance();
-                if (key_tok.kind != .ident and key_tok.kind != .string) {
-                    self.err_pos = key_tok.pos;
-                    return error.UnexpectedToken;
-                }
-                _ = try self.expect(.colon);
-                const value = try self.parse_assign(depth + 1);
-                try props.append(self.arena, .{ .key = key_tok.text, .value = value });
+                try props.append(self.arena, try self.parse_object_entry(depth));
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
                 if (self.peek().kind == .rbrace) break; // trailing comma
@@ -1163,6 +1630,174 @@ const Parser = struct {
         }
         _ = try self.expect(.rbrace);
         return self.new_expr(.{ .object = props.items });
+    }
+
+    fn parse_object_entry(self: *Parser, depth: u32) Error!ast.Expr.Property {
+        if (self.peek().kind == .dotdotdot) {
+            // `{...e}`: CopyDataProperties of e's own enumerables onto the
+            // literal, carried as a spread-valued entry.
+            _ = self.advance();
+            const src = try self.parse_assign(depth + 1);
+            return .{ .key = "", .value = try self.new_expr(.{ .spread = src }) };
+        }
+        var is_async = false;
+        var is_generator = false;
+        // `async m(){}` - only when `async` is a modifier, not itself the key.
+        if (self.peek().kind == .kw_async and self.peek_at_kind(1) != .colon and
+            self.peek_at_kind(1) != .lparen and self.peek_at_kind(1) != .comma and
+            self.peek_at_kind(1) != .rbrace and self.peek_at_kind(1) != .assign)
+        {
+            _ = self.advance();
+            is_async = true;
+        }
+        if (self.peek().kind == .star) {
+            _ = self.advance();
+            is_generator = true;
+        }
+        // `get x(){}` / `set x(v){}` - only when get/set is a modifier, not the key.
+        if (!is_async and !is_generator and self.peek().kind == .ident and
+            self.peek_at_kind(1) != .colon and self.peek_at_kind(1) != .lparen and
+            self.peek_at_kind(1) != .comma and self.peek_at_kind(1) != .rbrace and
+            self.peek_at_kind(1) != .assign)
+        {
+            const word = self.peek().text;
+            const accessor_kind: ?ast.Expr.Property.Kind = if (std.mem.eql(u8, word, "get"))
+                .get
+            else if (std.mem.eql(u8, word, "set"))
+                .set
+            else
+                null;
+            if (accessor_kind) |kind| {
+                _ = self.advance();
+                return self.parse_accessor_entry(kind, depth);
+            }
+        }
+        if (self.peek().kind == .lbracket) {
+            return self.parse_computed_entry(is_async, is_generator, depth);
+        }
+        return self.parse_named_entry(is_async, is_generator, depth);
+    }
+
+    // A computed key `[e]`: a data entry or a method.
+    fn parse_computed_entry(
+        self: *Parser,
+        is_async: bool,
+        is_generator: bool,
+        depth: u32,
+    ) Error!ast.Expr.Property {
+        assert(self.peek().kind == .lbracket);
+        _ = self.advance();
+        const key_expr = try self.parse_expr(depth + 1);
+        _ = try self.expect(.rbracket);
+        if (self.peek().kind == .lparen) {
+            self.has_functions = true;
+            const m = try self.parse_method_value(is_async, is_generator);
+            return .{ .key = "", .value = m, .computed = key_expr };
+        }
+        if (is_async or is_generator) return error.UnexpectedToken;
+        _ = try self.expect(.colon);
+        const v = try self.parse_assign(depth + 1);
+        return .{ .key = "", .value = v, .computed = key_expr };
+    }
+
+    // A literally-named entry: a method, a `key: value` pair, a shorthand
+    // `{x}`, or the `{x = e}` assign-valued form a destructuring pattern
+    // reinterprets as a default.
+    fn parse_named_entry(
+        self: *Parser,
+        is_async: bool,
+        is_generator: bool,
+        depth: u32,
+    ) Error!ast.Expr.Property {
+        const key_tok = self.advance();
+        const key: []const u8 = switch (key_tok.kind) {
+            .ident, .string, .kw_async => key_tok.text,
+            .number => key_tok.text,
+            else => {
+                self.err_pos = key_tok.pos;
+                return error.UnexpectedToken;
+            },
+        };
+        assert(key_tok.kind != .lbracket); // the computed arm consumed those
+        if (self.peek().kind == .lparen) {
+            // Method shorthand: the value is an anonymous function expression
+            // (enumerable like any literal property, per spec).
+            self.has_functions = true;
+            return .{ .key = key, .value = try self.parse_method_value(is_async, is_generator) };
+        }
+        if (is_async or is_generator) return error.UnexpectedToken; // modifiers need a method
+        if (self.peek().kind == .colon) {
+            _ = self.advance();
+            return .{ .key = key, .value = try self.parse_assign(depth + 1) };
+        }
+        if (key_tok.kind != .ident) return error.UnexpectedToken; // shorthand needs an identifier
+        if (self.peek().kind == .assign) {
+            // `{x = e}`: only meaningful reinterpreted as a destructuring pattern
+            // with a default; parsed as an assign-valued entry so expr_to_pattern
+            // reads the default back out.
+            _ = self.advance();
+            const def = try self.parse_assign(depth + 1);
+            return .{ .key = key, .value = try self.mk_assign(key, def) };
+        }
+        // Shorthand `{x}`: the value is the binding named by the key.
+        return .{ .key = key, .value = try self.mk_ident(key) };
+    }
+
+    // An accessor entry after its get/set modifier: the key (ident, string,
+    // number, or computed), then the method body. The spec's arity (a getter
+    // takes none, a setter exactly one) is enforced at parse.
+    fn parse_accessor_entry(
+        self: *Parser,
+        kind: ast.Expr.Property.Kind,
+        depth: u32,
+    ) Error!ast.Expr.Property {
+        assert(kind == .get or kind == .set);
+        self.has_functions = true;
+        var computed: ?*ast.Expr = null;
+        var key: []const u8 = "";
+        if (self.peek().kind == .lbracket) {
+            _ = self.advance();
+            computed = try self.parse_expr(depth + 1);
+            _ = try self.expect(.rbracket);
+        } else {
+            const key_tok = self.advance();
+            switch (key_tok.kind) {
+                .ident, .string, .number, .kw_async => key = key_tok.text,
+                else => {
+                    self.err_pos = key_tok.pos;
+                    return error.UnexpectedToken;
+                },
+            }
+        }
+        const m = try self.parse_method_value(false, false);
+        const arity = m.func.params.len;
+        if (kind == .get and arity != 0) return error.UnexpectedToken;
+        if (kind == .set and arity != 1) return error.UnexpectedToken;
+        return .{ .key = key, .value = m, .kind = kind, .computed = computed };
+    }
+
+    // The function value of a method-shorthand entry: `(params) { body }` with
+    // the modifiers already consumed; anonymous (a method binds no self-name).
+    fn parse_method_value(self: *Parser, is_async: bool, is_generator: bool) Error!*ast.Expr {
+        _ = try self.expect(.lparen);
+        var prologue: std.ArrayList(ast.Stmt) = .empty;
+        const params = try self.parse_params(&prologue);
+        const block = try self.parse_block();
+        const body = try self.prepend_prologue(prologue, block.block);
+        const func = try self.arena.create(ast.Expr.Func);
+        func.* = .{
+            .params = params,
+            .body = body,
+            .name = null,
+            .is_generator = is_generator,
+            .is_async = is_async,
+        };
+        return self.new_expr(.{ .func = func });
+    }
+
+    fn peek_at_kind(self: *const Parser, ahead: u32) TokenKind {
+        if (self.pos + ahead >= self.tokens.len) return .eof;
+        return self.tokens[self.pos + ahead].kind;
     }
 
     // Decides whether a `(` opens an arrow parameter list or a grouped
@@ -1253,6 +1888,27 @@ const Parser = struct {
             // arrow_ahead admits only identifier parameters, so the prologue is empty here.
             arrow.* = .{ .params = params, .body = .{ .expr = try self.parse_expr(depth + 1) } };
         }
+        return self.new_expr(.{ .arrow = arrow });
+    }
+
+    // A parenless single-parameter arrow: `x => body`, the form `arrow_ahead`/`parse_arrow`
+    // (which require the `(params)` list) do not cover. The lone identifier was already
+    // consumed by parse_primary; the caller has confirmed `=>` is the next token. A single
+    // identifier admits no default or pattern, so there is no body prologue to prepend.
+    fn parse_parenless_arrow(self: *Parser, name: []const u8, depth: u32) Error!*ast.Expr {
+        assert(self.peek().kind == .arrow);
+        self.has_functions = true;
+        const params = try self.arena.alloc([]const u8, 1);
+        params[0] = name;
+        _ = try self.expect(.arrow);
+        const arrow = try self.arena.create(ast.Expr.Arrow);
+        if (self.peek().kind == .lbrace) {
+            const blk = try self.parse_block();
+            arrow.* = .{ .params = params, .body = .{ .block = blk.block } };
+        } else {
+            arrow.* = .{ .params = params, .body = .{ .expr = try self.parse_expr(depth + 1) } };
+        }
+        assert(arrow.params.len == 1);
         return self.new_expr(.{ .arrow = arrow });
     }
 
@@ -1443,7 +2099,49 @@ const Parser = struct {
             .kw_null => self.new_expr(.null_),
             .kw_undefined => self.new_expr(.undefined_),
             .kw_this => self.new_expr(.this_),
-            .ident => self.new_expr(.{ .ident = token.text }),
+            .kw_class => blk: {
+                const cls = try self.parse_class_tail(depth + 1);
+                break :blk self.new_expr(.{ .class_expr = cls });
+            },
+            .kw_super => blk: {
+                if (self.peek().kind == .dot) {
+                    _ = self.advance();
+                    const name = try self.expect_member_name();
+                    const sg = try self.new_expr(.{ .super_member = name });
+                    if (self.peek().kind != .lparen) break :blk sg;
+                    // super.m(args): the parent method runs with the CURRENT
+                    // this - lowered onto the first-class call builtin as
+                    // super.m -> .call(this, args).
+                    const args = try self.parse_arg_list(0);
+                    var call_args: std.ArrayList(*ast.Expr) = .empty;
+                    try call_args.append(self.arena, try self.new_expr(.this_));
+                    try call_args.appendSlice(self.arena, args);
+                    const callee = try self.mk_member(sg, "call");
+                    break :blk self.new_expr(
+                        .{ .call = .{ .callee = callee, .args = call_args.items } },
+                    );
+                }
+                // Otherwise only the call form is legal (super[expr] residual).
+                if (self.peek().kind != .lparen) return error.UnexpectedToken;
+                const args = try self.parse_arg_list(0);
+                break :blk self.new_expr(.{ .super_call = args });
+            },
+            // A bare private name is legal only as `#x in obj` - the brand
+            // test, parsed here whole so it runs the brand rule (an `in` on
+            // the raw hidden key would answer true for a prototype-sharer).
+            .private_name => blk: {
+                const key = try self.private_key(token.text);
+                if (self.peek().kind != .kw_in) return error.UnexpectedToken;
+                _ = self.advance();
+                const obj = try self.parse_binary(depth, 8); // one tighter than `in`
+                break :blk self.new_expr(
+                    .{ .private_has = .{ .object = obj, .name = key } },
+                );
+            },
+            .ident => if (self.peek().kind == .arrow)
+                try self.parse_parenless_arrow(token.text, depth)
+            else
+                self.new_expr(.{ .ident = token.text }),
             .kw_function => self.parse_function_expr(),
             .kw_async => self.parse_async_function_expr(),
             .lbracket => self.parse_array(depth),
@@ -1588,6 +2286,22 @@ test "parse arrow functions and disambiguate from grouping" {
         const expr = (try parse(a, tokens))[0].expr;
         try std.testing.expect(expr.* == .arrow);
         try std.testing.expectEqual(@as(usize, 2), expr.arrow.params.len);
+    }
+    {
+        // Parenless single-parameter arrow, expression body.
+        const tokens = try lexer.tokenize(a, "x => x + 1");
+        const expr = (try parse(a, tokens))[0].expr;
+        try std.testing.expect(expr.* == .arrow);
+        try std.testing.expectEqual(@as(usize, 1), expr.arrow.params.len);
+        try std.testing.expect(expr.arrow.body == .expr);
+    }
+    {
+        // Parenless single-parameter arrow, block body.
+        const tokens = try lexer.tokenize(a, "x => { return x; }");
+        const expr = (try parse(a, tokens))[0].expr;
+        try std.testing.expect(expr.* == .arrow);
+        try std.testing.expectEqual(@as(usize, 1), expr.arrow.params.len);
+        try std.testing.expect(expr.arrow.body == .block);
     }
 }
 

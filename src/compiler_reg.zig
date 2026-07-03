@@ -766,6 +766,59 @@ const RegCompiler = struct {
             .spread => return error.Unimplemented,
             // A yield* outside statement position has no lowering context.
             .yield_star => return error.Unimplemented,
+            // A residual class expression (heritage, or a deep expression
+            // position the statement lowering cannot reach) has no codegen yet.
+            .class_expr => return error.Unimplemented,
+            .class_member => |cm| {
+                if (cm.kind == .heritage) {
+                    const save = self.free_reg;
+                    const t = try self.operand_reg(cm.target, null, depth + 1);
+                    const par = try self.reserve_reg();
+                    try self.compile_expr_to(cm.computed.?, par, depth + 1);
+                    try self.emit(.r_class_heritage, t, par, 0);
+                    self.free_to(save);
+                    try self.emit(.r_undef, dst, 0, 0);
+                    return;
+                }
+                const save = self.free_reg;
+                const t = try self.operand_reg(cm.target, null, depth + 1);
+                const k = try self.reserve_reg();
+                if (cm.computed) |key_expr| {
+                    try self.compile_expr_to(key_expr, k, depth + 1);
+                } else {
+                    assert(cm.key.len > 0);
+                    const c = try self.add_constant(.{ .bytes = cm.key });
+                    try self.emit(.r_make_string, k, c, 0);
+                }
+                const v = try self.reserve_reg();
+                try self.compile_expr_to(cm.value, v, depth + 1);
+                const op: bc.ROp = switch (cm.kind) {
+                    .method => .r_class_method,
+                    .get => .r_class_getter,
+                    .set => .r_class_setter,
+                    .field, .heritage => return error.Unimplemented,
+                };
+                try self.emit(op, t, k, v);
+                self.free_to(save);
+                if (dst != t) try self.emit(.r_undef, dst, 0, 0);
+            },
+            .super_call => |args| {
+                if (args.len > limits.call_args_max) return error.Unimplemented;
+                const save = self.free_reg;
+                const first = self.free_reg;
+                for (args) |a| {
+                    const r = try self.reserve_reg();
+                    try self.compile_expr_to(a, r, depth + 1);
+                }
+                try self.emit(.r_super_call, dst, first, @intCast(args.len));
+                self.free_to(save);
+            },
+            .super_forward => |args_obj| {
+                const save = self.free_reg;
+                const a = try self.operand_reg(args_obj, null, depth + 1);
+                try self.emit(.r_super_forward, dst, a, 0);
+                self.free_to(save);
+            },
             .delegate_open => |source| {
                 const save = self.free_reg;
                 const s = try self.operand_reg(source, null, depth + 1);
@@ -809,6 +862,35 @@ const RegCompiler = struct {
             .object => |props| try self.compile_object_to(props, dst, depth),
             .array => |elems| try self.compile_array_to(elems, dst, depth),
             .set_prop => |sp| try self.compile_set_prop_to(sp.*, dst, depth),
+            .set_index => |si| try self.compile_set_index_to(si.*, dst, depth),
+            .super_member => |name| {
+                const save = self.free_reg;
+                const k = try self.reserve_reg();
+                try self.emit(.r_make_string, k, try self.add_constant(.{ .bytes = name }), 0);
+                try self.emit(.r_super_get, dst, k, 0);
+                self.free_to(save);
+            },
+            .private_member => |m| {
+                const save = self.free_reg;
+                const o = try self.operand_reg(m.object, null, depth + 1);
+                const k = try self.reserve_reg();
+                try self.emit(.r_make_string, k, try self.add_constant(.{ .bytes = m.name }), 0);
+                // r_private_get reads both operands before writing dst, so dst
+                // may alias the object register.
+                try self.emit(.r_private_get, dst, o, k);
+                self.free_to(save);
+            },
+            .private_set => |sp| try self.compile_private_set_to(sp.*, dst, depth),
+            .private_has => |m| {
+                const save = self.free_reg;
+                const o = try self.operand_reg(m.object, null, depth + 1);
+                const k = try self.reserve_reg();
+                try self.emit(.r_make_string, k, try self.add_constant(.{ .bytes = m.name }), 0);
+                // r_private_has reads both operands before writing dst, so dst
+                // may alias the object register.
+                try self.emit(.r_private_has, dst, o, k);
+                self.free_to(save);
+            },
             .ternary => |t| try self.compile_ternary_to(t, dst, depth),
             .assign => |a| try self.compile_assign(a, dst, depth),
             .update => |u| try self.compile_update(u, dst, depth),
@@ -975,6 +1057,32 @@ const RegCompiler = struct {
         try self.emit(.r_make_object, obj, @intCast(props.len), 0);
         for (props) |p| {
             const vsave = self.free_reg;
+            if (p.value.* == .spread) {
+                const src = try self.reserve_reg();
+                try self.compile_expr_to(p.value.spread, src, depth + 1);
+                try self.emit(.r_obj_extend, obj, src, 0);
+                self.free_to(vsave);
+                continue;
+            }
+            if (p.kind != .init) {
+                const k = try self.reserve_reg();
+                try self.compile_literal_key_to(p, k, depth);
+                const v = try self.reserve_reg();
+                try self.compile_expr_to(p.value, v, depth + 1);
+                const op: bc.ROp = if (p.kind == .set) .r_init_setter else .r_init_getter;
+                try self.emit(op, obj, k, v);
+                self.free_to(vsave);
+                continue;
+            }
+            if (p.computed) |key_expr| {
+                const k = try self.reserve_reg();
+                try self.compile_expr_to(key_expr, k, depth + 1);
+                const v = try self.reserve_reg();
+                try self.compile_expr_to(p.value, v, depth + 1);
+                try self.emit(.r_define_index, obj, k, v);
+                self.free_to(vsave);
+                continue;
+            }
             const v = try self.reserve_reg();
             try self.compile_expr_to(p.value, v, depth + 1);
             // r_init_prop DUPs reg[v] into the object, so the value survives in reg[v] and
@@ -1075,6 +1183,78 @@ const RegCompiler = struct {
         try self.compile_expr_to(sp.value, dst, depth + 1);
         assert(o != dst); // the object and the just-stored value occupy distinct registers
         try self.emit(.r_set_prop, o, dst, try self.add_prop_site(sp.name));
+        self.free_to(save);
+    }
+
+    // An accessor entry's key into reg[k]: the computed expression, or the
+    // literal name as a string constant.
+    fn compile_literal_key_to(
+        self: *RegCompiler,
+        p: ast.Expr.Property,
+        k: u32,
+        depth: u32,
+    ) Error!void {
+        if (p.computed) |key_expr| {
+            try self.compile_expr_to(key_expr, k, depth + 1);
+            return;
+        }
+        assert(p.key.len > 0);
+        const c = try self.add_constant(.{ .bytes = p.key });
+        try self.emit(.r_make_string, k, c, 0);
+    }
+
+    // The brand-checked private store obj.#x = value: object and key into
+    // temps, the value into dst (the expression result), then one op. Mirrors
+    // compile_set_prop_to's claim-dst discipline.
+    fn compile_private_set_to(
+        self: *RegCompiler,
+        sp: ast.Expr.SetProp,
+        dst: u32,
+        depth: u32,
+    ) Error!void {
+        const save = self.free_reg;
+        if (dst == self.free_reg) _ = try self.reserve_reg();
+        var o = try self.operand_reg(sp.object, sp.value, depth + 1);
+        if (o == dst) {
+            const t = try self.reserve_reg();
+            try self.emit(.r_mov, t, o, 0);
+            o = t;
+        }
+        const k = try self.reserve_reg();
+        try self.emit(.r_make_string, k, try self.add_constant(.{ .bytes = sp.name }), 0);
+        try self.compile_expr_to(sp.value, dst, depth + 1);
+        assert(o != dst and k != dst); // the value register stays distinct
+        try self.emit(.r_private_set, o, k, dst);
+        self.free_to(save);
+    }
+
+    // The computed store target[key] = value: object and key into temps, the
+    // value into dst (the expression result), then one op. Mirrors
+    // compile_set_prop_to's claim-dst discipline.
+    fn compile_set_index_to(
+        self: *RegCompiler,
+        si: ast.Expr.SetIndex,
+        dst: u32,
+        depth: u32,
+    ) Error!void {
+        const save = self.free_reg;
+        if (dst == self.free_reg) _ = try self.reserve_reg();
+        var o = try self.operand_reg(si.object, si.value, depth + 1);
+        if (o == dst) {
+            const t = try self.reserve_reg();
+            try self.emit(.r_mov, t, o, 0);
+            o = t;
+        }
+        var k = try self.operand_reg(si.key, si.value, depth + 1);
+        if (k == dst) {
+            const t = try self.reserve_reg();
+            try self.emit(.r_mov, t, k, 0);
+            k = t;
+        }
+        try self.compile_expr_to(si.value, dst, depth + 1);
+        assert(o != dst);
+        assert(k != dst);
+        try self.emit(.r_set_index, o, k, dst);
         self.free_to(save);
     }
 
@@ -1248,6 +1428,22 @@ const RegCompiler = struct {
                 try self.compile_expr_to(arg, r, depth + 1);
             }
             try self.emit(.r_call_method, dst, base, @intCast(c.args.len));
+        } else if (c.callee.* == .private_member) {
+            // Private method obj.#m(): reg[base] = receiver (this), reg[base+1]
+            // = the brand-checked method; the key is a transient above it.
+            const m = c.callee.private_member;
+            const recv = try self.reserve_reg();
+            try self.compile_expr_to(m.object, recv, depth + 1);
+            const meth = try self.reserve_reg();
+            const key = try self.reserve_reg();
+            try self.emit(.r_make_string, key, try self.add_constant(.{ .bytes = m.name }), 0);
+            try self.emit(.r_private_get, meth, recv, key);
+            self.free_to(meth + 1);
+            for (c.args) |arg| {
+                const r = try self.reserve_reg();
+                try self.compile_expr_to(arg, r, depth + 1);
+            }
+            try self.emit(.r_call_method, dst, base, @intCast(c.args.len));
         } else {
             // Plain: reg[base] = callee.
             const callee = try self.reserve_reg();
@@ -1328,6 +1524,7 @@ const RegCompiler = struct {
             std.math.maxInt(u32),
             false,
             false,
+            false,
             dst,
         );
     }
@@ -1388,6 +1585,7 @@ const RegCompiler = struct {
             // function; body lowering still keys on is_gen (async wins there).
             func.is_generator,
             func.is_async,
+            func.is_derived_ctor,
             dst,
         );
     }
@@ -1473,6 +1671,7 @@ const RegCompiler = struct {
         arguments_slot: u32,
         is_generator: bool,
         is_async: bool,
+        is_derived_ctor: bool,
         dst: u32,
     ) Error!void {
         const proto = bc.FnProto{
@@ -1482,6 +1681,7 @@ const RegCompiler = struct {
             .arguments_slot = arguments_slot,
             .is_generator = is_generator,
             .is_async = is_async,
+            .is_derived_ctor = is_derived_ctor,
         };
         const proto_index = try self.add_proto(proto);
         const save = self.free_reg;

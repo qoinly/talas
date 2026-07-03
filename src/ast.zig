@@ -15,6 +15,8 @@ pub const Expr = union(enum) {
     assign: Assign,
     // `obj.name = value`. Boxed: three fields are wider than a pointer.
     set_prop: *const SetProp,
+    // `target[key] = value` - the computed-member store.
+    set_index: *const SetIndex,
     unary: Unary,
     member: Member,
     index: Index,
@@ -58,6 +60,33 @@ pub const Expr = union(enum) {
     // `...expr` inside an array literal: the element list splices the iterable
     // in place. Only the array-literal compiler consumes this node.
     spread: *Expr,
+    // `super(args)` inside a derived constructor: run the parent constructor
+    // on the current instance, then unlock `this`.
+    super_call: []const *Expr,
+    // `super.name` in a method body: read the property off the home object's
+    // prototype. The call form `super.m(args)` desugars in the parser to
+    // `super.m` -> `.call(this, args)`; only the read node reaches codegen.
+    super_member: []const u8,
+    // The synthesized default derived constructor's body: forward the incoming
+    // arguments (the carried expression reads the arguments object) to the
+    // parent constructor.
+    super_forward: *Expr,
+    // A `class` expression, lowered at statement position (like yield*) into a
+    // constructor binding plus class_member defines; residual deeper positions
+    // have no codegen.
+    class_expr: *const Class,
+    // One lowered class-body define: fn/accessor onto the target (the prototype
+    // or the constructor), non-enumerable per spec.
+    class_member: *const ClassMember,
+    // A `#name` private member read `obj.#x`: the name is the parser-mangled
+    // hidden key (per-class serial). Brand-checked at runtime - a receiver
+    // whose class never declared the name is a REAL TypeError, never undefined.
+    private_member: Member,
+    // The matching brand-checked store `obj.#x = v` (never creates the key).
+    private_set: *const SetProp,
+    // `#name in obj` - the brand test: true iff obj's class declared the name
+    // (never a throw). The name is the mangled hidden key.
+    private_has: Member,
     // `yield* expr`: delegate to an inner iterable. Lowered to a plain-yield loop
     // at statement position (like destructure_assign); residual deeper positions
     // have no codegen.
@@ -80,11 +109,48 @@ pub const Expr = union(enum) {
     // `source.slice(start)` for an array-pattern rest element (see the array_rest tag).
     pub const ArrayRest = struct { source: *Expr, start: u32 };
     pub const StepAt = struct { state: *Expr, index: *Expr };
+
+    pub const Class = struct {
+        name: ?[]const u8,
+        heritage: ?*Expr,
+        members: []const Element,
+        // The parse-time private-name serial of this class occurrence; the
+        // brand marker key derives from it.
+        serial: u32 = 0,
+
+        pub const Element = struct {
+            key: []const u8,
+            computed: ?*Expr = null,
+            kind: Kind,
+            is_static: bool = false,
+            value: *Expr,
+        };
+        pub const Kind = enum { method, get, set, field, heritage };
+    };
+
+    pub const ClassMember = struct {
+        target: *Expr,
+        key: []const u8,
+        computed: ?*Expr,
+        kind: Class.Kind,
+        value: *Expr,
+    };
     pub const Member = struct { object: *Expr, name: []const u8 };
     // The key is borrowed source bytes (an identifier or string literal); the
     // compiler interns it to an atom, so nothing here owns the key.
-    pub const Property = struct { key: []const u8, value: *Expr };
+    // An object-literal entry. `computed` non-null means the key is an
+    // expression (`key` is then unused); kind get/set makes the value an
+    // accessor half rather than a data property.
+    pub const Property = struct {
+        key: []const u8,
+        value: *Expr,
+        kind: Kind = .init,
+        computed: ?*Expr = null,
+
+        pub const Kind = enum { init, get, set };
+    };
     pub const SetProp = struct { object: *Expr, name: []const u8, value: *Expr };
+    pub const SetIndex = struct { object: *Expr, key: *Expr, value: *Expr };
     pub const Index = struct { object: *Expr, key: *Expr };
     pub const Call = struct { callee: *Expr, args: []const *Expr };
     pub const Binary = struct { op: BinaryOp, left: *Expr, right: *Expr };
@@ -130,6 +196,9 @@ pub const Expr = union(enum) {
         name: ?[]const u8 = null,
         is_generator: bool = false,
         is_async: bool = false,
+        // A derived-class constructor: `this` starts locked (TDZ) until its
+        // super() call returns.
+        is_derived_ctor: bool = false,
     };
     pub const Assign = struct { name: []const u8, value: *Expr };
     pub const Unary = struct { op: UnaryOp, operand: *Expr };

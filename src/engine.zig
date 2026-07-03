@@ -2015,6 +2015,19 @@ test "engine: deep expression chains hit the nesting cap, not native recursion" 
     while (i < 300) : (i += 1) try buf.appendSlice(ta, "!");
     try buf.appendSlice(ta, "1;");
     try std.testing.expectError(error.NestingTooDeep, engine.run(buf.items));
+
+    // Nested class heritage recurses OUTSIDE the expression grammar (the class
+    // tail re-enters it); it must carry the same cap - unbounded, it overflows
+    // the native stack instead of erroring.
+    buf.clearRetainingCapacity();
+    try buf.appendSlice(ta, "var z = ");
+    i = 0;
+    while (i < 300) : (i += 1) try buf.appendSlice(ta, "class extends ");
+    try buf.appendSlice(ta, "class {}");
+    i = 0;
+    while (i < 300) : (i += 1) try buf.appendSlice(ta, " {}");
+    try buf.appendSlice(ta, ";");
+    try std.testing.expectError(error.NestingTooDeep, engine.run(buf.items));
 }
 
 test "engine: async/await resumes after the awaited promise, as a microtask" {
@@ -4756,6 +4769,321 @@ test "spread: array literals splice iterables through the protocol" {
         .{ "var x, r; [x, ...r] = [1,2,3]; String(x)+':'+String(r)", "1:2,3" },
         .{ "var s='no'; try { [...5] } catch(e){ s=e.name } s", "TypeError" },
         .{ "var s='no'; try { [...null] } catch(e){ s=e.name } s", "TypeError" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "computed member assignment stores through the shared abstract op" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var o={}; o['x']=1; String(o.x)", "1" },
+        .{ "var a=[1]; a[0]=2; a[3]=9; String(a)+':'+String(a.length)", "2,,,9:4" },
+        .{ "var a=[]; for (var i=0;i<4;i=i+1) a[i]=i; String(a)", "0,1,2,3" },
+        .{ "var s=Symbol('k'); var o={}; o[s]=7; String(o[s])+':'+Object.keys(o).length", "7:0" },
+        .{ "var a=[1]; a[0]+=5; String(a[0])", "6" },
+        .{ "var o={x:1}; o.x+=2; String(o.x)", "3" },
+        .{
+            "var o={}; Object.defineProperty(o,'p',{set:function(v){ this.got=v; }});" ++
+                " o['p']=42; String(o.got)",
+            "42",
+        },
+        .{ "var o=Object.freeze({x:1}); o['x']=9; String(o.x)", "1" },
+        .{ "var k={toString:function(){ return 'q'; }}; var o={}; o[k]=3; String(o.q)", "3" },
+        .{ "var o={}; String(o['y']=5)", "5" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "object literals: shorthand properties and shorthand methods" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var x=1, y=2; var o={x, y}; String(o.x)+String(o.y)", "12" },
+        .{ "var o={m(){ return 3; }, n: 4}; String(o.m())+String(o.n)", "34" },
+        .{ "var o={*g(){ yield 7; }}; String(o.g().next().value)", "7" },
+        .{ "var o={greet(n){ return 'hi ' + n; }}; o.greet('z')", "hi z" },
+        .{ "var o={m(){ return this.v; }, v: 9}; String(o.m())", "9" },
+        .{ "var o={1: 'one'}; o[1]", "one" },
+        .{ "var o={async: 5}; String(o.async)", "5" },
+        .{ "var {x = 9} = {}; String(x)", "9" },
+        .{ "String(Object.keys({m(){}}).length)", "1" },
+        .{ "var x; var o={x}; String(o.x)", "undefined" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "object literals: computed keys and accessors define through F2" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var k='a'+'b'; var o={[k]:5, x:1}; String(o.ab)+String(o.x)", "51" },
+        .{ "var o={get x(){ return 9; }}; String(o.x)", "9" },
+        .{
+            "var o={get x(){ return this._v; }, set x(v){ this._v = v*2; }};" ++
+                " o.x=21; String(o.x)",
+            "42",
+        },
+        .{ "var s=Symbol('q'); var o={[s]: 3}; String(o[s])", "3" },
+        .{ "var o={[1+1]: 'two'}; o[2]", "two" },
+        .{ "var o={get ['c'+'k'](){ return 8; }}; String(o.ck)", "8" },
+        .{ "var o={[('m')](){ return 6; }}; String(o.m())", "6" },
+        .{ "String(Object.keys({get g(){}, a:1}).length)", "2" },
+        .{
+            "var d=Object.getOwnPropertyDescriptor({get x(){ return 1; }},'x');" ++
+                " String(typeof d.get)+':'+String(d.set)",
+            "function:undefined",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "object literals: spread copies own enumerables through get semantics" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var a={x:1,y:2}; var b={...a, z:3}; String(b.x)+String(b.y)+String(b.z)", "123" },
+        .{ "var b={...null, ...undefined, a:1}; String(b.a)", "1" },
+        .{ "var b={...{get g(){ return 4; }}}; String(b.g)", "4" },
+        .{ "var b={...[7,8]}; String(b[0])+String(b[1])", "78" },
+        .{ "var b={...'hi'}; b[0]+b[1]", "hi" },
+        .{ "var s=Symbol('k'); var src={}; src[s]=5; var b={...src}; String(b[s])", "5" },
+        .{ "var b={x:0, ...{x:9}}; String(b.x)", "9" },
+        .{ "var b={...{x:1}, x:0}; String(b.x)", "0" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "classes: declarations, expressions, methods, accessors, statics, fields" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "class C { constructor(a){ this.a = a; } m(){ return this.a * 2; } }" ++
+                " String(new C(21).m())",
+            "42",
+        },
+        .{ "class C {} typeof C", "function" },
+        .{ "class C {} typeof new C()", "object" },
+        .{ "class C { m(){ return 1; } } String(C.prototype.constructor === C)", "true" },
+        .{ "class C { m(){ return 1; } } String(Object.keys(C.prototype).length)", "0" },
+        .{ "class C { get x(){ return 7; } } String(new C().x)", "7" },
+        .{
+            "class C { get x(){ return this._x; } set x(v){ this._x = v + 1; } }" ++
+                " var c=new C(); c.x=4; String(c.x)",
+            "5",
+        },
+        .{ "class C { static s(){ return 8; } } String(C.s())", "8" },
+        .{ "class C { static version = 3; } String(C.version)", "3" },
+        .{ "class C { v = 5; m(){ return this.v; } } String(new C().m())", "5" },
+        .{ "class C { v = 5; constructor(){ this.w = this.v + 1; } } String(new C().w)", "6" },
+        .{ "var D = class { m(){ return 9; } }; String(new D().m())", "9" },
+        .{ "var E = class Named { m(){ return 2; } }; String(new E().m())", "2" },
+        .{ "class C { ['c'+'k'](){ return 4; } } String(new C().ck())", "4" },
+        .{ "class C { *g(){ yield 6; } } String(new C().g().next().value)", "6" },
+        .{ "class A {} String(new A() instanceof A)", "true" },
+        .{ "class A {} class B {} String(new A() instanceof B)", "false" },
+        .{ "class C { toString(){ return 'custom'; } } String(new C())", "custom" },
+        .{ "class C { delete(){ return 1; } } String(new C().delete())", "1" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "classes: extends wires the prototype chain and super() runs the parent" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "class A { constructor(x){ this.x = x; } m(){ return this.x; } }" ++
+                " class B extends A { constructor(){ super(5); this.y = 1; } }" ++
+                " var b = new B(); String(b.x) + String(b.y) + String(b.m())",
+            "515",
+        },
+        .{
+            "class A {} class B extends A {}" ++
+                " String(new B() instanceof A) + String(new B() instanceof B)",
+            "truetrue",
+        },
+        .{
+            "class A { constructor(a, b){ this.s = a + b; } }" ++
+                " class B extends A {} String(new B(3, 4).s)",
+            "7",
+        },
+        .{
+            "class A { m(){ return 'base'; } } class B extends A {}" ++
+                " new B().m()",
+            "base",
+        },
+        .{
+            "class A { constructor(){ this.a = 1; } } class B extends A { b = 2; }" ++
+                " var o = new B(); String(o.a) + String(o.b)",
+            "12",
+        },
+        .{
+            "class A { constructor(x){ this.x = x; } } class B extends A {}" ++
+                " class C extends B { constructor(){ super(7); this.c = 1; } }" ++
+                " var o = new C(); String(o.x) + String(o.c)",
+            "71",
+        },
+        .{
+            "class A { constructor(){ return { z: 9 }; } }" ++
+                " class B extends A { constructor(){ super(); } } String(new B().z)",
+            "9",
+        },
+        .{
+            "class A { constructor(){ this.a = 1; } }" ++
+                " class B extends A { b = 2; constructor(){ super(); this.c = this.b + 1; } }" ++
+                " var o = new B(); String(o.a) + String(o.b) + String(o.c)",
+            "123",
+        },
+        .{
+            "class A { static s(){ return 3; } } class B extends A {}" ++
+                " var r = 'no'; try { B.s(); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "classes: this-TDZ and the super() protocol are real runtime errors" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "class A {} class B extends A { constructor(){" ++
+                " var r = 'no'; try { this.x; } catch (e) { r = e.name; }" ++
+                " super(); this.r = r; } } new B().r",
+            "ReferenceError",
+        },
+        .{
+            "class A {} class B extends A { constructor(){ super();" ++
+                " var r = 'no'; try { super(); } catch (e) { r = e.name; }" ++
+                " this.r = r; } } new B().r",
+            "ReferenceError",
+        },
+        .{
+            "class A {} class B extends A { constructor(){} }" ++
+                " var r = 'no'; try { new B(); } catch (e) { r = e.name; } r",
+            "ReferenceError",
+        },
+        .{
+            "var r = 'no'; try { class B extends 5 {} } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+        .{
+            "class B extends null { constructor(){} }" ++
+                " var r = 'no'; try { new B(); } catch (e) { r = e.name; } r",
+            "ReferenceError",
+        },
+        .{
+            "class B extends null {}" ++
+                " var r = 'no'; try { new B(); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "classes: private fields, methods, accessors, statics, and the brand" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "class C { #x = 5; get_x(){ return this.#x; } set_x(v){ this.#x = v; } }" ++
+                " var c = new C(); c.set_x(9); String(c.get_x())",
+            "9",
+        },
+        .{
+            "class C { #x = 1; probe(o){ return #x in o; } } var c = new C();" ++
+                " String(c.probe(c)) + String(c.probe({})) + String(c.probe(new C()))",
+            "truefalsetrue",
+        },
+        .{
+            "class C { #x = 1; read(o){ return o.#x; } }" ++
+                " var r = 'no'; try { new C().read({}); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+        .{
+            "class A { #x = 1; } class B { #x = 2; read(o){ return o.#x; } }" ++
+                " var r = 'no'; try { new B().read(new A()); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+        .{
+            "class C { #m(){ return 42; } call(){ return this.#m(); } } String(new C().call())",
+            "42",
+        },
+        .{ "class C { static #s = 7; static get_s(){ return C.#s; } } String(C.get_s())", "7" },
+        .{
+            "class C { #v = 2; get #d(){ return this.#v * 2; } set #d(x){ this.#v = x / 2; }" ++
+                " m(){ this.#d = 10; return this.#d; } } String(new C().m())",
+            "10",
+        },
+        .{ "class C { #x = 3; } String(Object.keys(new C()).length)", "0" },
+        .{
+            "class C { #x = 1; inc(){ this.#x += 5; return this.#x; } } String(new C().inc())",
+            "6",
+        },
+        .{
+            "class A { #p(){ return 'parent'; } run(){ return this.#p(); } }" ++
+                " class B extends A {} new B().run()",
+            "parent",
+        },
+        .{
+            "class C { write(o){ o.#w = 1; } }" ++
+                " var r = 'no'; try { new C().write({}); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+        .{
+            "class C { #m(){ return 1; } probe(o){ return #m in o; } }" ++
+                " var c = new C(); var fake = Object.create(C.prototype);" ++
+                " String(c.probe(c)) + String(c.probe(fake))",
+            "truefalse",
+        },
+        .{
+            "class C { #m(){ return 1; } read(o){ return o.#m(); } }" ++
+                " var fake = Object.create(C.prototype);" ++
+                " var r = 'no'; try { new C().read(fake); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+        .{
+            "class C { #v = 10; #m(a){ return this.#v + a; } call(){ return this.#m(5); } }" ++
+                " String(new C().call())",
+            "15",
+        },
+        .{
+            "class C { #x = 1; #m(){ return this.#x + 1; } y = this.#m(); }" ++
+                " String(new C().y)",
+            "2",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "classes: super member reads and calls through the home object" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "class A { m(){ return 'A:' + this.tag; } }" ++
+                " class B extends A { constructor(){ super(); this.tag = 'b'; }" ++
+                " m(){ return 'B+' + super.m(); } } new B().m()",
+            "B+A:b",
+        },
+        .{
+            "class A { get x(){ return 10; } }" ++
+                " class B extends A { read(){ return super.x; } } String(new B().read())",
+            "10",
+        },
+        .{
+            "class A { m(a, b){ return a + b; } }" ++
+                " class B extends A { m(){ return super.m(3, 4); } } String(new B().m())",
+            "7",
+        },
+        .{
+            "class C { m(){ return super.toString ? 'has' : 'none'; } } new C().m()",
+            "has",
+        },
+        .{
+            "class A { m(){ return 1; } } class B extends A { probe(){ return super.nope; } }" ++
+                " String(new B().probe())",
+            "undefined",
+        },
+        .{
+            "class A { static s(){ return 1; } } class B extends A { static t(){" ++
+                " return super.s(); } } var r = 'no'; try { B.t(); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }

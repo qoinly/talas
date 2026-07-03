@@ -52,6 +52,19 @@ pub const Op = enum(u8) {
     arr_extend, // pop an iterable, splice its elements onto the array at the top
     delegate_open, // pop a yield* delegate, push its opened iterator state
     delegate_step, // pop an opened delegate, push a {value, done} step keeping the done value
+    set_index, // pop value, key, target; store target[key] = value; push the value
+    define_index, // pop value, key; DEFINE target[key] on the object at the top (literal entry)
+    obj_extend, // pop a source, copy its own enumerables onto the object at the top
+    class_define, // pop fn, key, target; define a class member (operand: 0 method, 1 get, 2 set)
+    class_heritage, // pop the parent, peek the ctor: wire C.prototype onto parent.prototype
+    super_call, // pop operand args; run the parent ctor on this frame's instance; unlock this
+    super_forward, // run the parent ctor forwarding this frame's arguments object; unlock this
+    super_get, // pop the key; read it off the frame's home-object prototype chain
+    private_get, // pop key then obj; brand-check the private key, push the property value
+    private_set, // pop value, key, obj; brand-check, store, push the value as the result
+    private_has, // pop key then obj; push whether obj carries the private brand
+    init_accessor, // pop fn, key; merge into the accessor at [key] on the object at the top
+    //              (operand: 0 = getter half, 1 = setter half)
     make_closure, // operand: proto index -> pop captures, push a closure
     call, // operand: argc -> pop argc args + callee, push result or enter a frame
     call_method, // operand: argc -> pop args + method + receiver, call the method
@@ -155,6 +168,21 @@ pub const ROp = enum(u8) {
     r_arr_extend, // splice iterable reg[b]'s elements onto the array reg[a]
     r_delegate_open, // reg[dst] = the opened delegate iterator state of reg[a]
     r_delegate_step, // reg[dst] = a {value, done} step of delegate reg[a], keeping the done value
+    r_set_index, // store reg[dst][reg[a]] = reg[b] (dst is READ: the target register)
+    r_obj_extend, // copy source reg[a]'s own enumerables onto the object reg[dst]
+    r_class_method, // define method reg[b] at key reg[a] on target reg[dst], non-enumerable
+    r_class_getter, // merge getter reg[b] at key reg[a] on target reg[dst], non-enumerable
+    r_class_setter, // merge setter reg[b] at key reg[a] on target reg[dst], non-enumerable
+    r_class_heritage, // wire ctor reg[dst]'s prototype chain onto parent reg[a]
+    r_super_call, // run the parent ctor with args reg[a..a+b] on this frame's instance
+    r_super_forward, // run the parent ctor forwarding the arguments object reg[a]
+    r_super_get, // reg[dst] = the home-object prototype's property at key reg[a]
+    r_private_get, // reg[dst] = brand-checked private read of reg[a] at key reg[b]
+    r_private_set, // brand-checked private store reg[dst][reg[a]] = reg[b] (dst is READ)
+    r_private_has, // reg[dst] = whether reg[a] carries the private brand for key reg[b]
+    r_define_index, // DEFINE reg[dst][reg[a]] = reg[b] (a literal's computed entry)
+    r_init_getter, // merge reg[b] as the getter of accessor reg[dst][reg[a]]
+    r_init_setter, // merge reg[b] as the setter of accessor reg[dst][reg[a]]
     // Calls, returns, closures (the register-window calling convention).
     r_call, // callee=reg[a], args=reg[a+1..a+1+b]; result -> reg[dst] after the callee unwinds
     r_call_method, // recv=reg[a]=this, method=reg[a+1], args=reg[a+2..a+2+b]; result -> reg[dst]
@@ -310,6 +338,8 @@ pub const FnProto = struct {
     // A generator function's call builds a suspendable coroutine instead of
     // running the body; its frame can yield.
     is_generator: bool = false,
+    // A derived-class constructor enters with `this` locked until super() runs.
+    is_derived_ctor: bool = false,
     // An async function's call builds a coroutine + a result promise; its frame
     // can await, and falling off resolves the promise.
     is_async: bool = false,

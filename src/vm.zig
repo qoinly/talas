@@ -83,6 +83,9 @@ const Frame = struct {
     this_val: Value = Value.undef,
     // Set for a `new` frame: a return of a non-object substitutes the instance.
     is_construct: bool = false,
+    // A derived-class constructor frame: `this` is unreadable until super()
+    // runs (a REAL runtime check - the spec's this-TDZ ReferenceError).
+    this_locked: bool = false,
 };
 
 pub const Vm = struct {
@@ -164,6 +167,7 @@ pub const Vm = struct {
             .program = program,
             .this_val = this_val,
             .is_construct = is_construct,
+            .this_locked = if (closure) |c| c.proto.is_derived_ctor else false,
         };
         self.fp += 1;
     }
@@ -521,6 +525,11 @@ pub const Vm = struct {
             },
             // The frame owns its `this` binding; each load dups it (the frame keeps owning).
             .load_this => {
+                if (frame.this_locked) {
+                    self.err_message =
+                        "must call super constructor before accessing 'this'";
+                    return error.ReferenceError;
+                }
                 const v = frame.this_val;
                 gc.dup(v);
                 self.push(v);
@@ -559,6 +568,103 @@ pub const Vm = struct {
             },
             .init_prop => {
                 try self.exec_init_prop(inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .set_index => {
+                try self.exec_set_index();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .class_heritage => {
+                try self.exec_class_heritage();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .super_call => {
+                try self.exec_super_call(frame, inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .super_get => {
+                try self.exec_super_get(frame);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .private_get => {
+                try self.exec_private_get();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .private_set => {
+                try self.exec_private_set();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .private_has => {
+                const key = self.pop();
+                const obj = self.pop();
+                defer gc.drop(self.heap, obj);
+                defer gc.drop(self.heap, key);
+                self.push(Value.from_bool(abstract_ops.private_has(self.host, obj, key)));
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .super_forward => {
+                try self.exec_super_forward(frame);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .class_define => {
+                const member = self.pop();
+                const raw = self.pop();
+                const target = self.pop();
+                defer gc.drop(self.heap, target);
+                defer gc.drop(self.heap, raw);
+                defer gc.drop(self.heap, member);
+                assert(self.host.pending_error.is(.undef));
+                const key = try self.key_to_primitive(raw);
+                defer gc.drop(self.heap, key);
+                const kind: abstract_ops.ClassMemberKind = switch (inst.operand) {
+                    0 => .method,
+                    1 => .getter,
+                    else => .setter,
+                };
+                abstract_ops.define_class_member(self.host, target, key, member, kind);
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                self.push(Value.undef);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .obj_extend => {
+                const src = self.pop();
+                defer gc.drop(self.heap, src);
+                const target = self.stack[self.sp - 1];
+                assert(self.host.pending_error.is(.undef));
+                abstract_ops.copy_data_properties(self.host, target, src);
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            // The literal entries that carry a pushed key: DEFINE (computed data)
+            // or accessor-half merge; the object stays on the stack for the next
+            // entry. A staged throw re-raises.
+            .define_index, .init_accessor => |op| {
+                const v = self.pop();
+                const raw = self.pop();
+                const target = self.stack[self.sp - 1];
+                defer gc.drop(self.heap, raw);
+                defer gc.drop(self.heap, v);
+                assert(self.host.pending_error.is(.undef));
+                const key = try self.key_to_primitive(raw);
+                defer gc.drop(self.heap, key);
+                if (op == .define_index) {
+                    abstract_ops.define_computed(self.host, target, key, v);
+                } else {
+                    const is_setter = inst.operand == 1;
+                    abstract_ops.define_literal_accessor(self.host, target, key, v, is_setter);
+                }
+                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -839,6 +945,13 @@ pub const Vm = struct {
             .return_ => {
                 var ret = self.pop();
                 while (self.sp > frame.value_base) gc.drop(self.heap, self.pop());
+                // A derived constructor completing without super() is the spec's
+                // this-TDZ ReferenceError at return (a REAL check).
+                if (frame.this_locked and frame.is_construct) {
+                    gc.drop(self.heap, ret);
+                    self.err_message = "must call super constructor before returning";
+                    return error.ReferenceError;
+                }
                 // A constructor that returns a non-object yields the instance instead; move
                 // it out of the frame so pop_frame's this_val drop cannot double-free it.
                 if (frame.is_construct and !ret.is(.object)) {
@@ -1255,6 +1368,201 @@ pub const Vm = struct {
     }
 
     // `obj.name = value`: stores the value and leaves it as the expression's result.
+    // The current frame's stashed parent class, with every super() precondition
+    // as a REAL runtime check: a frame outside a derived constructor, a missing
+    // or non-constructor parent, and a second super() all throw.
+    fn super_parent(self: *Vm, frame: *Frame) Error!*Closure {
+        const clo = frame.closure orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const props = clo.props orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const parent = props.get_named(&self.heap.atoms, value.super_class_key);
+        if (parent.is(.nul)) {
+            self.err_message = "Super constructor null is not a constructor";
+            return error.TypeError;
+        }
+        if (!parent.is(.closure)) {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        }
+        if (!frame.this_locked) {
+            self.err_message = "super constructor may only be called once";
+            return error.ReferenceError;
+        }
+        return parent.as(Closure);
+    }
+
+    // super(args): run the parent constructor on this frame's instance at a
+    // call boundary, then unlock `this`. The result value is undefined.
+    fn exec_super_call(self: *Vm, frame: *Frame, argc: u32) Error!void {
+        assert(argc <= limits.call_args_max);
+        var args: [limits.call_args_max]Value = undefined;
+        var i: u32 = argc;
+        while (i > 0) {
+            i -= 1;
+            args[i] = self.pop();
+        }
+        const parent = self.super_parent(frame) catch |e| {
+            self.drop_slice(args[0..argc]);
+            return e;
+        };
+        frame.this_locked = false;
+        const r = self.call_with_this(
+            Value.ref(parent),
+            frame.this_val,
+            args[0..argc],
+        ) catch |e| {
+            self.drop_slice(args[0..argc]);
+            return e;
+        };
+        self.drop_slice(args[0..argc]);
+        // Spec: a parent constructor returning an object rebinds `this`; a
+        // non-object return leaves the instance (the parent ran on it already).
+        if (r.is(.object)) {
+            gc.drop(self.heap, frame.this_val);
+            frame.this_val = r;
+        } else {
+            gc.drop(self.heap, r);
+        }
+        self.push(Value.undef);
+    }
+
+    // The default derived constructor's forward: pop the arguments object and
+    // super-call the parent with its elements.
+    fn exec_super_forward(self: *Vm, frame: *Frame) Error!void {
+        const args_obj = self.pop();
+        defer gc.drop(self.heap, args_obj);
+        var args: [limits.call_args_max]Value = undefined;
+        const argc = abstract_ops.arguments_element_slice(&self.heap.atoms, args_obj, &args);
+        const parent = try self.super_parent(frame);
+        frame.this_locked = false;
+        const r = try self.call_with_this(Value.ref(parent), frame.this_val, args[0..argc]);
+        // Spec: a parent constructor returning an object rebinds `this`; a
+        // non-object return leaves the instance (the parent ran on it already).
+        if (r.is(.object)) {
+            gc.drop(self.heap, frame.this_val);
+            frame.this_val = r;
+        } else {
+            gc.drop(self.heap, r);
+        }
+        self.push(Value.undef);
+    }
+
+    fn exec_class_heritage(self: *Vm) Error!void {
+        const parent = self.pop();
+        const ctor = self.pop();
+        defer gc.drop(self.heap, parent);
+        defer gc.drop(self.heap, ctor);
+        assert(self.host.pending_error.is(.undef));
+        abstract_ops.class_wire_heritage(self.host, ctor, parent);
+        if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+        self.push(Value.undef);
+    }
+
+    // The brand-checked private read obj.#x: the key must be branded on the
+    // receiver (a missing key is a REAL TypeError, never undefined).
+    fn exec_private_get(self: *Vm) Error!void {
+        const key = self.pop();
+        const obj = self.pop();
+        defer gc.drop(self.heap, obj);
+        defer gc.drop(self.heap, key);
+        assert(self.host.pending_error.is(.undef));
+        const atom_id = abstract_ops.private_brand(self.host, obj, key) orelse
+            return self.raise_pending();
+        self.push(try self.get_property(obj, atom_id));
+    }
+
+    // The frame's home object: the prototype (or constructor) the running
+    // method was defined on, stashed at definition. Absent outside a class
+    // method (a REAL TypeError - super never resolves silently).
+    fn super_home(self: *Vm, frame: *Frame) Error!*value.Object {
+        const clo = frame.closure orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const props = clo.props orelse {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        };
+        const home = props.get_named(&self.heap.atoms, value.home_object_key);
+        if (!home.is(.object)) {
+            self.err_message = "'super' keyword unexpected here";
+            return error.TypeError;
+        }
+        return home.as(value.Object);
+    }
+
+    // super.name: read the property one level above the home object. A null
+    // prototype (or a never-interned name) reads undefined, per OrdinaryGet.
+    fn exec_super_get(self: *Vm, frame: *Frame) Error!void {
+        const key = self.pop();
+        defer gc.drop(self.heap, key);
+        const home = try self.super_home(frame);
+        const kp = self.heap.kind_proto;
+        const proto: ?*value.Object = home.shape.proto orelse blk: {
+            if (home == kp[@intFromEnum(value.Kind.object)]) break :blk null;
+            break :blk value.object_prototype(self.heap, home);
+        };
+        const p = proto orelse {
+            self.push(Value.undef);
+            return;
+        };
+        const atom_id = (try self.key_atom_lookup(key)) orelse {
+            self.push(Value.undef);
+            return;
+        };
+        self.push(try self.get_property(Value.ref(p), atom_id));
+    }
+
+    // The brand-checked private store obj.#x = value: the key must already be
+    // branded on the receiver (never created here); pushes the value as the
+    // assignment's result.
+    fn exec_private_set(self: *Vm) Error!void {
+        const v = self.pop();
+        const key = self.pop();
+        const obj = self.pop();
+        defer gc.drop(self.heap, obj);
+        defer gc.drop(self.heap, key);
+        assert(self.host.pending_error.is(.undef));
+        _ = abstract_ops.private_brand(self.host, obj, key) orelse {
+            gc.drop(self.heap, v);
+            return self.raise_pending();
+        };
+        abstract_ops.set_computed(self.host, obj, key, v);
+        if (!self.host.pending_error.is(.undef)) {
+            gc.drop(self.heap, v);
+            return self.raise_pending();
+        }
+        self.push(v);
+    }
+
+    // The computed store target[key] = value, delegated to the shared abstract
+    // op (no inline cache - the named path keeps its own); pushes the value as
+    // the assignment's result. A staged throw re-raises as an exception.
+    fn exec_set_index(self: *Vm) Error!void {
+        const v = self.pop();
+        const raw = self.pop();
+        const target = self.pop();
+        defer gc.drop(self.heap, target);
+        defer gc.drop(self.heap, raw);
+        assert(self.host.pending_error.is(.undef));
+        const key = self.key_to_primitive(raw) catch |e| {
+            gc.drop(self.heap, v);
+            return e;
+        };
+        defer gc.drop(self.heap, key);
+        abstract_ops.set_computed(self.host, target, key, v);
+        if (!self.host.pending_error.is(.undef)) {
+            gc.drop(self.heap, v);
+            return self.raise_pending();
+        }
+        self.push(v);
+    }
+
     fn exec_set_prop(self: *Vm, chunk: *const bc.Chunk, site: u32) Error!void {
         assert(site < chunk.prop_ic.len);
         const ic = &chunk.prop_ic[site];
@@ -1971,8 +2279,30 @@ pub const Vm = struct {
     fn key_atom_lookup(self: *Vm, key: Value) Error!?u32 {
         if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
         if (key.is(.symbol)) return self.heap.symbol_keys.lookup(key.as(value.Symbol));
+        if (key.is(.object)) {
+            const prim = try self.key_to_primitive(key);
+            defer gc.drop(self.heap, prim);
+            if (prim.is(.string)) return self.heap.atoms.lookup(prim.as(value.String).bytes);
+            if (prim.is(.symbol)) return self.heap.symbol_keys.lookup(prim.as(value.Symbol));
+            const ps = value.to_string(self.arena, prim) catch return error.OutOfMemory;
+            return self.heap.atoms.lookup(ps);
+        }
         const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
         return self.heap.atoms.lookup(s);
+    }
+
+    // ToPropertyKey's observable half for an OBJECT key: coerce through the
+    // key's own valueOf/toString here at the VM boundary (user code may run;
+    // abstract_ops can never make that call). Returns an OWNED primitive.
+    fn key_to_primitive(self: *Vm, key: Value) Error!Value {
+        assert(self.host.pending_error.is(.undef));
+        if (!key.is(.object)) {
+            gc.dup(key);
+            return key;
+        }
+        const prim = try self.to_primitive(key, .string);
+        assert(!prim.is(.object)); // to_primitive never yields an object
+        return prim;
     }
 
     // `delete obj.atom`: remove the own property and push the result. A configurable (or absent)

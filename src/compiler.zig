@@ -138,7 +138,10 @@ const BoxScan = struct {
             .number, .string, .boolean, .null_, .undefined_, .this_ => {},
             .ident => |name| try self.on_ref(name),
             .array => |elems| for (elems) |e| try self.walk_expr(e, d + 1),
-            .object => |props| for (props) |p| try self.walk_expr(p.value, d + 1),
+            .object => |props| for (props) |p| {
+                if (p.computed) |k| try self.walk_expr(k, d + 1);
+                try self.walk_expr(p.value, d + 1);
+            },
             .arrow => |a| switch (a.body) {
                 .expr => |e| try self.enter_nested(a.params, &.{}, e, d + 1),
                 .block => |stmts| try self.enter_nested(a.params, stmts, null, d + 1),
@@ -151,8 +154,20 @@ const BoxScan = struct {
                 try self.walk_expr(sp.object, d + 1);
                 try self.walk_expr(sp.value, d + 1);
             },
+            .set_index => |si| {
+                try self.walk_expr(si.object, d + 1);
+                try self.walk_expr(si.key, d + 1);
+                try self.walk_expr(si.value, d + 1);
+            },
             .unary => |u| try self.walk_expr(u.operand, d + 1),
             .member => |m| try self.walk_expr(m.object, d + 1),
+            .super_member => {},
+            .private_member => |m| try self.walk_expr(m.object, d + 1),
+            .private_set => |sp| {
+                try self.walk_expr(sp.object, d + 1);
+                try self.walk_expr(sp.value, d + 1);
+            },
+            .private_has => |m| try self.walk_expr(m.object, d + 1),
             .index => |x| {
                 try self.walk_expr(x.object, d + 1);
                 try self.walk_expr(x.key, d + 1);
@@ -185,6 +200,20 @@ const BoxScan = struct {
                 try self.walk_expr(at.index, d + 1);
             },
             .spread => |src| try self.walk_expr(src, d + 1),
+            .super_call => |args| for (args) |a| try self.walk_expr(a, d + 1),
+            .super_forward => |a| try self.walk_expr(a, d + 1),
+            .class_expr => |cls| {
+                if (cls.heritage) |h| try self.walk_expr(h, d + 1);
+                for (cls.members) |m| {
+                    if (m.computed) |k| try self.walk_expr(k, d + 1);
+                    try self.walk_expr(m.value, d + 1);
+                }
+            },
+            .class_member => |cm| {
+                try self.walk_expr(cm.target, d + 1);
+                if (cm.computed) |k| try self.walk_expr(k, d + 1);
+                try self.walk_expr(cm.value, d + 1);
+            },
             .yield_star => |src| try self.walk_expr(src, d + 1),
             .delegate_open => |src| try self.walk_expr(src, d + 1),
             .delegate_step => |src| try self.walk_expr(src, d + 1),
@@ -370,7 +399,10 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
             break :blk false;
         },
         .object => |props| blk: {
-            for (props) |p| if (try references_arguments_expr(p.value, d + 1)) break :blk true;
+            for (props) |p| {
+                if (p.computed) |k| if (try references_arguments_expr(k, d + 1)) break :blk true;
+                if (try references_arguments_expr(p.value, d + 1)) break :blk true;
+            }
             break :blk false;
         },
         .arrow => |a| blk: {
@@ -382,10 +414,18 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         },
         .func => false,
         .assign => |a| name_is_arguments(a.name) or try references_arguments_expr(a.value, d + 1),
+        .set_index => |si| (try references_arguments_expr(si.object, d + 1)) or
+            (try references_arguments_expr(si.key, d + 1)) or
+            (try references_arguments_expr(si.value, d + 1)),
         .set_prop => |sp| (try references_arguments_expr(sp.object, d + 1)) or
             (try references_arguments_expr(sp.value, d + 1)),
         .unary => |u| references_arguments_expr(u.operand, d + 1),
         .member => |m| references_arguments_expr(m.object, d + 1),
+        .super_member => false,
+        .private_member => |m| references_arguments_expr(m.object, d + 1),
+        .private_set => |sp| (try references_arguments_expr(sp.object, d + 1)) or
+            (try references_arguments_expr(sp.value, d + 1)),
+        .private_has => |m| references_arguments_expr(m.object, d + 1),
         .index => |x| (try references_arguments_expr(x.object, d + 1)) or
             (try references_arguments_expr(x.key, d + 1)),
         .call => |c| blk: {
@@ -413,6 +453,14 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         .iter_step => |at| (try references_arguments_expr(at.state, d + 1)) or
             (try references_arguments_expr(at.index, d + 1)),
         .spread => |src| references_arguments_expr(src, d + 1),
+        .class_expr => false, // a class body is its own function scope
+        .super_call => |args| blk: {
+            for (args) |a| if (try references_arguments_expr(a, d + 1)) break :blk true;
+            break :blk false;
+        },
+        .super_forward => |a| references_arguments_expr(a, d + 1),
+        .class_member => |cm| (try references_arguments_expr(cm.target, d + 1)) or
+            (try references_arguments_expr(cm.value, d + 1)),
         .yield_star => |src| references_arguments_expr(src, d + 1),
         .delegate_open => |src| references_arguments_expr(src, d + 1),
         .delegate_step => |src| references_arguments_expr(src, d + 1),
@@ -1095,6 +1143,18 @@ const Compiler = struct {
         }
     }
 
+    // Push an accessor entry's key as a stack value: the computed expression,
+    // or the literal name as a string constant.
+    fn compile_literal_key(self: *Compiler, p: ast.Expr.Property, depth: u32) Error!void {
+        if (p.computed) |key_expr| {
+            try self.compile_expr(key_expr, depth + 1);
+            return;
+        }
+        assert(p.key.len > 0);
+        const c = try self.add_constant(.{ .bytes = p.key });
+        try self.emit(.make_string, c);
+    }
+
     fn compile_expr(self: *Compiler, expr: *const ast.Expr, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (expr.*) {
@@ -1194,11 +1254,28 @@ const Compiler = struct {
             .object => |props| {
                 // The empty object is presized to the literal's arity, then each
                 // property's value is compiled and folded in (init_prop leaves the
-                // object on the stack).
+                // object on the stack). Computed and accessor entries push their
+                // key as a value and fold through their own define ops.
                 try self.emit(.make_object, @intCast(props.len));
                 for (props) |p| {
-                    try self.compile_expr(p.value, depth + 1);
-                    try self.emit(.init_prop, try self.intern_atom(p.key));
+                    if (p.value.* == .spread) {
+                        try self.compile_expr(p.value.spread, depth + 1);
+                        try self.emit(.obj_extend, 0);
+                        continue;
+                    }
+                    if (p.kind != .init) {
+                        try self.compile_literal_key(p, depth);
+                        try self.compile_expr(p.value, depth + 1);
+                        const setter: u32 = if (p.kind == .set) 1 else 0;
+                        try self.emit(.init_accessor, setter);
+                    } else if (p.computed) |key_expr| {
+                        try self.compile_expr(key_expr, depth + 1);
+                        try self.compile_expr(p.value, depth + 1);
+                        try self.emit(.define_index, 0);
+                    } else {
+                        try self.compile_expr(p.value, depth + 1);
+                        try self.emit(.init_prop, try self.intern_atom(p.key));
+                    }
                 }
             },
             .set_prop => |sp| {
@@ -1206,6 +1283,69 @@ const Compiler = struct {
                 try self.compile_expr(sp.value, depth + 1);
                 try self.emit(.set_prop, try self.add_prop_site(sp.name));
             },
+            .super_member => |name| {
+                try self.emit(.make_string, try self.add_constant(.{ .bytes = name }));
+                try self.emit(.super_get, 0);
+            },
+            .private_member => |m| {
+                try self.compile_expr(m.object, depth + 1);
+                try self.emit(.make_string, try self.add_constant(.{ .bytes = m.name }));
+                try self.emit(.private_get, 0);
+            },
+            .private_set => |sp| {
+                try self.compile_expr(sp.object, depth + 1);
+                try self.emit(.make_string, try self.add_constant(.{ .bytes = sp.name }));
+                try self.compile_expr(sp.value, depth + 1);
+                try self.emit(.private_set, 0);
+            },
+            .private_has => |m| {
+                try self.compile_expr(m.object, depth + 1);
+                try self.emit(.make_string, try self.add_constant(.{ .bytes = m.name }));
+                try self.emit(.private_has, 0);
+            },
+            .set_index => |si| {
+                try self.compile_expr(si.object, depth + 1);
+                try self.compile_expr(si.key, depth + 1);
+                try self.compile_expr(si.value, depth + 1);
+                try self.emit(.set_index, 0);
+            },
+            // A residual class expression (heritage, or a deep expression
+            // position the statement lowering cannot reach) has no codegen yet.
+            .class_expr => return error.Unimplemented,
+            .class_member => |cm| {
+                if (cm.kind == .heritage) {
+                    try self.compile_expr(cm.target, depth + 1);
+                    try self.compile_expr(cm.computed.?, depth + 1);
+                    try self.emit(.class_heritage, 0);
+                    return;
+                }
+                try self.compile_expr(cm.target, depth + 1);
+                if (cm.computed) |key_expr| {
+                    try self.compile_expr(key_expr, depth + 1);
+                } else {
+                    assert(cm.key.len > 0);
+                    const c = try self.add_constant(.{ .bytes = cm.key });
+                    try self.emit(.make_string, c);
+                }
+                try self.compile_expr(cm.value, depth + 1);
+                const kind: u32 = switch (cm.kind) {
+                    .method => 0,
+                    .get => 1,
+                    .set => 2,
+                    .field, .heritage => return error.Unimplemented,
+                };
+                try self.emit(.class_define, kind);
+            },
+            .super_call => |args| {
+                if (args.len > limits.call_args_max) return error.Unimplemented;
+                for (args) |a| try self.compile_expr(a, depth + 1);
+                try self.emit(.super_call, @intCast(args.len));
+            },
+            .super_forward => |args_obj| {
+                try self.compile_expr(args_obj, depth + 1);
+                try self.emit(.super_forward, 0);
+            },
+
             .arrow => |arrow| try self.compile_arrow(arrow.*, depth),
             .func => |func| try self.compile_func(func.*, depth),
             .yield_ => |operand| {
@@ -1243,6 +1383,16 @@ const Compiler = struct {
                     try self.emit(.dup, 0);
                     try self.compile_expr(x.key, depth + 1);
                     try self.emit(.get_index, 0);
+                    for (c.args) |arg| try self.compile_expr(arg, depth + 1);
+                    try self.emit(.call_method, @intCast(c.args.len));
+                } else if (c.callee.* == .private_member) {
+                    // Private method call obj.#m(): the receiver is `this`,
+                    // dup'd under the brand-checked read.
+                    const m = c.callee.private_member;
+                    try self.compile_expr(m.object, depth + 1);
+                    try self.emit(.dup, 0);
+                    try self.emit(.make_string, try self.add_constant(.{ .bytes = m.name }));
+                    try self.emit(.private_get, 0);
                     for (c.args) |arg| try self.compile_expr(arg, depth + 1);
                     try self.emit(.call_method, @intCast(c.args.len));
                 } else {
@@ -1466,6 +1616,7 @@ const Compiler = struct {
             // paths check is_async first; body lowering keyed on is_gen already ran).
             .is_generator = func.is_generator,
             .is_async = func.is_async,
+            .is_derived_ctor = func.is_derived_ctor,
         };
         const proto_index = try self.add_proto(proto);
         try self.emit_capture_gather(&sub);

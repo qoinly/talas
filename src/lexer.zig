@@ -20,6 +20,8 @@ pub const Span = struct { kind: TokenKind, start: u32, len: u32 };
 
 pub const TokenKind = enum {
     ident,
+    // A `#name` private identifier (a class-body private member reference).
+    private_name,
     number,
     string,
     kw_var,
@@ -47,6 +49,9 @@ pub const TokenKind = enum {
     kw_catch,
     kw_finally,
     kw_switch,
+    kw_class,
+    kw_super,
+    kw_extends,
     kw_case,
     kw_default,
     kw_break,
@@ -197,6 +202,7 @@ const Lexer = struct {
             '>' => return self.read_gt(),
             '!' => return self.read_bang(),
             '"', '\'' => return self.read_string(c),
+            '#' => return self.read_private(),
             else => {},
         }
         if (std.ascii.isDigit(c)) return self.read_number();
@@ -386,6 +392,19 @@ const Lexer = struct {
         return self.read_op_eq(.pipe, .pipe_eq);
     }
 
+    // `#name`: a private identifier; the token text is the bare name (no `#`).
+    fn read_private(self: *Lexer) Error!Token {
+        assert(self.source[self.pos] == '#');
+        self.pos += 1;
+        if (self.pos >= self.len or !is_ident_start(self.source[self.pos])) {
+            return error.UnexpectedChar;
+        }
+        const start = self.pos;
+        while (self.pos < self.len and is_ident_part(self.source[self.pos])) self.pos += 1;
+        assert(self.pos > start);
+        return .{ .kind = .private_name, .text = self.source[start..self.pos] };
+    }
+
     fn read_ident(self: *Lexer) Token {
         const start = self.pos;
         while (self.pos < self.len and is_ident_part(self.source[self.pos])) self.pos += 1;
@@ -437,6 +456,7 @@ const Lexer = struct {
             // identifier (the common case) does at most one full compare.
             5 => switch (text[0]) {
                 'w' => if (eql(u8, text, "while")) .kw_while else .ident,
+                's' => if (eql(u8, text, "super")) .kw_super else .ident,
                 'y' => if (eql(u8, text, "yield")) .kw_yield else .ident,
                 'f' => if (eql(u8, text, "false")) .kw_false else .ident,
                 // `const` and `catch` share the first byte; both need a full compare.
@@ -444,6 +464,8 @@ const Lexer = struct {
                     .kw_const
                 else if (eql(u8, text, "catch"))
                     .kw_catch
+                else if (eql(u8, text, "class"))
+                    .kw_class
                 else
                     .ident,
                 'a' => if (eql(u8, text, "async"))
@@ -466,6 +488,7 @@ const Lexer = struct {
             7 => switch (text[0]) {
                 'd' => if (eql(u8, text, "default")) .kw_default else .ident,
                 'f' => if (eql(u8, text, "finally")) .kw_finally else .ident,
+                'e' => if (eql(u8, text, "extends")) .kw_extends else .ident,
                 else => .ident,
             },
             8 => if (eql(u8, text, "function"))

@@ -358,6 +358,11 @@ pub fn object_call_handler(o: *const Object, atoms: *const atom.AtomTable) ?Nati
 /// while a constructable one (Array, Object) routes `new X(...)` to this handler. A leading NUL
 /// keeps the key unreachable from any identifier the lexer accepts.
 pub const construct_handler_key = "\x00construct";
+/// A class constructor's parent (its extends value), stashed on the closure's
+/// own-property object for super dispatch; NUL-prefixed so no script key can
+/// reach it. Value.nul for `extends null`.
+pub const home_object_key = "\x00home";
+pub const super_class_key = "\x00super";
 pub const arguments_data_key = "\x00arguments";
 
 /// The native construct handler of a constructable host object, or null for one that is not
@@ -1200,7 +1205,8 @@ pub fn closure_prototype(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
     errdefer gc.drop(heap, Value.ref(p)); // unwinds the constructor edge too
     const ctor_atom = try heap.atoms.intern(heap.gpa, "constructor");
     gc.dup(Value.ref(clo)); // the prototype's .constructor owns a ref on the function
-    p.set(heap, ctor_atom, Value.ref(clo)) catch |e| {
+    // Spec: the back-link is writable and configurable but NOT enumerable.
+    define(heap, p, ctor_atom, Value.ref(clo), attr_writable | attr_configurable) catch |e| {
         gc.drop(heap, Value.ref(clo));
         return e;
     };
