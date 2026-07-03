@@ -34,6 +34,8 @@ const box_pass = @import("compiler.zig");
 
 const RInst = bc.RInst;
 const ROp = bc.ROp;
+const LabeledJump = struct { name: []const u8, index: u32 };
+const LabelRegion = struct { name: []const u8, is_loop: bool };
 
 pub const Error = error{
     TooManyConstants,
@@ -242,6 +244,10 @@ const RegCompiler = struct {
     // `continue` outside one is a syntax error.
     continue_sites: std.ArrayList(u32) = .empty,
     continue_depth: u32 = 0,
+    labels: std.ArrayList(LabelRegion) = .empty,
+    labeled_break_sites: std.ArrayList(LabeledJump) = .empty,
+    labeled_continue_sites: std.ArrayList(LabeledJump) = .empty,
+    next_loop_label: ?[]const u8 = null,
 
     // The watermark allocator state.
     free_reg: u32 = 0, // high-water cursor; a freed temp is reclaimed lazily, not dropped
@@ -518,6 +524,7 @@ const RegCompiler = struct {
                 if (t.finally_block) |fb| try self.prescan_vars(fb, depth + 1);
             },
             .switch_ => |sw| for (sw.cases) |case| try self.prescan_vars(case.body, depth + 1),
+            .label => |l| try self.prescan_stmt(l.body.*, depth + 1),
             // An expression statement (including a nested function body, its own scope), a
             // return, a throw, a break, and a continue declare no slot in THIS scope.
             .expr, .return_, .throw_, .break_, .continue_ => {},
@@ -1628,6 +1635,7 @@ const RegCompiler = struct {
                 if (t.finally_block) |fb| try self.hoist_fn_decls(fb, depth + 1);
             },
             .switch_ => |sw| for (sw.cases) |case| try self.hoist_fn_decls(case.body, depth + 1),
+            .label => |l| try self.hoist_fn_stmt(l.body.*, depth + 1),
             .var_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
         }
     }
@@ -1745,14 +1753,31 @@ const RegCompiler = struct {
             },
             .try_ => |t| try self.compile_try(t, depth),
             .switch_ => |sw| try self.compile_switch(sw, depth),
-            .break_ => {
+            .label => |label| try self.compile_label(label, depth),
+            .break_ => |label| {
+                if (label) |name| {
+                    _ = self.find_label(name) orelse return error.IllegalBreak;
+                    const j = try self.emit_jump_uncond();
+                    try self.labeled_break_sites.append(self.arena, .{ .name = name, .index = j });
+                    return;
+                }
                 // A break outside any switch/loop is a syntax error; else emit a forward jump
                 // (target patched to the enclosing region's end) and record it.
                 if (self.break_depth == 0) return error.IllegalBreak;
                 const j = try self.emit_jump_uncond();
                 try self.break_sites.append(self.arena, j);
             },
-            .continue_ => {
+            .continue_ => |label| {
+                if (label) |name| {
+                    const target = self.find_label(name) orelse return error.IllegalContinue;
+                    if (!target.is_loop) return error.IllegalContinue;
+                    const j = try self.emit_jump_uncond();
+                    try self.labeled_continue_sites.append(
+                        self.arena,
+                        .{ .name = name, .index = j },
+                    );
+                    return;
+                }
                 // A continue outside any loop is a syntax error; else emit a jump recorded for
                 // the nearest enclosing loop to patch to its continue target.
                 if (self.continue_depth == 0) return error.IllegalContinue;
@@ -1760,6 +1785,75 @@ const RegCompiler = struct {
                 try self.continue_sites.append(self.arena, j);
             },
         }
+    }
+
+    fn find_label(self: *const RegCompiler, name: []const u8) ?LabelRegion {
+        var i = self.labels.items.len;
+        while (i > 0) {
+            i -= 1;
+            const label = self.labels.items[i];
+            if (std.mem.eql(u8, label.name, name)) return label;
+        }
+        return null;
+    }
+
+    fn compile_label(self: *RegCompiler, label: ast.Stmt.Label, depth: u32) Error!void {
+        if (self.find_label(label.name) != null) return error.IllegalBreak;
+        const break_base = self.labeled_break_sites.items.len;
+        const continue_base = self.labeled_continue_sites.items.len;
+        try self.labels.append(self.arena, .{
+            .name = label.name,
+            .is_loop = label.is_loop,
+        });
+        const saved_next_loop_label = self.next_loop_label;
+        if (label.is_loop) self.next_loop_label = label.name;
+        try self.compile_stmt(label.body.*, depth + 1);
+        self.next_loop_label = saved_next_loop_label;
+        _ = self.labels.pop();
+        self.patch_labeled_breaks(label.name, break_base);
+        self.discard_unpatched_continues(label.name, continue_base);
+    }
+
+    fn patch_labeled_breaks(self: *RegCompiler, name: []const u8, base: usize) void {
+        var write = base;
+        for (self.labeled_break_sites.items[base..]) |site| {
+            if (std.mem.eql(u8, site.name, name)) {
+                self.patch_jump_uncond(site.index);
+            } else {
+                self.labeled_break_sites.items[write] = site;
+                write += 1;
+            }
+        }
+        self.labeled_break_sites.shrinkRetainingCapacity(write);
+    }
+
+    fn patch_labeled_continues(
+        self: *RegCompiler,
+        name: []const u8,
+        base: usize,
+        target: u32,
+    ) void {
+        var write = base;
+        for (self.labeled_continue_sites.items[base..]) |site| {
+            if (std.mem.eql(u8, site.name, name)) {
+                self.patch_jump_uncond_to(site.index, target);
+            } else {
+                self.labeled_continue_sites.items[write] = site;
+                write += 1;
+            }
+        }
+        self.labeled_continue_sites.shrinkRetainingCapacity(write);
+    }
+
+    fn discard_unpatched_continues(self: *RegCompiler, name: []const u8, base: usize) void {
+        var write = base;
+        for (self.labeled_continue_sites.items[base..]) |site| {
+            if (!std.mem.eql(u8, site.name, name)) {
+                self.labeled_continue_sites.items[write] = site;
+                write += 1;
+            }
+        }
+        self.labeled_continue_sites.shrinkRetainingCapacity(write);
     }
 
     // A `switch`: compile_stmt's stmt_reset pinned free_reg to local_count. Reserve a temp `d`
@@ -1936,7 +2030,15 @@ const RegCompiler = struct {
         assert(self.break_sites.items.len == region.break_base);
     }
 
+    fn consume_loop_label(self: *RegCompiler) ?[]const u8 {
+        const label = self.next_loop_label;
+        self.next_loop_label = null;
+        return label;
+    }
+
     fn compile_while(self: *RegCompiler, w: ast.Stmt.While, depth: u32) Error!void {
+        const label_name = self.consume_loop_label();
+        const labeled_continue_base = self.labeled_continue_sites.items.len;
         const loop_start: u32 = @intCast(self.code.items.len);
         const save = self.free_reg;
         const c = try self.reserve_reg();
@@ -1949,11 +2051,16 @@ const RegCompiler = struct {
         self.patch_jump_cond(exit);
         // continue re-tests the condition: its target is the loop's cond test (loop_start).
         self.exit_loop(region, loop_start);
+        if (label_name) |name| {
+            self.patch_labeled_continues(name, labeled_continue_base, loop_start);
+        }
     }
 
     // `do { body } while (cond)`: the body runs once, then a conditional back-edge repeats it
     // while cond stays truthy. continue jumps to the cond test (continue_target).
     fn compile_do_while(self: *RegCompiler, dw: ast.Stmt.DoWhile, depth: u32) Error!void {
+        const label_name = self.consume_loop_label();
+        const labeled_continue_base = self.labeled_continue_sites.items.len;
         const loop_start: u32 = @intCast(self.code.items.len);
         const region = self.enter_loop();
         try self.compile_stmt(dw.body.*, depth + 1);
@@ -1967,9 +2074,14 @@ const RegCompiler = struct {
         try self.emit(.r_jump, 0, loop_start, 0);
         self.patch_jump_cond(exit);
         self.exit_loop(region, continue_target);
+        if (label_name) |name| {
+            self.patch_labeled_continues(name, labeled_continue_base, continue_target);
+        }
     }
 
     fn compile_for(self: *RegCompiler, f: ast.Stmt.For, depth: u32) Error!void {
+        const label_name = self.consume_loop_label();
+        const labeled_continue_base = self.labeled_continue_sites.items.len;
         // The init may declare a pinned loop var; it stays in scope after the loop (the
         // subset has no block scoping, matching the oracle).
         if (f.init) |init_stmt| try self.compile_stmt(init_stmt.*, depth + 1);
@@ -1992,6 +2104,9 @@ const RegCompiler = struct {
         try self.emit(.r_jump, 0, loop_start, 0);
         if (exit) |e| self.patch_jump_cond(e);
         self.exit_loop(region, continue_target);
+        if (label_name) |name| {
+            self.patch_labeled_continues(name, labeled_continue_base, continue_target);
+        }
     }
 
     fn compile_if(self: *RegCompiler, i: ast.Stmt.If, depth: u32) Error!void {

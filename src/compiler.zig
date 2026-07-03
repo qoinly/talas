@@ -50,6 +50,9 @@ const NameSet = struct {
     }
 };
 
+const LabeledJump = struct { name: []const u8, index: u32 };
+const LabelRegion = struct { name: []const u8, is_loop: bool, switch_depth: u32 };
+
 // The capture-and-assign pre-pass. For one function it answers: which of the function's own
 // locals are BOTH captured by a nested function AND assigned somewhere (its own body or a
 // nested closure)? Such a local needs a shared heap cell so the declaring frame and every
@@ -128,6 +131,7 @@ const BoxScan = struct {
                     try self.walk_stmts(case.body, d + 1);
                 }
             },
+            .label => |l| try self.walk_stmt(l.body.*, d + 1),
             .break_, .continue_ => {},
         }
     }
@@ -307,6 +311,7 @@ fn collect_own(
             if (t.finally_block) |fb| try collect_own(arena, fb, out, d + 1);
         },
         .switch_ => |sw| for (sw.cases) |case| try collect_own(arena, case.body, out, d + 1),
+        .label => |l| try collect_own_stmt(arena, l.body.*, out, d + 1),
         .expr, .return_, .throw_, .break_, .continue_ => {},
     };
 }
@@ -385,6 +390,7 @@ fn references_arguments_stmt(stmt: ast.Stmt, d: u32) Error!bool {
             }
             break :blk false;
         },
+        .label => |l| references_arguments_stmt(l.body.*, d + 1),
         .fn_decl, .break_, .continue_ => false,
     };
 }
@@ -588,6 +594,10 @@ const Compiler = struct {
     // it needs no such compensation.
     switch_depth: u32 = 0,
     loop_switch_depth: u32 = 0,
+    labels: std.ArrayList(LabelRegion) = .empty,
+    labeled_break_sites: std.ArrayList(LabeledJump) = .empty,
+    labeled_continue_sites: std.ArrayList(LabeledJump) = .empty,
+    next_loop_label: ?[]const u8 = null,
 
     fn emit(self: *Compiler, op: bc.Op, operand: u32) Error!void {
         if (self.code.items.len >= limits.code_len_max) return error.CodeTooLong;
@@ -810,14 +820,33 @@ const Compiler = struct {
             },
             .try_ => |t| try self.compile_try(t, depth),
             .switch_ => |sw| try self.compile_switch(sw, depth),
-            .break_ => {
+            .label => |label| try self.compile_label(label, depth),
+            .break_ => |label| {
+                if (label) |name| {
+                    const target = self.find_label(name) orelse return error.IllegalBreak;
+                    try self.pop_crossed_switches(target.switch_depth);
+                    const j = try self.emit_jump(.jump);
+                    try self.labeled_break_sites.append(self.arena, .{ .name = name, .index = j });
+                    return;
+                }
                 // A break outside any switch/loop is a syntax error; else emit a forward jump
                 // (target patched to the enclosing region's end) and record it.
                 if (self.break_depth == 0) return error.IllegalBreak;
                 const j = try self.emit_jump(.jump);
                 try self.break_sites.append(self.arena, j);
             },
-            .continue_ => {
+            .continue_ => |label| {
+                if (label) |name| {
+                    const target = self.find_label(name) orelse return error.IllegalContinue;
+                    if (!target.is_loop) return error.IllegalContinue;
+                    try self.pop_crossed_switches(target.switch_depth);
+                    const j = try self.emit_jump(.jump);
+                    try self.labeled_continue_sites.append(
+                        self.arena,
+                        .{ .name = name, .index = j },
+                    );
+                    return;
+                }
                 // A continue outside any loop is a syntax error; else pop the discriminant of
                 // every switch it crosses on the way out (those pushes would otherwise leak on
                 // the value stack), then emit a jump recorded for the nearest enclosing loop to
@@ -830,6 +859,77 @@ const Compiler = struct {
                 try self.continue_sites.append(self.arena, j);
             },
         }
+    }
+
+    fn find_label(self: *const Compiler, name: []const u8) ?LabelRegion {
+        var i = self.labels.items.len;
+        while (i > 0) {
+            i -= 1;
+            const label = self.labels.items[i];
+            if (std.mem.eql(u8, label.name, name)) return label;
+        }
+        return null;
+    }
+
+    fn pop_crossed_switches(self: *Compiler, target_switch_depth: u32) Error!void {
+        assert(self.switch_depth >= target_switch_depth);
+        var crossed = self.switch_depth - target_switch_depth;
+        while (crossed > 0) : (crossed -= 1) try self.emit(.pop, 0);
+    }
+
+    fn compile_label(self: *Compiler, label: ast.Stmt.Label, depth: u32) Error!void {
+        if (self.find_label(label.name) != null) return error.IllegalBreak;
+        const break_base = self.labeled_break_sites.items.len;
+        const continue_base = self.labeled_continue_sites.items.len;
+        try self.labels.append(self.arena, .{
+            .name = label.name,
+            .is_loop = label.is_loop,
+            .switch_depth = self.switch_depth,
+        });
+        const saved_next_loop_label = self.next_loop_label;
+        if (label.is_loop) self.next_loop_label = label.name;
+        try self.compile_stmt(label.body.*, depth + 1);
+        self.next_loop_label = saved_next_loop_label;
+        _ = self.labels.pop();
+        self.patch_labeled_breaks(label.name, break_base);
+        self.discard_unpatched_continues(label.name, continue_base);
+    }
+
+    fn patch_labeled_breaks(self: *Compiler, name: []const u8, base: usize) void {
+        var write = base;
+        for (self.labeled_break_sites.items[base..]) |site| {
+            if (std.mem.eql(u8, site.name, name)) {
+                self.patch_jump(site.index);
+            } else {
+                self.labeled_break_sites.items[write] = site;
+                write += 1;
+            }
+        }
+        self.labeled_break_sites.shrinkRetainingCapacity(write);
+    }
+
+    fn patch_labeled_continues(self: *Compiler, name: []const u8, base: usize, target: u32) void {
+        var write = base;
+        for (self.labeled_continue_sites.items[base..]) |site| {
+            if (std.mem.eql(u8, site.name, name)) {
+                self.patch_jump_to(site.index, target);
+            } else {
+                self.labeled_continue_sites.items[write] = site;
+                write += 1;
+            }
+        }
+        self.labeled_continue_sites.shrinkRetainingCapacity(write);
+    }
+
+    fn discard_unpatched_continues(self: *Compiler, name: []const u8, base: usize) void {
+        var write = base;
+        for (self.labeled_continue_sites.items[base..]) |site| {
+            if (!std.mem.eql(u8, site.name, name)) {
+                self.labeled_continue_sites.items[write] = site;
+                write += 1;
+            }
+        }
+        self.labeled_continue_sites.shrinkRetainingCapacity(write);
     }
 
     // A `switch`: the discriminant is compiled once and LEFT on the stack for the whole
@@ -973,7 +1073,15 @@ const Compiler = struct {
         assert(self.break_sites.items.len == region.break_base);
     }
 
+    fn consume_loop_label(self: *Compiler) ?[]const u8 {
+        const label = self.next_loop_label;
+        self.next_loop_label = null;
+        return label;
+    }
+
     fn compile_while(self: *Compiler, w: ast.Stmt.While, depth: u32) Error!void {
+        const label_name = self.consume_loop_label();
+        const labeled_continue_base = self.labeled_continue_sites.items.len;
         const loop_start: u32 = @intCast(self.code.items.len);
         try self.compile_expr(w.cond, 0);
         const exit = try self.emit_jump(.jump_if_false);
@@ -983,11 +1091,16 @@ const Compiler = struct {
         self.patch_jump(exit);
         // continue re-tests the condition: its target is the loop's cond test (loop_start).
         self.exit_loop(region, loop_start);
+        if (label_name) |name| {
+            self.patch_labeled_continues(name, labeled_continue_base, loop_start);
+        }
     }
 
     // `do { body } while (cond)`: the body runs once, then a conditional back-edge repeats it
     // while cond stays truthy. continue jumps to the cond test (continue_target).
     fn compile_do_while(self: *Compiler, dw: ast.Stmt.DoWhile, depth: u32) Error!void {
+        const label_name = self.consume_loop_label();
+        const labeled_continue_base = self.labeled_continue_sites.items.len;
         const loop_start: u32 = @intCast(self.code.items.len);
         const region = self.enter_loop();
         try self.compile_stmt(dw.body.*, depth + 1);
@@ -998,9 +1111,14 @@ const Compiler = struct {
         try self.emit(.jump, loop_start);
         self.patch_jump(exit);
         self.exit_loop(region, continue_target);
+        if (label_name) |name| {
+            self.patch_labeled_continues(name, labeled_continue_base, continue_target);
+        }
     }
 
     fn compile_for(self: *Compiler, f: ast.Stmt.For, depth: u32) Error!void {
+        const label_name = self.consume_loop_label();
+        const labeled_continue_base = self.labeled_continue_sites.items.len;
         if (f.init) |init_stmt| try self.compile_stmt(init_stmt.*, depth + 1);
         const loop_start: u32 = @intCast(self.code.items.len);
         var exit: ?u32 = null;
@@ -1017,6 +1135,9 @@ const Compiler = struct {
         try self.emit(.jump, loop_start);
         if (exit) |e| self.patch_jump(e);
         self.exit_loop(region, continue_target);
+        if (label_name) |name| {
+            self.patch_labeled_continues(name, labeled_continue_base, continue_target);
+        }
     }
 
     fn compile_if(self: *Compiler, i: ast.Stmt.If, depth: u32) Error!void {
@@ -1660,6 +1781,7 @@ const Compiler = struct {
                 if (t.finally_block) |fb| try self.hoist_fn_decls(fb, depth + 1);
             },
             .switch_ => |sw| for (sw.cases) |case| try self.hoist_fn_decls(case.body, depth + 1),
+            .label => |l| try self.hoist_fn_stmt(l.body.*, depth + 1),
             // A var, an expression statement (incl. a nested function expression, its own
             // scope), a return, a throw, a break, and a continue declare no function in THIS
             // scope.

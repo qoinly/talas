@@ -275,11 +275,13 @@ pub const Stmt = union(enum) {
     switch_: Switch,
     // `do { body } while (cond);` - runs the body once, then while cond stays truthy.
     do_while: DoWhile,
-    // `break;` - exits the nearest enclosing loop or switch; a void tag (no labels).
-    break_,
+    // `label: stmt` - names a break target; if stmt is a loop, it also names a continue target.
+    label: Label,
+    // `break [label];` - exits the nearest enclosing loop/switch, or the named target.
+    break_: ?[]const u8,
     // `continue;` - jumps to the nearest enclosing loop's continue target (its update/cond);
-    // a void tag (no labels). Unlike break, a switch is not a continue target.
-    continue_,
+    // `continue label;` jumps to a named loop. Unlike break, a switch is not a continue target.
+    continue_: ?[]const u8,
 
     // var / let / const all declare one binding kind here; only is_const is tracked,
     // to reject reassignment. Block scoping and TDZ are not modeled.
@@ -288,6 +290,7 @@ pub const Stmt = union(enum) {
     pub const DoWhile = struct { body: *Stmt, cond: *Expr };
     pub const For = struct { init: ?*Stmt, cond: ?*Expr, update: ?*Expr, body: *Stmt };
     pub const If = struct { cond: *Expr, then: *Stmt, else_: ?*Stmt };
+    pub const Label = struct { name: []const u8, body: *Stmt, is_loop: bool };
     // A try statement. catch_binding is the `catch (e)` name (null for a bare `catch {}` or a
     // try/finally with no catch); catch_block is null for try/finally; finally_block is null for
     // try/catch. The parser guarantees at least one of catch_block / finally_block is present.

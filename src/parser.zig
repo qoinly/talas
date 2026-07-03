@@ -169,6 +169,9 @@ const Parser = struct {
                 return .{ .block = &.{} };
             },
             else => {
+                if (self.peek().kind == .ident and self.peek_at_kind(1) == .colon) {
+                    return self.parse_label();
+                }
                 // An expression statement admits the comma operator: `a, b;` evaluates both
                 // and yields b.
                 const expr = try self.parse_sequence(0);
@@ -201,6 +204,20 @@ const Parser = struct {
                 return .{ .expr = expr };
             },
         }
+    }
+
+    fn parse_label(self: *Parser) Error!ast.Stmt {
+        const name = self.advance().text;
+        _ = try self.expect(.colon);
+        const is_loop = switch (self.peek().kind) {
+            .kw_while, .kw_do, .kw_for => true,
+            else => false,
+        };
+        return .{ .label = .{
+            .name = name,
+            .body = try self.parse_stmt_ptr(),
+            .is_loop = is_loop,
+        } };
     }
 
     fn parse_stmt_ptr(self: *Parser) Error!*ast.Stmt {
@@ -986,7 +1003,7 @@ const Parser = struct {
         const step_call = try self.new_expr(.{ .delegate_step = try self.mk_ident(state) });
         try loop.append(self.arena, .{ .expr = try self.mk_assign(step, step_call) });
         const brk = try self.arena.create(ast.Stmt);
-        brk.* = .break_;
+        brk.* = .{ .break_ = null };
         try loop.append(self.arena, .{ .if_ = .{
             .cond = try self.mk_member(try self.mk_ident(step), "done"),
             .then = brk,
@@ -1274,7 +1291,7 @@ const Parser = struct {
         );
         try loop.append(self.arena, .{ .expr = try self.mk_assign(step, step_call) });
         const brk = try self.arena.create(ast.Stmt);
-        brk.* = .break_;
+        brk.* = .{ .break_ = null };
         try loop.append(self.arena, .{ .if_ = .{
             .cond = try self.mk_member(try self.mk_ident(step), "done"),
             .then = brk,
@@ -2035,18 +2052,26 @@ const Parser = struct {
         } };
     }
 
-    // `break ;` - exits the nearest enclosing loop or switch (no label grammar).
+    // `break [label] ;` - exits the nearest enclosing loop/switch, or the named target.
     fn parse_break(self: *Parser) Error!ast.Stmt {
         _ = self.advance(); // break
+        const label = if (!self.peek().line_before and self.peek().kind == .ident)
+            self.advance().text
+        else
+            null;
         _ = self.eat_semicolon();
-        return .break_;
+        return .{ .break_ = label };
     }
 
-    // `continue ;` - jumps to the nearest enclosing loop's continue target (no label grammar).
+    // `continue [label] ;` - jumps to the nearest enclosing loop's continue target, or named loop.
     fn parse_continue(self: *Parser) Error!ast.Stmt {
         _ = self.advance(); // continue
+        const label = if (!self.peek().line_before and self.peek().kind == .ident)
+            self.advance().text
+        else
+            null;
         _ = self.eat_semicolon();
-        return .continue_;
+        return .{ .continue_ = label };
     }
 
     // Parses the tail of a `function` form once the `function` keyword is consumed and
@@ -2254,6 +2279,19 @@ test "parse rejects nesting past the depth cap" {
     try source.append(a, 'x');
     i = 0;
     while (i < depth) : (i += 1) try source.append(a, ')');
+    const tokens = try lexer.tokenize(a, source.items);
+    try std.testing.expectError(error.NestingTooDeep, parse(a, tokens));
+}
+
+test "parse rejects label nesting past the depth cap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source: std.ArrayList(u8) = .empty;
+    const depth = limits.parse_depth_max + 5;
+    var i: u32 = 0;
+    while (i < depth) : (i += 1) try source.appendSlice(a, "x:");
+    try source.appendSlice(a, "0;");
     const tokens = try lexer.tokenize(a, source.items);
     try std.testing.expectError(error.NestingTooDeep, parse(a, tokens));
 }
@@ -2582,6 +2620,22 @@ test "parse throw, try/catch/finally, switch, and break" {
     {
         const stmt = (try parse(a, try lexer.tokenize(a, "break;")))[0];
         try std.testing.expect(stmt == .break_);
+        try std.testing.expect(stmt.break_ == null);
+    }
+    {
+        const stmt = (try parse(a, try lexer.tokenize(a, "outer: while (x) break outer;")))[0];
+        try std.testing.expect(stmt == .label);
+        try std.testing.expect(std.mem.eql(u8, stmt.label.name, "outer"));
+        try std.testing.expect(stmt.label.is_loop);
+        try std.testing.expect(stmt.label.body.* == .while_);
+        try std.testing.expect(stmt.label.body.while_.body.* == .break_);
+        try std.testing.expect(std.mem.eql(u8, stmt.label.body.while_.body.break_.?, "outer"));
+    }
+    {
+        const program = try parse(a, try lexer.tokenize(a, "break\nouter: x;"));
+        try std.testing.expect(program[0] == .break_);
+        try std.testing.expect(program[0].break_ == null);
+        try std.testing.expect(program[1] == .label);
     }
 }
 

@@ -3146,6 +3146,8 @@ test "register backend: continue outside a loop errors identically on both backe
         "continue;",
         "switch (1) { case 1: continue; }",
         "if (true) continue;",
+        "continue nowhere;",
+        "block: { continue block; }",
     };
     for (bad) |src| {
         var oracle = try Engine.init(ta);
@@ -3606,6 +3608,36 @@ test "register backend: switch and break match the stack oracle" {
     }
 }
 
+test "labeled statements: break and continue match the stack oracle" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var x=0; outer: { x=1; break outer; x=2; } String(x)", "1" },
+        .{
+            "var s=0; outer: for(var i=0;i<3;i=i+1){" ++
+                " for(var j=0;j<3;j=j+1){ if(i===1 && j===1) break outer; s=s+1; } } String(s)",
+            "4",
+        },
+        .{
+            "var s=0; outer: for(var i=0;i<3;i=i+1){" ++
+                " for(var j=0;j<3;j=j+1){ if(j===1) continue outer; s=s+1; } } String(s)",
+            "3",
+        },
+        .{ "var x=0; outer: { switch(1){ case 1: x=1; break outer; } x=2; } String(x)", "1" },
+        .{
+            "var s=0; outer: for(var i=0;i<3;i=i+1){" ++
+                " switch(i){ case 1: continue outer; } s=s+1; } String(s)",
+            "2",
+        },
+        .{
+            "var s=0; outer: for (var x of [1,2,3]) {" ++
+                " if (x===2) continue outer; s+=x; } String(s)",
+            "4",
+        },
+        .{ "var s=''; outer: for (var x of [1,2,3]) { if (x===2) break outer; s+=x; } s", "1" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
 fn std_setup(engine: *Engine) anyerror!void {
     try register_std(engine);
 }
@@ -3670,7 +3702,12 @@ test "break outside a switch or loop is a syntax error on both backends" {
     const ta = std.testing.allocator;
     // break_depth == 0 at compile time -> IllegalBreak, surfaced through the engine as the
     // same error on both backends (a top-level break, and a break inside a function body).
-    const bad = [_][]const u8{ "break;", "function f(){ break; } f()" };
+    const bad = [_][]const u8{
+        "break;",
+        "function f(){ break; } f()",
+        "break nowhere;",
+        "same: { same: { break same; } }",
+    };
     for (bad) |src| {
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
