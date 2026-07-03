@@ -135,7 +135,13 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
 
 /// Builds the `JSON` namespace object (stringify/parse) on the GC heap, like Math: native
 /// functions under named properties, no prototype model.
+fn register_json_meta(heap: *gc.Heap) gc.Error!void {
+    try heap.register_native_meta(&json_stringify, "stringify", 3);
+    try heap.register_native_meta(&json_parse, "parse", 2);
+}
+
 pub fn build_json(heap: *gc.Heap) gc.Error!*Object {
+    try register_json_meta(heap);
     const obj = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(obj));
     try obj.set_named(heap, "stringify", Value.from_native(&json_stringify));
@@ -172,6 +178,27 @@ test "JSON.stringify: compact, the space argument, and value edge cases match th
         .{ "JSON.stringify(true)", "true" },
         .{ "JSON.stringify({a:undefined,b:2})", "{\"b\":2}" }, // an undefined member is omitted
         .{ "typeof JSON.stringify(undefined)", "undefined" }, // top-level undefined -> undefined
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "JSON native metadata matches both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "JSON.stringify.name + ':' + String(JSON.stringify.length)", "stringify:3" },
+        .{ "JSON.parse.name + ':' + String(JSON.parse.length)", "parse:2" },
+        .{
+            "var d=Object.getOwnPropertyDescriptor(JSON.stringify,'length');" ++
+                "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+':'+ " ++
+                "String(d.configurable)",
+            "3:false:false:true",
+        },
+        .{
+            "delete JSON.parse.length; JSON.parse.length='x';" ++
+                "String(JSON.parse.length)+':'+String(Object.keys(JSON.parse))",
+            "x:length",
+        },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
