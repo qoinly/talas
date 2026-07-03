@@ -1269,11 +1269,15 @@ pub const Vm = struct {
             // not a constructor with its own prototype). Everything else falls through.
             .native => {
                 if (self.is_named(ic.atom, "name")) {
+                    if (!self.heap.native_prop_present(obj.as_native(), .name))
+                        return self.push(Value.undef);
                     const meta = self.heap.native_metadata(obj.as_native());
                     const name = if (meta) |m| m.name else "";
                     return self.push(Value.ref(try value.new_string(self.heap, name)));
                 }
                 if (self.is_length(ic.atom)) {
+                    if (!self.heap.native_prop_present(obj.as_native(), .length))
+                        return self.push(Value.undef);
                     const meta = self.heap.native_metadata(obj.as_native());
                     return self.push(Value.num(if (meta) |m| m.length else 0));
                 }
@@ -1911,11 +1915,14 @@ pub const Vm = struct {
             },
             .native => {
                 if (self.is_named(atom, "name")) {
+                    if (!self.heap.native_prop_present(obj.as_native(), .name)) return Value.undef;
                     const meta = self.heap.native_metadata(obj.as_native());
                     const name = if (meta) |m| m.name else "";
                     return Value.ref(try value.new_string(self.heap, name));
                 }
                 if (self.is_length(atom)) {
+                    if (!self.heap.native_prop_present(obj.as_native(), .length))
+                        return Value.undef;
                     const meta = self.heap.native_metadata(obj.as_native());
                     return Value.num(if (meta) |m| m.length else 0);
                 }
@@ -2316,7 +2323,9 @@ pub const Vm = struct {
             return self.push(Value.from_bool(self.proto_lookup(.array, atom_id) != null));
         }
         if (obj.is(.native)) {
-            return self.push(Value.from_bool(try self.native_has_property_key(key)));
+            return self.push(Value.from_bool(
+                try self.native_has_property_key(obj.as_native(), key),
+            ));
         }
         if (!obj.is(.object)) {
             self.err_message = "Cannot use 'in' operator on a non-object";
@@ -2329,23 +2338,27 @@ pub const Vm = struct {
         self.push(Value.from_bool(present));
     }
 
-    fn native_has_property_key(self: *Vm, key: Value) Error!bool {
-        if (key.is(.string)) return self.native_has_property_name(key.as(value.String).bytes);
+    fn native_has_property_key(self: *Vm, fn_ptr: value.NativeFn, key: Value) Error!bool {
+        if (key.is(.string))
+            return self.native_has_property_name(fn_ptr, key.as(value.String).bytes);
         if (key.is(.symbol)) return self.native_has_property_symbol(key.as(value.Symbol));
         if (key.is(.object)) {
             const prim = try self.key_to_primitive(key);
             defer gc.drop(self.heap, prim);
-            if (prim.is(.string)) return self.native_has_property_name(prim.as(value.String).bytes);
+            if (prim.is(.string))
+                return self.native_has_property_name(fn_ptr, prim.as(value.String).bytes);
             if (prim.is(.symbol)) return self.native_has_property_symbol(prim.as(value.Symbol));
             const s = value.to_string(self.arena, prim) catch return error.OutOfMemory;
-            return self.native_has_property_name(s);
+            return self.native_has_property_name(fn_ptr, s);
         }
         const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
-        return self.native_has_property_name(s);
+        return self.native_has_property_name(fn_ptr, s);
     }
 
-    fn native_has_property_name(self: *Vm, name: []const u8) bool {
-        if (std.mem.eql(u8, name, "length") or std.mem.eql(u8, name, "name")) return true;
+    fn native_has_property_name(self: *Vm, fn_ptr: value.NativeFn, name: []const u8) bool {
+        if (gc.Heap.native_prop_from_name(name)) |prop| {
+            return self.heap.native_prop_present(fn_ptr, prop);
+        }
         const atom_id = self.heap.atoms.lookup(name) orelse return false;
         return self.proto_lookup(.native, atom_id) != null;
     }
@@ -2397,6 +2410,8 @@ pub const Vm = struct {
         defer gc.drop(self.heap, obj);
         const ok = if (obj.is(.object))
             try value.delete_key(self.heap, obj.as(value.Object), atom_id)
+        else if (obj.is(.native))
+            try self.delete_native_atom(obj.as_native(), atom_id)
         else
             true;
         self.push(Value.from_bool(ok));
@@ -2415,8 +2430,39 @@ pub const Vm = struct {
             if (try self.key_atom_lookup(key)) |atom_id| {
                 ok = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
             }
+        } else if (obj.is(.native)) {
+            ok = try self.delete_native_key(obj.as_native(), key);
         }
         self.push(Value.from_bool(ok));
+    }
+
+    fn delete_native_atom(self: *Vm, fn_ptr: value.NativeFn, atom_id: u32) Error!bool {
+        const prop = gc.Heap.native_prop_from_name(self.heap.atoms.name(atom_id)) orelse
+            return true;
+        return self.heap.delete_native_prop(fn_ptr, prop) catch return error.OutOfMemory;
+    }
+
+    fn delete_native_key(self: *Vm, fn_ptr: value.NativeFn, key: Value) Error!bool {
+        if (key.is(.symbol)) return true;
+        if (key.is(.string)) {
+            const prop = gc.Heap.native_prop_from_name(key.as(value.String).bytes) orelse
+                return true;
+            return self.heap.delete_native_prop(fn_ptr, prop) catch return error.OutOfMemory;
+        }
+        if (key.is(.object)) {
+            const prim = try self.key_to_primitive(key);
+            defer gc.drop(self.heap, prim);
+            if (prim.is(.symbol)) return true;
+            const s = if (prim.is(.string))
+                prim.as(value.String).bytes
+            else
+                value.to_string(self.arena, prim) catch return error.OutOfMemory;
+            const prop = gc.Heap.native_prop_from_name(s) orelse return true;
+            return self.heap.delete_native_prop(fn_ptr, prop) catch return error.OutOfMemory;
+        }
+        const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
+        const prop = gc.Heap.native_prop_from_name(s) orelse return true;
+        return self.heap.delete_native_prop(fn_ptr, prop) catch return error.OutOfMemory;
     }
 
     fn drop_slice(self: *Vm, values: []const Value) void {

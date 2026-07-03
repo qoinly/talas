@@ -117,6 +117,13 @@ pub const NativeMeta = struct {
     length: f64,
 };
 
+pub const NativeProp = enum { length, name };
+
+const NativePropKey = struct {
+    fn_key: usize,
+    prop: NativeProp,
+};
+
 fn native_key(fn_ptr: value.NativeFn) usize {
     return @intFromPtr(fn_ptr);
 }
@@ -161,6 +168,7 @@ pub const Heap = struct {
     // Static metadata for native function values. Names are code-owned literals; the table
     // lets compact native Value slots answer `name`/`length` without boxing every function.
     native_meta: std.AutoHashMapUnmanaged(usize, NativeMeta) = .{},
+    native_deleted: std.AutoHashMapUnmanaged(NativePropKey, void) = .{},
     list: ?*GCHeader = null,
     weak_list: ?*value.WeakRef = null,
     // Every FinalizationRegistry, threaded so a freed object can find the cells
@@ -202,6 +210,41 @@ pub const Heap = struct {
 
     pub fn native_metadata(self: *const Heap, fn_ptr: value.NativeFn) ?NativeMeta {
         return self.native_meta.get(native_key(fn_ptr));
+    }
+
+    pub fn native_prop_from_name(name: []const u8) ?NativeProp {
+        if (std.mem.eql(u8, name, "length")) return .length;
+        if (std.mem.eql(u8, name, "name")) return .name;
+        return null;
+    }
+
+    pub fn native_prop_deleted(
+        self: *const Heap,
+        fn_ptr: value.NativeFn,
+        prop: NativeProp,
+    ) bool {
+        return self.native_deleted.contains(.{ .fn_key = native_key(fn_ptr), .prop = prop });
+    }
+
+    pub fn native_prop_present(
+        self: *const Heap,
+        fn_ptr: value.NativeFn,
+        prop: NativeProp,
+    ) bool {
+        return !self.native_prop_deleted(fn_ptr, prop);
+    }
+
+    pub fn delete_native_prop(self: *Heap, fn_ptr: value.NativeFn, prop: NativeProp) !bool {
+        try self.native_deleted.put(
+            self.gpa,
+            .{ .fn_key = native_key(fn_ptr), .prop = prop },
+            {},
+        );
+        return true;
+    }
+
+    pub fn restore_native_prop(self: *Heap, fn_ptr: value.NativeFn, prop: NativeProp) void {
+        _ = self.native_deleted.remove(.{ .fn_key = native_key(fn_ptr), .prop = prop });
     }
 
     /// Live USER cells: the total minus internal cells - the shape cells (root + shared
@@ -285,6 +328,7 @@ pub const Heap = struct {
         self.symbol_registry.deinit(self.gpa);
         self.symbol_keys.map.deinit(self.gpa);
         self.symbol_keys.symbols.deinit(self.gpa);
+        self.native_deleted.deinit(self.gpa);
         self.native_meta.deinit(self.gpa);
         self.atoms.deinit(self.gpa);
     }
