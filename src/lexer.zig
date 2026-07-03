@@ -525,33 +525,164 @@ const Lexer = struct {
         };
     }
 
-    fn read_number(self: *Lexer) Token {
+    fn digit_in_radix(c: u8, radix: u8) ?u8 {
+        assert(radix == 2 or radix == 8 or radix == 10 or radix == 16);
+        const d: u8 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return null,
+        };
+        return if (d < radix) d else null;
+    }
+
+    fn read_radix_number(self: *Lexer, radix: u8, prefix_len: u32) Error!Token {
         const start = self.pos;
+        assert(self.pos + prefix_len <= self.len);
+        assert(radix == 2 or radix == 8 or radix == 16);
+        self.pos += prefix_len;
+        var n: f64 = 0;
+        var digits: u32 = 0;
+        const radf: f64 = @floatFromInt(radix);
         while (self.pos < self.len) {
             const c = self.source[self.pos];
-            if (!std.ascii.isDigit(c) and c != '.') break;
+            if (c == '_') {
+                if (digits == 0) return error.UnexpectedChar;
+                if (self.pos + 1 >= self.len) return error.UnexpectedChar;
+                if (digit_in_radix(self.source[self.pos + 1], radix) == null) {
+                    return error.UnexpectedChar;
+                }
+                self.pos += 1;
+                continue;
+            }
+            const d = digit_in_radix(c, radix) orelse {
+                if (std.ascii.isDigit(c)) return error.UnexpectedChar;
+                break;
+            };
+            n = n * radf + @as(f64, @floatFromInt(d));
+            digits += 1;
             self.pos += 1;
+        }
+        if (digits == 0) return error.UnexpectedChar;
+        if (self.pos < self.len and is_ident_start(self.source[self.pos])) {
+            return error.UnexpectedChar;
         }
         const text = self.source[start..self.pos];
         assert(text.len > 0);
-        const n = std.fmt.parseFloat(f64, text) catch 0;
+        assert(digits > 0);
         return .{ .kind = .number, .text = text, .number = n };
     }
 
-    fn read_leading_dot_number(self: *Lexer) Error!Token {
+    fn read_decimal_digits(self: *Lexer, n: *f64, scale: *f64) Error!u32 {
+        var digits: u32 = 0;
+        while (self.pos < self.len) {
+            const c = self.source[self.pos];
+            if (c == '_') {
+                if (digits == 0) return error.UnexpectedChar;
+                if (self.pos + 1 >= self.len or !std.ascii.isDigit(self.source[self.pos + 1])) {
+                    return error.UnexpectedChar;
+                }
+                self.pos += 1;
+                continue;
+            }
+            if (!std.ascii.isDigit(c)) break;
+            const d: f64 = @floatFromInt(c - '0');
+            if (scale.* == 0) {
+                n.* = n.* * 10 + d;
+            } else {
+                n.* += d * scale.*;
+                scale.* /= 10;
+            }
+            digits += 1;
+            self.pos += 1;
+        }
+        return digits;
+    }
+
+    fn read_exponent(self: *Lexer) Error!i32 {
+        assert(self.pos < self.len);
+        assert(self.source[self.pos] == 'e' or self.source[self.pos] == 'E');
+        self.pos += 1;
+        var negative = false;
+        if (self.pos < self.len and
+            (self.source[self.pos] == '+' or self.source[self.pos] == '-'))
+        {
+            negative = self.source[self.pos] == '-';
+            self.pos += 1;
+        }
+        var exp: i32 = 0;
+        var digits: u32 = 0;
+        while (self.pos < self.len) {
+            const c = self.source[self.pos];
+            if (c == '_') {
+                if (digits == 0) return error.UnexpectedChar;
+                if (self.pos + 1 >= self.len or !std.ascii.isDigit(self.source[self.pos + 1])) {
+                    return error.UnexpectedChar;
+                }
+                self.pos += 1;
+                continue;
+            }
+            if (!std.ascii.isDigit(c)) break;
+            if (exp < 10000) exp = exp * 10 + @as(i32, c - '0');
+            digits += 1;
+            self.pos += 1;
+        }
+        if (digits == 0) return error.UnexpectedChar;
+        return if (negative) -exp else exp;
+    }
+
+    fn read_decimal_number(self: *Lexer, leading_dot: bool) Error!Token {
         const start = self.pos;
-        assert(self.source[start] == '.');
-        assert(start + 1 < self.len and std.ascii.isDigit(self.source[start + 1]));
-        self.pos += 2;
-        while (self.pos < self.len and std.ascii.isDigit(self.source[self.pos])) self.pos += 1;
+        var n: f64 = 0;
+        var scale: f64 = 0;
+        const int_digits: u32 = if (leading_dot)
+            0
+        else
+            try self.read_decimal_digits(&n, &scale);
+        if (self.pos < self.len and self.source[self.pos] == '.') {
+            self.pos += 1;
+            scale = 0.1;
+            _ = try self.read_decimal_digits(&n, &scale);
+        }
+        if (int_digits == 0 and !leading_dot) return error.UnexpectedChar;
+        if (self.pos < self.len and
+            (self.source[self.pos] == 'e' or self.source[self.pos] == 'E'))
+        {
+            const exp = try self.read_exponent();
+            n *= std.math.pow(f64, 10, @floatFromInt(exp));
+        }
         if (self.pos + 1 < self.len and
             self.source[self.pos] == '.' and std.ascii.isDigit(self.source[self.pos + 1]))
         {
             return error.UnexpectedChar;
         }
+        if (self.pos < self.len and is_ident_start(self.source[self.pos])) {
+            return error.UnexpectedChar;
+        }
         const text = self.source[start..self.pos];
-        const n = std.fmt.parseFloat(f64, text) catch unreachable;
+        assert(text.len > 0);
         return .{ .kind = .number, .text = text, .number = n };
+    }
+
+    fn read_number(self: *Lexer) Error!Token {
+        assert(std.ascii.isDigit(self.source[self.pos]));
+        if (self.source[self.pos] == '0' and self.pos + 1 < self.len) {
+            return switch (self.source[self.pos + 1]) {
+                'x', 'X' => self.read_radix_number(16, 2),
+                'b', 'B' => self.read_radix_number(2, 2),
+                'o', 'O' => self.read_radix_number(8, 2),
+                else => self.read_decimal_number(false),
+            };
+        }
+        return self.read_decimal_number(false);
+    }
+
+    fn read_leading_dot_number(self: *Lexer) Error!Token {
+        const start = self.pos;
+        assert(self.source[start] == '.');
+        assert(start + 1 < self.len);
+        assert(std.ascii.isDigit(self.source[start + 1]));
+        return self.read_decimal_number(true);
     }
 
     fn read_string(self: *Lexer, quote: u8) Error!Token {
@@ -873,6 +1004,56 @@ test "tokenize exponent assignment and leading-dot numbers" {
     try std.testing.expectEqual(@as(f64, 0.5), tokens[2].number);
 
     try std.testing.expectError(error.UnexpectedChar, tokenize(a, ".5.6"));
+}
+
+test "tokenize numeric literal forms" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tokens = try tokenize(a, "1e5 5.9e-8 1E+3 .5e2 0xf 0b11 0o17 1_000 0xFF_FF");
+    const want = [_]f64{ 100000, 0.000000059, 1000, 50, 15, 3, 15, 1000, 65535 };
+    for (want, 0..) |n, i| {
+        try std.testing.expectEqual(TokenKind.number, tokens[i].kind);
+        try std.testing.expectApproxEqRel(n, tokens[i].number, 0.000000001);
+    }
+    try std.testing.expectEqual(TokenKind.eof, tokens[want.len].kind);
+
+    const huge = try tokenize(a, "1e999999");
+    try std.testing.expect(std.math.isInf(huge[0].number));
+}
+
+test "tokenize rejects malformed numeric literals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1e"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1e+"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "0x"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "0b2"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "0b102"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "0o18"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "0xFG"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1_"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1__0"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1_.0"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1e_1"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1n"));
+}
+
+test "tokenize a very long radix literal terminates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var src: [60002]u8 = undefined;
+    src[0] = '0';
+    src[1] = 'x';
+    @memset(src[2..], 'F');
+
+    const tokens = try tokenize(arena.allocator(), &src);
+    try std.testing.expectEqual(TokenKind.number, tokens[0].kind);
+    try std.testing.expect(std.math.isInf(tokens[0].number));
+    try std.testing.expectEqual(TokenKind.eof, tokens[1].kind);
 }
 
 test "tokenize skips block comments" {
