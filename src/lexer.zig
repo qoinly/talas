@@ -130,6 +130,7 @@ pub const Token = struct {
     number: f64 = 0,
     // Byte offset of the token's start in the original source, for error positions.
     pos: u32 = 0,
+    line_before: bool = false,
 };
 
 /// Where a tokenize/parse run failed: a byte offset into the original source. The
@@ -150,6 +151,10 @@ const Lexer = struct {
     // per-keystroke highlighter never touches an allocator.
     scan_only: bool = false,
 
+    fn is_line_terminator(c: u8) bool {
+        return c == '\n' or c == '\r';
+    }
+
     fn is_ident_start(c: u8) bool {
         return std.ascii.isAlphabetic(c) or c == '_' or c == '$';
     }
@@ -159,11 +164,14 @@ const Lexer = struct {
     }
 
     fn next(self: *Lexer) Error!Token {
-        try self.skip_trivia();
+        const line_before = try self.skip_trivia();
         const start = self.pos;
-        if (self.pos >= self.len) return .{ .kind = .eof, .pos = start };
+        if (self.pos >= self.len) {
+            return .{ .kind = .eof, .pos = start, .line_before = line_before };
+        }
         var tok = try self.scan_token();
         tok.pos = start;
+        tok.line_before = line_before;
         return tok;
     }
 
@@ -215,38 +223,46 @@ const Lexer = struct {
         return .{ .kind = kind };
     }
 
-    fn skip_trivia(self: *Lexer) Error!void {
+    fn skip_trivia(self: *Lexer) Error!bool {
+        var line_before = false;
         while (self.pos < self.len) {
             const c = self.source[self.pos];
             if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+                line_before = line_before or is_line_terminator(c);
                 self.pos += 1;
                 continue;
             }
             if (c == '/' and self.pos + 1 < self.len and self.source[self.pos + 1] == '/') {
-                while (self.pos < self.len and self.source[self.pos] != '\n') self.pos += 1;
+                while (self.pos < self.len and !is_line_terminator(self.source[self.pos])) {
+                    self.pos += 1;
+                }
                 continue;
             }
             if (c == '/' and self.pos + 1 < self.len and self.source[self.pos + 1] == '*') {
-                try self.skip_block_comment();
+                const block_has_line = try self.skip_block_comment();
+                line_before = line_before or block_has_line;
                 continue;
             }
             break;
         }
+        return line_before;
     }
 
-    fn skip_block_comment(self: *Lexer) Error!void {
+    fn skip_block_comment(self: *Lexer) Error!bool {
         assert(self.pos + 1 < self.len);
         assert(self.source[self.pos] == '/');
         assert(self.source[self.pos + 1] == '*');
         const start = self.pos;
+        var has_line = false;
         self.pos += 2;
         while (self.pos + 1 < self.len) {
             assert(self.pos <= self.len);
             if (self.source[self.pos] == '*' and self.source[self.pos + 1] == '/') {
                 self.pos += 2;
                 assert(self.pos <= self.len);
-                return;
+                return has_line;
             }
+            has_line = has_line or is_line_terminator(self.source[self.pos]);
             self.pos += 1;
         }
         self.pos = start;
@@ -913,7 +929,7 @@ pub fn tokenize_spans(source: []const u8, out: []Span) usize {
     };
     var n: usize = 0;
     while (n < out.len) {
-        lexer.skip_trivia() catch |err| switch (err) {
+        _ = lexer.skip_trivia() catch |err| switch (err) {
             error.UnexpectedChar => {
                 lexer.pos += 1;
                 continue;
@@ -1065,6 +1081,7 @@ test "tokenize skips block comments" {
     const want = [_]TokenKind{ .number, .plus, .number, .eof };
     try std.testing.expectEqual(want.len, tokens.len);
     for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+    try std.testing.expect(!tokens[0].line_before);
 
     const multiline = try tokenize(a, "var a = 1 /*\n c \n*/ + 2");
     const want_multiline = [_]TokenKind{
@@ -1072,6 +1089,12 @@ test "tokenize skips block comments" {
     };
     try std.testing.expectEqual(want_multiline.len, multiline.len);
     for (want_multiline, 0..) |kind, i| try std.testing.expectEqual(kind, multiline[i].kind);
+    try std.testing.expect(multiline[4].line_before);
+
+    const line_comment_cr = try tokenize(a, "yield // c\r1");
+    try std.testing.expectEqual(TokenKind.kw_yield, line_comment_cr[0].kind);
+    try std.testing.expectEqual(TokenKind.number, line_comment_cr[1].kind);
+    try std.testing.expect(line_comment_cr[1].line_before);
 
     const non_nested = try tokenize(a, "/* * / */ 3");
     try std.testing.expectEqual(TokenKind.number, non_nested[0].kind);

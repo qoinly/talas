@@ -539,7 +539,8 @@ const Parser = struct {
 
     fn peek_next_is_star(self: *const Parser) bool {
         if (self.pos + 1 >= self.tokens.len) return false;
-        return self.tokens[self.pos + 1].kind == .star;
+        const next = self.tokens[self.pos + 1];
+        return next.kind == .star and !next.line_before;
     }
 
     // `class [name] [extends E] { body }` after the kw_class token (already
@@ -1382,7 +1383,10 @@ const Parser = struct {
         }
         if (self.peek().kind == .kw_yield) {
             _ = self.advance();
-            const value = try self.parse_assign(depth + 1);
+            const value = if (self.yield_has_operand())
+                try self.parse_assign(depth + 1)
+            else
+                try self.new_expr(.undefined_);
             return self.new_expr(.{ .yield_ = value });
         }
         const left = try self.parse_binary(depth, 1);
@@ -1422,6 +1426,16 @@ const Parser = struct {
             return self.mk_store(left, combined);
         }
         return left;
+    }
+
+    fn yield_has_operand(self: *const Parser) bool {
+        assert(self.pos < self.tokens.len);
+        assert(self.tokens[self.tokens.len - 1].kind == .eof);
+        if (self.peek().line_before) return false;
+        return switch (self.peek().kind) {
+            .semicolon, .rbrace, .rparen, .rbracket, .comma, .colon, .eof => false,
+            else => true,
+        };
     }
 
     // Precedence climbing: one loop handles every left-associative binary
@@ -2334,6 +2348,40 @@ test "parse reserved words as object literal keys only" {
     try std.testing.expectError(
         error.UnexpectedToken,
         parse(a, try lexer.tokenize(a, "({return})")),
+    );
+}
+
+test "parse yield without an operand as undefined" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cases = [_][]const u8{
+        "function* g(){ yield; }",
+        "function* g(){ if (true) { yield } }",
+        "function* g(){ var x = (yield); }",
+        "function* g(){ var x = [yield]; }",
+        "function* g(){ var x = (yield, 1); }",
+        "function* g(){ var x = true ? yield : 1; }",
+        "function* g(){ yield\n1; }",
+        "function* g(){ yield /*\n*/ 1; }",
+    };
+    for (cases) |source| {
+        const program = try parse(a, try lexer.tokenize(a, source));
+        try std.testing.expect(program.len == 1);
+        try std.testing.expect(program[0] == .fn_decl);
+    }
+
+    const expr = (try parse(a, try lexer.tokenize(a, "function* g(){ yield 1; }")))[0];
+    try std.testing.expect(expr == .fn_decl);
+
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        parse(a, try lexer.tokenize(a, "function* g(){ yield\n* [1]; }")),
+    );
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        parse(a, try lexer.tokenize(a, "function* g(){ yield /*\n*/ * [1]; }")),
     );
 }
 

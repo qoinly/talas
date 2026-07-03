@@ -14,8 +14,20 @@ pub fn build(b: *std.Build) void {
         "register_vm",
         "Route the engine through the register VM (default) or, when false, the stack VM oracle",
     ) orelse true;
+    const test_filter = b.option(
+        []const u8,
+        "test_filter",
+        "Run only tests whose name contains this text",
+    );
+    const test_filters: []const []const u8 = if (test_filter) |filter| &.{filter} else &.{};
+    const skip_slow_fuel_tests = b.option(
+        bool,
+        "skip_slow_fuel_tests",
+        "Skip tests that intentionally exhaust the full instruction budget",
+    ) orelse false;
     const build_options = b.addOptions();
     build_options.addOption(bool, "register_vm", register_vm);
+    build_options.addOption(bool, "skip_slow_fuel_tests", skip_slow_fuel_tests);
     const build_options_mod = build_options.createModule();
 
     // The engine library: hosts import this `talas` module, never a core file by
@@ -68,13 +80,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     tests_mod.addImport("build_options", build_options_mod);
-    const tests = b.addTest(.{ .root_module = tests_mod });
+    const tests = b.addTest(.{ .root_module = tests_mod, .filters = test_filters });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(&run_tests.step);
 
     // The arg parser's unit tests (std-only, no engine import).
     const args_test = b.addTest(.{
+        .filters = test_filters,
         .root_module = b.createModule(.{
             .root_source_file = b.path("hosts/cli/args.zig"),
             .target = target,
@@ -86,6 +99,7 @@ pub fn build(b: *std.Build) void {
     // The line editor's unit tests; it imports the `talas` module for the lexer
     // oracle the syntax highlighter rides on.
     const editor_test = b.addTest(.{
+        .filters = test_filters,
         .root_module = b.createModule(.{
             .root_source_file = b.path("hosts/cli/line_editor.zig"),
             .target = target,

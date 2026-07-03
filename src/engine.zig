@@ -1207,6 +1207,7 @@ test "engine: assignment as a value keeps its result (discard optimization is sa
 }
 
 test "engine: an unbounded loop hits the instruction budget" {
+    if (build_options.skip_slow_fuel_tests) return error.SkipZigTest;
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
@@ -3553,6 +3554,7 @@ test "register backend: the for-update aliasing case (r_add i,i,1) counts correc
 }
 
 test "register backend: fuel parity bounds an unbounded loop" {
+    if (build_options.skip_slow_fuel_tests) return error.SkipZigTest;
     const ta = std.testing.allocator;
     var reg = try Engine.init(ta);
     defer reg.deinit();
@@ -3757,8 +3759,41 @@ test "register backend: generators (sequence, state, sent values) match the orac
         \\var a = next(it); var b = next(it, 100);
         \\console.log(a.value); console.log(b.value);
         ,
+        \\var g = function*() { yield; yield };
+        \\var it = g();
+        \\var a = next(it); var b = next(it); var c = next(it);
+        \\console.log(a.value); console.log(a.done);
+        \\console.log(b.value); console.log(c.done);
+        ,
     };
     for (scripts) |src| try expect_register_drain_matches(ta, &reg_gen_setup, src);
+}
+
+test "bare yield returns undefined on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "function* g(){ yield; } String(g().next().value)", "undefined" },
+        .{ "function* g(){ yield } String(g().next().value)", "undefined" },
+        .{ "function* g(){ var x = (yield, 1); } String(g().next().value)", "undefined" },
+        .{ "function* g(){ var x = true ? yield : 1; } String(g().next().value)", "undefined" },
+        .{ "function* g(){ yield\n1; } String(g().next().value)", "undefined" },
+        .{ "function* g(){ yield /*\n*/ 1; } String(g().next().value)", "undefined" },
+        .{ "function* g(){ yield // c\r1; } String(g().next().value)", "undefined" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        oracle.run_script("function* g(){ yield\n* [1]; }"),
+    );
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        reg.run_register("function* g(){ yield /*\n*/ * [1]; }"),
+    );
 }
 
 test "register backend: async/await resumes through the microtask drain match the oracle" {
@@ -4395,6 +4430,7 @@ test "exceptions: without the Error built-ins a semantic fault stays fatal and u
         .{ typ, error.TypeError },
         .{ fuel, error.FuelExhausted },
     }) |pair| {
+        if (build_options.skip_slow_fuel_tests and pair[1] == error.FuelExhausted) continue;
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
         try std.testing.expectError(pair[1], oracle.run_script(pair[0]));
@@ -4527,6 +4563,7 @@ test "exceptions: determinism faults stay fatal past a catch even with the Error
         .{ "try { while (1) {} } catch (e) { 0 }", error.FuelExhausted },
         .{ deep, error.CallDepthExceeded },
     }) |pair| {
+        if (build_options.skip_slow_fuel_tests and pair[1] == error.FuelExhausted) continue;
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
         try register_std(&oracle);
