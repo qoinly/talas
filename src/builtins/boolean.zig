@@ -95,7 +95,13 @@ fn boolean_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(obj);
 }
 
+fn register_boolean_proto_meta(heap: *gc.Heap) gc.Error!void {
+    try heap.register_native_meta(&boolean_to_string, "toString", 0);
+    try heap.register_native_meta(&boolean_value_of, "valueOf", 0);
+}
+
 pub fn build_boolean_proto(heap: *gc.Heap) gc.Error!*Object {
+    try register_boolean_proto_meta(heap);
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
     try p.set_named(heap, "toString", Value.from_native(&boolean_to_string));
@@ -257,6 +263,37 @@ test "Boolean: the callable/constructable/prototype battery matches the oracle o
             "var r=false; try { Boolean.prototype.valueOf.call(\"x\") }" ++
                 " catch(e){ r = e instanceof TypeError } String(r)",
             "true",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Boolean native metadata matches both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "Boolean.prototype.toString.name + ':' +" ++
+                " String(Boolean.prototype.toString.length)",
+            "toString:0",
+        },
+        .{
+            "Boolean.prototype.valueOf.name + ':' +" ++
+                " String(Boolean.prototype.valueOf.length)",
+            "valueOf:0",
+        },
+        .{
+            "var d=Object.getOwnPropertyDescriptor(Boolean.prototype.valueOf,'length');" ++
+                "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+':'+ " ++
+                "String(d.configurable)",
+            "0:false:false:true",
+        },
+        .{
+            "delete Boolean.prototype.toString.length;" ++
+                "Boolean.prototype.toString.length='x';" ++
+                "String(Boolean.prototype.toString.length)+':'+ " ++
+                "String(Object.keys(Boolean.prototype.toString))",
+            "x:length",
         },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
