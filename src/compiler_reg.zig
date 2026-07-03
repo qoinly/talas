@@ -116,11 +116,12 @@ fn rop_of(op: ast.Expr.BinaryOp) ROp {
 
 // Which RInst field carries a register vs an index/target/count, so emit can assert the
 // register fields against the window bound and leave the rest to the u16 intCast guard.
-// dst is a register except for r_store_global (a name-constant index) and the dst-less
+// dst is a register except for global-name ops and the dst-less
 // control-flow ops.
 fn dst_is_reg(op: ROp) bool {
     return switch (op) {
-        .r_store_global, .r_jump, .r_jump_if_false, .r_jump_if_true, .r_halt, .r_return => false,
+        .r_declare_global_var, .r_store_global => false,
+        .r_jump, .r_jump_if_false, .r_jump_if_true, .r_halt, .r_return => false,
         // r_pop_handler/r_throw carry no dst; r_push_handler's dst IS the catch-binding register.
         .r_pop_handler, .r_throw => false,
         // The array-append ops mutate reg[a] in place and carry no dst.
@@ -134,6 +135,7 @@ fn dst_is_reg(op: ROp) bool {
 fn a_is_reg(op: ROp) bool {
     return switch (op) {
         .r_const, .r_make_string, .r_load_global, .r_load_global_or_undef => false,
+        .r_declare_global_var => false,
         .r_make_object, .r_jump => false,
         .r_make_closure, .r_load_capture => false,
         // The cell-capture ops carry the capture index in `a`, not a register.
@@ -153,6 +155,7 @@ fn b_is_reg(op: ROp) bool {
         .r_call, .r_call_method, .r_new => false,
         .r_jump_if_false, .r_jump_if_true => false,
         .r_yield, .r_await => false,
+        .r_declare_global_var => false,
         // r_array_rest's b is the start index (an immediate); r_obj_rest's b is unused.
         .r_array_rest, .r_obj_rest, .r_dstr_open, .r_dstr_elem, .r_dstr_rest => false,
         .r_delegate_open, .r_delegate_step, .r_for_in_keys => false,
@@ -493,7 +496,7 @@ const RegCompiler = struct {
     fn prescan_stmt(self: *RegCompiler, stmt: ast.Stmt, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
-            .var_decl => |decl| try self.prereserve_var(decl.name),
+            .var_decl => |decl| try self.prereserve_var(decl),
             // A hoisted function declaration pins a slot (invisible until hoist_fn_decls builds
             // its closure and flips it visible). Skipped at the top level of a function-bearing
             // run, where the declaration is a global (no slot, no prescan).
@@ -531,18 +534,79 @@ const RegCompiler = struct {
         }
     }
 
-    fn prereserve_var(self: *RegCompiler, name: []const u8) Error!void {
-        assert(name.len > 0);
+    fn prereserve_var(self: *RegCompiler, decl: ast.Stmt.VarDecl) Error!void {
+        assert(decl.name.len > 0);
         // A top-level var in a function-bearing run is a GLOBAL, not a frame slot - it takes no
         // reservation (compile_var_decl emits r_store_global and never touches a slot). The
         // top-level prescan runs in both modes so catch slots are reserved either way, so this
         // self-skip keeps a function-bearing top level from pinning wasted global-var slots.
-        if (self.enclosing == null and !self.top_level_locals) return;
+        if (self.enclosing == null and !self.top_level_locals and !decl.is_synthetic) return;
         // Dedup: a name already reserved (an earlier var, or a param) keeps its one slot.
-        if (self.find_local_any(name) != null) return;
-        const slot = try self.declare_local(name, false, false); // reserved INVISIBLE
+        if (self.find_local_any(decl.name) != null) return;
+        const visible = decl.is_var and self.enclosing == null and self.top_level_locals;
+        const slot = try self.declare_local(decl.name, decl.is_const, visible);
         const r = try self.reserve_reg();
         assert(r == slot); // a pinned local's declare index IS its register
+    }
+
+    fn hoist_global_vars(
+        self: *RegCompiler,
+        stmts: []const ast.Stmt,
+        seen: *std.ArrayList([]const u8),
+        depth: u32,
+    ) Error!void {
+        assert(self.enclosing == null);
+        assert(!self.top_level_locals);
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |stmt| try self.hoist_global_var_stmt(stmt, seen, depth);
+    }
+
+    fn hoist_global_var_stmt(
+        self: *RegCompiler,
+        stmt: ast.Stmt,
+        seen: *std.ArrayList([]const u8),
+        depth: u32,
+    ) Error!void {
+        assert(self.enclosing == null);
+        assert(!self.top_level_locals);
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (stmt) {
+            .var_decl => |decl| {
+                if (decl.is_var and !name_seen(seen.items, decl.name)) {
+                    try seen.append(self.arena, decl.name);
+                    const name_c = try self.add_constant(.{ .bytes = decl.name });
+                    try self.emit(.r_declare_global_var, name_c, 0, 0);
+                }
+            },
+            .block => |s| try self.hoist_global_vars(s, seen, depth + 1),
+            .while_ => |w| try self.hoist_global_var_stmt(w.body.*, seen, depth + 1),
+            .do_while => |dw| try self.hoist_global_var_stmt(dw.body.*, seen, depth + 1),
+            .for_ => |f| {
+                if (f.init) |i| try self.hoist_global_var_stmt(i.*, seen, depth + 1);
+                try self.hoist_global_var_stmt(f.body.*, seen, depth + 1);
+            },
+            .if_ => |i| {
+                try self.hoist_global_var_stmt(i.then.*, seen, depth + 1);
+                if (i.else_) |e| try self.hoist_global_var_stmt(e.*, seen, depth + 1);
+            },
+            .try_ => |t| {
+                try self.hoist_global_vars(t.block, seen, depth + 1);
+                if (t.catch_block) |cb| try self.hoist_global_vars(cb, seen, depth + 1);
+                if (t.finally_block) |fb| try self.hoist_global_vars(fb, seen, depth + 1);
+            },
+            .switch_ => |sw| for (sw.cases) |case| {
+                try self.hoist_global_vars(case.body, seen, depth + 1);
+            },
+            .label => |l| try self.hoist_global_var_stmt(l.body.*, seen, depth + 1),
+            .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
+        }
+    }
+
+    fn name_seen(names: []const []const u8, name: []const u8) bool {
+        assert(name.len > 0);
+        assert(names.len <= limits.ast_node_max);
+        for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
     }
 
     // Pre-reserve the catch-binding slot for a try/catch, INVISIBLE until the catch entry flips
@@ -1943,8 +2007,9 @@ const RegCompiler = struct {
         // A top-level `var` is a GLOBAL when the run keeps top-level globals (a closure-
         // bearing run); a script run with no functions makes it a pinned frame LOCAL. Inside
         // a function it is always a frame local.
-        if (self.enclosing == null and !self.top_level_locals) {
+        if (self.enclosing == null and !self.top_level_locals and !decl.is_synthetic) {
             if (decl.is_const) try self.const_globals.append(self.arena, decl.name);
+            if (decl.value == null and decl.is_var) return;
             const t = try self.reserve_reg();
             if (decl.value) |expr| {
                 try self.compile_expr_to(expr, t, depth + 1);
@@ -1966,6 +2031,15 @@ const RegCompiler = struct {
         const slot = self.find_local_any(decl.name).?;
         assert(slot < self.local_count());
         assert(self.free_reg >= self.local_count()); // stmt_reset put the watermark above the vars
+        if (decl.value == null and
+            decl.is_var and
+            self.enclosing == null and
+            self.top_level_locals)
+        {
+            self.local_const.items[slot] = decl.is_const;
+            self.local_visible.items[slot] = true;
+            return;
+        }
         if (self.local_boxed.items[slot]) {
             // A boxed (captured-and-assigned) local: compute the value into a temp while the
             // name is still invisible, then box it into a fresh cell (dropping any prior cell, a
@@ -2148,10 +2222,15 @@ const RegCompiler = struct {
             .var_decl => |decl| {
                 assert(decl.name.len > 0);
                 try self.compile_stmt(stmt, 0); // declares + stores the binding
+                if (decl.value == null) {
+                    const t = try self.reserve_reg();
+                    try self.emit(.r_undef, t, 0, 0);
+                    return t;
+                }
                 // Re-load the just-declared binding the SAME way compile_stmt stored it: a
                 // script-mode top-level local, else the global.
                 const t = try self.reserve_reg();
-                if (self.top_level_locals) {
+                if (self.top_level_locals or decl.is_synthetic) {
                     try self.emit(.r_mov, t, self.resolve_local(decl.name).?, 0);
                 } else {
                     const c = try self.add_constant(.{ .bytes = decl.name });
@@ -2238,6 +2317,10 @@ pub fn compile(
         // var/fn reservations self-skip (those are globals) but the prescan still runs so any
         // top-level catch-binding slot is reserved (a catch binding is always a frame local).
         try compiler.prescan_vars(program, 0);
+        if (!top_level_locals) {
+            var seen: std.ArrayList([]const u8) = .empty;
+            try compiler.hoist_global_vars(program, &seen, 0);
+        }
         // Hoist function declarations before the body runs: top-level ones become globals (a
         // function-bearing run keeps top_level_locals false), so a call before the
         // declaration's line resolves (the prologue defines its helpers this way).

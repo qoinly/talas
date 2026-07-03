@@ -607,6 +607,19 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_declare_global_var => {
+                const i = code[ip];
+                const ch = frame.chunk;
+                self.fuel -|= 1;
+                assert(i.dst < ch.global_ic.len);
+                var slot = ch.global_ic[i.dst];
+                if (slot == bc.global_ic_unresolved) {
+                    slot = try self.globals.intern(self.persist, self.const_name(ch, i.dst));
+                    ch.global_ic[i.dst] = slot;
+                }
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_store_global => {
                 const i = code[ip];
                 const ch = frame.chunk;

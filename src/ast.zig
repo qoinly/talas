@@ -287,9 +287,15 @@ pub const Stmt = union(enum) {
     // `continue label;` jumps to a named loop. Unlike break, a switch is not a continue target.
     continue_: ?[]const u8,
 
-    // var / let / const all declare one binding kind here; only is_const is tracked,
-    // to reject reassignment. Block scoping and TDZ are not modeled.
-    pub const VarDecl = struct { name: []const u8, value: ?*Expr, is_const: bool = false };
+    // var / let / const share one storage model here, but `var` alone hoists. Block scoping and
+    // TDZ are not modeled; is_var still prevents let/const from being predeclared as `var`.
+    pub const VarDecl = struct {
+        name: []const u8,
+        value: ?*Expr,
+        is_const: bool = false,
+        is_var: bool = true,
+        is_synthetic: bool = false,
+    };
     pub const While = struct { cond: *Expr, body: *Stmt };
     pub const DoWhile = struct { body: *Stmt, cond: *Expr };
     pub const For = struct { init: ?*Stmt, cond: ?*Expr, update: ?*Expr, body: *Stmt };

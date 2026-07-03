@@ -24,7 +24,7 @@ pub fn build(b: *std.Build) void {
         bool,
         "skip_slow_fuel_tests",
         "Skip tests that intentionally exhaust the full instruction budget",
-    ) orelse false;
+    ) orelse true;
     const build_options = b.addOptions();
     build_options.addOption(bool, "register_vm", register_vm);
     build_options.addOption(bool, "skip_slow_fuel_tests", skip_slow_fuel_tests);

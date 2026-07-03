@@ -227,14 +227,14 @@ const Parser = struct {
     }
 
     fn parse_var_decl(self: *Parser) Error!ast.Stmt {
-        const is_const = self.advance().kind == .kw_const;
-        const stmt = try self.parse_binding_list(is_const);
+        const kind = self.advance().kind;
+        const stmt = try self.parse_binding_list(kind == .kw_const, kind == .kw_var);
         _ = self.eat_semicolon();
         return stmt;
     }
 
-    fn parse_binding_list(self: *Parser, is_const: bool) Error!ast.Stmt {
-        const first = try self.parse_one_binding(is_const);
+    fn parse_binding_list(self: *Parser, is_const: bool, is_var: bool) Error!ast.Stmt {
+        const first = try self.parse_one_binding(is_const, is_var);
         // A single binding (the common case) returns a plain var_decl. A comma list
         // (`var a, b = 1`) collects into a block of var_decls: the subset has no block scoping
         // and `var` hoists to function scope, so a wrapping block is observationally identical.
@@ -243,7 +243,7 @@ const Parser = struct {
         try decls.append(self.arena, first);
         while (self.peek().kind == .comma) {
             _ = self.advance();
-            try decls.append(self.arena, try self.parse_one_binding(is_const));
+            try decls.append(self.arena, try self.parse_one_binding(is_const, is_var));
         }
         return .{ .block = decls.items };
     }
@@ -251,9 +251,9 @@ const Parser = struct {
     // One binding of a var/let/const declaration. A plain `name [= init]` is a var_decl (the
     // initializer stops at a comma, so a comma list re-enters this per binding). A `[..]` / `{..}`
     // pattern binding is a destructuring declaration, lowered to a block of plain decls.
-    fn parse_one_binding(self: *Parser, is_const: bool) Error!ast.Stmt {
+    fn parse_one_binding(self: *Parser, is_const: bool, is_var: bool) Error!ast.Stmt {
         if (self.peek().kind == .lbracket or self.peek().kind == .lbrace) {
-            return self.parse_destructure_binding(is_const);
+            return self.parse_destructure_binding(is_const, is_var);
         }
         const name = (try self.expect(.ident)).text;
         var value: ?*ast.Expr = null;
@@ -262,33 +262,53 @@ const Parser = struct {
             value = try self.parse_expr(0);
         }
         if (value) |v| if (v.* == .yield_star) {
-            return self.expand_yield_star(v.yield_star, .{ .declare = name });
+            return self.expand_yield_star(v.yield_star, .{ .declare = .{
+                .name = name,
+                .kind = .{ .is_const = is_const, .is_var = is_var },
+            } });
         };
         if (value) |v| if (v.* == .class_expr) {
-            return self.expand_class(v.class_expr, .{ .declare = name });
+            return self.expand_class(v.class_expr, .{ .declare = .{
+                .name = name,
+                .kind = .{ .is_const = is_const, .is_var = is_var },
+            } });
         };
-        return .{ .var_decl = .{ .name = name, .value = value, .is_const = is_const } };
+        return .{ .var_decl = .{
+            .name = name,
+            .value = value,
+            .is_const = is_const,
+            .is_var = is_var,
+        } };
     }
 
     // A `var/let/const PATTERN = init` destructuring declaration: evaluate `init` ONCE into a
     // synthetic source temp, then lower the pattern against it into a block of plain var decls
     // (indexed get for arrays, property get for objects), ternary defaults, and the rest
     // primitives. An initializer is required (a bare `var [a]` has nothing to destructure).
-    fn parse_destructure_binding(self: *Parser, is_const: bool) Error!ast.Stmt {
+    fn parse_destructure_binding(self: *Parser, is_const: bool, is_var: bool) Error!ast.Stmt {
         const pattern = try self.parse_pattern(0);
         _ = try self.expect(.assign);
         const value = try self.parse_expr(0);
         var out: std.ArrayList(ast.Stmt) = .empty;
         const src = try self.synth_name();
         const src_ref = try self.mk_ident(src);
-        try out.append(self.arena, .{ .var_decl = .{ .name = src, .value = value } });
-        try self.desugar_pattern(&out, .{ .declare = is_const }, pattern, src_ref, 0);
+        try out.append(self.arena, .{ .var_decl = .{
+            .name = src,
+            .value = value,
+            .is_var = false,
+            .is_synthetic = true,
+        } });
+        try self.desugar_pattern(&out, .{ .declare = .{
+            .is_const = is_const,
+            .is_var = is_var,
+        } }, pattern, src_ref, 0);
         return .{ .block = out.items };
     }
 
     // The destructuring lowering target: DECLARE each leaf as a fresh binding (carrying the
-    // declaration's const-ness), or ASSIGN it to an existing binding / member.
-    const BindKind = union(enum) { declare: bool, assign };
+    // declaration keyword metadata), or ASSIGN it to an existing binding / member.
+    const DeclKind = struct { is_const: bool, is_var: bool };
+    const BindKind = union(enum) { declare: DeclKind, assign };
 
     // Parse a pattern - `[..]` (array) or `{..}` (object) - consuming the opening bracket.
     fn parse_pattern(self: *Parser, depth: u32) Error!*const ast.Pattern {
@@ -413,7 +433,12 @@ const Parser = struct {
                 // is consumed exactly as far as the pattern reaches.
                 const mat = try self.synth_name();
                 try out.append(self.arena, .{
-                    .var_decl = .{ .name = mat, .value = try self.mk_dstr_open(source) },
+                    .var_decl = .{
+                        .name = mat,
+                        .value = try self.mk_dstr_open(source),
+                        .is_var = false,
+                        .is_synthetic = true,
+                    },
                 });
                 for (elems, 0..) |elem, i| {
                     if (elem.target == null and !elem.is_rest) continue; // a hole reads nothing
@@ -441,7 +466,12 @@ const Parser = struct {
                     const scratch = try self.synth_name();
                     const clone = try self.mk_obj_rest(source);
                     try out.append(self.arena, .{
-                        .var_decl = .{ .name = scratch, .value = clone },
+                        .var_decl = .{
+                            .name = scratch,
+                            .value = clone,
+                            .is_var = false,
+                            .is_synthetic = true,
+                        },
                     });
                     for (op.props) |prop| {
                         const del = try self.mk_delete_member(try self.mk_ident(scratch), prop.key);
@@ -466,8 +496,13 @@ const Parser = struct {
     ) Error!void {
         switch (target) {
             .ident => |name| switch (kind) {
-                .declare => |is_const| try out.append(self.arena, .{
-                    .var_decl = .{ .name = name, .value = value, .is_const = is_const },
+                .declare => |decl| try out.append(self.arena, .{
+                    .var_decl = .{
+                        .name = name,
+                        .value = value,
+                        .is_const = decl.is_const,
+                        .is_var = decl.is_var,
+                    },
                 }),
                 .assign => try out.append(self.arena, .{ .expr = try self.mk_assign(name, value) }),
             },
@@ -494,7 +529,12 @@ const Parser = struct {
             .nested => |sub| {
                 // Materialize the extracted sub-source into a fresh temp, then recurse.
                 const t = try self.synth_name();
-                try out.append(self.arena, .{ .var_decl = .{ .name = t, .value = value } });
+                try out.append(self.arena, .{ .var_decl = .{
+                    .name = t,
+                    .value = value,
+                    .is_var = false,
+                    .is_synthetic = true,
+                } });
                 try self.desugar_pattern(out, kind, sub, try self.mk_ident(t), depth + 1);
             },
         }
@@ -733,7 +773,8 @@ const Parser = struct {
         return .{ .key = key, .computed = computed, .kind = kind, .value = m };
     }
 
-    const ClassTarget = union(enum) { discard, assign: []const u8, declare: []const u8 };
+    const DeclTarget = struct { name: []const u8, kind: DeclKind };
+    const ClassTarget = union(enum) { discard, assign: []const u8, declare: DeclTarget };
 
     // `class C { ... }` at statement position (a declaration, or the lowered
     // var/assign-value form): the constructor closure binds first, then each
@@ -789,15 +830,28 @@ const Parser = struct {
 
     fn expand_class(self: *Parser, cls: *const ast.Expr.Class, target: ClassTarget) Error!ast.Stmt {
         const bind_name: []const u8 = switch (target) {
-            .declare => |n| n,
+            .declare => |d| d.name,
             .assign => |n| n,
             .discard => cls.name orelse try self.synth_name(),
         };
         var out: std.ArrayList(ast.Stmt) = .empty;
         const ctor = try self.class_constructor(cls);
         switch (target) {
-            .declare, .discard => try out.append(self.arena, .{
-                .var_decl = .{ .name = bind_name, .value = ctor },
+            .declare => |d| try out.append(self.arena, .{
+                .var_decl = .{
+                    .name = bind_name,
+                    .value = ctor,
+                    .is_const = d.kind.is_const,
+                    .is_var = d.kind.is_var,
+                },
+            }),
+            .discard => try out.append(self.arena, .{
+                .var_decl = .{
+                    .name = bind_name,
+                    .value = ctor,
+                    .is_var = false,
+                    .is_synthetic = true,
+                },
             }),
             .assign => |n| try out.append(self.arena, .{
                 .expr = try self.mk_assign(n, ctor),
@@ -993,10 +1047,13 @@ const Parser = struct {
         _ = self.advance(); // kw_class
         const cls = try self.parse_class_tail(0);
         if (cls.name == null) return error.UnexpectedToken; // a declaration needs a name
-        return self.expand_class(cls, .{ .declare = cls.name.? });
+        return self.expand_class(cls, .{ .declare = .{
+            .name = cls.name.?,
+            .kind = .{ .is_const = false, .is_var = false },
+        } });
     }
 
-    const YieldStarTarget = union(enum) { discard, assign: []const u8, declare: []const u8 };
+    const YieldStarTarget = union(enum) { discard, assign: []const u8, declare: DeclTarget };
 
     // `yield* e` at statement position (bare, an assignment's value, or a var
     // initializer): open the delegate, loop plain-yielding each stepped value,
@@ -1014,9 +1071,16 @@ const Parser = struct {
         try out.append(self.arena, .{ .var_decl = .{
             .name = state,
             .value = try self.new_expr(.{ .delegate_open = delegate }),
+            .is_var = false,
+            .is_synthetic = true,
         } });
         const step = try self.synth_name();
-        try out.append(self.arena, .{ .var_decl = .{ .name = step, .value = try self.mk_num(0) } });
+        try out.append(self.arena, .{ .var_decl = .{
+            .name = step,
+            .value = try self.mk_num(0),
+            .is_var = false,
+            .is_synthetic = true,
+        } });
         var loop: std.ArrayList(ast.Stmt) = .empty;
         const step_call = try self.new_expr(.{ .delegate_step = try self.mk_ident(state) });
         try loop.append(self.arena, .{ .expr = try self.mk_assign(step, step_call) });
@@ -1041,10 +1105,15 @@ const Parser = struct {
                 const done_value = try self.mk_member(try self.mk_ident(step), "value");
                 try out.append(self.arena, .{ .expr = try self.mk_assign(n, done_value) });
             },
-            .declare => |n| {
+            .declare => |d| {
                 const done_value = try self.mk_member(try self.mk_ident(step), "value");
                 try out.append(self.arena, .{
-                    .var_decl = .{ .name = n, .value = done_value },
+                    .var_decl = .{
+                        .name = d.name,
+                        .value = done_value,
+                        .is_const = d.kind.is_const,
+                        .is_var = d.kind.is_var,
+                    },
                 });
             },
         }
@@ -1056,7 +1125,12 @@ const Parser = struct {
     fn expand_destructure_assign(self: *Parser, da: *const ast.DestructureAssign) Error!ast.Stmt {
         var out: std.ArrayList(ast.Stmt) = .empty;
         const src = try self.synth_name();
-        try out.append(self.arena, .{ .var_decl = .{ .name = src, .value = da.value } });
+        try out.append(self.arena, .{ .var_decl = .{
+            .name = src,
+            .value = da.value,
+            .is_var = false,
+            .is_synthetic = true,
+        } });
         try self.desugar_pattern(&out, .assign, da.pattern, try self.mk_ident(src), 0);
         return .{ .block = out.items };
     }
@@ -1314,11 +1388,15 @@ const Parser = struct {
         try out.append(self.arena, .{ .var_decl = .{
             .name = keys,
             .value = try self.new_expr(.{ .for_in_keys = source }),
+            .is_var = false,
+            .is_synthetic = true,
         } });
         const counter = try self.synth_name();
         try out.append(self.arena, .{ .var_decl = .{
             .name = counter,
             .value = try self.mk_num(0),
+            .is_var = false,
+            .is_synthetic = true,
         } });
         var loop: std.ArrayList(ast.Stmt) = .empty;
         const key_at = try self.new_expr(.{ .index = .{
@@ -1341,7 +1419,10 @@ const Parser = struct {
                 try loop.append(self.arena, .{ .expr = try self.mk_store(expr, key_at) });
             },
             .pattern => |pattern| {
-                const bind: BindKind = if (declares) .{ .declare = false } else .assign;
+                const bind: BindKind = if (declares) .{ .declare = .{
+                    .is_const = false,
+                    .is_var = true,
+                } } else .assign;
                 try self.desugar_pattern(&loop, bind, pattern, key_at, 0);
             },
         }
@@ -1405,15 +1486,30 @@ const Parser = struct {
         var out: std.ArrayList(ast.Stmt) = .empty;
         const state = try self.synth_name();
         try out.append(self.arena, .{
-            .var_decl = .{ .name = state, .value = try self.mk_dstr_open(iterable) },
+            .var_decl = .{
+                .name = state,
+                .value = try self.mk_dstr_open(iterable),
+                .is_var = false,
+                .is_synthetic = true,
+            },
         });
         const counter = try self.synth_name();
         try out.append(self.arena, .{
-            .var_decl = .{ .name = counter, .value = try self.mk_num(0) },
+            .var_decl = .{
+                .name = counter,
+                .value = try self.mk_num(0),
+                .is_var = false,
+                .is_synthetic = true,
+            },
         });
         const step = try self.synth_name();
         try out.append(self.arena, .{
-            .var_decl = .{ .name = step, .value = try self.mk_num(0) },
+            .var_decl = .{
+                .name = step,
+                .value = try self.mk_num(0),
+                .is_var = false,
+                .is_synthetic = true,
+            },
         });
         var loop: std.ArrayList(ast.Stmt) = .empty;
         const step_call = try self.mk_iter_step(
@@ -1442,7 +1538,10 @@ const Parser = struct {
                 try loop.append(self.arena, .{ .expr = try self.mk_assign(n, step_value) });
             }
         } else {
-            const bind: BindKind = if (declares) .{ .declare = false } else .assign;
+            const bind: BindKind = if (declares) .{ .declare = .{
+                .is_const = false,
+                .is_var = true,
+            } } else .assign;
             try self.desugar_pattern(&loop, bind, pattern.?, step_value, 0);
         }
         try loop.append(self.arena, body.*);
@@ -1460,8 +1559,8 @@ const Parser = struct {
             self.peek().kind == .kw_let or
             self.peek().kind == .kw_const)
         {
-            const is_const = self.advance().kind == .kw_const;
-            node.* = try self.parse_binding_list(is_const);
+            const kind = self.advance().kind;
+            node.* = try self.parse_binding_list(kind == .kw_const, kind == .kw_var);
         } else {
             // A bare for-init admits the comma operator: `for (i = 0, j = 10; ...)`.
             node.* = .{ .expr = try self.parse_sequence(0) };
@@ -2031,7 +2130,10 @@ const Parser = struct {
                 try prologue.append(self.arena, try self.mk_param_default(synth, def));
             }
             const synth_ref = try self.mk_ident(synth);
-            try self.desugar_pattern(prologue, .{ .declare = false }, pattern, synth_ref, 0);
+            try self.desugar_pattern(prologue, .{ .declare = .{
+                .is_const = false,
+                .is_var = true,
+            } }, pattern, synth_ref, 0);
             return;
         }
         const name = (try self.expect(.ident)).text;

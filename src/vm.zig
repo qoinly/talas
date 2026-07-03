@@ -557,6 +557,11 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .declare_global_var => {
+                try self.exec_declare_global_var(frame.chunk, inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .store_global => {
                 try self.exec_store_global(frame.chunk, inst.operand);
                 inst = self.step(frame);
@@ -1085,6 +1090,16 @@ pub const Vm = struct {
         const v = self.host.globals.at(slot);
         gc.dup(v);
         self.push(v);
+    }
+
+    // Top-level `var` hoisting creates the global binding but never overwrites an existing one.
+    // Globals.intern initializes a new slot to undefined, so the fast path only resolves/caches.
+    fn exec_declare_global_var(self: *Vm, chunk: *const bc.Chunk, name_index: u32) Error!void {
+        var slot = chunk.global_ic[name_index];
+        if (slot == bc.global_ic_unresolved) {
+            slot = try self.host.globals.intern(self.host.persist, const_name(chunk, name_index));
+            chunk.global_ic[name_index] = slot;
+        }
     }
 
     // The popped value's ref is transferred to the globals map (set_global drops

@@ -680,6 +680,105 @@ const Compiler = struct {
         return slot;
     }
 
+    fn predeclare_vars(self: *Compiler, stmts: []const ast.Stmt, depth: u32) Error!void {
+        assert(self.enclosing == null);
+        assert(self.top_level_locals);
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |stmt| try self.predeclare_var_stmt(stmt, depth);
+    }
+
+    fn predeclare_var_stmt(self: *Compiler, stmt: ast.Stmt, depth: u32) Error!void {
+        assert(self.enclosing == null);
+        assert(self.top_level_locals);
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (stmt) {
+            .var_decl => |decl| {
+                if (decl.is_var and self.resolve_local(decl.name) == null) {
+                    _ = try self.declare_local(decl.name, false);
+                }
+            },
+            .block => |stmts| try self.predeclare_vars(stmts, depth + 1),
+            .while_ => |w| try self.predeclare_var_stmt(w.body.*, depth + 1),
+            .do_while => |dw| try self.predeclare_var_stmt(dw.body.*, depth + 1),
+            .for_ => |f| {
+                if (f.init) |init_stmt| try self.predeclare_var_stmt(init_stmt.*, depth + 1);
+                try self.predeclare_var_stmt(f.body.*, depth + 1);
+            },
+            .if_ => |i| {
+                try self.predeclare_var_stmt(i.then.*, depth + 1);
+                if (i.else_) |else_stmt| try self.predeclare_var_stmt(else_stmt.*, depth + 1);
+            },
+            .try_ => |t| {
+                try self.predeclare_vars(t.block, depth + 1);
+                if (t.catch_block) |cb| try self.predeclare_vars(cb, depth + 1);
+                if (t.finally_block) |fb| try self.predeclare_vars(fb, depth + 1);
+            },
+            .switch_ => |sw| for (sw.cases) |case| try self.predeclare_vars(case.body, depth + 1),
+            .label => |l| try self.predeclare_var_stmt(l.body.*, depth + 1),
+            .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
+        }
+    }
+
+    fn hoist_global_vars(
+        self: *Compiler,
+        stmts: []const ast.Stmt,
+        seen: *std.ArrayList([]const u8),
+        depth: u32,
+    ) Error!void {
+        assert(self.enclosing == null);
+        assert(!self.top_level_locals);
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |stmt| try self.hoist_global_var_stmt(stmt, seen, depth);
+    }
+
+    fn hoist_global_var_stmt(
+        self: *Compiler,
+        stmt: ast.Stmt,
+        seen: *std.ArrayList([]const u8),
+        depth: u32,
+    ) Error!void {
+        assert(self.enclosing == null);
+        assert(!self.top_level_locals);
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (stmt) {
+            .var_decl => |decl| {
+                if (decl.is_var and !name_seen(seen.items, decl.name)) {
+                    try seen.append(self.arena, decl.name);
+                    const name_c = try self.add_constant(.{ .bytes = decl.name });
+                    try self.emit(.declare_global_var, name_c);
+                }
+            },
+            .block => |s| try self.hoist_global_vars(s, seen, depth + 1),
+            .while_ => |w| try self.hoist_global_var_stmt(w.body.*, seen, depth + 1),
+            .do_while => |dw| try self.hoist_global_var_stmt(dw.body.*, seen, depth + 1),
+            .for_ => |f| {
+                if (f.init) |i| try self.hoist_global_var_stmt(i.*, seen, depth + 1);
+                try self.hoist_global_var_stmt(f.body.*, seen, depth + 1);
+            },
+            .if_ => |i| {
+                try self.hoist_global_var_stmt(i.then.*, seen, depth + 1);
+                if (i.else_) |e| try self.hoist_global_var_stmt(e.*, seen, depth + 1);
+            },
+            .try_ => |t| {
+                try self.hoist_global_vars(t.block, seen, depth + 1);
+                if (t.catch_block) |cb| try self.hoist_global_vars(cb, seen, depth + 1);
+                if (t.finally_block) |fb| try self.hoist_global_vars(fb, seen, depth + 1);
+            },
+            .switch_ => |sw| for (sw.cases) |case| {
+                try self.hoist_global_vars(case.body, seen, depth + 1);
+            },
+            .label => |l| try self.hoist_global_var_stmt(l.body.*, seen, depth + 1),
+            .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
+        }
+    }
+
+    fn name_seen(names: []const []const u8, name: []const u8) bool {
+        assert(name.len > 0);
+        assert(names.len <= limits.ast_node_max);
+        for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
+    }
+
     // The outermost compiler (the top-level program), which owns const_globals; a
     // nested function reaches it through the enclosing chain.
     fn root(self: *Compiler) *Compiler {
@@ -780,6 +879,18 @@ const Compiler = struct {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
             .var_decl => |decl| {
+                const top_local = self.enclosing == null and self.top_level_locals;
+                const top_global = self.enclosing == null and
+                    !self.top_level_locals and
+                    !decl.is_synthetic;
+                if (decl.value == null and decl.is_var and (top_local or top_global)) {
+                    if (top_local) {
+                        const slot = self.resolve_local(decl.name) orelse
+                            try self.declare_local(decl.name, decl.is_const);
+                        self.local_const.items[slot] = decl.is_const;
+                    }
+                    return;
+                }
                 if (decl.value) |expr| {
                     try self.compile_expr(expr, 0);
                 } else {
@@ -789,11 +900,13 @@ const Compiler = struct {
                 // the subset's spec model) is a globalThis property; a script run with no
                 // functions makes it a frame LOCAL instead (top_level_locals) for speed.
                 // Inside a function it is always a frame local.
-                if (self.enclosing == null and !self.top_level_locals) {
+                if (self.enclosing == null and !self.top_level_locals and !decl.is_synthetic) {
                     if (decl.is_const) try self.const_globals.append(self.arena, decl.name);
                     try self.emit(.store_global, try self.add_constant(.{ .bytes = decl.name }));
                 } else {
-                    const slot = try self.declare_local(decl.name, decl.is_const);
+                    const slot = self.resolve_local(decl.name) orelse
+                        try self.declare_local(decl.name, decl.is_const);
+                    self.local_const.items[slot] = decl.is_const;
                     // A boxed (captured-and-assigned) local stores into a fresh cell; a plain
                     // local stores the value directly.
                     if (self.local_boxed.items[slot]) {
@@ -1027,9 +1140,13 @@ const Compiler = struct {
             .var_decl => |decl| {
                 assert(decl.name.len > 0);
                 try self.compile_stmt(stmt, 0);
+                if (decl.value == null) {
+                    try self.emit(.push_undef, 0);
+                    return;
+                }
                 // Re-load the just-declared binding as the completion value the SAME way
                 // compile_stmt stored it: a script-mode top-level local, else the global.
-                if (self.top_level_locals) {
+                if (self.top_level_locals or decl.is_synthetic) {
                     try self.emit(.load_local, self.resolve_local(decl.name).?);
                 } else {
                     try self.emit(.load_global, try self.add_constant(.{ .bytes = decl.name }));
@@ -1844,6 +1961,11 @@ pub fn compile(
     if (program.len == 0) {
         try compiler.emit(.push_undef, 0);
     } else {
+        if (top_level_locals) try compiler.predeclare_vars(program, 0);
+        if (!top_level_locals) {
+            var seen: std.ArrayList([]const u8) = .empty;
+            try compiler.hoist_global_vars(program, &seen, 0);
+        }
         // Hoist top-level function declarations to globals before the body runs, so a call
         // before the declaration's line resolves (the prologue defines its helpers this way).
         try compiler.hoist_fn_decls(program, 0);

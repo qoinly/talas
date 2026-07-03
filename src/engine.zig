@@ -1185,13 +1185,68 @@ test "engine: script-mode top-level locals are observationally identical to REPL
     try lc.run_script("var w = 42;");
     try std.testing.expectEqual(@as(f64, 42), gc2.completion().as_number());
     try std.testing.expectEqual(gc2.completion().as_number(), lc.completion().as_number());
-    // A forward reference (the subset does not hoist) errors in BOTH modes - so the
-    // locals path introduces no observable change there either.
+    // A single run predeclares top-level vars, so a forward reference sees undefined
+    // instead of missing the binding. REPL mode still keeps globals across runs.
     var c = try Engine.init(ta);
     defer c.deinit();
     try register_console(&c);
-    try std.testing.expectError(error.ReferenceError, c.run("z; var z = 1;"));
-    try std.testing.expectError(error.ReferenceError, c.run_script("z; var z = 1;"));
+    try c.run("z; var z = 1;");
+    try std.testing.expectEqual(@as(f64, 1), c.completion().as_number());
+    try c.run_script("z; var z = 1;");
+    try std.testing.expectEqual(@as(f64, 1), c.completion().as_number());
+}
+
+test "engine: top-level var hoist does not apply to let or const" {
+    const ta = std.testing.allocator;
+    const cases = [_][]const u8{
+        "x; let x = 1;",
+        "x; const x = 1;",
+        "x; let [x] = [1];",
+        "x; const {x} = {x: 1};",
+        "C; class C {}",
+    };
+    for (cases) |src| {
+        var globals = try Engine.init(ta);
+        defer globals.deinit();
+        try std.testing.expectError(error.ReferenceError, globals.run(src));
+
+        var locals = try Engine.init(ta);
+        defer locals.deinit();
+        try std.testing.expectError(error.ReferenceError, locals.run_script(src));
+    }
+}
+
+test "engine: global var hoist preserves existing bindings" {
+    const ta = std.testing.allocator;
+
+    var value_engine = try Engine.init(ta);
+    defer value_engine.deinit();
+    try value_engine.run("var x = 5;");
+    try value_engine.run("var x; x");
+    try std.testing.expectEqual(@as(f64, 5), value_engine.completion().as_number());
+    try value_engine.run("var x;");
+    try std.testing.expect(value_engine.completion().is(.undef));
+    try value_engine.run("x");
+    try std.testing.expectEqual(@as(f64, 5), value_engine.completion().as_number());
+
+    var fn_engine = try Engine.init(ta);
+    defer fn_engine.deinit();
+    try fn_engine.run("function f(){ return 1; }");
+    try fn_engine.run("var f; f()");
+    try std.testing.expectEqual(@as(f64, 1), fn_engine.completion().as_number());
+}
+
+test "engine: parser synthetic bindings do not persist as globals" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try engine.run("var a; [a] = [1]; a");
+    try std.testing.expectEqual(@as(f64, 1), engine.completion().as_number());
+    try std.testing.expect(engine.globals.get(" d0") == null);
+
+    try engine.run("let {x} = {x: 2}; x");
+    try std.testing.expectEqual(@as(f64, 2), engine.completion().as_number());
+    try std.testing.expect(engine.globals.get(" d0") == null);
 }
 
 test "engine: assignment as a value keeps its result (discard optimization is safe)" {
@@ -3466,27 +3521,27 @@ test "register backend: a named generator and an async function declaration matc
     );
 }
 
-test "register backend: use-before-declaration errors identically (no var hoisting)" {
+test "register backend: top-level script var hoisting matches the oracle" {
     const ta = std.testing.allocator;
-    // The subset declares a var at its point in the source - it does NOT hoist. A use BEFORE
-    // the declaration resolves PAST the local (it is not yet in scope) to a global, which is
-    // not defined: a ReferenceError on BOTH backends. The register backend pre-reserves the
-    // var's frame slot at scope entry (the perf fix that keeps a loop's cond/update temps off a
-    // body var), but keeps that slot INVISIBLE to name resolution until the declaration, so the
-    // forward reference still misses it - identical to the stack oracle.
-    const forward = [_][]const u8{
-        "y; var y = 1;", // a bare forward reference
-        "var a = b; var b = 2;", // an initializer forward-references a later var
-        "if (1) { c; } var c = 3;", // a forward reference from inside a block
-        "for (var i = 0; i < 1; i = i + 1) { d; var d = 4; }", // a loop body, before its var
+    // Top-level script vars are predeclared to undefined before the body runs. Initializers
+    // still execute at their declaration point, and duplicate vars keep one binding.
+    const cases = [_][]const u8{
+        "y; var y = 1;",
+        "var a = b; var b = 2; a",
+        "if (1) { c; } var c = 3;",
+        "for (var i = 0; i < 1; i = i + 1) { d; var d = 4; }",
+        "if (x !== undefined) { throw 1; } var x = true; x",
+        "if (x !== undefined) { throw 1; } var x = true; function f(){} x",
+        "function f(){return 1;} var f; f()",
     };
-    for (forward) |src| {
+    for (cases) |src| {
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
-        try std.testing.expectError(error.ReferenceError, oracle.run_script(src));
+        try oracle.run_script(src);
         var reg = try Engine.init(ta);
         defer reg.deinit();
-        try std.testing.expectError(error.ReferenceError, reg.run_register(src));
+        try reg.run_register(src);
+        try expect_same_completion(oracle.completion(), reg.completion());
     }
     // `typeof x` on an unresolvable identifier does NOT throw - typeof of an unresolvable
     // reference is "undefined" - so it diverges from a bare forward reference, on both backends.
@@ -3516,14 +3571,16 @@ test "register backend: var x = x resolves x to the outer/global (declare-after-
         try std.testing.expectEqual(@as(f64, 9), reg.completion().as_number());
         try expect_same_completion(oracle.completion(), reg.completion());
     }
-    // With NO outer x, the RHS forward reference is unresolved: a ReferenceError on both.
+    // With NO outer x, the RHS reads the hoisted script binding's initial undefined.
     {
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
-        try std.testing.expectError(error.ReferenceError, oracle.run_script("var z = z; z"));
+        try oracle.run_script("var z = z; z");
         var reg = try Engine.init(ta);
         defer reg.deinit();
-        try std.testing.expectError(error.ReferenceError, reg.run_register("var z = z; z"));
+        try reg.run_register("var z = z; z");
+        try expect_same_completion(oracle.completion(), reg.completion());
+        try std.testing.expect(oracle.completion().is(.undef));
     }
 }
 
