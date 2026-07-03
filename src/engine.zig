@@ -1114,6 +1114,11 @@ test "engine: array literal, indexing, length, and string length" {
     for (want, 0..) |w, i| try std.testing.expectEqualStrings(w, engine.console.items[i]);
 }
 
+test "engine: non-ascii identifier bytes bind and load" {
+    const ta = std.testing.allocator;
+    try expect_fn_num(ta, "var \xc2\xb5s = 4; var \xe2\x84\x98 = 5; \xc2\xb5s + \xe2\x84\x98", 9);
+}
+
 test "engine: arrow IIFE, params, and a closure capturing an outer local" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);

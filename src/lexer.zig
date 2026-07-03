@@ -156,11 +156,15 @@ const Lexer = struct {
     }
 
     fn is_ident_start(c: u8) bool {
-        return std.ascii.isAlphabetic(c) or c == '_' or c == '$';
+        return std.ascii.isAlphabetic(c) or c == '_' or c == '$' or is_non_ascii_ident_byte(c);
     }
 
     fn is_ident_part(c: u8) bool {
-        return std.ascii.isAlphanumeric(c) or c == '_' or c == '$';
+        return std.ascii.isAlphanumeric(c) or c == '_' or c == '$' or is_non_ascii_ident_byte(c);
+    }
+
+    fn is_non_ascii_ident_byte(c: u8) bool {
+        return c >= 0x80;
     }
 
     fn next(self: *Lexer) Error!Token {
@@ -967,6 +971,20 @@ test "tokenize maps punctuation and keywords" {
     };
     try std.testing.expectEqual(want.len, tokens.len);
     for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+}
+
+test "tokenize accepts non-ascii identifier bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tokens = try tokenize(a, "var \xc2\xb5s = 1; \xe2\x84\x98 = \xc2\xb5s;");
+    const want = [_]TokenKind{
+        .kw_var, .ident, .assign, .number, .semicolon, .ident, .assign, .ident, .semicolon, .eof,
+    };
+    try std.testing.expectEqual(want.len, tokens.len);
+    for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+    try std.testing.expectEqualStrings("\xc2\xb5s", tokens[1].text);
+    try std.testing.expectEqualStrings("\xe2\x84\x98", tokens[5].text);
 }
 
 test "tokenize maps the exception/oop/switch keywords, and this vs true" {
