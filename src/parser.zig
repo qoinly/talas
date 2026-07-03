@@ -1563,6 +1563,7 @@ const Parser = struct {
                 try args.append(self.arena, try self.parse_expr(depth + 1));
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
+                if (self.peek().kind == .rparen) break;
             }
         }
         _ = try self.expect(.rparen);
@@ -1610,6 +1611,7 @@ const Parser = struct {
                 }
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
+                if (self.peek().kind == .rbracket) break;
             }
         }
         _ = try self.expect(.rbracket);
@@ -1813,7 +1815,12 @@ const Parser = struct {
             if (self.tokens[p].kind != .ident) return false;
             p += 1;
             switch (self.tokens[p].kind) {
-                .comma => p += 1,
+                .comma => {
+                    p += 1;
+                    if (self.tokens[p].kind == .rparen) {
+                        return self.tokens[p + 1].kind == .arrow;
+                    }
+                },
                 .rparen => return self.tokens[p + 1].kind == .arrow,
                 else => return false,
             }
@@ -1835,6 +1842,7 @@ const Parser = struct {
                 try self.parse_one_param(&params, prologue);
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
+                if (self.peek().kind == .rparen) break;
             }
         }
         _ = try self.expect(.rparen);
@@ -2255,6 +2263,47 @@ test "parse array literal and index" {
     try std.testing.expect(expr.* == .index);
     try std.testing.expect(expr.index.object.* == .array);
     try std.testing.expectEqual(@as(usize, 2), expr.index.object.array.len);
+}
+
+test "parse trailing commas in arrays calls and params" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const array = (try parse(a, try lexer.tokenize(a, "[1, 2, ]")))[0].expr;
+    try std.testing.expect(array.* == .array);
+    try std.testing.expectEqual(@as(usize, 2), array.array.len);
+
+    const call = (try parse(a, try lexer.tokenize(a, "f(a,)(b,)")))[0].expr;
+    try std.testing.expect(call.* == .call);
+    try std.testing.expectEqual(@as(usize, 1), call.call.args.len);
+    try std.testing.expect(call.call.callee.* == .call);
+    try std.testing.expectEqual(@as(usize, 1), call.call.callee.call.args.len);
+
+    const new_expr = (try parse(a, try lexer.tokenize(a, "new C(a,)")))[0].expr;
+    try std.testing.expect(new_expr.* == .new_);
+    try std.testing.expectEqual(@as(usize, 1), new_expr.new_.args.len);
+
+    const fn_decl = (try parse(a, try lexer.tokenize(a, "function f(a,){}")))[0];
+    try std.testing.expect(fn_decl == .fn_decl);
+    try std.testing.expectEqual(@as(usize, 1), fn_decl.fn_decl.params.len);
+
+    const arrow = (try parse(a, try lexer.tokenize(a, "(a,) => a")))[0].expr;
+    try std.testing.expect(arrow.* == .arrow);
+    try std.testing.expectEqual(@as(usize, 1), arrow.arrow.params.len);
+}
+
+test "parse rejects lone commas in arrays calls and params" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectError(error.UnexpectedToken, parse(a, try lexer.tokenize(a, "[,]")));
+    try std.testing.expectError(error.UnexpectedToken, parse(a, try lexer.tokenize(a, "f(,)")));
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        parse(a, try lexer.tokenize(a, "function f(,){}")),
+    );
 }
 
 test "parse rejects an array literal past the element cap" {
