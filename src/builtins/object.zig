@@ -111,6 +111,7 @@ fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
     // the atom table.
     const ck = (to_property_key(host, common.arg_at(args, 0), false) catch
         return Value.from_bool(false)) orelse return Value.from_bool(false);
+    if (this.is(.native)) return Value.from_bool(native_virtual_key(ck));
     if (this.is(.array)) {
         return Value.from_bool(array_has_own_key(host, this.as(value.Array), ck));
     }
@@ -118,6 +119,13 @@ fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const key = (coerced_key_id(host, ck, false) catch
         return Value.from_bool(false)) orelse return Value.from_bool(false);
     return Value.from_bool(abstract_ops.has_own_property(obj, key)); // sec.7.3.13
+}
+
+fn native_virtual_key(key: CoercedKey) bool {
+    return switch (key) {
+        .id => false,
+        .name => |name| std.mem.eql(u8, name, "length") or std.mem.eql(u8, name, "name"),
+    };
 }
 
 // The `[object Tag]` body of Object.prototype.toString for `this`. The builtin tag is read
@@ -234,6 +242,12 @@ fn object_property_is_enumerable(ctx: *anyopaque, this: Value, args: []const Val
             "Object.prototype.propertyIsEnumerable called on null or undefined",
         );
         return Value.undef;
+    }
+    if (this.is(.native)) {
+        const ck = (to_property_key(host, common.arg_at(args, 0), false) catch
+            return Value.from_bool(false)) orelse return Value.from_bool(false);
+        _ = ck; // ToPropertyKey runs for side effects; native virtual props are non-enumerable.
+        return Value.from_bool(false);
     }
     const obj = reflect_object(this) orelse return Value.from_bool(false);
     const ck = (to_property_key(host, common.arg_at(args, 0), false) catch
@@ -404,6 +418,16 @@ fn object_lookup_setter(ctx: *anyopaque, this: Value, args: []const Value) Value
 pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
+    try heap.register_native_meta(&object_has_own, "hasOwnProperty", 1);
+    try heap.register_native_meta(&object_to_string, "toString", 0);
+    try heap.register_native_meta(&object_to_locale_string, "toLocaleString", 0);
+    try heap.register_native_meta(&object_value_of, "valueOf", 0);
+    try heap.register_native_meta(&object_is_prototype_of, "isPrototypeOf", 1);
+    try heap.register_native_meta(&object_property_is_enumerable, "propertyIsEnumerable", 1);
+    try heap.register_native_meta(&object_define_getter, "__defineGetter__", 2);
+    try heap.register_native_meta(&object_define_setter, "__defineSetter__", 2);
+    try heap.register_native_meta(&object_lookup_getter, "__lookupGetter__", 1);
+    try heap.register_native_meta(&object_lookup_setter, "__lookupSetter__", 1);
     try p.set_named(heap, "hasOwnProperty", Value.from_native(&object_has_own));
     try p.set_named(heap, "toString", Value.from_native(&object_to_string));
     try p.set_named(heap, "toLocaleString", Value.from_native(&object_to_locale_string));
@@ -461,6 +485,18 @@ fn object_array_of(heap: *gc.Heap, items: []Value) Value {
         return Value.undef;
     };
     return Value.ref(arr);
+}
+
+fn native_virtual_names(host: *Host) Value {
+    const items = host.heap.gpa.alloc(Value, 2) catch return Value.undef;
+    var built: u32 = 0;
+    inline for (.{ "length", "name" }, 0..) |name, i| {
+        const s = value.new_string(host.heap, name) catch
+            return object_unwind(host.heap, items, built);
+        items[i] = Value.ref(s);
+        built += 1;
+    }
+    return object_array_of(host.heap, items);
 }
 
 // Drop the first `built` elements of a partly-filled items slice and free it, returning
@@ -610,6 +646,9 @@ fn object_string_keys(host: *Host, arg: Value, with_length: bool) Value {
     // getOwnPropertyNames (with_length) reports every own key; keys reports enumerable only. A
     // plain object or a function (its own-property object) takes the named-key path.
     if (reflect_object(arg) != null) return object_own_keys(host, arg, !with_length);
+    if (arg.is(.native)) {
+        return if (with_length) native_virtual_names(host) else object_empty_array(host.heap);
+    }
     const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
     if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
     const n: u32 = @intCast(indexed);
@@ -1404,6 +1443,56 @@ fn string_own_descriptors(host: *Host, s: *value.String) Value {
     return Value.ref(out);
 }
 
+fn native_virtual_descriptor(host: *Host, fn_ptr: value.NativeFn, key: CoercedKey) gc.Error!?Value {
+    const name = switch (key) {
+        .id => return null,
+        .name => |n| n,
+    };
+    if (std.mem.eql(u8, name, "length")) {
+        const meta = host.heap.native_metadata(fn_ptr);
+        return try object_descriptor_of(
+            host,
+            Value.num(if (meta) |m| m.length else 0),
+            value.attr_configurable,
+        );
+    }
+    if (std.mem.eql(u8, name, "name")) {
+        const meta = host.heap.native_metadata(fn_ptr);
+        const text = if (meta) |m| m.name else "";
+        const s = try value.new_string(host.heap, text);
+        const desc = object_descriptor_of(host, Value.ref(s), value.attr_configurable) catch |err| {
+            gc.drop(host.heap, Value.ref(s));
+            return err;
+        };
+        gc.drop(host.heap, Value.ref(s));
+        return desc;
+    }
+    return null;
+}
+
+fn native_virtual_descriptors(host: *Host, fn_ptr: value.NativeFn) Value {
+    const out = value.new_object(host.heap) catch return Value.undef;
+    inline for (.{ "length", "name" }) |name| {
+        const ck: CoercedKey = .{ .name = name };
+        const desc = (native_virtual_descriptor(host, fn_ptr, ck) catch {
+            gc.drop(host.heap, Value.ref(out));
+            return Value.undef;
+        }) orelse unreachable;
+        const key = host.heap.atoms.intern(host.heap.gpa, name) catch {
+            gc.drop(host.heap, desc);
+            gc.drop(host.heap, Value.ref(out));
+            return Value.undef;
+        };
+        out.set(host.heap, key, desc) catch {
+            gc.drop(host.heap, desc);
+            gc.drop(host.heap, Value.ref(out));
+            return Value.undef;
+        };
+    }
+    assert(out.header.ref_count == 1);
+    return Value.ref(out);
+}
+
 /// Object.getOwnPropertyDescriptor(o, key): for an own data property, a fresh descriptor
 /// {value, writable, enumerable, configurable} reporting the key's real attribute bits;
 /// undefined when the key is not an own property.
@@ -1431,6 +1520,10 @@ fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Val
         const desc = string_descriptor_of(host, o.as(value.String), ck) catch return Value.undef;
         return desc orelse Value.undef;
     }
+    if (o.is(.native)) {
+        const desc = native_virtual_descriptor(host, o.as_native(), ck) catch return Value.undef;
+        return desc orelse Value.undef;
+    }
     // ToObject for the read: a plain object reads its own slots, a function its own-property
     // object; a primitive (or undefined top-level `this`) has no readable own data property here.
     const obj = reflect_object(o) orelse return Value.undef;
@@ -1456,6 +1549,7 @@ fn object_get_own_descriptors(ctx: *anyopaque, _: Value, args: []const Value) Va
         return Value.undef;
     }
     if (a0.is(.string)) return string_own_descriptors(host, a0.as(value.String));
+    if (a0.is(.native)) return native_virtual_descriptors(host, a0.as_native());
     if (!a0.is(.object)) {
         const empty = value.new_object(host.heap) catch return Value.undef;
         return Value.ref(empty);
@@ -1509,6 +1603,7 @@ fn object_has_own_static(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const ck = (to_property_key(host, common.arg_at(args, 1), false) catch
         return Value.from_bool(false)) orelse return Value.from_bool(false);
     if (o.is(.array)) return Value.from_bool(array_has_own_key(host, o.as(value.Array), ck));
+    if (o.is(.native)) return Value.from_bool(native_virtual_key(ck));
     const obj = reflect_object(o) orelse return Value.from_bool(false);
     const key = (coerced_key_id(host, ck, false) catch
         return Value.from_bool(false)) orelse return Value.from_bool(false);
@@ -2157,6 +2252,39 @@ test "property attributes: the defineProperty/freeze/seal battery matches the or
         .{ "var p={};Object.defineProperty(p,\"x\",{value:1,writable:false});" ++
             "var o=Object.create(p);o.x=2;String(o.x)", "1" },
         .{ "var p={};p.x=1;var o=Object.create(p);o.x=2;String(o.x)+\",\"+String(p.x)", "2,1" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object prototype native function metadata matches both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "Object.prototype.propertyIsEnumerable.name", "propertyIsEnumerable" },
+        .{ "String(Object.prototype.propertyIsEnumerable.length)", "1" },
+        .{ "String(Object.prototype.toString.name)+':'+" ++
+            "String(Object.prototype.toString.length)", "toString:0" },
+        .{ "String(Object.prototype.propertyIsEnumerable.hasOwnProperty('length'))", "true" },
+        .{ "String(Object.hasOwn(Object.prototype.propertyIsEnumerable,'length'))", "true" },
+        .{ "String(Object.prototype.propertyIsEnumerable." ++
+            "propertyIsEnumerable('length'))", "false" },
+        .{ "String('length' in Object.prototype.propertyIsEnumerable)+':'+String(" ++
+            "'name' in Object.prototype.propertyIsEnumerable)", "true:true" },
+        .{ "String('call' in Object.prototype.propertyIsEnumerable)", "true" },
+        .{ "String(Symbol.hasInstance in Object.prototype.propertyIsEnumerable)", "true" },
+        .{ "String(Object.keys(Object.prototype.propertyIsEnumerable).length)", "0" },
+        .{ "String(Object.getOwnPropertyNames(" ++
+            "Object.prototype.propertyIsEnumerable))", "length,name" },
+        .{ "var d=Object.getOwnPropertyDescriptor(" ++
+            "Object.prototype.propertyIsEnumerable,'length');" ++
+            "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+':'+String(" ++
+            "d.configurable)", "1:false:false:true" },
+        .{ "var d=Object.getOwnPropertyDescriptor(" ++
+            "Object.prototype.propertyIsEnumerable,'name');" ++
+            "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+':'+String(" ++
+            "d.configurable)", "propertyIsEnumerable:false:false:true" },
+        .{ "var ds=Object.getOwnPropertyDescriptors(Object.prototype.propertyIsEnumerable);" ++
+            "String(ds.length.value)+':'+String(ds.name.value)", "1:propertyIsEnumerable" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

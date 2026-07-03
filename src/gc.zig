@@ -112,6 +112,15 @@ pub const PendingFinalizer = struct {
     held: Value,
 };
 
+pub const NativeMeta = struct {
+    name: []const u8,
+    length: f64,
+};
+
+fn native_key(fn_ptr: value.NativeFn) usize {
+    return @intFromPtr(fn_ptr);
+}
+
 pub const Heap = struct {
     gpa: std.mem.Allocator,
     // The interned property-key table (engine-durable, NOT GC-managed). Hung off the
@@ -149,6 +158,9 @@ pub const Heap = struct {
     // external roots the collector never decrefs, so a held proto survives collection.
     kind_proto: [@typeInfo(value.Kind).@"enum".fields.len]?*value.Object =
         .{null} ** @typeInfo(value.Kind).@"enum".fields.len,
+    // Static metadata for native function values. Names are code-owned literals; the table
+    // lets compact native Value slots answer `name`/`length` without boxing every function.
+    native_meta: std.AutoHashMapUnmanaged(usize, NativeMeta) = .{},
     list: ?*GCHeader = null,
     weak_list: ?*value.WeakRef = null,
     // Every FinalizationRegistry, threaded so a freed object can find the cells
@@ -171,6 +183,25 @@ pub const Heap = struct {
 
     pub fn init(gpa: std.mem.Allocator) Heap {
         return .{ .gpa = gpa };
+    }
+
+    pub fn register_native_meta(
+        self: *Heap,
+        fn_ptr: value.NativeFn,
+        name: []const u8,
+        length: f64,
+    ) !void {
+        assert(name.len > 0);
+        assert(length >= 0);
+        try self.native_meta.put(
+            self.gpa,
+            native_key(fn_ptr),
+            .{ .name = name, .length = length },
+        );
+    }
+
+    pub fn native_metadata(self: *const Heap, fn_ptr: value.NativeFn) ?NativeMeta {
+        return self.native_meta.get(native_key(fn_ptr));
     }
 
     /// Live USER cells: the total minus internal cells - the shape cells (root + shared
@@ -254,6 +285,7 @@ pub const Heap = struct {
         self.symbol_registry.deinit(self.gpa);
         self.symbol_keys.map.deinit(self.gpa);
         self.symbol_keys.symbols.deinit(self.gpa);
+        self.native_meta.deinit(self.gpa);
         self.atoms.deinit(self.gpa);
     }
 

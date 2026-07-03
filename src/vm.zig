@@ -1269,9 +1269,14 @@ pub const Vm = struct {
             // not a constructor with its own prototype). Everything else falls through.
             .native => {
                 if (self.is_named(ic.atom, "name")) {
-                    return self.push(Value.ref(try value.new_string(self.heap, "")));
+                    const meta = self.heap.native_metadata(obj.as_native());
+                    const name = if (meta) |m| m.name else "";
+                    return self.push(Value.ref(try value.new_string(self.heap, name)));
                 }
-                if (self.is_length(ic.atom)) return self.push(Value.num(0));
+                if (self.is_length(ic.atom)) {
+                    const meta = self.heap.native_metadata(obj.as_native());
+                    return self.push(Value.num(if (meta) |m| m.length else 0));
+                }
                 if (self.is_named(ic.atom, "prototype")) return self.push(Value.undef);
                 if (self.proto_lookup(.native, ic.atom)) |hit| {
                     return self.push(try self.proto_get(hit, obj));
@@ -1906,9 +1911,14 @@ pub const Vm = struct {
             },
             .native => {
                 if (self.is_named(atom, "name")) {
-                    return Value.ref(try value.new_string(self.heap, ""));
+                    const meta = self.heap.native_metadata(obj.as_native());
+                    const name = if (meta) |m| m.name else "";
+                    return Value.ref(try value.new_string(self.heap, name));
                 }
-                if (self.is_length(atom)) return Value.num(0);
+                if (self.is_length(atom)) {
+                    const meta = self.heap.native_metadata(obj.as_native());
+                    return Value.num(if (meta) |m| m.length else 0);
+                }
                 if (self.is_named(atom, "prototype")) return Value.undef;
                 if (self.proto_lookup(.native, atom)) |hit| return self.proto_get(hit, obj);
                 return Value.undef;
@@ -2305,6 +2315,9 @@ pub const Vm = struct {
             }
             return self.push(Value.from_bool(self.proto_lookup(.array, atom_id) != null));
         }
+        if (obj.is(.native)) {
+            return self.push(Value.from_bool(try self.native_has_property_key(key)));
+        }
         if (!obj.is(.object)) {
             self.err_message = "Cannot use 'in' operator on a non-object";
             return error.TypeError;
@@ -2314,6 +2327,32 @@ pub const Vm = struct {
         };
         const present = value.has_property(self.heap, obj.as(value.Object), atom_id);
         self.push(Value.from_bool(present));
+    }
+
+    fn native_has_property_key(self: *Vm, key: Value) Error!bool {
+        if (key.is(.string)) return self.native_has_property_name(key.as(value.String).bytes);
+        if (key.is(.symbol)) return self.native_has_property_symbol(key.as(value.Symbol));
+        if (key.is(.object)) {
+            const prim = try self.key_to_primitive(key);
+            defer gc.drop(self.heap, prim);
+            if (prim.is(.string)) return self.native_has_property_name(prim.as(value.String).bytes);
+            if (prim.is(.symbol)) return self.native_has_property_symbol(prim.as(value.Symbol));
+            const s = value.to_string(self.arena, prim) catch return error.OutOfMemory;
+            return self.native_has_property_name(s);
+        }
+        const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
+        return self.native_has_property_name(s);
+    }
+
+    fn native_has_property_name(self: *Vm, name: []const u8) bool {
+        if (std.mem.eql(u8, name, "length") or std.mem.eql(u8, name, "name")) return true;
+        const atom_id = self.heap.atoms.lookup(name) orelse return false;
+        return self.proto_lookup(.native, atom_id) != null;
+    }
+
+    fn native_has_property_symbol(self: *Vm, sym: *value.Symbol) bool {
+        const key = self.heap.symbol_keys.lookup(sym) orelse return false;
+        return self.proto_lookup(.native, key) != null;
     }
 
     // The interned atom for a property key, or null if the key was never interned (so it is the
