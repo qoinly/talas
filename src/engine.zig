@@ -4925,6 +4925,12 @@ test "classes: extends wires the prototype chain and super() runs the parent" {
             "9",
         },
         .{
+            "class A { constructor(){ this.a = 1; } }" ++
+                " class B extends A { b = 2; constructor(){ super(); this.c = this.b + 1; } }" ++
+                " var o = new B(); String(o.a) + String(o.b) + String(o.c)",
+            "123",
+        },
+        .{
             "class A { static s(){ return 3; } } class B extends A {}" ++
                 " var r = 'no'; try { B.s(); } catch (e) { r = e.name; } r",
             "TypeError",

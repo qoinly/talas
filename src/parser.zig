@@ -856,6 +856,17 @@ const Parser = struct {
         return f;
     }
 
+    // The statement index of a derived constructor body's own super() call
+    // (or the synthesized forward), searched at the top level only.
+    fn top_level_super(body: []const ast.Stmt) ?usize {
+        for (body, 0..) |stmt, i| {
+            if (stmt != .expr) continue;
+            const e = stmt.expr;
+            if (e.* == .super_call or e.* == .super_forward) return i;
+        }
+        return null;
+    }
+
     // The constructor function expression: the body's own constructor member,
     // or a default one; instance field initializers fold into the body in
     // source order.
@@ -869,24 +880,27 @@ const Parser = struct {
                 ctor_func = m.value.func;
             }
         }
-        var field_inits = try self.class_field_inits(cls);
+        const field_inits = try self.class_field_inits(cls);
         const derived = cls.heritage != null;
         const base = ctor_func orelse try self.default_ctor_func(cls, derived);
-        // Instance fields of a DERIVED class initialize after super() returns,
-        // inside the parent-call unlock; prepending them would trip the this
-        // TDZ. They stay folded only for a base class.
-        if (derived and field_inits.items.len > 0 and ctor_func != null) {
-            return error.UnexpectedToken; // residual until post-super field injection lands
-        }
-        if (field_inits.items.len == 0 and !derived) {
-            return self.new_expr(.{ .func = base });
+        if (field_inits.items.len == 0) {
+            if (!derived) return self.new_expr(.{ .func = base });
+            // An explicit derived ctor still needs the this-TDZ flag carried.
+            const f = try self.arena.create(ast.Expr.Func);
+            f.* = base.*;
+            f.is_derived_ctor = true;
+            return self.new_expr(.{ .func = f });
         }
         var body: std.ArrayList(ast.Stmt) = .empty;
-        if (derived and ctor_func == null) {
-            // Default derived ctor: super_forward first, then the field inits
-            // run with this unlocked.
-            try body.appendSlice(self.arena, base.body);
+        if (derived) {
+            // Instance fields of a DERIVED class initialize right after super()
+            // returns (the this-TDZ unlock): splice them behind the ctor body's
+            // top-level super statement (the default ctor's forward included).
+            // Fields with a super() nested in control flow stay residual.
+            const at = top_level_super(base.body) orelse return error.UnexpectedToken;
+            try body.appendSlice(self.arena, base.body[0 .. at + 1]);
             try body.appendSlice(self.arena, field_inits.items);
+            try body.appendSlice(self.arena, base.body[at + 1 ..]);
         } else {
             try body.appendSlice(self.arena, field_inits.items);
             try body.appendSlice(self.arena, base.body);
