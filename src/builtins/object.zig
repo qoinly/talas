@@ -247,8 +247,14 @@ fn object_property_is_enumerable(ctx: *anyopaque, this: Value, args: []const Val
     if (this.is(.native)) {
         const ck = (to_property_key(host, common.arg_at(args, 0), false) catch
             return Value.from_bool(false)) orelse return Value.from_bool(false);
-        _ = ck; // ToPropertyKey runs for side effects; native virtual props are non-enumerable.
-        return Value.from_bool(false);
+        const name = switch (ck) {
+            .id => return Value.from_bool(false),
+            .name => |n| n,
+        };
+        const prop = gc.Heap.native_prop_from_name(name) orelse return Value.from_bool(false);
+        const own = host.heap.native_override(this.as_native(), prop) orelse
+            return Value.from_bool(false);
+        return Value.from_bool(own.flags & value.attr_enumerable != 0);
     }
     const obj = reflect_object(this) orelse return Value.from_bool(false);
     const ck = (to_property_key(host, common.arg_at(args, 0), false) catch
@@ -495,12 +501,125 @@ fn native_virtual_names(host: *Host, fn_ptr: value.NativeFn) Value {
     if (n == 0) return object_empty_array(host.heap);
     const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
     var built: u32 = 0;
-    if (native_append_name(host, fn_ptr, .length, "length", items, &built) == null)
-        return object_unwind(host.heap, items, built);
-    if (native_append_name(host, fn_ptr, .name, "name", items, &built) == null)
-        return object_unwind(host.heap, items, built);
+    const props = native_ordered_props(host, fn_ptr);
+    for (props) |p| {
+        if (native_append_name(host, fn_ptr, p.prop, p.name, items, &built) == null)
+            return object_unwind(host.heap, items, built);
+    }
     assert(built == n);
     return object_array_of(host.heap, items);
+}
+
+const NativeNamedProp = struct {
+    prop: gc.NativeProp,
+    name: []const u8,
+};
+
+fn native_prop_order(host: *Host, fn_ptr: value.NativeFn, prop: gc.NativeProp) u64 {
+    if (host.heap.native_override(fn_ptr, prop)) |own| return own.order;
+    return switch (prop) {
+        .length => 0,
+        .name => 1,
+    };
+}
+
+fn native_ordered_props(host: *Host, fn_ptr: value.NativeFn) [2]NativeNamedProp {
+    const length = NativeNamedProp{ .prop = .length, .name = "length" };
+    const name = NativeNamedProp{ .prop = .name, .name = "name" };
+    if (native_prop_order(host, fn_ptr, .length) <= native_prop_order(host, fn_ptr, .name))
+        return .{ length, name };
+    return .{ name, length };
+}
+
+fn native_enum_count(host: *Host, fn_ptr: value.NativeFn) u32 {
+    var n: u32 = 0;
+    if (host.heap.native_override(fn_ptr, .length)) |own|
+        n += @intFromBool(own.flags & value.attr_enumerable != 0);
+    if (host.heap.native_override(fn_ptr, .name)) |own|
+        n += @intFromBool(own.flags & value.attr_enumerable != 0);
+    return n;
+}
+
+fn native_enum_names(host: *Host, fn_ptr: value.NativeFn) Value {
+    const n = native_enum_count(host, fn_ptr);
+    if (n == 0) return object_empty_array(host.heap);
+    const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+    var built: u32 = 0;
+    const props = native_ordered_props(host, fn_ptr);
+    for (props) |p| {
+        if (native_enum_name(host, fn_ptr, p.prop, p.name, items, &built) == null)
+            return object_unwind(host.heap, items, built);
+    }
+    assert(built == n);
+    return object_array_of(host.heap, items);
+}
+
+fn native_enum_name(
+    host: *Host,
+    fn_ptr: value.NativeFn,
+    prop: gc.NativeProp,
+    name: []const u8,
+    items: []Value,
+    built: *u32,
+) ?void {
+    const own = host.heap.native_override(fn_ptr, prop) orelse return;
+    if (own.flags & value.attr_enumerable == 0) return;
+    const s = value.new_string(host.heap, name) catch return null;
+    items[built.*] = Value.ref(s);
+    built.* += 1;
+}
+
+fn native_enum_values(host: *Host, fn_ptr: value.NativeFn) Value {
+    const n = native_enum_count(host, fn_ptr);
+    if (n == 0) return object_empty_array(host.heap);
+    const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+    var built: u32 = 0;
+    const props = native_ordered_props(host, fn_ptr);
+    for (props) |p| native_enum_value(host, fn_ptr, p.prop, items, &built);
+    assert(built == n);
+    return object_array_of(host.heap, items);
+}
+
+fn native_enum_value(
+    host: *Host,
+    fn_ptr: value.NativeFn,
+    prop: gc.NativeProp,
+    items: []Value,
+    built: *u32,
+) void {
+    const own = host.heap.native_override(fn_ptr, prop) orelse return;
+    if (own.flags & value.attr_enumerable == 0) return;
+    gc.dup(own.value);
+    items[built.*] = own.value;
+    built.* += 1;
+}
+
+fn native_enum_entries(host: *Host, fn_ptr: value.NativeFn) Value {
+    const n = native_enum_count(host, fn_ptr);
+    if (n == 0) return object_empty_array(host.heap);
+    const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+    var built: u32 = 0;
+    const props = native_ordered_props(host, fn_ptr);
+    for (props) |p| {
+        if (native_enum_entry(host, fn_ptr, p.prop, p.name, items, &built) == null)
+            return object_unwind(host.heap, items, built);
+    }
+    assert(built == n);
+    return object_array_of(host.heap, items);
+}
+
+fn native_enum_entry(
+    host: *Host,
+    fn_ptr: value.NativeFn,
+    prop: gc.NativeProp,
+    name: []const u8,
+    items: []Value,
+    built: *u32,
+) ?void {
+    const own = host.heap.native_override(fn_ptr, prop) orelse return;
+    if (own.flags & value.attr_enumerable == 0) return;
+    items[built.*] = object_entry_pair(host, name, own.value) orelse return null;
+    built.* += 1;
 }
 
 fn native_append_name(
@@ -666,7 +785,7 @@ fn object_string_keys(host: *Host, arg: Value, with_length: bool) Value {
     if (reflect_object(arg) != null) return object_own_keys(host, arg, !with_length);
     if (arg.is(.native)) {
         if (with_length) return native_virtual_names(host, arg.as_native());
-        return object_empty_array(host.heap);
+        return native_enum_names(host, arg.as_native());
     }
     const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
     if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
@@ -724,6 +843,7 @@ fn object_values(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     }
     const obj = reflect_object(arg) orelse {
+        if (arg.is(.native)) return native_enum_values(host, arg.as_native());
         const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
         if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
         const n: u32 = @intCast(indexed);
@@ -816,6 +936,7 @@ fn object_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     }
     const obj = reflect_object(arg) orelse {
+        if (arg.is(.native)) return native_enum_entries(host, arg.as_native());
         const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
         if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
         const n: u32 = @intCast(indexed);
@@ -1332,6 +1453,20 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
             .id => null,
             .name => |name| gc.Heap.native_prop_from_name(name),
         } orelse return object_return_self(args);
+        if (host.heap.native_override(o.as_native(), prop)) |own| {
+            if (!native_define_override(host, o.as_native(), prop, own, dd)) {
+                host.throw_error(.type_error, "Cannot redefine property");
+                return Value.undef;
+            }
+            return object_return_self(args);
+        }
+        if (!host.heap.native_prop_present(o.as_native(), prop)) {
+            if (!native_define_override(host, o.as_native(), prop, null, dd)) {
+                host.throw_error(.type_error, "Cannot redefine property");
+                return Value.undef;
+            }
+            return object_return_self(args);
+        }
         if (!native_descriptor_compatible(host, o.as_native(), prop, dd)) {
             host.throw_error(.type_error, "Cannot redefine property");
             return Value.undef;
@@ -1394,6 +1529,41 @@ fn native_descriptor_compatible(
             break :blk std.mem.eql(u8, dd.value.as(value.String).bytes, want);
         },
     };
+}
+
+fn native_override_flags(base: u8, dd: common.DataDescriptor) u8 {
+    assert(dd.present & ~value.attr_default == 0);
+    return (base & ~dd.present) | dd.flags;
+}
+
+fn native_define_override(
+    host: *Host,
+    fn_ptr: value.NativeFn,
+    prop: gc.NativeProp,
+    existing: ?gc.NativeOverride,
+    dd: common.DataDescriptor,
+) bool {
+    if (common.descriptor_is_accessor(dd)) return false;
+    if (existing) |own| {
+        const current_configurable = own.flags & value.attr_configurable != 0;
+        if (!current_configurable) {
+            if (dd.present & value.attr_configurable != 0 and
+                dd.flags & value.attr_configurable != 0) return false;
+            if (dd.present & value.attr_enumerable != 0 and
+                (dd.flags ^ own.flags) & value.attr_enumerable != 0) return false;
+            const current_writable = own.flags & value.attr_writable != 0;
+            if (!current_writable) {
+                if (dd.present & value.attr_writable != 0 and
+                    dd.flags & value.attr_writable != 0) return false;
+                if (dd.has_value and !abstract_ops.same_value(dd.value, own.value)) return false;
+            }
+        }
+    }
+    const base_flags = if (existing) |own| own.flags else 0;
+    const flags = native_override_flags(base_flags, dd);
+    const v = if (dd.has_value) dd.value else if (existing) |own| own.value else Value.undef;
+    host.heap.set_native_override(fn_ptr, prop, v, flags) catch return false;
+    return true;
 }
 
 // A fresh property descriptor for the slot value `v` with attribute bits `flags`. An ACCESSOR key
@@ -1506,6 +1676,9 @@ fn native_virtual_descriptor(host: *Host, fn_ptr: value.NativeFn, key: CoercedKe
         .name => |n| n,
     };
     const prop = gc.Heap.native_prop_from_name(name) orelse return null;
+    if (host.heap.native_override(fn_ptr, prop)) |own| {
+        return try object_descriptor_of(host, own.value, own.flags);
+    }
     if (!host.heap.native_prop_present(fn_ptr, prop)) return null;
     if (prop == .length) {
         const meta = host.heap.native_metadata(fn_ptr);

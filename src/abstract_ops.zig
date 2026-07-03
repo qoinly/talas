@@ -251,6 +251,7 @@ pub fn set_computed(host: *Host, target: Value, key: Value, v: Value) void {
         .object => store_object_keyed(host, target, key_id, v),
         .array => store_props_keyed(host, target, value.Kind.array, key_id, v),
         .closure => store_props_keyed(host, target, value.Kind.closure, key_id, v),
+        .native => store_native_keyed(host, target.as_native(), key_id, v),
         else => {
             host.throw_error(.type_error, "cannot set a property of this value");
         },
@@ -641,6 +642,20 @@ fn computed_key_id(host: *Host, key: Value) ?u32 {
     const id = host.heap.atoms.intern(host.heap.gpa, s) catch return null;
     assert(id & value.symbol_key_bit == 0);
     return id;
+}
+
+fn store_native_keyed(host: *Host, fn_ptr: value.NativeFn, key_id: u32, v: Value) void {
+    const prop = gc.Heap.native_prop_from_name(host.heap.atoms.name(key_id)) orelse {
+        host.throw_error(.type_error, "cannot set a property of this value");
+        return;
+    };
+    if (host.heap.native_override(fn_ptr, prop)) |own| {
+        if (own.flags & value.attr_writable != 0)
+            host.heap.set_native_override(fn_ptr, prop, v, own.flags) catch return;
+        return;
+    }
+    if (host.heap.native_prop_present(fn_ptr, prop)) return;
+    host.heap.set_native_override(fn_ptr, prop, v, value.attr_default) catch return;
 }
 
 fn store_object_keyed(host: *Host, target: Value, key_id: u32, v: Value) void {

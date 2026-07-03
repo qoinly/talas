@@ -2800,12 +2800,20 @@ pub const VmReg = struct {
             },
             .native => {
                 if (self.is_named(atom, "name")) {
+                    if (self.heap.native_override(obj.as_native(), .name)) |own| {
+                        gc.dup(own.value);
+                        return own.value;
+                    }
                     if (!self.heap.native_prop_present(obj.as_native(), .name)) return Value.undef;
                     const meta = self.heap.native_metadata(obj.as_native());
                     const name = if (meta) |m| m.name else "";
                     return Value.ref(try value.new_string(self.heap, name));
                 }
                 if (self.is_length(atom)) {
+                    if (self.heap.native_override(obj.as_native(), .length)) |own| {
+                        gc.dup(own.value);
+                        return own.value;
+                    }
                     if (!self.heap.native_prop_present(obj.as_native(), .length))
                         return Value.undef;
                     const meta = self.heap.native_metadata(obj.as_native());
@@ -2964,6 +2972,10 @@ pub const VmReg = struct {
             // not a constructor with its own prototype). Everything else falls through.
             .native => {
                 if (self.is_named(ic.atom, "name")) {
+                    if (self.heap.native_override(obj.as_native(), .name)) |own| {
+                        gc.dup(own.value);
+                        return own.value;
+                    }
                     if (!self.heap.native_prop_present(obj.as_native(), .name))
                         return Value.undef;
                     const meta = self.heap.native_metadata(obj.as_native());
@@ -2971,6 +2983,10 @@ pub const VmReg = struct {
                     return Value.ref(try value.new_string(self.heap, name));
                 }
                 if (self.is_length(ic.atom)) {
+                    if (self.heap.native_override(obj.as_native(), .length)) |own| {
+                        gc.dup(own.value);
+                        return own.value;
+                    }
                     if (!self.heap.native_prop_present(obj.as_native(), .length))
                         return Value.undef;
                     const meta = self.heap.native_metadata(obj.as_native());
@@ -3068,6 +3084,30 @@ pub const VmReg = struct {
                     return e;
                 };
                 return;
+            }
+            if (obj.is(.native)) {
+                const name = self.heap.atoms.name(ic.atom);
+                if (gc.Heap.native_prop_from_name(name)) |prop| {
+                    if (self.heap.native_override(obj.as_native(), prop)) |own| {
+                        if (own.flags & value.attr_writable != 0) {
+                            try self.heap.set_native_override(
+                                obj.as_native(),
+                                prop,
+                                v,
+                                own.flags,
+                            );
+                        }
+                        return;
+                    }
+                    if (self.heap.native_prop_present(obj.as_native(), prop)) return;
+                    try self.heap.set_native_override(
+                        obj.as_native(),
+                        prop,
+                        v,
+                        value.attr_default,
+                    );
+                    return;
+                }
             }
             self.err_message = std.fmt.allocPrint(
                 self.arena,
