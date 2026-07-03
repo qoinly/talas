@@ -48,6 +48,7 @@ pub const Op = enum(u8) {
     dstr_elem, // pop an opened source, push element[operand] (indexed or one step)
     dstr_rest, // pop an opened source, push the rest from element[operand]
     iter_step, // pop an index then an opened source, push a {value, done} step object
+    for_in_keys, // pop source, push a fresh array of enumerable string keys for `for-in`
     arr_push, // pop a value, append it to the array at the top of the stack
     arr_extend, // pop an iterable, splice its elements onto the array at the top
     delegate_open, // pop a yield* delegate, push its opened iterator state
@@ -165,6 +166,7 @@ pub const ROp = enum(u8) {
     r_dstr_elem, // reg[dst] = element[b] of the opened source reg[a]
     r_dstr_rest, // reg[dst] = the rest from element[b] of the opened source reg[a]
     r_iter_step, // reg[dst] = a {value, done} step of opened source reg[a] at index reg[b]
+    r_for_in_keys, // reg[dst] = a fresh array of enumerable string keys for reg[a]
     r_arr_push, // append reg[b] to the array reg[a]
     r_arr_extend, // splice iterable reg[b]'s elements onto the array reg[a]
     r_delegate_open, // reg[dst] = the opened delegate iterator state of reg[a]

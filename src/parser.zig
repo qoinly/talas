@@ -475,6 +475,20 @@ const Parser = struct {
                     .expr = try self.mk_set_prop(m.object, m.name, value),
                 }),
             },
+            .index => |ix| switch (kind) {
+                .declare => return error.UnexpectedToken,
+                .assign => {
+                    const lhs = try self.new_expr(.{ .index = ix });
+                    try out.append(self.arena, .{ .expr = try self.mk_store(lhs, value) });
+                },
+            },
+            .private_member => |m| switch (kind) {
+                .declare => return error.UnexpectedToken,
+                .assign => {
+                    const lhs = try self.new_expr(.{ .private_member = m });
+                    try out.append(self.arena, .{ .expr = try self.mk_store(lhs, value) });
+                },
+            },
             .nested => |sub| {
                 // Materialize the extracted sub-source into a fresh temp, then recurse.
                 const t = try self.synth_name();
@@ -538,6 +552,8 @@ const Parser = struct {
         switch (e.*) {
             .ident => |n| return .{ .ident = n },
             .member => |m| return .{ .member = m },
+            .index => |ix| return .{ .index = ix },
+            .private_member => |m| return .{ .private_member = m },
             .array, .object => return .{ .nested = try self.expr_to_pattern(e, depth + 1) },
             else => return error.UnexpectedToken,
         }
@@ -1213,6 +1229,7 @@ const Parser = struct {
     fn parse_for(self: *Parser) Error!ast.Stmt {
         _ = self.advance();
         _ = try self.expect(.lparen);
+        if (try self.parse_for_in()) |stmt| return stmt;
         if (try self.parse_for_of()) |stmt| return stmt;
         var init_stmt: ?*ast.Stmt = null;
         if (self.peek().kind != .semicolon) init_stmt = try self.parse_for_init();
@@ -1225,6 +1242,118 @@ const Parser = struct {
         _ = try self.expect(.rparen);
         const body = try self.parse_stmt_ptr();
         return .{ .for_ = .{ .init = init_stmt, .cond = cond, .update = update, .body = body } };
+    }
+
+    const ForInTarget = union(enum) {
+        ident: []const u8,
+        expr: *ast.Expr,
+        pattern: *const ast.Pattern,
+    };
+
+    fn parse_for_in(self: *Parser) Error!?ast.Stmt {
+        const save = self.pos;
+        const declares = self.peek().kind == .kw_var;
+        var target: ForInTarget = undefined;
+        if (declares) {
+            _ = self.advance();
+            switch (self.peek().kind) {
+                .ident => target = .{ .ident = self.advance().text },
+                .lbracket, .lbrace => {
+                    const pattern = self.parse_pattern(0) catch {
+                        self.pos = save;
+                        return null;
+                    };
+                    target = .{ .pattern = pattern };
+                },
+                else => {
+                    self.pos = save;
+                    return null;
+                },
+            }
+        } else {
+            const lhs = self.parse_postfix(0) catch {
+                self.pos = save;
+                return null;
+            };
+            if (self.peek().kind != .kw_in) {
+                self.pos = save;
+                return null;
+            }
+            switch (lhs.*) {
+                .ident, .member, .index, .private_member => {
+                    target = .{ .expr = lhs };
+                },
+                .array, .object => {
+                    target = .{ .pattern = try self.expr_to_pattern(lhs, 0) };
+                },
+                else => return error.UnexpectedToken,
+            }
+        }
+        if (self.peek().kind != .kw_in) {
+            self.pos = save;
+            return null;
+        }
+        _ = self.advance();
+        const source = try self.parse_expr(0);
+        _ = try self.expect(.rparen);
+        const body = try self.parse_stmt_ptr();
+        return try self.desugar_for_in(declares, target, source, body);
+    }
+
+    fn desugar_for_in(
+        self: *Parser,
+        declares: bool,
+        target: ForInTarget,
+        source: *ast.Expr,
+        body: *ast.Stmt,
+    ) Error!ast.Stmt {
+        var out: std.ArrayList(ast.Stmt) = .empty;
+        const keys = try self.synth_name();
+        try out.append(self.arena, .{ .var_decl = .{
+            .name = keys,
+            .value = try self.new_expr(.{ .for_in_keys = source }),
+        } });
+        const counter = try self.synth_name();
+        try out.append(self.arena, .{ .var_decl = .{
+            .name = counter,
+            .value = try self.mk_num(0),
+        } });
+        var loop: std.ArrayList(ast.Stmt) = .empty;
+        const key_at = try self.new_expr(.{ .index = .{
+            .object = try self.mk_ident(keys),
+            .key = try self.mk_ident(counter),
+        } });
+        const bump = try self.new_expr(.{ .binary = .{
+            .op = .add,
+            .left = try self.mk_ident(counter),
+            .right = try self.mk_num(1),
+        } });
+        switch (target) {
+            .ident => |name| if (declares) {
+                try loop.append(self.arena, .{ .var_decl = .{ .name = name, .value = key_at } });
+            } else {
+                try loop.append(self.arena, .{ .expr = try self.mk_assign(name, key_at) });
+            },
+            .expr => |expr| {
+                assert(!declares);
+                try loop.append(self.arena, .{ .expr = try self.mk_store(expr, key_at) });
+            },
+            .pattern => |pattern| {
+                const bind: BindKind = if (declares) .{ .declare = false } else .assign;
+                try self.desugar_pattern(&loop, bind, pattern, key_at, 0);
+            },
+        }
+        try loop.append(self.arena, .{ .expr = try self.mk_assign(counter, bump) });
+        try loop.append(self.arena, body.*);
+        const loop_body = try self.arena.create(ast.Stmt);
+        loop_body.* = .{ .block = loop.items };
+        const cond = try self.new_expr(.{ .binary = .{
+            .op = .lt,
+            .left = try self.mk_ident(counter),
+            .right = try self.mk_member(try self.mk_ident(keys), "length"),
+        } });
+        try out.append(self.arena, .{ .while_ = .{ .cond = cond, .body = loop_body } });
+        return .{ .block = out.items };
     }
 
     // `for ([var] TARGET of EXPR) BODY`, tried after `for (`; null (cursor

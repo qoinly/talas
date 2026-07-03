@@ -714,6 +714,11 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .for_in_keys => {
+                try self.exec_for_in_keys();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .arr_push => {
                 const v = self.pop();
                 const top = self.stack[self.sp - 1];
@@ -1948,6 +1953,18 @@ pub const Vm = struct {
         defer gc.drop(self.heap, index);
         assert(self.host.pending_error.is(.undef));
         const out = abstract_ops.iterate_step(self.host, state, index);
+        if (!self.host.pending_error.is(.undef)) {
+            gc.drop(self.heap, out);
+            return self.raise_pending();
+        }
+        self.push(out);
+    }
+
+    fn exec_for_in_keys(self: *Vm) Error!void {
+        const src = self.pop();
+        defer gc.drop(self.heap, src);
+        assert(self.host.pending_error.is(.undef));
+        const out = try abstract_ops.for_in_keys(self.host, src);
         if (!self.host.pending_error.is(.undef)) {
             gc.drop(self.heap, out);
             return self.raise_pending();

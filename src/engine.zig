@@ -4834,6 +4834,41 @@ test "for-of: iterates arrays, strings, generators, and map entries" {
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
 
+test "for-in: iterates enumerable string keys" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var s=''; for (var k in {a:1,b:2}) s+=k; s", "ab" },
+        .{ "var k; var s=''; for (k in {x:1,y:2}) s+=k; s", "xy" },
+        .{ "var s=''; for (var k in [10,20]) s+=k; s", "01" },
+        .{ "var s=''; for (var k in 'ab') s+=k; s", "01" },
+        .{ "var p={a:1}; var o=Object.create(p); o.b=2; var s=''; for(var k in o)s+=k; s", "ba" },
+        .{ "var t={}; var s=''; for (t.k in {a:1,b:2}) s+=t.k; s", "ab" },
+        .{ "var a=[]; var i=0; for (a[i++] in {x:1,y:2}) {} a.join(',')", "x,y" },
+        .{ "var s=''; for (var [k] in {ab:1,cd:2}) s+=k; s", "ac" },
+        .{ "var k=''; for ([k] in {xy:1}) {} k", "x" },
+        .{ "var a=[]; var i=0; for ([a[i++]] in {xy:1}) {} a.join(',')", "x" },
+        .{
+            "Number.prototype.fx=1; var s=''; for (var k in 3) s+=k;" ++
+                " delete Number.prototype.fx; s",
+            "fx",
+        },
+        .{
+            "var o={a:1}; Object.defineProperty(o,'z',{value:2,enumerable:false});" ++
+                " var s=''; for (var k in o) s+=k; s",
+            "a",
+        },
+        .{
+            "var p={a:1,b:2}; var o=Object.create(p);" ++
+                " Object.defineProperty(o,'a',{value:3,enumerable:false});" ++
+                " var s=''; for (var k in o) s+=k; s",
+            "b",
+        },
+        .{ "var s=''; for (var k in {a:1,b:2,c:3}) { if(k==='b') continue; s+=k; } s", "ac" },
+        .{ "var s=''; for (var k in {a:1,b:2,c:3}) { if(k==='b') break; s+=k; } s", "a" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
 test "spread: array literals splice iterables through the protocol" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{

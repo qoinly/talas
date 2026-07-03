@@ -57,6 +57,8 @@ pub const Expr = union(enum) {
     // One for-of step of an opened source at a counter index: yields a fresh
     // {value, done} result object whatever the mode (indexed or protocol).
     iter_step: *const StepAt,
+    // Snapshot the enumerable string keys for a `for-in` source into a fresh array.
+    for_in_keys: *Expr,
     // `...expr` inside an array literal: the element list splices the iterable
     // in place. Only the array-literal compiler consumes this node.
     spread: *Expr,
@@ -246,6 +248,8 @@ pub const Pattern = union(enum) {
     pub const Target = union(enum) {
         ident: []const u8,
         member: Expr.Member, // assignment LHS obj.name; the value is supplied at lowering
+        index: Expr.Index,
+        private_member: Expr.Member,
         nested: *const Pattern,
     };
 };

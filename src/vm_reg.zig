@@ -775,6 +775,20 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_for_in_keys => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const src = self.reg[base + i.a];
+                assert(self.host.pending_error.is(.undef));
+                const out = try abstract_ops.for_in_keys(self.host, src);
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, out);
+                    return self.raise_pending();
+                }
+                self.write(base + i.dst, out);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             // The array-literal append ops: push one value / splice one iterable
             // onto the array in reg[a]; a staged throw re-raises.
             .r_arr_push => {

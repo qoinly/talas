@@ -203,6 +203,7 @@ const BoxScan = struct {
                 try self.walk_expr(at.state, d + 1);
                 try self.walk_expr(at.index, d + 1);
             },
+            .for_in_keys => |src| try self.walk_expr(src, d + 1),
             .spread => |src| try self.walk_expr(src, d + 1),
             .super_call => |args| for (args) |a| try self.walk_expr(a, d + 1),
             .super_forward => |a| try self.walk_expr(a, d + 1),
@@ -254,6 +255,11 @@ const BoxScan = struct {
         switch (t) {
             .ident => |name| try self.on_assign(name),
             .member => |m| try self.walk_expr(m.object, d + 1),
+            .index => |ix| {
+                try self.walk_expr(ix.object, d + 1);
+                try self.walk_expr(ix.key, d + 1);
+            },
+            .private_member => |m| try self.walk_expr(m.object, d + 1),
             .nested => |p| try self.walk_pattern(p, d + 1),
         }
     }
@@ -458,6 +464,7 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         .dstr_rest => |at| references_arguments_expr(at.source, d + 1),
         .iter_step => |at| (try references_arguments_expr(at.state, d + 1)) or
             (try references_arguments_expr(at.index, d + 1)),
+        .for_in_keys => |src| references_arguments_expr(src, d + 1),
         .spread => |src| references_arguments_expr(src, d + 1),
         .class_expr => false, // a class body is its own function scope
         .super_call => |args| blk: {
@@ -1368,6 +1375,10 @@ const Compiler = struct {
                 try self.compile_expr(at.state, depth + 1);
                 try self.compile_expr(at.index, depth + 1);
                 try self.emit(.iter_step, 0);
+            },
+            .for_in_keys => |source| {
+                try self.compile_expr(source, depth + 1);
+                try self.emit(.for_in_keys, 0);
             },
             // A destructuring assignment is lowered to a block at statement position; a residual
             // one (used as a nested sub-expression value) has no codegen.
