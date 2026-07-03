@@ -1866,7 +1866,9 @@ const Parser = struct {
         if (self.peek().kind != .rbracket) {
             while (true) {
                 if (items.items.len >= limits.array_len_max) return error.TooManyElements;
-                if (self.peek().kind == .dotdotdot) {
+                if (self.peek().kind == .comma) {
+                    try items.append(self.arena, try self.new_expr(.undefined_));
+                } else if (self.peek().kind == .dotdotdot) {
                     _ = self.advance();
                     const inner = try self.parse_expr(depth + 1);
                     try items.append(self.arena, try self.new_expr(.{ .spread = inner }));
@@ -2581,12 +2583,11 @@ test "parse trailing commas in arrays calls and params" {
     try std.testing.expectEqual(@as(usize, 1), arrow.arrow.params.len);
 }
 
-test "parse rejects lone commas in arrays calls and params" {
+test "parse rejects lone commas in calls and params" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    try std.testing.expectError(error.UnexpectedToken, parse(a, try lexer.tokenize(a, "[,]")));
     try std.testing.expectError(error.UnexpectedToken, parse(a, try lexer.tokenize(a, "f(,)")));
     try std.testing.expectError(
         error.UnexpectedToken,
@@ -2657,6 +2658,22 @@ test "parse yield without an operand as undefined" {
         error.UnexpectedToken,
         parse(a, try lexer.tokenize(a, "function* g(){ yield /*\n*/ * [1]; }")),
     );
+}
+
+test "parse array literal elisions as undefined elements" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const program = try parse(a, try lexer.tokenize(a, "[, 1, ,]"));
+    try std.testing.expectEqual(@as(usize, 1), program.len);
+    try std.testing.expect(program[0] == .expr);
+    const expr = program[0].expr;
+    try std.testing.expect(expr.* == .array);
+    try std.testing.expectEqual(@as(usize, 3), expr.array.len);
+    try std.testing.expect(expr.array[0].* == .undefined_);
+    try std.testing.expect(expr.array[1].* == .number);
+    try std.testing.expect(expr.array[2].* == .undefined_);
 }
 
 test "parse rejects an array literal past the element cap" {

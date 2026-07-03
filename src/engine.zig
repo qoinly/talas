@@ -3971,6 +3971,11 @@ test "register backend: strings, objects, arrays, and property access match the 
         "var a = [10, 20, 30]; a.length", // array .length -> 3
         "var a = [10, 20, 30]; a[9]", // out-of-range index -> undefined
         "var a = [{v: 1}, {v: 2}, {v: 3}]; a[0].v + a[1].v + a[2].v", // array of objects -> 6
+        "var a = [, 10, ,]; a.length", // array elisions become undefined slots -> 3
+        "var a = [, 10, ,]; a[0]", // the leading elision reads as undefined
+        "var a = [1,]; a.length", // a trailing comma is still not an element -> 1
+        "var a = [1,,]; a.length", // one elision before the trailing comma -> 2
+        "var a = [,...[2]]; a[0]", // elision before spread still occupies one slot
         "var o = {a: 5}; var s = 0; for (var i = 0; i < 4; i = i + 1) s = s + o.a; s", // IC -> 20
     };
     for (scripts) |src| try expect_register_matches(ta, src);
