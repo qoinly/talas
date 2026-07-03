@@ -601,6 +601,15 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .private_has => {
+                const key = self.pop();
+                const obj = self.pop();
+                defer gc.drop(self.heap, obj);
+                defer gc.drop(self.heap, key);
+                self.push(Value.from_bool(abstract_ops.private_has(self.host, obj, key)));
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .super_forward => {
                 try self.exec_super_forward(frame);
                 inst = self.step(frame);

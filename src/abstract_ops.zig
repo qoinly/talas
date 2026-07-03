@@ -324,36 +324,50 @@ pub fn arguments_element_slice(
     return n;
 }
 
-/// The private-member brand check: resolve the parser-mangled hidden key on
-/// the receiver (an object walks its prototype chain; a closure - a class
-/// constructor holding static privates - reads its props). A receiver whose
-/// class never declared the name stages a REAL TypeError and returns null.
-pub fn private_brand(host: *Host, obj: Value, key: Value) ?u32 {
+/// No-throw private-name resolution on a receiver: a FIELD or a STATIC is an
+/// OWN key of the receiver (an object, or a class constructor's props); a
+/// METHOD/accessor found up the prototype chain counts only when the receiver
+/// itself carries the class's brand MARKER (an own hidden key the constructor
+/// defines) - so an object merely SHARING the prototype (Object.create) is not
+/// branded. Returns the key's atom, or null when the receiver is unbranded.
+pub fn private_lookup(host: *Host, obj: Value, key: Value) ?u32 {
     assert(key.is(.string));
     const bytes = key.as(value.String).bytes;
     assert(bytes.len > 2); // parser-mangled "\x00#N:name"
     assert(bytes[0] == 0);
-    const wrong = "cannot access a private member on an object whose class did not declare it";
     const holder: *value.Object = switch (obj.kind()) {
         .object => obj.as(value.Object),
-        .closure => obj.as(value.Closure).props orelse {
-            host.throw_error(.type_error, wrong);
-            return null;
-        },
-        else => {
-            host.throw_error(.type_error, wrong);
-            return null;
-        },
+        .closure => obj.as(value.Closure).props orelse return null,
+        else => return null,
     };
-    const atom = host.heap.atoms.lookup(bytes) orelse {
-        host.throw_error(.type_error, wrong);
-        return null;
-    };
-    if (!value.has_property(host.heap, holder, atom)) {
-        host.throw_error(.type_error, wrong);
-        return null;
-    }
+    const atom = host.heap.atoms.lookup(bytes) orelse return null;
+    if (holder.shape.find_slot(atom) != null) return atom;
+    if (value.object_proto_lookup(host.heap, holder, atom) == null) return null;
+    const colon = std.mem.indexOfScalar(u8, bytes, ':') orelse return null;
+    const marker = host.heap.atoms.lookup(bytes[0 .. colon + 1]) orelse return null;
+    if (holder.shape.find_slot(marker) == null) return null;
     return atom;
+}
+
+/// The brand test `#name in obj`: never a throw.
+pub fn private_has(host: *Host, obj: Value, key: Value) bool {
+    assert(key.is(.string));
+    assert(host.pending_error.is(.undef));
+    return private_lookup(host, obj, key) != null;
+}
+
+/// The private-member brand CHECK: an unbranded receiver stages a REAL
+/// TypeError and returns null.
+pub fn private_brand(host: *Host, obj: Value, key: Value) ?u32 {
+    assert(key.is(.string));
+    assert(host.pending_error.is(.undef));
+    return private_lookup(host, obj, key) orelse {
+        host.throw_error(
+            .type_error,
+            "cannot access a private member on an object whose class did not declare it",
+        );
+        return null;
+    };
 }
 
 fn stash_super(host: *Host, clo: *value.Closure, parent: Value) void {

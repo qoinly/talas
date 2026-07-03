@@ -5025,6 +5025,28 @@ test "classes: private fields, methods, accessors, statics, and the brand" {
                 " var r = 'no'; try { new C().write({}); } catch (e) { r = e.name; } r",
             "TypeError",
         },
+        .{
+            "class C { #m(){ return 1; } probe(o){ return #m in o; } }" ++
+                " var c = new C(); var fake = Object.create(C.prototype);" ++
+                " String(c.probe(c)) + String(c.probe(fake))",
+            "truefalse",
+        },
+        .{
+            "class C { #m(){ return 1; } read(o){ return o.#m(); } }" ++
+                " var fake = Object.create(C.prototype);" ++
+                " var r = 'no'; try { new C().read(fake); } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+        .{
+            "class C { #v = 10; #m(a){ return this.#v + a; } call(){ return this.#m(5); } }" ++
+                " String(new C().call())",
+            "15",
+        },
+        .{
+            "class C { #x = 1; #m(){ return this.#x + 1; } y = this.#m(); }" ++
+                " String(new C().y)",
+            "2",
+        },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }

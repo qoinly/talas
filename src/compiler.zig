@@ -167,6 +167,7 @@ const BoxScan = struct {
                 try self.walk_expr(sp.object, d + 1);
                 try self.walk_expr(sp.value, d + 1);
             },
+            .private_has => |m| try self.walk_expr(m.object, d + 1),
             .index => |x| {
                 try self.walk_expr(x.object, d + 1);
                 try self.walk_expr(x.key, d + 1);
@@ -424,6 +425,7 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         .private_member => |m| references_arguments_expr(m.object, d + 1),
         .private_set => |sp| (try references_arguments_expr(sp.object, d + 1)) or
             (try references_arguments_expr(sp.value, d + 1)),
+        .private_has => |m| references_arguments_expr(m.object, d + 1),
         .index => |x| (try references_arguments_expr(x.object, d + 1)) or
             (try references_arguments_expr(x.key, d + 1)),
         .call => |c| blk: {
@@ -1296,6 +1298,11 @@ const Compiler = struct {
                 try self.compile_expr(sp.value, depth + 1);
                 try self.emit(.private_set, 0);
             },
+            .private_has => |m| {
+                try self.compile_expr(m.object, depth + 1);
+                try self.emit(.make_string, try self.add_constant(.{ .bytes = m.name }));
+                try self.emit(.private_has, 0);
+            },
             .set_index => |si| {
                 try self.compile_expr(si.object, depth + 1);
                 try self.compile_expr(si.key, depth + 1);
@@ -1376,6 +1383,16 @@ const Compiler = struct {
                     try self.emit(.dup, 0);
                     try self.compile_expr(x.key, depth + 1);
                     try self.emit(.get_index, 0);
+                    for (c.args) |arg| try self.compile_expr(arg, depth + 1);
+                    try self.emit(.call_method, @intCast(c.args.len));
+                } else if (c.callee.* == .private_member) {
+                    // Private method call obj.#m(): the receiver is `this`,
+                    // dup'd under the brand-checked read.
+                    const m = c.callee.private_member;
+                    try self.compile_expr(m.object, depth + 1);
+                    try self.emit(.dup, 0);
+                    try self.emit(.make_string, try self.add_constant(.{ .bytes = m.name }));
+                    try self.emit(.private_get, 0);
                     for (c.args) |arg| try self.compile_expr(arg, depth + 1);
                     try self.emit(.call_method, @intCast(c.args.len));
                 } else {

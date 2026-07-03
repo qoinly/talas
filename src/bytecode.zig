@@ -62,6 +62,7 @@ pub const Op = enum(u8) {
     super_get, // pop the key; read it off the frame's home-object prototype chain
     private_get, // pop key then obj; brand-check the private key, push the property value
     private_set, // pop value, key, obj; brand-check, store, push the value as the result
+    private_has, // pop key then obj; push whether obj carries the private brand
     init_accessor, // pop fn, key; merge into the accessor at [key] on the object at the top
     //              (operand: 0 = getter half, 1 = setter half)
     make_closure, // operand: proto index -> pop captures, push a closure
@@ -178,6 +179,7 @@ pub const ROp = enum(u8) {
     r_super_get, // reg[dst] = the home-object prototype's property at key reg[a]
     r_private_get, // reg[dst] = brand-checked private read of reg[a] at key reg[b]
     r_private_set, // brand-checked private store reg[dst][reg[a]] = reg[b] (dst is READ)
+    r_private_has, // reg[dst] = whether reg[a] carries the private brand for key reg[b]
     r_define_index, // DEFINE reg[dst][reg[a]] = reg[b] (a literal's computed entry)
     r_init_getter, // merge reg[b] as the getter of accessor reg[dst][reg[a]]
     r_init_setter, // merge reg[b] as the setter of accessor reg[dst][reg[a]]

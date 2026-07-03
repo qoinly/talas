@@ -871,6 +871,18 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_private_has => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const branded = abstract_ops.private_has(
+                    self.host,
+                    self.reg[base + i.a],
+                    self.reg[base + i.b],
+                );
+                self.write(base + i.dst, Value.from_bool(branded));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_class_method, .r_class_getter, .r_class_setter => |op| {
                 const i = code[ip];
                 self.fuel -|= 1;

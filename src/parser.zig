@@ -582,7 +582,12 @@ const Parser = struct {
         }
         _ = try self.expect(.rbrace);
         const cls = try self.arena.create(ast.Expr.Class);
-        cls.* = .{ .name = name, .heritage = heritage, .members = members.items };
+        cls.* = .{
+            .name = name,
+            .heritage = heritage,
+            .members = members.items,
+            .serial = self.private_serial,
+        };
         return cls;
     }
 
@@ -805,6 +810,11 @@ const Parser = struct {
         cls: *const ast.Expr.Class,
     ) Error!std.ArrayList(ast.Stmt) {
         var inits: std.ArrayList(ast.Stmt) = .empty;
+        if (try self.brand_marker_init(cls)) |marker| {
+            // The brand FIRST: a later field initializer may already call a
+            // private method on this.
+            try inits.append(self.arena, marker);
+        }
         for (cls.members) |m| {
             if (m.kind != .field or m.is_static) continue;
             // residual until computed fields land fully
@@ -823,6 +833,28 @@ const Parser = struct {
             try inits.append(self.arena, .{ .expr = store });
         }
         return inits;
+    }
+
+    // A class with instance private METHODS or accessors brands each instance
+    // with an own hidden marker key at construction (fields brand by their own
+    // key; statics live on the constructor) - the brand check distinguishes a
+    // real instance from an object merely sharing the prototype.
+    fn brand_marker_init(self: *Parser, cls: *const ast.Expr.Class) Error!?ast.Stmt {
+        assert(cls.serial > 0 or cls.members.len == 0);
+        var branded = false;
+        for (cls.members) |m| {
+            if (m.is_static or m.kind == .field or m.kind == .heritage) continue;
+            if (m.key.len > 0 and m.key[0] == 0) branded = true;
+        }
+        if (!branded) return null;
+        const marker = try std.fmt.allocPrint(self.arena, "\x00#{d}:", .{cls.serial});
+        return try self.mk_class_member_stmt(
+            try self.new_expr(.this_),
+            marker,
+            null,
+            .method,
+            try self.new_expr(.{ .boolean = true }),
+        );
     }
 
     // The synthesized default constructor: empty for a base class; a derived
@@ -2094,11 +2126,17 @@ const Parser = struct {
                 const args = try self.parse_arg_list(0);
                 break :blk self.new_expr(.{ .super_call = args });
             },
-            // A bare private name is legal only as `#x in obj` (the brand
-            // test); it lowers to the mangled hidden key as the `in` LHS.
+            // A bare private name is legal only as `#x in obj` - the brand
+            // test, parsed here whole so it runs the brand rule (an `in` on
+            // the raw hidden key would answer true for a prototype-sharer).
             .private_name => blk: {
+                const key = try self.private_key(token.text);
                 if (self.peek().kind != .kw_in) return error.UnexpectedToken;
-                break :blk self.new_expr(.{ .string = try self.private_key(token.text) });
+                _ = self.advance();
+                const obj = try self.parse_binary(depth, 8); // one tighter than `in`
+                break :blk self.new_expr(
+                    .{ .private_has = .{ .object = obj, .name = key } },
+                );
             },
             .ident => if (self.peek().kind == .arrow)
                 try self.parse_parenless_arrow(token.text, depth)

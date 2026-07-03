@@ -881,6 +881,16 @@ const RegCompiler = struct {
                 self.free_to(save);
             },
             .private_set => |sp| try self.compile_private_set_to(sp.*, dst, depth),
+            .private_has => |m| {
+                const save = self.free_reg;
+                const o = try self.operand_reg(m.object, null, depth + 1);
+                const k = try self.reserve_reg();
+                try self.emit(.r_make_string, k, try self.add_constant(.{ .bytes = m.name }), 0);
+                // r_private_has reads both operands before writing dst, so dst
+                // may alias the object register.
+                try self.emit(.r_private_has, dst, o, k);
+                self.free_to(save);
+            },
             .ternary => |t| try self.compile_ternary_to(t, dst, depth),
             .assign => |a| try self.compile_assign(a, dst, depth),
             .update => |u| try self.compile_update(u, dst, depth),
@@ -1412,6 +1422,22 @@ const RegCompiler = struct {
             const key = try self.reserve_reg();
             try self.compile_expr_to(x.key, key, depth + 1);
             try self.emit(.r_get_index, meth, recv, key);
+            self.free_to(meth + 1);
+            for (c.args) |arg| {
+                const r = try self.reserve_reg();
+                try self.compile_expr_to(arg, r, depth + 1);
+            }
+            try self.emit(.r_call_method, dst, base, @intCast(c.args.len));
+        } else if (c.callee.* == .private_member) {
+            // Private method obj.#m(): reg[base] = receiver (this), reg[base+1]
+            // = the brand-checked method; the key is a transient above it.
+            const m = c.callee.private_member;
+            const recv = try self.reserve_reg();
+            try self.compile_expr_to(m.object, recv, depth + 1);
+            const meth = try self.reserve_reg();
+            const key = try self.reserve_reg();
+            try self.emit(.r_make_string, key, try self.add_constant(.{ .bytes = m.name }), 0);
+            try self.emit(.r_private_get, meth, recv, key);
             self.free_to(meth + 1);
             for (c.args) |arg| {
                 const r = try self.reserve_reg();

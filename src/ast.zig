@@ -84,6 +84,9 @@ pub const Expr = union(enum) {
     private_member: Member,
     // The matching brand-checked store `obj.#x = v` (never creates the key).
     private_set: *const SetProp,
+    // `#name in obj` - the brand test: true iff obj's class declared the name
+    // (never a throw). The name is the mangled hidden key.
+    private_has: Member,
     // `yield* expr`: delegate to an inner iterable. Lowered to a plain-yield loop
     // at statement position (like destructure_assign); residual deeper positions
     // have no codegen.
@@ -111,6 +114,9 @@ pub const Expr = union(enum) {
         name: ?[]const u8,
         heritage: ?*Expr,
         members: []const Element,
+        // The parse-time private-name serial of this class occurrence; the
+        // brand marker key derives from it.
+        serial: u32 = 0,
 
         pub const Element = struct {
             key: []const u8,
