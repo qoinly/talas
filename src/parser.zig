@@ -1972,8 +1972,17 @@ const Parser = struct {
                     expr = try self.new_expr(.{ .member = .{ .object = expr, .name = name } });
                 },
                 .lparen => {
-                    const args = try self.parse_arg_list(depth);
-                    expr = try self.new_expr(.{ .call = .{ .callee = expr, .args = args } });
+                    const list = try self.parse_arg_list_spread(depth, true);
+                    if (list.has_spread) {
+                        const arr = try self.new_expr(.{ .array = list.args });
+                        const cs = try self.arena.create(ast.Expr.CallSpread);
+                        cs.* = .{ .callee = expr, .array = arr };
+                        expr = try self.new_expr(.{ .call_spread = cs });
+                    } else {
+                        expr = try self.new_expr(
+                            .{ .call = .{ .callee = expr, .args = list.args } },
+                        );
+                    }
                 },
                 .lbracket => {
                     _ = self.advance();
@@ -1997,19 +2006,38 @@ const Parser = struct {
     // Parses a parenthesized argument list `( e, e, ... )` up to and including the closing `)`.
     // Shared by a call's postfix `(args)` and `new`'s constructor arguments.
     fn parse_arg_list(self: *Parser, depth: u32) Error![]const *ast.Expr {
+        const list = try self.parse_arg_list_spread(depth, false);
+        return list.args;
+    }
+
+    const ArgList = struct { args: []const *ast.Expr, has_spread: bool };
+
+    // The argument list, optionally admitting `...spread` elements (wrapped as
+    // `.spread` nodes, the array-literal encoding). Sites that cannot expand a
+    // spread (`new`, `super`) pass allow_spread=false and reject it loudly.
+    fn parse_arg_list_spread(self: *Parser, depth: u32, allow_spread: bool) Error!ArgList {
         _ = try self.expect(.lparen);
         var args: std.ArrayList(*ast.Expr) = .empty;
+        var has_spread = false;
         if (self.peek().kind != .rparen) {
             while (true) {
                 if (args.items.len >= limits.call_args_max) return error.TooManyArgs;
-                try args.append(self.arena, try self.parse_expr(depth + 1));
+                if (self.peek().kind == .dotdotdot) {
+                    if (!allow_spread) return error.UnexpectedToken;
+                    _ = self.advance();
+                    const inner = try self.parse_expr(depth + 1);
+                    try args.append(self.arena, try self.new_expr(.{ .spread = inner }));
+                    has_spread = true;
+                } else {
+                    try args.append(self.arena, try self.parse_expr(depth + 1));
+                }
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
                 if (self.peek().kind == .rparen) break;
             }
         }
         _ = try self.expect(.rparen);
-        return args.items;
+        return .{ .args = args.items, .has_spread = has_spread };
     }
 
     // `new Callee(args)` / `new Callee`. The callee is a primary plus a member/index chain but

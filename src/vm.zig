@@ -786,6 +786,20 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .call_spread => {
+                const argc = try self.expand_spread_args();
+                try self.exec_call(argc);
+                frame = &self.frames[self.fp - 1];
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .call_method_spread => {
+                const argc = try self.expand_spread_args();
+                try self.exec_call_method(argc);
+                frame = &self.frames[self.fp - 1];
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             // new enters a constructor frame whose `this` is a fresh instance.
             .new_op => {
                 try self.exec_new(inst.operand);
@@ -2148,6 +2162,27 @@ pub const Vm = struct {
             return err;
         };
         self.push(Value.ref(clo));
+    }
+
+    // `f(...xs)`: pop the compiler-built argument array and re-push its elements,
+    // so the ordinary call path runs unchanged. Both bounds are REAL checks: the
+    // arity cap is a catchable RangeError (never apply's silent clamp), and the
+    // value-stack headroom errors instead of overflowing.
+    fn expand_spread_args(self: *Vm) Error!u32 {
+        const arr_v = self.pop();
+        defer gc.drop(self.heap, arr_v);
+        assert(arr_v.is(.array)); // the compiler always builds a literal array here
+        const items = arr_v.as(value.Array).items;
+        if (items.len > limits.call_args_max) {
+            self.host.throw_error(.range_error, "too many arguments in a spread call");
+            return self.raise_pending();
+        }
+        if (self.sp + items.len > limits.value_stack_max) return error.StackOverflow;
+        for (items) |v| {
+            gc.dup(v);
+            self.push(v);
+        }
+        return @intCast(items.len);
     }
 
     fn exec_call(self: *Vm, argc: u32) Error!void {

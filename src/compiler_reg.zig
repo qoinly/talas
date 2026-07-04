@@ -159,6 +159,7 @@ fn b_is_reg(op: ROp) bool {
     return switch (op) {
         .r_get_prop, .r_init_prop, .r_set_prop, .r_make_array => false,
         .r_call, .r_call_method, .r_new => false,
+        .r_call_spread, .r_call_method_spread => false,
         .r_jump_if_false, .r_jump_if_true, .r_jump_if_not_nullish, .r_jump_if_nullish => false,
         .r_yield, .r_await => false,
         // r_array_rest's/r_args_rest's b is the start index (an immediate); r_obj_rest's
@@ -938,6 +939,7 @@ const RegCompiler = struct {
                 try self.emit(.r_make_string, dst, c, 0);
             },
             .template => |t| try self.compile_template_to(t, dst, depth),
+            .call_spread => |cs| try self.compile_call_spread_to(cs, dst, depth),
             .boolean => |b| try self.emit(if (b) .r_true else .r_false, dst, 0, 0),
             .null_ => try self.emit(.r_null, dst, 0, 0),
             .undefined_ => try self.emit(.r_undef, dst, 0, 0),
@@ -1790,6 +1792,71 @@ const RegCompiler = struct {
         }
         try self.emit(.r_new, dst, base, @intCast(n.args.len));
         self.free_to(save); // the window is consumed by the frame; the result is already in dst
+    }
+
+    // `f(a, ...xs)`: the callee shapes mirror compile_call_to; the arguments land
+    // as ONE array in the window's first arg slot, and the spread op re-expands it
+    // in place. reserve_spread_area keeps the expansion inside the frame's window.
+    fn compile_call_spread_to(
+        self: *RegCompiler,
+        cs: *const ast.Expr.CallSpread,
+        dst: u32,
+        depth: u32,
+    ) Error!void {
+        assert(cs.array.* == .array);
+        const save = self.free_reg;
+        if (dst == self.free_reg) _ = try self.reserve_reg(); // claim dst below the window
+        const base = self.free_reg;
+        if (cs.callee.* == .member) {
+            const m = cs.callee.member;
+            const recv = try self.reserve_reg();
+            try self.compile_expr_to(m.object, recv, depth + 1);
+            if (m.optional) try self.mark_opt_link(recv);
+            const meth = try self.reserve_reg();
+            try self.emit(.r_get_prop, meth, recv, try self.add_prop_site(m.name));
+            try self.compile_spread_args(cs.array, depth);
+            try self.emit(.r_call_method_spread, dst, base, 0);
+        } else if (cs.callee.* == .index) {
+            const x = cs.callee.index;
+            const recv = try self.reserve_reg();
+            try self.compile_expr_to(x.object, recv, depth + 1);
+            if (x.optional) try self.mark_opt_link(recv);
+            const meth = try self.reserve_reg();
+            const key = try self.reserve_reg();
+            try self.compile_expr_to(x.key, key, depth + 1);
+            try self.emit(.r_get_index, meth, recv, key);
+            self.free_to(meth + 1);
+            try self.compile_spread_args(cs.array, depth);
+            try self.emit(.r_call_method_spread, dst, base, 0);
+        } else if (cs.callee.* == .private_member) {
+            const m = cs.callee.private_member;
+            const recv = try self.reserve_reg();
+            try self.compile_expr_to(m.object, recv, depth + 1);
+            if (m.optional) try self.mark_opt_link(recv);
+            const meth = try self.reserve_reg();
+            const key = try self.reserve_reg();
+            try self.emit(.r_make_string, key, try self.add_constant(.{ .bytes = m.name }), 0);
+            try self.emit(.r_private_get, meth, recv, key);
+            self.free_to(meth + 1);
+            try self.compile_spread_args(cs.array, depth);
+            try self.emit(.r_call_method_spread, dst, base, 0);
+        } else {
+            const callee = try self.reserve_reg();
+            try self.compile_expr_to(cs.callee, callee, depth + 1);
+            try self.compile_spread_args(cs.array, depth);
+            try self.emit(.r_call_spread, dst, base, 0);
+        }
+        self.free_to(save);
+    }
+
+    // The argument array lands in the next window slot; the VM then expands its
+    // elements into the registers after it, so the full call_args_max area is
+    // reserved here to keep those writes inside the frame's window.
+    fn compile_spread_args(self: *RegCompiler, array: *const ast.Expr, depth: u32) Error!void {
+        const arr = try self.reserve_reg();
+        try self.compile_expr_to(array, arr, depth + 1);
+        assert(self.free_reg == arr + 1);
+        while (self.free_reg < arr + limits.call_args_max) _ = try self.reserve_reg();
     }
 
     fn compile_arrow(self: *RegCompiler, arrow: ast.Expr.Arrow, dst: u32, depth: u32) Error!void {

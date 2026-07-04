@@ -24,6 +24,8 @@ pub const Expr = union(enum) {
     unary: Unary,
     member: Member,
     index: Index,
+    // A call whose argument list holds at least one `...spread` element.
+    call_spread: *const CallSpread,
     // The root of a postfix chain holding at least one `?.` link: every optional
     // read inside it short-circuits the WHOLE chain to undefined on null/undefined
     // (arguments of a skipped call are not evaluated). `(a?.b).c` parenthesizes the
@@ -172,6 +174,9 @@ pub const Expr = union(enum) {
     pub const SetIndex = struct { object: *Expr, key: *Expr, value: *Expr };
     pub const Index = struct { object: *Expr, key: *Expr, optional: bool = false };
     pub const Call = struct { callee: *Expr, args: []const *Expr };
+    // `f(a, ...xs)`: the arguments arrive as ONE array expression (spread elements
+    // splice through the ordinary array-literal path); the call op re-expands it.
+    pub const CallSpread = struct { callee: *Expr, array: *Expr };
     pub const Template = struct { strings: []const []const u8, exprs: []const *Expr };
     pub const Binary = struct { op: BinaryOp, left: *Expr, right: *Expr };
     pub const BinaryOp = enum {

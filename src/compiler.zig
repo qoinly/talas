@@ -145,6 +145,10 @@ const BoxScan = struct {
             .number, .string, .boolean, .null_, .undefined_, .this_, .new_target => {},
             .ident => |name| try self.on_ref(name),
             .args_rest => |ar| try self.walk_expr(ar.source, d + 1),
+            .call_spread => |cs| {
+                try self.walk_expr(cs.callee, d + 1);
+                try self.walk_expr(cs.array, d + 1);
+            },
             .opt_chain => |inner| try self.walk_expr(inner, d + 1),
             .template => |t| for (t.exprs) |e| try self.walk_expr(e, d + 1),
             .array => |elems| for (elems) |e| try self.walk_expr(e, d + 1),
@@ -464,6 +468,8 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         .number, .string, .boolean, .null_, .undefined_, .this_, .new_target => false,
         .opt_chain => |inner| references_arguments_expr(inner, d + 1),
         .args_rest => |ar| references_arguments_expr(ar.source, d + 1),
+        .call_spread => |cs| (try references_arguments_expr(cs.callee, d + 1)) or
+            try references_arguments_expr(cs.array, d + 1),
         .template => |t| blk: {
             for (t.exprs) |e| if (try references_arguments_expr(e, d + 1)) break :blk true;
             break :blk false;
@@ -1768,12 +1774,55 @@ const Compiler = struct {
         }
     }
 
+    // `f(a, ...xs)`: the callee shapes mirror the plain call arm; the arguments
+    // land as ONE array (spreads splice through the array-literal path) and the
+    // spread op re-expands it onto the ordinary call machinery.
+    fn compile_call_spread(
+        self: *Compiler,
+        cs: *const ast.Expr.CallSpread,
+        depth: u32,
+    ) Error!void {
+        assert(cs.array.* == .array);
+        if (cs.callee.* == .member) {
+            const m = cs.callee.member;
+            try self.compile_expr(m.object, depth + 1);
+            if (m.optional) try self.mark_opt_link();
+            try self.emit(.dup, 0);
+            try self.emit(.get_prop, try self.add_prop_site(m.name));
+            try self.compile_expr(cs.array, depth + 1);
+            try self.emit(.call_method_spread, 0);
+        } else if (cs.callee.* == .index) {
+            const x = cs.callee.index;
+            try self.compile_expr(x.object, depth + 1);
+            if (x.optional) try self.mark_opt_link();
+            try self.emit(.dup, 0);
+            try self.compile_expr(x.key, depth + 1);
+            try self.emit(.get_index, 0);
+            try self.compile_expr(cs.array, depth + 1);
+            try self.emit(.call_method_spread, 0);
+        } else if (cs.callee.* == .private_member) {
+            const m = cs.callee.private_member;
+            try self.compile_expr(m.object, depth + 1);
+            if (m.optional) try self.mark_opt_link();
+            try self.emit(.dup, 0);
+            try self.emit(.make_string, try self.add_constant(.{ .bytes = m.name }));
+            try self.emit(.private_get, 0);
+            try self.compile_expr(cs.array, depth + 1);
+            try self.emit(.call_method_spread, 0);
+        } else {
+            try self.compile_expr(cs.callee, depth + 1);
+            try self.compile_expr(cs.array, depth + 1);
+            try self.emit(.call_spread, 0);
+        }
+    }
+
     fn compile_expr(self: *Compiler, expr: *const ast.Expr, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (expr.*) {
             .number => |n| try self.emit(.push_const, try self.add_constant(.{ .number = n })),
             .string => |s| try self.emit(.make_string, try self.add_constant(.{ .bytes = s })),
             .template => |t| try self.compile_template(t, depth),
+            .call_spread => |cs| try self.compile_call_spread(cs, depth),
             .boolean => |b| try self.emit(if (b) .push_true else .push_false, 0),
             .null_ => try self.emit(.push_null, 0),
             .undefined_ => try self.emit(.push_undef, 0),

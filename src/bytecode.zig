@@ -72,6 +72,10 @@ pub const Op = enum(u8) {
     make_closure, // operand: proto index -> pop captures, push a closure
     call, // operand: argc -> pop argc args + callee, push result or enter a frame
     call_method, // operand: argc -> pop args + method + receiver, call the method
+    // Spread calls: pop the compiler-built argument ARRAY, re-push its elements, and run the
+    // ordinary call path. Arity past call_args_max is a LOUD RangeError, never a clamp.
+    call_spread, // pop the args array + callee
+    call_method_spread, // pop the args array + method + receiver
     new_op, // operand: argc -> pop argc args + constructor, construct an instance, enter a frame
     load_this, // push a dup of the current frame's `this` binding (undefined in a plain call)
     load_new_target, // push dup(current constructor closure), or undefined outside `new`
@@ -195,6 +199,11 @@ pub const ROp = enum(u8) {
     // Calls, returns, closures (the register-window calling convention).
     r_call, // callee=reg[a], args=reg[a+1..a+1+b]; result -> reg[dst] after the callee unwinds
     r_call_method, // recv=reg[a]=this, method=reg[a+1], args=reg[a+2..a+2+b]; result -> reg[dst]
+    // Spread calls: the argument ARRAY sits in the window's first arg slot; the VM re-expands
+    // it in place (the compiler reserved the full call_args_max area) and runs the ordinary
+    // window call. Arity past call_args_max is a LOUD RangeError, never a clamp.
+    r_call_spread, // callee=reg[a], args array=reg[a+1]; result -> reg[dst]
+    r_call_method_spread, // recv=reg[a], method=reg[a+1], args array=reg[a+2]; result -> reg[dst]
     r_new, // ctor=reg[a], args=reg[a+1..a+1+b]; the new instance is `this`; result -> reg[dst]
     r_load_this, // reg[dst] = dup(the current frame's `this`); undefined in a plain call
     r_load_new_target, // reg[dst] = dup(current constructor closure), or undefined outside `new`

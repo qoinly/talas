@@ -5683,6 +5683,51 @@ test "rest parameters bind the argument tail as a real array on both backends" {
     try std.testing.expectError(error.UnexpectedToken, reg.run_register("var g = (...xs) => xs;"));
 }
 
+test "call spread expands argument arrays through the ordinary call on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "function f(a, b, c) { return '' + a + b + c; } var xs = [1, 2, 3]; f(...xs)",
+            "123",
+        },
+        // spread mixes with plain arguments, in any position.
+        .{
+            "function f(a, b, c, d) { return '' + a + b + c + d; }" ++
+                " var xs = [2, 3]; f(1, ...xs, 4)",
+            "1234",
+        },
+        // a method call keeps its receiver.
+        .{
+            "var o = { k: 10, m: function(a, b) { return String(this.k + a + b); } };" ++
+                " o.m(...[1, 2])",
+            "13",
+        },
+        // rest + spread round-trip.
+        .{
+            "function f(...xs) { return String(xs.length); } f(...[1, 2], 3, ...[4])",
+            "4",
+        },
+        // natives spread too.
+        .{ "String(Math.max(...[3, 1, 4, 1, 5]))", "5" },
+        // past the arity cap the call throws a catchable RangeError, never a clamp.
+        .{
+            "function f() { return arguments.length; } var big = new Array(20);" ++
+                " var r = 'no'; try { f(...big); } catch (e) { r = e.name; } r",
+            "RangeError",
+        },
+        // an optional receiver still short-circuits the spread call.
+        .{ "var o = null; String(o?.m(...[1, 2]))", "undefined" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+    // `new` and `super` cannot expand a spread: loud rejects.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("var C; new C(...[1])"));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.UnexpectedToken, reg.run_register("var C; new C(...[1])"));
+}
+
 test "logical assignment writes only when the read decides, on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{
