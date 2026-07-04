@@ -2610,8 +2610,11 @@ pub fn compile(
     try compiler.constants.ensureTotalCapacityPrecise(arena, const_cap);
     try compiler.locals.ensureTotalCapacityPrecise(arena, local_cap);
     // Top-level BLOCK let/const are frame locals now, so the root needs the
-    // same boxing analysis a function body gets (mirrors compiler.zig).
-    compiler.boxed_names = try box_pass.analyze_boxed(arena, &.{}, program, null);
+    // same boxing analysis a function body gets (mirrors compiler.zig); the
+    // full-tree walk runs only when such a binding exists at all.
+    if (try box_pass.has_block_lets(program, 0)) {
+        compiler.boxed_names = try box_pass.analyze_boxed(arena, &.{}, program, null);
+    }
     // All but the last statement run for effect; the last leaves its completion value in a
     // register for r_halt (an empty program leaves undefined).
     if (program.len == 0) {

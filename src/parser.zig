@@ -344,7 +344,7 @@ const Parser = struct {
     fn parse_array_pattern(self: *Parser, depth: u32) Error![]const ast.Pattern.ArrayElem {
         var elems: std.ArrayList(ast.Pattern.ArrayElem) = .empty;
         while (self.peek().kind != .rbracket) {
-            if (elems.items.len >= limits.array_len_max) return error.TooManyElements;
+            if (elems.items.len >= limits.array_literal_max) return error.TooManyElements;
             if (self.peek().kind == .comma) { // an elision (a hole)
                 try elems.append(self.arena, .{});
                 _ = self.advance();
@@ -1934,7 +1934,7 @@ const Parser = struct {
         var items: std.ArrayList(*ast.Expr) = .empty;
         if (self.peek().kind != .rbracket) {
             while (true) {
-                if (items.items.len >= limits.array_len_max) return error.TooManyElements;
+                if (items.items.len >= limits.array_literal_max) return error.TooManyElements;
                 if (self.peek().kind == .comma) {
                     try items.append(self.arena, try self.new_expr(.undefined_));
                 } else if (self.peek().kind == .dotdotdot) {
@@ -2770,7 +2770,7 @@ test "parse rejects an array literal past the element cap" {
     var source: std.ArrayList(u8) = .empty;
     try source.append(a, '[');
     var i: u32 = 0;
-    while (i <= limits.array_len_max) : (i += 1) try source.appendSlice(a, "1,");
+    while (i <= limits.array_literal_max) : (i += 1) try source.appendSlice(a, "1,");
     try source.append(a, ']');
     const tokens = try lexer.tokenize(a, source.items);
     try std.testing.expectError(error.TooManyElements, parse(a, tokens));

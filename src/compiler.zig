@@ -336,6 +336,55 @@ fn collect_own_stmt(arena: std.mem.Allocator, stmt: ast.Stmt, out: *NameSet, d: 
 /// never-assigned name stays a by-value snapshot (the fast path). `body_expr` is the single
 /// expression of an arrow's expression body (null for a block body). Both compilers call this so
 /// the two backends box identically. The result is arena-allocated.
+/// Whether any lexical (non-var, non-synthetic) declaration sits inside a
+/// SCOPED block - the only case the root compiler needs boxing analysis for.
+pub fn has_block_lets(stmts: []const ast.Stmt, d: u32) Error!bool {
+    if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+    for (stmts) |stmt| if (try stmt_has_block_lets(stmt, d)) return true;
+    return false;
+}
+
+fn stmt_has_block_lets(stmt: ast.Stmt, d: u32) Error!bool {
+    if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+    return switch (stmt) {
+        .block => |b| blk: {
+            if (b.scoped) {
+                for (b.stmts) |s| switch (s) {
+                    .var_decl => |dd| if (!dd.is_var and !dd.is_synthetic) break :blk true,
+                    else => {},
+                };
+            }
+            break :blk try has_block_lets(b.stmts, d + 1);
+        },
+        .while_ => |w| try stmt_has_block_lets(w.body.*, d + 1),
+        .do_while => |dw| try stmt_has_block_lets(dw.body.*, d + 1),
+        .for_ => |f| blk: {
+            if (f.init) |i| switch (i.*) {
+                .var_decl => |dd| if (!dd.is_var and !dd.is_synthetic) break :blk true,
+                else => {},
+            };
+            break :blk try stmt_has_block_lets(f.body.*, d + 1);
+        },
+        .if_ => |i| blk: {
+            if (try stmt_has_block_lets(i.then.*, d + 1)) break :blk true;
+            if (i.else_) |e| break :blk try stmt_has_block_lets(e.*, d + 1);
+            break :blk false;
+        },
+        .try_ => |t| blk: {
+            if (try has_block_lets(t.block, d + 1)) break :blk true;
+            if (t.catch_block) |cb| if (try has_block_lets(cb, d + 1)) break :blk true;
+            if (t.finally_block) |fb| break :blk try has_block_lets(fb, d + 1);
+            break :blk false;
+        },
+        .switch_ => |sw| blk: {
+            for (sw.cases) |case| if (try has_block_lets(case.body, d + 1)) break :blk true;
+            break :blk false;
+        },
+        .label => |l| try stmt_has_block_lets(l.body.*, d + 1),
+        .var_decl, .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => false,
+    };
+}
+
 pub fn analyze_boxed(
     arena: std.mem.Allocator,
     params: []const []const u8,
@@ -2212,8 +2261,11 @@ pub fn compile(
     try compiler.locals.ensureTotalCapacityPrecise(arena, local_cap);
     // Top-level BLOCK let/const are frame locals now, so the root needs the
     // same boxing analysis a function body gets (a block's closure that
-    // assigns one shares its cell).
-    compiler.boxed_names = try analyze_boxed(arena, &.{}, program, null);
+    // assigns one shares its cell). The analysis walks the whole tree, so it
+    // runs only when such a binding exists at all.
+    if (try has_block_lets(program, 0)) {
+        compiler.boxed_names = try analyze_boxed(arena, &.{}, program, null);
+    }
     // All but the last statement balance the stack; the last one leaves its
     // completion value on the stack (an empty program leaves undefined) for halt.
     if (program.len == 0) {

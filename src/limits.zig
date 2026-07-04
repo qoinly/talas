@@ -10,7 +10,15 @@ pub const ast_node_max: u32 = 16 * 1024;
 pub const parse_depth_max: u32 = 128;
 pub const json_depth_max: u32 = 64;
 pub const const_pool_max: u32 = 4 * 1024;
-pub const array_len_max: u32 = 256;
+/// The RUNTIME array length cap: app-scale lists fit (64K elements = 512KB
+/// of Values per array), and exceeding it is a REAL RangeError, never a
+/// silent saturation (the subset-era 256 quietly capped growth - an
+/// app-breaking lie).
+pub const array_len_max: u32 = 1 << 16;
+/// The PARSE-TIME array literal cap: the register backend's r_make_array
+/// carries the element count in a u16, and megabyte source literals are a
+/// pathology, not a use case.
+pub const array_literal_max: u32 = 4096;
 pub const proto_max: u32 = 256;
 
 /// Fail-fast ceiling on case clauses (including default) in one switch. A switch past

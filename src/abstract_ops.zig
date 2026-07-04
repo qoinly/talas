@@ -245,6 +245,10 @@ pub fn set_computed(host: *Host, target: Value, key: Value, v: Value) void {
             store_array_index(host, target.as(value.Array), idx, v);
             return;
         }
+        if (array_index_overflows(key)) {
+            host.throw_error(.range_error, "array index exceeds the implementation limit");
+            return;
+        }
     }
     const key_id = computed_key_id(host, key) orelse return;
     switch (target.kind()) {
@@ -657,10 +661,22 @@ fn array_index_of(key: Value) ?u32 {
     return idx;
 }
 
+// An integral index at or past the cap: storing it would silently demote the
+// element to a named property, so the store throws instead - a REAL bound.
+fn array_index_overflows(key: Value) bool {
+    if (!key.is(.number)) return false;
+    const n = key.as_number();
+    if (!(n >= 0) or n != @floor(n)) return false;
+    return n >= @as(f64, @floatFromInt(limits.array_len_max));
+}
+
 fn store_array_index(host: *Host, arr: *value.Array, idx: u32, v: Value) void {
     assert(idx < limits.array_len_max);
     if (idx >= arr.items.len) {
-        value.resize_array(host.heap, arr, idx + 1) catch return;
+        value.resize_array(host.heap, arr, idx + 1) catch {
+            host.throw_error(.range_error, "array allocation failed");
+            return;
+        };
     }
     assert(idx < arr.items.len);
     const old = arr.items[idx];

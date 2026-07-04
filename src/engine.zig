@@ -5473,3 +5473,21 @@ test "the block TDZ rejects reads before the declaration on both backends" {
         try std.testing.expectError(error.UseBeforeDeclaration, reg.run_register(src));
     }
 }
+
+test "arrays grow to app scale and overflow loudly on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var a = []; for (var i = 0; i < 5000; i = i + 1) a[a.length] = i;" ++
+                " String(a.length) + ':' + String(a[4999])",
+            "5000:4999",
+        },
+        .{
+            "var a = []; var r = 'no'; try { a[2000000] = 1; } catch (e) { r = e.name; }" ++
+                " r + ':' + String(a.length)",
+            "RangeError:0",
+        },
+        .{ "String(new Array(10000).length)", "10000" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
