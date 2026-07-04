@@ -2466,7 +2466,7 @@ const Parser = struct {
         assert(token.kind == .regex);
         const callee = try self.new_expr(.{ .ident = regexp_literal_global });
         const pattern = try self.new_expr(.{ .string = token.text });
-        const flags = try self.new_expr(.{ .string = token.flags });
+        const flags = try self.new_expr(.{ .string = token.regex_flags() });
         const args = try self.arena.alloc(*ast.Expr, 2);
         args[0] = pattern;
         args[1] = flags;

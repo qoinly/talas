@@ -31,7 +31,6 @@ pub const Op = enum(u8) {
     load_self, // push a dup of the currently-executing closure (a named function's self-name)
     load_global, // operand: constant index of name -> push global(name)
     load_global_or_undef, // operand: name constant -> push global(name), or undefined if unbound
-    declare_global_var, // operand: name constant -> create global(name)=undefined iff absent
     store_global, // operand: constant index of name -> set global(name) = pop
     get_prop, // operand: property atom -> obj = pop, push obj[atom]
     get_index, // pop key, pop obj, push obj[key]
@@ -149,7 +148,6 @@ pub const ROp = enum(u8) {
     // Globals (via the chunk's global_ic, keyed on the name-constant index).
     r_load_global, // reg[dst] = dup(global via global_ic[a])           (R4)
     r_load_global_or_undef, // reg[dst] = dup(global via global_ic[a]), or undefined if unbound (R4)
-    r_declare_global_var, // create global(constants[dst].bytes)=undefined iff absent
     r_store_global, // global(constants[dst].bytes) = dup(reg[a])   (register keeps its ref)
     // Property and index access (via the chunk's prop_ic, keyed on the site in b).
     r_get_prop, // reg[dst] = dup(reg[a].prop) via prop_ic[b]            (R4)

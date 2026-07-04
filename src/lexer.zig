@@ -128,12 +128,25 @@ pub fn is_keyword(kind: TokenKind) bool {
 pub const Token = struct {
     kind: TokenKind,
     text: []const u8 = "",
-    flags: []const u8 = "",
     number: f64 = 0,
     // Byte offset of the token's start in the original source, for error positions.
     pos: u32 = 0,
+    // A regex token's flag-run length; the letters sit in the source right
+    // after `text` and its closing slash, so a LENGTH recovers them without
+    // widening every token by another slice (16 bytes on the hot lex path).
+    flags_len: u8 = 0,
     line_before: bool = false,
+
+    pub fn regex_flags(self: Token) []const u8 {
+        assert(self.kind == .regex);
+        assert(self.flags_len <= regex_flags_max);
+        return (self.text.ptr + self.text.len + 1)[0..self.flags_len];
+    }
 };
+
+// Real regex flags are at most a handful of letters; the cap keeps the token's
+// u8 length honest as a REAL check (a longer run is malformed input).
+pub const regex_flags_max: u32 = 255;
 
 /// Where a tokenize/parse run failed: a byte offset into the original source. The
 /// run path passes one to tokenize_diag/parse_diag so the engine can report WHERE
@@ -473,10 +486,11 @@ const Lexer = struct {
                 self.pos += 1;
                 const flags_start = self.pos;
                 while (self.pos < self.len and is_ident_part(self.source[self.pos])) self.pos += 1;
+                if (self.pos - flags_start > regex_flags_max) return error.UnexpectedChar;
                 return .{
                     .kind = .regex,
                     .text = pattern,
-                    .flags = self.source[flags_start..self.pos],
+                    .flags_len = @intCast(self.pos - flags_start),
                 };
             }
             self.pos += 1;
@@ -485,26 +499,20 @@ const Lexer = struct {
         return error.UnexpectedEof;
     }
 
+    // Comptime lookup: one array read per token on the hot lex path, instead
+    // of a switch (the disambiguation runs for EVERY token).
+    const regex_allowed_table = blk: {
+        var table = [_]bool{true} ** @typeInfo(TokenKind).@"enum".fields.len;
+        for ([_]TokenKind{
+            .ident,   .private_name, .number,  .string,       .regex,
+            .kw_true, .kw_false,     .kw_null, .kw_undefined, .kw_this,
+            .rparen,  .rbracket,     .rbrace,  .plus_plus,    .minus_minus,
+        }) |k| table[@intFromEnum(k)] = false;
+        break :blk table;
+    };
+
     fn token_allows_regex_after(kind: TokenKind) bool {
-        return switch (kind) {
-            .ident,
-            .private_name,
-            .number,
-            .string,
-            .regex,
-            .kw_true,
-            .kw_false,
-            .kw_null,
-            .kw_undefined,
-            .kw_this,
-            .rparen,
-            .rbracket,
-            .rbrace,
-            .plus_plus,
-            .minus_minus,
-            => false,
-            else => true,
-        };
+        return regex_allowed_table[@intFromEnum(kind)];
     }
 
     fn regex_allowed_after(self: *Lexer, kind: TokenKind) bool {
@@ -818,6 +826,18 @@ const Lexer = struct {
     // leading/trailing dot normalizes so parseFloat always sees a full form.
     fn decimal_value(self: *Lexer, text: []const u8) Error!f64 {
         assert(text.len > 0);
+        // The overwhelming majority of literals are small integers: below 16
+        // digits every integer sits under 2^53, so the accumulate IS the one
+        // correct rounding and parseFloat's general path is skipped.
+        if (text.len <= 15) short: {
+            var n: u64 = 0;
+            for (text) |c| {
+                if (c < '0' or c > '9') break :short;
+                n = n * 10 + (c - '0');
+            }
+            assert(n < (1 << 53));
+            return @floatFromInt(n);
+        }
         const plain = std.mem.indexOfScalar(u8, text, '_') == null and
             text[0] != '.' and text[text.len - 1] != '.';
         if (plain) return std.fmt.parseFloat(f64, text) catch error.UnexpectedChar;
@@ -1203,7 +1223,7 @@ test "tokenize regex literals without stealing division" {
     try std.testing.expectEqual(want_regex.len, regex.len);
     for (want_regex, 0..) |kind, i| try std.testing.expectEqual(kind, regex[i].kind);
     try std.testing.expectEqualStrings("a\\/b", regex[3].text);
-    try std.testing.expectEqualStrings("i", regex[3].flags);
+    try std.testing.expectEqualStrings("i", regex[3].regex_flags());
 
     const div = try tokenize(a, "x / 2 / y");
     const want_div = [_]TokenKind{ .ident, .slash, .number, .slash, .ident, .eof };
