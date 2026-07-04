@@ -2332,7 +2332,7 @@ const Parser = struct {
                 if (params.items.len >= limits.call_args_max) return error.TooManyArgs;
                 if (self.peek().kind == .dotdotdot) {
                     // An arrow's own frame has no arguments object (the binding is
-                    // lexical there), so its rest form is deferred - a loud reject.
+                    // lexical there), so its rest form is unsupported - a loud reject.
                     if (!allow_rest) return error.UnexpectedToken;
                     try self.parse_rest_param(&params, prologue);
                     break; // rest is the last parameter; a trailing comma is an error

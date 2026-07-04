@@ -542,8 +542,8 @@ const Lexer = struct {
     // normalizes to <LF> per spec. The raw form is not kept - tagged templates,
     // the only consumer of raw chunks, reject at parse.
     fn read_template_chunk(self: *Lexer, opening: bool) Error!Token {
-        assert(self.pos < self.len or !opening);
         if (opening) {
+            assert(self.pos < self.len);
             assert(self.source[self.pos] == '`');
             self.pos += 1;
         }
@@ -604,7 +604,8 @@ const Lexer = struct {
     // block. The cap is a REAL check: deeper nesting is a loud syntax error.
     fn push_template(self: *Lexer) Error!void {
         assert(self.pos + 1 < self.len);
-        assert(self.source[self.pos] == '$' and self.source[self.pos + 1] == '{');
+        assert(self.source[self.pos] == '$');
+        assert(self.source[self.pos + 1] == '{');
         if (self.template_depth >= limits.parse_depth_max) return error.NestingTooDeep;
         self.template_braces[self.template_depth] = self.brace_depth;
         self.template_depth += 1;

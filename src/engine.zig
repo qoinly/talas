@@ -5674,7 +5674,7 @@ test "rest parameters bind the argument tail as a real array on both backends" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
     // An arrow's own frame has no arguments object: its rest form is a loud
-    // reject (deferred), never a silent mis-bind.
+    // reject, never a silent mis-bind.
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
     try std.testing.expectError(error.UnexpectedToken, oracle.run("var g = (...xs) => xs;"));
