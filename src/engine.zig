@@ -752,6 +752,7 @@ fn error_what(e: RunError) []const u8 {
         error.TooManyCaptures => "too many captured variables",
         error.AssignToNonLocal => "cannot assign to a captured variable",
         error.AssignToConst => "assignment to a constant variable",
+        error.UseBeforeDeclaration => "cannot access a binding before its declaration",
         error.ReturnOutsideFunction => "return outside a function",
         error.YieldOutsideGenerator => "yield outside a generator function",
         error.AwaitOutsideAsync => "await outside an async function",
@@ -5430,4 +5431,45 @@ test "finally rejects the jumps that would exit it, on both backends" {
     var reg = try Engine.init(ta);
     defer reg.deinit();
     try std.testing.expectError(error.Unimplemented, reg.run_register(src));
+}
+
+test "let and const scope to their blocks on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var x = 5; { let x = 6; } String(x)", "5" },
+        .{
+            "let a = 1; var s = ''; { let a = 2; { let a = 3; s += a; } s += a; }" ++
+                " s += a; s",
+            "321",
+        },
+        .{ "for (let i = 0; i < 2; i = i + 1) {} typeof i", "undefined" },
+        .{ "var r = ''; { const c = 1; } { const c = 2; r = String(c); } r", "2" },
+        .{ "var r = ''; { let x = 1; function g() { return x; } r = String(g()); } r", "1" },
+        .{
+            "var r = ''; { let x = 1; function g() { x = x + 1; return x; }" ++
+                " r = String(g()) + String(g()); } r",
+            "23",
+        },
+        .{ "var s = ''; for (let v of [1, 2, 3]) s += v; s", "123" },
+        .{ "var s = ''; for (const [a, b] of [[1, 2], [3, 4]]) s += a + b; s", "37" },
+        .{ "var s = ''; for (let k in { x: 1, y: 2 }) s += k; s", "xy" },
+        .{ "for (let v of [1]) {} typeof v", "undefined" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "the block TDZ rejects reads before the declaration on both backends" {
+    const ta = std.testing.allocator;
+    const srcs = [_][]const u8{
+        "{ q; let q = 1; }",
+        "{ let z = z; }",
+    };
+    for (srcs) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try std.testing.expectError(error.UseBeforeDeclaration, oracle.run(src));
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try std.testing.expectError(error.UseBeforeDeclaration, reg.run_register(src));
+    }
 }

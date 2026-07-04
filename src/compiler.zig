@@ -26,6 +26,9 @@ pub const Error = error{
     IllegalContinue,
     // A `yield`/`await` inside a try region, which the handler model does not span.
     TryAcrossYield,
+    // A read of a `let`/`const` binding textually before its declaration in
+    // the same scope (the compile-time face of the spec's TDZ).
+    UseBeforeDeclaration,
     // A node the parser builds but the compiler has no codegen for (a try with a finally
     // clause, or a try with no catch); compiling one is a clean error.
     Unimplemented,
@@ -96,7 +99,7 @@ const BoxScan = struct {
             // reassignment (an immutable capture stays by-value), so it is not on_assign'd.
             .var_decl => |decl| if (decl.value) |v| try self.walk_expr(v, d + 1),
             .expr => |e| try self.walk_expr(e, d + 1),
-            .block => |stmts| try self.walk_stmts(stmts, d + 1),
+            .block => |b| try self.walk_stmts(b.stmts, d + 1),
             .while_ => |w| {
                 try self.walk_expr(w.cond, d + 1);
                 try self.walk_stmt(w.body.*, d + 1);
@@ -299,7 +302,7 @@ fn collect_own(
     for (stmts) |stmt| switch (stmt) {
         .var_decl => |decl| try out.add(arena, decl.name),
         .fn_decl => |func| try out.add(arena, func.name.?),
-        .block => |s| try collect_own(arena, s, out, d + 1),
+        .block => |b| try collect_own(arena, b.stmts, out, d + 1),
         .while_ => |w| try collect_own_stmt(arena, w.body.*, out, d + 1),
         .do_while => |dw| try collect_own_stmt(arena, dw.body.*, out, d + 1),
         .for_ => |f| {
@@ -371,7 +374,7 @@ fn references_arguments_stmt(stmt: ast.Stmt, d: u32) Error!bool {
     return switch (stmt) {
         .var_decl => |decl| if (decl.value) |v| references_arguments_expr(v, d + 1) else false,
         .expr => |e| references_arguments_expr(e, d + 1),
-        .block => |stmts| references_arguments_stmts(stmts, d + 1),
+        .block => |b| references_arguments_stmts(b.stmts, d + 1),
         .while_ => |w| (try references_arguments_expr(w.cond, d + 1)) or
             (try references_arguments_stmt(w.body.*, d + 1)),
         .do_while => |dw| (try references_arguments_stmt(dw.body.*, d + 1)) or
@@ -554,6 +557,15 @@ const Compiler = struct {
     // One property-IC entry per get_prop/set_prop site; the op's operand indexes it.
     prop_ic: std.ArrayList(bc.PropCache) = .empty,
     locals: std.ArrayList([]const u8) = .empty,
+    // Lexical-scope state parallel to `locals`: a DEAD entry belongs to an
+    // exited block (its slot stays allocated, its name never resolves again);
+    // a TDZ entry is block-prescanned but not yet declared (reading it is the
+    // compile-time TDZ error). scope_depth counts open lexical blocks - a
+    // let/const at depth 0 of a global-mode program keeps the historical
+    // top-level-global behavior.
+    local_dead: std.ArrayList(bool) = .empty,
+    local_tdz: std.ArrayList(bool) = .empty,
+    scope_depth: u32 = 0,
     // Parallel to `locals`: whether each slot was declared `const` (rejects a later
     // store_local to it). Top-level `const` names live in const_globals on the root
     // compiler instead (a global has no slot); a nested scope reaches them via root().
@@ -697,9 +709,62 @@ const Compiler = struct {
         try self.locals.append(self.arena, name);
         try self.local_const.append(self.arena, is_const);
         try self.local_boxed.append(self.arena, self.is_boxed_name(name));
+        try self.local_dead.append(self.arena, false);
+        try self.local_tdz.append(self.arena, false);
         assert(self.local_const.items.len == self.locals.items.len);
         assert(self.local_boxed.items.len == self.locals.items.len);
+        assert(self.local_dead.items.len == self.locals.items.len);
+        assert(self.local_tdz.items.len == self.locals.items.len);
         return slot;
+    }
+
+    // One lexical block: entering prescans the block's DIRECT let/const
+    // declarations into TDZ slots (a fresh slot each - shadowing an outer
+    // binding never overwrites it); exiting kills their names for good while
+    // the slots stay allocated for the frame.
+    const LexScope = struct { base: u32 };
+
+    fn enter_scope(self: *Compiler, stmts: []const ast.Stmt) Error!LexScope {
+        const base: u32 = @intCast(self.locals.items.len);
+        self.scope_depth += 1;
+        for (stmts) |s| switch (s) {
+            .var_decl => |d| {
+                if (d.is_var or d.is_synthetic) continue;
+                const slot = try self.declare_local(d.name, d.is_const);
+                self.local_tdz.items[slot] = true;
+                // A BOXED binding's cell must exist before the block's
+                // hoisted functions capture it; the declaration later writes
+                // INTO this same cell, never replaces it.
+                if (self.local_boxed.items[slot]) {
+                    try self.emit(.push_undef, 0);
+                    try self.emit(.init_cell, slot);
+                }
+            },
+            else => {},
+        };
+        return .{ .base = base };
+    }
+
+    fn exit_scope(self: *Compiler, sc: LexScope) void {
+        assert(self.scope_depth > 0);
+        self.scope_depth -= 1;
+        var i = sc.base;
+        while (i < self.locals.items.len) : (i += 1) self.local_dead.items[i] = true;
+    }
+
+    // The block-prescanned slot a let/const declaration CLAIMS (flipping its
+    // TDZ off), or null when the declaration sits outside any prescan (a
+    // function-body-level let, which declares flat).
+    fn peek_tdz_slot(self: *const Compiler, name: []const u8) ?u32 {
+        var i: u32 = @intCast(self.locals.items.len);
+        while (i > 0) {
+            i -= 1;
+            if (self.local_dead.items[i]) continue;
+            if (!std.mem.eql(u8, self.locals.items[i], name)) continue;
+            if (!self.local_tdz.items[i]) return null;
+            return i;
+        }
+        return null;
     }
 
     fn predeclare_vars(self: *Compiler, stmts: []const ast.Stmt, depth: u32) Error!void {
@@ -719,7 +784,7 @@ const Compiler = struct {
                     _ = try self.declare_local(decl.name, false);
                 }
             },
-            .block => |stmts| try self.predeclare_vars(stmts, depth + 1),
+            .block => |b| try self.predeclare_vars(b.stmts, depth + 1),
             .while_ => |w| try self.predeclare_var_stmt(w.body.*, depth + 1),
             .do_while => |dw| try self.predeclare_var_stmt(dw.body.*, depth + 1),
             .for_ => |f| {
@@ -758,7 +823,7 @@ const Compiler = struct {
                     try self.hoisted_globals.put(self.arena, decl.name, {});
                 }
             },
-            .block => |s| try self.collect_global_vars(s, depth + 1),
+            .block => |b| try self.collect_global_vars(b.stmts, depth + 1),
             .while_ => |w| try self.collect_global_var_stmt(w.body.*, depth + 1),
             .do_while => |dw| try self.collect_global_var_stmt(dw.body.*, depth + 1),
             .for_ => |f| {
@@ -809,16 +874,28 @@ const Compiler = struct {
         var i: u32 = @intCast(self.locals.items.len);
         while (i > 0) {
             i -= 1;
+            if (self.local_dead.items[i]) continue;
             if (std.mem.eql(u8, self.locals.items[i], name)) return i;
         }
         return null;
+    }
+
+    // resolve_local plus the TDZ face: reading a block-prescanned let/const
+    // before its declaration line is the compile-time ReferenceError. Capture
+    // resolution stays TDZ-blind (a closure body compiles before the block
+    // runs; its reads happen later - the runtime half is a documented
+    // divergence).
+    fn resolve_local_checked(self: *const Compiler, name: []const u8) Error!?u32 {
+        const slot = self.resolve_local(name) orelse return null;
+        if (self.local_tdz.items[slot]) return error.UseBeforeDeclaration;
+        return slot;
     }
 
     // Resolves to a local, a capture of an enclosing local (any number of levels out, via a
     // transitive capture chain), the running closure's self-name, or a global. Capturing records
     // the source so the outer function pushes its value (or its shared cell) at closure creation.
     fn resolve(self: *Compiler, name: []const u8) Error!Resolution {
-        if (self.resolve_local(name)) |slot| return .{ .local = slot };
+        if (try self.resolve_local_checked(name)) |slot| return .{ .local = slot };
         // A named function expression's own name binds AFTER its params/body locals (which
         // shadow it) but before any enclosing scope, and loads the running closure.
         if (self.self_name) |sn| if (std.mem.eql(u8, sn, name)) return .self;
@@ -892,7 +969,28 @@ const Compiler = struct {
                 const top_local = self.enclosing == null and self.top_level_locals;
                 const top_global = self.enclosing == null and
                     !self.top_level_locals and
-                    !decl.is_synthetic;
+                    !decl.is_synthetic and
+                    (decl.is_var or self.scope_depth == 0);
+                // A block-scoped let/const claims the slot its block
+                // prescanned; the initializer compiles while the slot is
+                // still in its TDZ, so `let z = z` is the spec's error.
+                if (!decl.is_var and !decl.is_synthetic and !top_global) {
+                    if (self.peek_tdz_slot(decl.name)) |slot| {
+                        if (decl.value) |expr| {
+                            try self.compile_expr(expr, 0);
+                        } else {
+                            try self.emit(.push_undef, 0);
+                        }
+                        self.local_tdz.items[slot] = false;
+                        self.local_const.items[slot] = decl.is_const;
+                        const op: bc.Op = if (self.local_boxed.items[slot])
+                            .store_cell
+                        else
+                            .store_local;
+                        try self.emit(op, slot);
+                        return;
+                    }
+                }
                 if (decl.value == null and decl.is_var and (top_local or top_global)) {
                     if (top_local) {
                         // Redeclaring an EXISTING const binding must never
@@ -915,7 +1013,7 @@ const Compiler = struct {
                 // the subset's spec model) is a globalThis property; a script run with no
                 // functions makes it a frame LOCAL instead (top_level_locals) for speed.
                 // Inside a function it is always a frame local.
-                if (self.enclosing == null and !self.top_level_locals and !decl.is_synthetic) {
+                if (top_global) {
                     if (decl.is_const) try self.const_globals.append(self.arena, decl.name);
                     try self.emit(.store_global, try self.add_constant(.{ .bytes = decl.name }));
                 } else {
@@ -936,12 +1034,26 @@ const Compiler = struct {
                 }
             },
             .expr => |expr| try self.compile_discard(expr, 0),
-            .block => |stmts| {
-                for (stmts) |s| try self.compile_stmt(s, depth + 1);
+            .block => |b| {
+                // A lowering wrapper (scoped=false) is scope-transparent: its
+                // statements belong to the ENCLOSING lexical scope.
+                if (!b.scoped) {
+                    for (b.stmts) |s| try self.compile_stmt(s, depth + 1);
+                    return;
+                }
+                const sc = try self.enter_scope(b.stmts);
+                for (b.stmts) |s| try self.compile_stmt(s, depth + 1);
+                self.exit_scope(sc);
             },
             .while_ => |w| try self.compile_while(w, depth),
             .do_while => |dw| try self.compile_do_while(dw, depth),
-            .for_ => |f| try self.compile_for(f, depth),
+            .for_ => |f| {
+                const init_stmts: []const ast.Stmt =
+                    if (f.init) |i| i[0..1] else &.{};
+                const sc = try self.enter_scope(init_stmts);
+                try self.compile_for(f, depth);
+                self.exit_scope(sc);
+            },
             .if_ => |i| try self.compile_if(i, depth),
             .return_ => |val| {
                 // `return` is only meaningful inside a function (enclosing != null);
@@ -957,8 +1069,14 @@ const Compiler = struct {
                 try self.pop_crossed_trys(0);
                 try self.emit(.return_, 0);
             },
-            // Already bound by the scope's hoist pre-pass (callable before its line).
-            .fn_decl => {},
+            // At the top level of a function/program the hoist pre-pass
+            // already bound it (callable before its line); inside a lexical
+            // BLOCK it binds here, at its statement position, alongside the
+            // block's let/const (forward calls within a block are a
+            // documented divergence).
+            .fn_decl => |func| {
+                if (self.scope_depth > 0) try self.emit_fn_decl(func.*, depth);
+            },
             .throw_ => |operand| {
                 // Evaluate the value, then throw it: the op pops it and unwinds.
                 try self.compile_expr(operand, depth + 1);
@@ -2023,7 +2141,10 @@ const Compiler = struct {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
             .fn_decl => |func| try self.emit_fn_decl(func.*, depth),
-            .block => |stmts| try self.hoist_fn_decls(stmts, depth + 1),
+            // A block is its own lexical scope now: its fn decls hoist when
+            // the BLOCK compiles (after its let/const slots exist), so a
+            // hoisted body can capture them.
+            .block => {},
             .while_ => |w| try self.hoist_fn_stmt(w.body.*, depth + 1),
             .do_while => |dw| try self.hoist_fn_stmt(dw.body.*, depth + 1),
             .for_ => |f| {
@@ -2089,6 +2210,10 @@ pub fn compile(
     try compiler.code.ensureTotalCapacityPrecise(arena, code_cap);
     try compiler.constants.ensureTotalCapacityPrecise(arena, const_cap);
     try compiler.locals.ensureTotalCapacityPrecise(arena, local_cap);
+    // Top-level BLOCK let/const are frame locals now, so the root needs the
+    // same boxing analysis a function body gets (a block's closure that
+    // assigns one shares its cell).
+    compiler.boxed_names = try analyze_boxed(arena, &.{}, program, null);
     // All but the last statement balance the stack; the last one leaves its
     // completion value on the stack (an empty program leaves undefined) for halt.
     if (program.len == 0) {
