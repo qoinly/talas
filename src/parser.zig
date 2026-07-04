@@ -1812,8 +1812,11 @@ const Parser = struct {
             // re-enters one level tighter so it does not.
             const next_min = if (info.right_assoc) info.prec else info.prec + 1;
             const right = try self.parse_binary(depth, next_min);
-            try self.reject_short_circuit_mix(info.op, left);
-            try self.reject_short_circuit_mix(info.op, right);
+            // Only a short-circuit combine can mix; every other op skips the scan.
+            if (info.op == .or_ or info.op == .and_ or info.op == .nullish) {
+                try self.reject_short_circuit_mix(info.op, left);
+                try self.reject_short_circuit_mix(info.op, right);
+            }
             left = try self.new_expr(.{
                 .binary = .{ .op = info.op, .left = left, .right = right },
             });
