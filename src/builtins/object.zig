@@ -1231,8 +1231,27 @@ fn assign_sources(host: *Host, target: *Object, args: []const Value) gc.Error!vo
             try object_copy_into(host, target, src.as(Object));
         } else if (object_indexed_len(src) != null) {
             try object_copy_indexed_into(host, target, src);
+        } else if (src.is(.native)) {
+            // A native's own enumerables are exactly its overrides.
+            const keys = abstract_ops.native_enum_keys(host, src.as_native());
+            for (keys.props[0..keys.count]) |prop| {
+                const own = host.heap.native_override(src.as_native(), prop).?;
+                gc.dup(own.value);
+                target.set(host.heap, try prop_atom(host, prop), own.value) catch |e| {
+                    gc.drop(host.heap, own.value);
+                    return e;
+                };
+            }
         }
     }
+}
+
+fn prop_atom(host: *Host, prop: gc.NativeProp) gc.Error!u32 {
+    const name = switch (prop) {
+        .length => "length",
+        .name => "name",
+    };
+    return host.heap.atoms.intern(host.heap.gpa, name);
 }
 
 const StagedDescriptor = struct {

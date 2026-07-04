@@ -468,6 +468,38 @@ pub fn define_class_member(
 /// slots; an array contributes its elements as index keys plus its named
 /// enumerables; a string its characters; null/undefined and other primitives
 /// contribute nothing, per spec.
+/// A native function's own ENUMERABLE keys, in creation order: only its
+/// name/length OVERRIDES qualify (the virgin virtuals are non-enumerable).
+/// At most two entries; `count` says how many are filled.
+pub const NativeEnumKeys = struct {
+    props: [2]gc.NativeProp = undefined,
+    count: u32 = 0,
+};
+
+pub fn native_enum_keys(host: *const Host, fn_ptr: value.NativeFn) NativeEnumKeys {
+    var out: NativeEnumKeys = .{};
+    var orders: [2]u64 = undefined;
+    for ([_]gc.NativeProp{ .length, .name }) |prop| {
+        const own = host.heap.native_override(fn_ptr, prop) orelse continue;
+        if (own.flags & value.attr_enumerable == 0) continue;
+        out.props[out.count] = prop;
+        orders[out.count] = own.order;
+        out.count += 1;
+    }
+    if (out.count == 2 and orders[0] > orders[1]) {
+        std.mem.swap(gc.NativeProp, &out.props[0], &out.props[1]);
+    }
+    assert(out.count <= 2);
+    return out;
+}
+
+fn native_prop_name(prop: gc.NativeProp) []const u8 {
+    return switch (prop) {
+        .length => "length",
+        .name => "name",
+    };
+}
+
 pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
     assert(host.pending_error.is(.undef));
     if (!target.is(.object)) {
@@ -477,6 +509,20 @@ pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
     const out = target.as(value.Object);
     if (source.is(.object)) {
         copy_enumerable_slots(host, out, source.as(value.Object), source);
+        return;
+    }
+    if (source.is(.native)) {
+        const keys = native_enum_keys(host, source.as_native());
+        for (keys.props[0..keys.count]) |prop| {
+            const own = host.heap.native_override(source.as_native(), prop).?;
+            const key_id = host.heap.atoms.intern(host.heap.gpa, native_prop_name(prop)) catch
+                return;
+            gc.dup(own.value);
+            value.define(host.heap, out, key_id, own.value, value.attr_default) catch {
+                gc.drop(host.heap, own.value);
+                return;
+            };
+        }
         return;
     }
     if (source.is(.array)) {
@@ -1141,6 +1187,13 @@ pub fn for_in_keys(host: *Host, source: Value) gc.Error!Value {
     } else if (source.is(.string)) {
         const len = source.as(value.String).bytes.len;
         if (!try append_for_in_indices(host, &seen, &keys, len)) return Value.undef;
+    }
+    if (source.is(.native)) {
+        const enum_keys = native_enum_keys(host, source.as_native());
+        for (enum_keys.props[0..enum_keys.count]) |prop| {
+            const key = try host.heap.atoms.intern(host.heap.gpa, native_prop_name(prop));
+            if (!try append_for_in_atom(host, &seen, &keys, key, true)) return Value.undef;
+        }
     }
     if (for_in_own_object(source)) |obj| {
         if (!try append_for_in_object(host, &seen, &keys, obj)) return Value.undef;

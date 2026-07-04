@@ -1253,26 +1253,29 @@ pub const Vm = struct {
             // honestly: name is "", length is 0, and prototype is undefined (a bare native is
             // not a constructor with its own prototype). Everything else falls through.
             .native => {
+                // A DELETED virtual (name/length tombstone) is not a dead
+                // end: the read falls through to the prototype walk, exactly
+                // like any absent own property.
                 if (self.is_named(ic.atom, "name")) {
                     if (self.heap.native_override(obj.as_native(), .name)) |own| {
                         gc.dup(own.value);
                         return self.push(own.value);
                     }
-                    if (!self.heap.native_prop_present(obj.as_native(), .name))
-                        return self.push(Value.undef);
-                    const meta = self.heap.native_metadata(obj.as_native());
-                    const name = if (meta) |m| m.name else "";
-                    return self.push(Value.ref(try value.new_string(self.heap, name)));
+                    if (self.heap.native_prop_present(obj.as_native(), .name)) {
+                        const meta = self.heap.native_metadata(obj.as_native());
+                        const name = if (meta) |m| m.name else "";
+                        return self.push(Value.ref(try value.new_string(self.heap, name)));
+                    }
                 }
                 if (self.is_length(ic.atom)) {
                     if (self.heap.native_override(obj.as_native(), .length)) |own| {
                         gc.dup(own.value);
                         return self.push(own.value);
                     }
-                    if (!self.heap.native_prop_present(obj.as_native(), .length))
-                        return self.push(Value.undef);
-                    const meta = self.heap.native_metadata(obj.as_native());
-                    return self.push(Value.num(if (meta) |m| m.length else 0));
+                    if (self.heap.native_prop_present(obj.as_native(), .length)) {
+                        const meta = self.heap.native_metadata(obj.as_native());
+                        return self.push(Value.num(if (meta) |m| m.length else 0));
+                    }
                 }
                 if (self.is_named(ic.atom, "prototype")) return self.push(Value.undef);
                 if (self.proto_lookup(.native, ic.atom)) |hit| {
@@ -2387,8 +2390,10 @@ pub const Vm = struct {
     }
 
     fn native_has_property_name(self: *Vm, fn_ptr: value.NativeFn, name: []const u8) bool {
+        // A deleted virtual (tombstone) is only an OWN absence: `in` still
+        // walks the prototype chain, like any other missing own key.
         if (gc.Heap.native_prop_from_name(name)) |prop| {
-            return self.heap.native_prop_present(fn_ptr, prop);
+            if (self.heap.native_prop_present(fn_ptr, prop)) return true;
         }
         const atom_id = self.heap.atoms.lookup(name) orelse return false;
         return self.proto_lookup(.native, atom_id) != null;

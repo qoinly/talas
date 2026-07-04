@@ -1658,8 +1658,10 @@ pub const VmReg = struct {
     }
 
     fn native_has_property_name(self: *VmReg, fn_ptr: value.NativeFn, name: []const u8) bool {
+        // A deleted virtual (tombstone) is only an OWN absence: `in` still
+        // walks the prototype chain, like any other missing own key.
         if (gc.Heap.native_prop_from_name(name)) |prop| {
-            return self.heap.native_prop_present(fn_ptr, prop);
+            if (self.heap.native_prop_present(fn_ptr, prop)) return true;
         }
         const atom_id = self.heap.atoms.lookup(name) orelse return false;
         return self.proto_lookup(.native, atom_id) != null;
@@ -2791,20 +2793,21 @@ pub const VmReg = struct {
                         gc.dup(own.value);
                         return own.value;
                     }
-                    if (!self.heap.native_prop_present(obj.as_native(), .name)) return Value.undef;
-                    const meta = self.heap.native_metadata(obj.as_native());
-                    const name = if (meta) |m| m.name else "";
-                    return Value.ref(try value.new_string(self.heap, name));
+                    if (self.heap.native_prop_present(obj.as_native(), .name)) {
+                        const meta = self.heap.native_metadata(obj.as_native());
+                        const name = if (meta) |m| m.name else "";
+                        return Value.ref(try value.new_string(self.heap, name));
+                    }
                 }
                 if (self.is_length(atom)) {
                     if (self.heap.native_override(obj.as_native(), .length)) |own| {
                         gc.dup(own.value);
                         return own.value;
                     }
-                    if (!self.heap.native_prop_present(obj.as_native(), .length))
-                        return Value.undef;
-                    const meta = self.heap.native_metadata(obj.as_native());
-                    return Value.num(if (meta) |m| m.length else 0);
+                    if (self.heap.native_prop_present(obj.as_native(), .length)) {
+                        const meta = self.heap.native_metadata(obj.as_native());
+                        return Value.num(if (meta) |m| m.length else 0);
+                    }
                 }
                 if (self.is_named(atom, "prototype")) return Value.undef;
                 if (self.proto_lookup(.native, atom)) |hit| return self.proto_get(hit, obj);
@@ -2963,21 +2966,21 @@ pub const VmReg = struct {
                         gc.dup(own.value);
                         return own.value;
                     }
-                    if (!self.heap.native_prop_present(obj.as_native(), .name))
-                        return Value.undef;
-                    const meta = self.heap.native_metadata(obj.as_native());
-                    const name = if (meta) |m| m.name else "";
-                    return Value.ref(try value.new_string(self.heap, name));
+                    if (self.heap.native_prop_present(obj.as_native(), .name)) {
+                        const meta = self.heap.native_metadata(obj.as_native());
+                        const name = if (meta) |m| m.name else "";
+                        return Value.ref(try value.new_string(self.heap, name));
+                    }
                 }
                 if (self.is_length(ic.atom)) {
                     if (self.heap.native_override(obj.as_native(), .length)) |own| {
                         gc.dup(own.value);
                         return own.value;
                     }
-                    if (!self.heap.native_prop_present(obj.as_native(), .length))
-                        return Value.undef;
-                    const meta = self.heap.native_metadata(obj.as_native());
-                    return Value.num(if (meta) |m| m.length else 0);
+                    if (self.heap.native_prop_present(obj.as_native(), .length)) {
+                        const meta = self.heap.native_metadata(obj.as_native());
+                        return Value.num(if (meta) |m| m.length else 0);
+                    }
                 }
                 if (self.is_named(ic.atom, "prototype")) return Value.undef;
                 if (self.proto_lookup(.native, ic.atom)) |hit| {

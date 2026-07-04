@@ -5319,3 +5319,46 @@ test "jumps exiting a try region discard its armed handler on both backends" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "judge sweep: literals, bindings, labels, and native reflection hold" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "String(0.3) + ' ' + String(0.1 + 0.2 === 0.3)", "0.3 false" },
+        .{ "var v = true ? {} / 1 : 2; String(v !== v)", "true" },
+        .{ "switch (1) { case 1: {} /1/.test('1'); } 'lex ok'", "lex ok" },
+        .{ "var {0: first} = ['x']; var {0: c, 1: d} = 'ab'; first + c + d", "xab" },
+        .{
+            "var s = ''; a: b: for (var i = 0; i < 3; i = i + 1) {" ++
+                " for (var j = 0; j < 3; j = j + 1) { if (j === 1) continue a;" ++
+                " s += '' + i + j; } } s",
+            "001020",
+        },
+        .{
+            "var f = Math.min; delete f.name; f.name = 'mine';" ++
+                " var s = ''; for (var k in f) s += k; f.name + ':' + s",
+            "mine:name",
+        },
+        .{
+            "var q = Math.sign; delete q.name; q.name = 'sp';" ++
+                " var o = Object.assign({}, q); var p = { ...q }; o.name + p.name",
+            "spsp",
+        },
+        .{
+            "Function.prototype.name = 'z'; var f = Math.abs; delete f.name;" ++
+                " f.name + String('name' in f)",
+            "ztrue",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "judge sweep: redeclaring a const binding rejects at compile on both backends" {
+    const ta = std.testing.allocator;
+    const src = "const c = 1; var c; c = 2;";
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.AssignToConst, oracle.run_script(src));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.AssignToConst, reg.run_register(src));
+}
