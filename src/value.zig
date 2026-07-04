@@ -473,8 +473,13 @@ pub const Object = struct {
         return self.slots[slot];
     }
 
-    /// Stores `v` under `key` (transferring its ref). A same-key flag reshape or
-    /// new-key transition can fail, always before `v` is moved into the slot.
+    /// Stores `v` under `key` (transferring its ref). An existing DATA key
+    /// overwrites in place KEEPING its flags (plain assignment never changes
+    /// attributes); an existing ACCESSOR slot converts to a default data
+    /// property first, because an accessor slot cannot hold a raw value (the
+    /// internal builders that replace an accessor wholesale come through
+    /// here). A new key transitions the shape. The caller still owns `v` on
+    /// the error path (both failing paths fail before `v` moves in).
     pub fn set(self: *Object, heap: *gc.Heap, key: u32, v: Value) gc.Error!void {
         // slots.len >= prop_count: an object-literal build presizes the buffer to the
         // literal's arity (slots.len ahead of prop_count); an incrementally grown object
@@ -483,7 +488,7 @@ pub const Object = struct {
         if (self.shape.find_slot(key)) |slot| {
             assert(slot < self.slots.len);
             const sf = self.shape.find_slot_flags(key).?;
-            if (sf.flags != attr_default) try reshape_one(heap, self, key, attr_default);
+            if (sf.flags & attr_accessor != 0) try reshape_one(heap, self, key, attr_default);
             const old = self.slots[slot];
             self.slots[slot] = v;
             gc.drop(heap, old);
