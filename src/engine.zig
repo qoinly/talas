@@ -5604,6 +5604,46 @@ test "template literals interpolate with ToString on both backends" {
     try std.testing.expectError(error.UnexpectedToken, reg.run_register("var f; f`x`"));
 }
 
+test "optional chaining short-circuits the whole chain on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var o = null; String(o?.a)", "undefined" },
+        .{ "String(undefined?.a?.b)", "undefined" },
+        .{ "var o = { a: { b: 5 } }; String(o?.a?.b)", "5" },
+        // one `?.` guards the WHOLE chain: the plain `.b` after it is skipped too.
+        .{ "var o = null; String(o?.a.b)", "undefined" },
+        // only null/undefined short-circuit; falsy values keep reading.
+        .{ "String(''?.length) + ':' + String(0?.constructor === Number)", "0:true" },
+        // the computed form, and its key expression is skipped when short-circuited.
+        .{ "var a = [7]; String(a?.[0])", "7" },
+        .{ "var n = 0; function k() { n = n + 1; return 0; } var o = null;" ++
+            " String(o?.[k()]) + n", "undefined0" },
+        // the method-call form: call and arguments are skipped.
+        .{ "var o = { m: function() { return 3; } }; String(o?.m())", "3" },
+        .{ "var n = 0; function f() { n = n + 1; } var o = null;" ++
+            " String(o?.m(f())) + n", "undefined0" },
+        // parentheses end the chain: the outer read really throws.
+        .{
+            "var o = null; var r = 'no'; try { (o?.a).b; } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+        // `x?.5:y` stays the ternary with the number .5, per spec.
+        .{ "var x = 1; String(x?.5:9)", "0.5" },
+        .{ "var o = { a: 0 }; String(o?.a ?? 7)", "0" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+    // Loud rejects: the optional CALL form, assignment into a chain, delete
+    // through a chain, and `new` over a chain.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("var f; f?.()"));
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("var o; o?.a = 1"));
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("var a; new a?.b()"));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.Unimplemented, reg.run_register("var o; delete o?.a"));
+}
+
 test "logical assignment writes only when the read decides, on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{

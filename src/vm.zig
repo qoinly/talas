@@ -978,6 +978,14 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .jump_if_nullish_peek => {
+                try self.check_fuel();
+                assert(self.sp > 0);
+                assert(inst.operand < frame.chunk.code.len);
+                if (self.stack[self.sp - 1].is_nullish()) frame.ip = inst.operand;
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .pop => {
                 gc.drop(self.heap, self.pop());
                 inst = self.step(frame);

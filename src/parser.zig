@@ -1920,8 +1920,45 @@ const Parser = struct {
     // `new C().m()` applies `.m` then the call to the constructed value.
     fn parse_postfix_tail(self: *Parser, expr_in: *ast.Expr, depth: u32) Error!*ast.Expr {
         var expr = expr_in;
+        var saw_optional = false;
         while (true) {
             switch (self.peek().kind) {
+                .question_dot => {
+                    _ = self.advance();
+                    saw_optional = true;
+                    switch (self.peek().kind) {
+                        // `a?.[k]`: the computed read, optional.
+                        .lbracket => {
+                            _ = self.advance();
+                            const key = try self.parse_expr(depth + 1);
+                            _ = try self.expect(.rbracket);
+                            expr = try self.new_expr(.{ .index = .{
+                                .object = expr,
+                                .key = key,
+                                .optional = true,
+                            } });
+                        },
+                        // `f?.(args)` (the optional CALL) is unsupported: reject
+                        // loudly rather than mis-reading it as a plain call.
+                        .lparen => return error.UnexpectedToken,
+                        .private_name => {
+                            const key = try self.private_key(self.advance().text);
+                            expr = try self.new_expr(.{ .private_member = .{
+                                .object = expr,
+                                .name = key,
+                                .optional = true,
+                            } });
+                        },
+                        else => {
+                            const name = try self.expect_member_name();
+                            expr = try self.new_expr(.{ .member = .{
+                                .object = expr,
+                                .name = name,
+                                .optional = true,
+                            } });
+                        },
+                    }
+                },
                 .dot => {
                     _ = self.advance();
                     if (self.peek().kind == .private_name) {
@@ -1951,6 +1988,9 @@ const Parser = struct {
                 else => break,
             }
         }
+        // Any `?.` link makes the whole postfix run one optional chain: the wrapper
+        // is the short-circuit boundary the compilers jump to.
+        if (saw_optional) return self.new_expr(.{ .opt_chain = expr });
         return expr;
     }
 
@@ -2000,6 +2040,9 @@ const Parser = struct {
                 else => break,
             }
         }
+        // `new a?.b()` is a SyntaxError per spec: `new` never takes an optional
+        // chain as its callee.
+        if (self.peek().kind == .question_dot) return error.UnexpectedToken;
         var args: []const *ast.Expr = &.{};
         if (self.peek().kind == .lparen) args = try self.parse_arg_list(depth);
         return self.new_expr(.{ .new_ = .{ .callee = callee, .args = args } });

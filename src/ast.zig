@@ -24,6 +24,11 @@ pub const Expr = union(enum) {
     unary: Unary,
     member: Member,
     index: Index,
+    // The root of a postfix chain holding at least one `?.` link: every optional
+    // read inside it short-circuits the WHOLE chain to undefined on null/undefined
+    // (arguments of a skipped call are not evaluated). `(a?.b).c` parenthesizes the
+    // inner chain, so the outer read throws on undefined - per spec.
+    opt_chain: *Expr,
     call: Call,
     binary: Binary,
     ternary: Ternary,
@@ -142,7 +147,9 @@ pub const Expr = union(enum) {
         kind: Class.Kind,
         value: *Expr,
     };
-    pub const Member = struct { object: *Expr, name: []const u8 };
+    // `optional` marks a `?.` link: inside an opt_chain the read short-circuits
+    // the WHOLE chain to undefined when its object is null/undefined.
+    pub const Member = struct { object: *Expr, name: []const u8, optional: bool = false };
     // The key is borrowed source bytes (an identifier or string literal); the
     // compiler interns it to an atom, so nothing here owns the key.
     // An object-literal entry. `computed` non-null means the key is an
@@ -158,7 +165,7 @@ pub const Expr = union(enum) {
     };
     pub const SetProp = struct { object: *Expr, name: []const u8, value: *Expr };
     pub const SetIndex = struct { object: *Expr, key: *Expr, value: *Expr };
-    pub const Index = struct { object: *Expr, key: *Expr };
+    pub const Index = struct { object: *Expr, key: *Expr, optional: bool = false };
     pub const Call = struct { callee: *Expr, args: []const *Expr };
     pub const Template = struct { strings: []const []const u8, exprs: []const *Expr };
     pub const Binary = struct { op: BinaryOp, left: *Expr, right: *Expr };

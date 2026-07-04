@@ -1348,6 +1348,13 @@ pub const VmReg = struct {
                 ip = if (!self.reg[base + i.a].is_nullish()) i.b else ip + 1;
                 continue :dispatch code[ip].op;
             },
+            .r_jump_if_nullish => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                if (self.fuel == 0) return error.FuelExhausted;
+                ip = if (self.reg[base + i.a].is_nullish()) i.b else ip + 1;
+                continue :dispatch code[ip].op;
+            },
             // yield/await suspend the frame into its coroutine (fp shrinks); control returns
             // to whoever drove this run unless a caller frame remains. frame.ip is saved as
             // (ip + 1) BEFORE the suspend, so coro.ip points just past the suspend op and the

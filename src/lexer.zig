@@ -126,6 +126,7 @@ pub const TokenKind = enum {
     semicolon,
     question,
     question_question,
+    question_dot,
     colon,
     eof,
 };
@@ -614,6 +615,14 @@ const Lexer = struct {
         if (self.pos + 1 < self.len and self.source[self.pos + 1] == '?') {
             self.pos += 2;
             return self.trailing_eq(.question_question, .question_question_eq);
+        }
+        // `?.` is optional chaining UNLESS a digit follows: `x?.5:y` stays the
+        // ternary with the number .5, per spec.
+        if (self.pos + 1 < self.len and self.source[self.pos + 1] == '.' and
+            (self.pos + 2 >= self.len or !std.ascii.isDigit(self.source[self.pos + 2])))
+        {
+            self.pos += 2;
+            return .{ .kind = .question_dot };
         }
         return self.punct(.question);
     }
@@ -1587,6 +1596,19 @@ test "tokenize reads nullish coalescing as one token" {
     const tokens = try tokenize(a, "a ?? b ? c : d");
     const want = [_]TokenKind{
         .ident, .question_question, .ident, .question, .ident, .colon, .ident, .eof,
+    };
+    try std.testing.expectEqual(want.len, tokens.len);
+    for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+}
+
+test "tokenize reads optional chaining but keeps the ternary dot-number" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tokens = try tokenize(a, "a?.b x?.5:y");
+    const want = [_]TokenKind{
+        .ident,  .question_dot, .ident, .ident, .question,
+        .number, .colon,        .ident, .eof,
     };
     try std.testing.expectEqual(want.len, tokens.len);
     for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);

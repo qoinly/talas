@@ -126,7 +126,8 @@ fn rop_of(op: ast.Expr.BinaryOp) ROp {
 fn dst_is_reg(op: ROp) bool {
     return switch (op) {
         .r_store_global => false,
-        .r_jump, .r_jump_if_false, .r_jump_if_true, .r_jump_if_not_nullish => false,
+        .r_jump, .r_jump_if_false, .r_jump_if_true => false,
+        .r_jump_if_not_nullish, .r_jump_if_nullish => false,
         .r_halt, .r_return => false,
         // r_pop_handler/r_throw carry no dst; r_push_handler's dst IS the catch-binding register.
         .r_pop_handler, .r_throw => false,
@@ -158,7 +159,7 @@ fn b_is_reg(op: ROp) bool {
     return switch (op) {
         .r_get_prop, .r_init_prop, .r_set_prop, .r_make_array => false,
         .r_call, .r_call_method, .r_new => false,
-        .r_jump_if_false, .r_jump_if_true, .r_jump_if_not_nullish => false,
+        .r_jump_if_false, .r_jump_if_true, .r_jump_if_not_nullish, .r_jump_if_nullish => false,
         .r_yield, .r_await => false,
         // r_array_rest's b is the start index (an immediate); r_obj_rest's b is unused.
         .r_array_rest, .r_obj_rest, .r_dstr_open, .r_dstr_elem, .r_dstr_rest => false,
@@ -287,6 +288,13 @@ const RegCompiler = struct {
     // `a: b: while` patches its continues to that one loop.
     pending_loop_labels: std.ArrayList([]const u8) = .empty,
 
+    // The pending `?.` short-circuit jumps of open optional chains; each opt_chain
+    // patches its own slice (from its saved start) to its undefined arm, so chains
+    // nest by index discipline. opt_chain_depth is the REAL guard that an optional
+    // link never compiles outside a chain wrapper.
+    opt_jumps: std.ArrayList(u32) = .empty,
+    opt_chain_depth: u32 = 0,
+
     // The watermark allocator state.
     free_reg: u32 = 0, // high-water cursor; a freed temp is reclaimed lazily, not dropped
     reg_count: u32 = 0, // max free_reg ever reached -> the frame window size (Lua maxstacksize)
@@ -312,7 +320,8 @@ const RegCompiler = struct {
     // A conditional jump tests reg[cond] and (once patched) jumps to operand `b`; the
     // target is patched when the destination ip is known. Returns the instruction index.
     fn emit_jump_cond(self: *RegCompiler, op: ROp, cond: u32) Error!u32 {
-        assert(op == .r_jump_if_false or op == .r_jump_if_true or op == .r_jump_if_not_nullish);
+        assert(op == .r_jump_if_false or op == .r_jump_if_true or
+            op == .r_jump_if_not_nullish or op == .r_jump_if_nullish);
         const index: u32 = @intCast(self.code.items.len);
         try self.emit(op, 0, cond, 0);
         return index;
@@ -325,6 +334,16 @@ const RegCompiler = struct {
     }
 
     // An unconditional jump's target rides operand `a`.
+    // One `?.` link: a nullish tested register jumps to the enclosing chain's
+    // undefined arm. Outside a chain wrapper the link has nowhere to land - a
+    // REAL guard, not an assert.
+    fn mark_opt_link(self: *RegCompiler, tested: u32) Error!void {
+        assert(tested < vm_reg.reg_window_max);
+        if (self.opt_chain_depth == 0) return error.Unimplemented;
+        const j = try self.emit_jump_cond(.r_jump_if_nullish, tested);
+        try self.opt_jumps.append(self.arena, j);
+    }
+
     fn emit_jump_uncond(self: *RegCompiler) Error!u32 {
         const index: u32 = @intCast(self.code.items.len);
         assert(index <= 1 << 16); // the returned index is a future jump target; it must fit u16
@@ -983,17 +1002,36 @@ const RegCompiler = struct {
             },
             .member => |m| {
                 const o = try self.operand_reg(m.object, null, depth + 1);
+                if (m.optional) try self.mark_opt_link(o);
                 try self.emit(.r_get_prop, dst, o, try self.add_prop_site(m.name));
                 self.shrink_after(o);
             },
             .index => |x| {
                 const save = self.free_reg;
                 // Protect the object register from a key-side store, then read both before
-                // r_get_index writes dst (so dst may alias the object).
+                // r_get_index writes dst (so dst may alias the object). The link check
+                // precedes the key: `a?.[f()]` never runs f when a is nullish.
                 const o = try self.operand_reg(x.object, x.key, depth + 1);
+                if (x.optional) try self.mark_opt_link(o);
                 const k = try self.operand_reg(x.key, null, depth + 1);
                 try self.emit(.r_get_index, dst, o, k);
                 self.free_to(save);
+            },
+            // The whole-chain short-circuit boundary: every `?.` link inside jumps
+            // here, where dst takes the chain's undefined.
+            .opt_chain => |inner| {
+                const start = self.opt_jumps.items.len;
+                self.opt_chain_depth += 1;
+                try self.compile_expr_to(inner, dst, depth + 1);
+                assert(self.opt_chain_depth > 0);
+                self.opt_chain_depth -= 1;
+                if (self.opt_jumps.items.len > start) {
+                    const done = try self.emit_jump_uncond();
+                    for (self.opt_jumps.items[start..]) |j| self.patch_jump_cond(j);
+                    try self.emit(.r_undef, dst, 0, 0);
+                    self.patch_jump_uncond(done);
+                    self.opt_jumps.shrinkRetainingCapacity(start);
+                }
             },
             // The destructuring rest primitives (the parser lowers a pattern to plain AST and
             // emits these): materialize the source into a register, then the op reads it before
@@ -1128,6 +1166,7 @@ const RegCompiler = struct {
             .private_member => |m| {
                 const save = self.free_reg;
                 const o = try self.operand_reg(m.object, null, depth + 1);
+                if (m.optional) try self.mark_opt_link(o);
                 const k = try self.reserve_reg();
                 try self.emit(.r_make_string, k, try self.add_constant(.{ .bytes = m.name }), 0);
                 // r_private_get reads both operands before writing dst, so dst
@@ -1206,6 +1245,9 @@ const RegCompiler = struct {
                 self.free_to(save);
             },
             .ident => try self.emit(.r_false, dst, 0, 0), // a binding cannot be deleted
+            // `delete a?.b` is unmodeled: the generic arm below would evaluate and
+            // discard WITHOUT deleting - a silent lie - so it rejects loudly.
+            .opt_chain => return error.Unimplemented,
             else => {
                 const save = self.free_reg;
                 const t = try self.reserve_reg();
@@ -1666,6 +1708,7 @@ const RegCompiler = struct {
             const m = c.callee.member;
             const recv = try self.reserve_reg();
             try self.compile_expr_to(m.object, recv, depth + 1);
+            if (m.optional) try self.mark_opt_link(recv);
             const meth = try self.reserve_reg();
             try self.emit(.r_get_prop, meth, recv, try self.add_prop_site(m.name));
             for (c.args) |arg| {
@@ -1680,6 +1723,7 @@ const RegCompiler = struct {
             const x = c.callee.index;
             const recv = try self.reserve_reg();
             try self.compile_expr_to(x.object, recv, depth + 1);
+            if (x.optional) try self.mark_opt_link(recv);
             const meth = try self.reserve_reg();
             const key = try self.reserve_reg();
             try self.compile_expr_to(x.key, key, depth + 1);
@@ -1696,6 +1740,7 @@ const RegCompiler = struct {
             const m = c.callee.private_member;
             const recv = try self.reserve_reg();
             try self.compile_expr_to(m.object, recv, depth + 1);
+            if (m.optional) try self.mark_opt_link(recv);
             const meth = try self.reserve_reg();
             const key = try self.reserve_reg();
             try self.emit(.r_make_string, key, try self.add_constant(.{ .bytes = m.name }), 0);
