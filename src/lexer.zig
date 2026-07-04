@@ -68,6 +68,8 @@ pub const TokenKind = enum {
     kw_do,
     kw_in,
     kw_delete,
+    kw_import,
+    kw_export,
     kw_void,
     regex,
     plus,
@@ -792,8 +794,9 @@ const Lexer = struct {
 
     fn is_declaration_context(prev: ?TokenKind) bool {
         const k = prev orelse return true;
+        // export prefixes declarations: the pending-body bookkeeping must see them.
         return k == .semicolon or k == .lbrace or k == .rbrace or k == .kw_else or
-            k == .kw_case or k == .kw_default or k == .rparen;
+            k == .kw_case or k == .kw_default or k == .rparen or k == .kw_export;
     }
 
     fn is_statement_block(self: *const Lexer, prev: ?TokenKind, expression_start: bool) bool {
@@ -885,39 +888,8 @@ const Lexer = struct {
                 'v' => if (eql(u8, text, "void")) .kw_void else .ident,
                 else => .ident,
             },
-            // Length-5 keywords; dispatch on the first byte so a non-keyword
-            // identifier (the common case) does at most one full compare.
-            5 => switch (text[0]) {
-                'w' => if (eql(u8, text, "while")) .kw_while else .ident,
-                's' => if (eql(u8, text, "super")) .kw_super else .ident,
-                'y' => if (eql(u8, text, "yield")) .kw_yield else .ident,
-                'f' => if (eql(u8, text, "false")) .kw_false else .ident,
-                // `const` and `catch` share the first byte; both need a full compare.
-                'c' => if (eql(u8, text, "const"))
-                    .kw_const
-                else if (eql(u8, text, "catch"))
-                    .kw_catch
-                else if (eql(u8, text, "class"))
-                    .kw_class
-                else
-                    .ident,
-                'a' => if (eql(u8, text, "async"))
-                    .kw_async
-                else if (eql(u8, text, "await"))
-                    .kw_await
-                else
-                    .ident,
-                'b' => if (eql(u8, text, "break")) .kw_break else .ident,
-                't' => if (eql(u8, text, "throw")) .kw_throw else .ident,
-                else => .ident,
-            },
-            6 => switch (text[0]) {
-                't' => if (eql(u8, text, "typeof")) .kw_typeof else .ident,
-                'r' => if (eql(u8, text, "return")) .kw_return else .ident,
-                's' => if (eql(u8, text, "switch")) .kw_switch else .ident,
-                'd' => if (eql(u8, text, "delete")) .kw_delete else .ident,
-                else => .ident,
-            },
+            5 => keyword_kind_len5(text),
+            6 => keyword_kind_len6(text),
             7 => switch (text[0]) {
                 'd' => if (eql(u8, text, "default")) .kw_default else .ident,
                 'f' => if (eql(u8, text, "finally")) .kw_finally else .ident,
@@ -932,6 +904,53 @@ const Lexer = struct {
                 .ident,
             9 => if (eql(u8, text, "undefined")) .kw_undefined else .ident,
             10 => if (eql(u8, text, "instanceof")) .kw_instanceof else .ident,
+            else => .ident,
+        };
+    }
+
+    // Length-5 keywords; dispatch on the first byte so a non-keyword identifier
+    // does at most one full compare.
+    fn keyword_kind_len5(text: []const u8) TokenKind {
+        const eql = std.mem.eql;
+        assert(text.len == 5);
+        assert(is_ident_start(text[0]));
+        return switch (text[0]) {
+            'w' => if (eql(u8, text, "while")) .kw_while else .ident,
+            's' => if (eql(u8, text, "super")) .kw_super else .ident,
+            'y' => if (eql(u8, text, "yield")) .kw_yield else .ident,
+            'f' => if (eql(u8, text, "false")) .kw_false else .ident,
+            // `const` and `catch` share the first byte; both need a full compare.
+            'c' => if (eql(u8, text, "const"))
+                .kw_const
+            else if (eql(u8, text, "catch"))
+                .kw_catch
+            else if (eql(u8, text, "class"))
+                .kw_class
+            else
+                .ident,
+            'a' => if (eql(u8, text, "async"))
+                .kw_async
+            else if (eql(u8, text, "await"))
+                .kw_await
+            else
+                .ident,
+            'b' => if (eql(u8, text, "break")) .kw_break else .ident,
+            't' => if (eql(u8, text, "throw")) .kw_throw else .ident,
+            else => .ident,
+        };
+    }
+
+    fn keyword_kind_len6(text: []const u8) TokenKind {
+        const eql = std.mem.eql;
+        assert(text.len == 6);
+        assert(is_ident_start(text[0]));
+        return switch (text[0]) {
+            't' => if (eql(u8, text, "typeof")) .kw_typeof else .ident,
+            'r' => if (eql(u8, text, "return")) .kw_return else .ident,
+            's' => if (eql(u8, text, "switch")) .kw_switch else .ident,
+            'd' => if (eql(u8, text, "delete")) .kw_delete else .ident,
+            'i' => if (eql(u8, text, "import")) .kw_import else .ident,
+            'e' => if (eql(u8, text, "export")) .kw_export else .ident,
             else => .ident,
         };
     }
@@ -1399,6 +1418,35 @@ test "tokenize maps punctuation and keywords" {
     };
     try std.testing.expectEqual(want.len, tokens.len);
     for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+}
+
+test "tokenize reserves import and export as keywords" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tokens = try tokenize(a, "import a from 'x'; export default b");
+    const want = [_]TokenKind{
+        .kw_import, .ident,      .ident, .string, .semicolon,
+        .kw_export, .kw_default, .ident, .eof,
+    };
+    try std.testing.expectEqual(want.len, tokens.len);
+    for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+    // `from` stays a contextual identifier; the parser owns that later F3 meaning.
+    try std.testing.expectEqualStrings("from", tokens[2].text);
+}
+
+test "tokenize keeps export-prefixed declarations in declaration context" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tokens = try tokenize(a, "export function f() {} /x/");
+    const want = [_]TokenKind{
+        .kw_export, .kw_function, .ident, .lparen, .rparen,
+        .lbrace,    .rbrace,      .regex, .eof,
+    };
+    try std.testing.expectEqual(want.len, tokens.len);
+    for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+    try std.testing.expectEqualStrings("x", tokens[7].text);
 }
 
 test "tokenize accepts non-ascii identifier bytes" {
