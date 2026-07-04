@@ -194,6 +194,37 @@ const Lexer = struct {
         return c >= 0x80;
     }
 
+    const UniSpace = struct { len: u32, terminator: bool };
+
+    // The multi-byte trivia the spec separates from identifiers: the common Zs
+    // spaces (NBSP is ubiquitous in web-pasted source), the BOM, and the two
+    // Unicode line terminators. Everything else >= 0x80 stays an identifier
+    // byte (the pragmatic v1 documented in the arc report).
+    fn unicode_space(self: *const Lexer) UniSpace {
+        assert(self.pos < self.len);
+        const s = self.source[self.pos..];
+        assert(s[0] >= 0x80);
+        if (s.len >= 2 and s[0] == 0xC2 and s[1] == 0xA0) {
+            return .{ .len = 2, .terminator = false };
+        }
+        if (s.len >= 3 and s[0] == 0xE2 and s[1] == 0x80) {
+            if (s[2] == 0xA8 or s[2] == 0xA9) return .{ .len = 3, .terminator = true };
+            if ((s[2] >= 0x80 and s[2] <= 0x8A) or s[2] == 0xAF) {
+                return .{ .len = 3, .terminator = false };
+            }
+        }
+        if (s.len >= 3 and s[0] == 0xE2 and s[1] == 0x81 and s[2] == 0x9F) {
+            return .{ .len = 3, .terminator = false };
+        }
+        if (s.len >= 3 and s[0] == 0xE3 and s[1] == 0x80 and s[2] == 0x80) {
+            return .{ .len = 3, .terminator = false };
+        }
+        if (s.len >= 3 and s[0] == 0xEF and s[1] == 0xBB and s[2] == 0xBF) {
+            return .{ .len = 3, .terminator = false };
+        }
+        return .{ .len = 0, .terminator = false };
+    }
+
     fn next(self: *Lexer) Error!Token {
         const line_before = try self.skip_trivia();
         const start = self.pos;
@@ -267,6 +298,13 @@ const Lexer = struct {
                 self.pos += 1;
                 continue;
             }
+            if (c >= 0x80) {
+                const w = self.unicode_space();
+                if (w.len == 0) break;
+                line_before = line_before or w.terminator;
+                self.pos += w.len;
+                continue;
+            }
             if (c == '/' and self.pos + 1 < self.len and self.source[self.pos + 1] == '/') {
                 while (self.pos < self.len and !is_line_terminator(self.source[self.pos])) {
                     self.pos += 1;
@@ -300,8 +338,10 @@ const Lexer = struct {
             has_line = has_line or is_line_terminator(self.source[self.pos]);
             self.pos += 1;
         }
+        // More input CAN complete a block comment, so the REPL's
+        // keep-reading category applies (the regex case is the opposite).
         self.pos = start;
-        return error.UnexpectedChar;
+        return error.UnexpectedEof;
     }
 
     // `.`: the bare member dot, `...` rest/spread, or a leading-dot number like `.5`.
@@ -472,7 +512,15 @@ const Lexer = struct {
         var in_class = false;
         while (self.pos < self.len) {
             const c = self.source[self.pos];
-            if (is_line_terminator(c)) return error.UnexpectedEof;
+            // A regex can never span lines, so a terminator is a HARD error
+            // (UnexpectedEof would trap the REPL in can-never-complete reads);
+            // the Unicode terminators count too.
+            if (is_line_terminator(c) or
+                (c >= 0x80 and self.unicode_space().terminator))
+            {
+                self.pos = pattern_start - 1;
+                return error.UnexpectedChar;
+            }
             if (c == '\\') {
                 if (self.pos + 1 >= self.len) return error.UnexpectedEof;
                 if (is_line_terminator(self.source[self.pos + 1])) return error.UnexpectedChar;
@@ -538,7 +586,7 @@ const Lexer = struct {
                 if (self.pop_pending_body()) |after_close| {
                     self.push_brace(after_close);
                 } else {
-                    self.push_brace(is_statement_block(self.prev_kind, self.regex_allowed));
+                    self.push_brace(self.is_statement_block(self.prev_kind, self.regex_allowed));
                 }
             },
             .rbrace => {
@@ -611,11 +659,25 @@ const Lexer = struct {
             k == .kw_case or k == .kw_default or k == .rparen;
     }
 
-    fn is_statement_block(prev: ?TokenKind, expression_start: bool) bool {
+    fn is_statement_block(self: *const Lexer, prev: ?TokenKind, expression_start: bool) bool {
         if (!expression_start) return false;
         const k = prev orelse return true;
         return switch (k) {
-            .assign, .colon, .comma, .lparen, .lbracket, .kw_return, .kw_throw => false,
+            // After a value-position token an opening brace is an object
+            // literal: assignment-ish, grouping, and every binary/unary
+            // operator (`c ? {} : x`, `1 + {} / 2`).
+            .assign, .comma, .lparen, .lbracket, .kw_return, .kw_throw => false,
+            .question, .plus, .minus, .star, .star_star, .slash, .percent => false,
+            .amp, .pipe, .caret, .tilde, .bang => false,
+            .lt, .gt, .le, .ge, .eq, .ne, .strict_eq, .strict_ne => false,
+            .and_and, .or_or, .lt_lt, .gt_gt, .gt_gt_gt => false,
+            .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq => false,
+            .star_star_eq, .amp_eq, .pipe_eq, .caret_eq => false,
+            .lt_lt_eq, .gt_gt_eq, .gt_gt_gt_eq => false,
+            // A colon inside an OBJECT brace introduces a property value; in a
+            // block context it closes a case/label, so a brace after it opens
+            // a statement block.
+            .colon => self.brace_depth == 0 or self.brace_is_block[self.brace_depth - 1],
             else => true,
         };
     }
@@ -635,7 +697,10 @@ const Lexer = struct {
 
     fn read_ident(self: *Lexer) Token {
         const start = self.pos;
-        while (self.pos < self.len and is_ident_part(self.source[self.pos])) self.pos += 1;
+        while (self.pos < self.len and is_ident_part(self.source[self.pos])) {
+            if (self.source[self.pos] >= 0x80 and self.unicode_space().len > 0) break;
+            self.pos += 1;
+        }
         const text = self.source[start..self.pos];
         assert(text.len > 0);
         return .{ .kind = keyword_kind(text), .text = text };
@@ -1462,12 +1527,15 @@ test "tokenize skips block comments" {
     try std.testing.expectEqual(@as(f64, 3), non_nested[0].number);
 }
 
-test "tokenize rejects unterminated block comments at the opening slash" {
+test "tokenize reports unterminated block comments as completable input" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var diag: Diagnostic = .{};
+    // UnexpectedEof is the REPL's keep-reading category: more input CAN
+    // complete a block comment (a regex, which cannot span lines, is the
+    // opposite and stays a hard error).
     try std.testing.expectError(
-        error.UnexpectedChar,
+        error.UnexpectedEof,
         tokenize_diag(arena.allocator(), "var a = 1; /*", &diag),
     );
     try std.testing.expectEqual(@as(u32, 11), diag.pos);
