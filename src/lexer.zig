@@ -739,9 +739,20 @@ const Lexer = struct {
         assert(self.pos + prefix_len <= self.len);
         assert(radix == 2 or radix == 8 or radix == 16);
         self.pos += prefix_len;
-        var n: f64 = 0;
+        // The value accumulates EXACTLY in a u128 window; once a literal outgrows
+        // it, later digits only scale the window by 2^bits (the radix is a power
+        // of two) and any dropped nonzero digit collapses into a sticky low bit,
+        // so the single conversion below still rounds correctly. Per-digit f64
+        // accumulation (the bug this replaces) rounded on every step.
+        var acc: u128 = 0;
+        var tail_bits: u32 = 0;
+        var sticky = false;
         var digits: u32 = 0;
-        const radf: f64 = @floatFromInt(radix);
+        const bits: u5 = switch (radix) {
+            16 => 4,
+            8 => 3,
+            else => 1,
+        };
         while (self.pos < self.len) {
             const c = self.source[self.pos];
             if (c == '_') {
@@ -757,11 +768,19 @@ const Lexer = struct {
                 if (std.ascii.isDigit(c)) return error.UnexpectedChar;
                 break;
             };
-            n = n * radf + @as(f64, @floatFromInt(d));
+            if (tail_bits == 0 and (acc >> @intCast(128 - @as(u32, bits))) == 0) {
+                acc = (acc << bits) | d;
+            } else {
+                tail_bits += bits;
+                if (d != 0) sticky = true;
+            }
             digits += 1;
             self.pos += 1;
         }
         if (digits == 0) return error.UnexpectedChar;
+        if (sticky) acc |= 1; // acc >= 2^123 here, so bit 0 only steers rounding
+        const mag: f64 = @floatFromInt(acc);
+        const n: f64 = if (tail_bits == 0) mag else std.math.ldexp(mag, @intCast(tail_bits));
         if (self.pos < self.len and is_ident_start(self.source[self.pos])) {
             return error.UnexpectedChar;
         }
@@ -771,7 +790,10 @@ const Lexer = struct {
         return .{ .kind = .number, .text = text, .number = n };
     }
 
-    fn read_decimal_digits(self: *Lexer, n: *f64, scale: *f64) Error!u32 {
+    // Walk one digit run, enforcing the separator rules; the VALUE is not
+    // computed here - the whole literal text converts once at the end
+    // (decimal_value), so rounding happens exactly once.
+    fn read_decimal_digits(self: *Lexer) Error!u32 {
         var digits: u32 = 0;
         while (self.pos < self.len) {
             const c = self.source[self.pos];
@@ -784,70 +806,72 @@ const Lexer = struct {
                 continue;
             }
             if (!std.ascii.isDigit(c)) break;
-            const d: f64 = @floatFromInt(c - '0');
-            if (scale.* == 0) {
-                n.* = n.* * 10 + d;
-            } else {
-                n.* += d * scale.*;
-                scale.* /= 10;
-            }
             digits += 1;
             self.pos += 1;
         }
         return digits;
     }
 
-    fn read_exponent(self: *Lexer) Error!i32 {
+    // The literal's f64 value via std.fmt.parseFloat - the ONLY correctly
+    // rounded route (per-digit accumulation was 1 ulp off on 0.3). Separators
+    // strip into a stack buffer (arena for the rare oversized literal); a bare
+    // leading/trailing dot normalizes so parseFloat always sees a full form.
+    fn decimal_value(self: *Lexer, text: []const u8) Error!f64 {
+        assert(text.len > 0);
+        const plain = std.mem.indexOfScalar(u8, text, '_') == null and
+            text[0] != '.' and text[text.len - 1] != '.';
+        if (plain) return std.fmt.parseFloat(f64, text) catch error.UnexpectedChar;
+        var stack_buf: [256]u8 = undefined;
+        const buf = if (text.len + 2 <= stack_buf.len)
+            stack_buf[0..]
+        else
+            try self.arena.alloc(u8, text.len + 2);
+        var used: usize = 0;
+        if (text[0] == '.') {
+            buf[used] = '0';
+            used += 1;
+        }
+        for (text) |c| {
+            if (c == '_') continue;
+            buf[used] = c;
+            used += 1;
+        }
+        if (buf[used - 1] == '.') {
+            buf[used] = '0';
+            used += 1;
+        }
+        assert(used <= buf.len);
+        return std.fmt.parseFloat(f64, buf[0..used]) catch error.UnexpectedChar;
+    }
+
+    fn read_exponent(self: *Lexer) Error!void {
         assert(self.pos < self.len);
         assert(self.source[self.pos] == 'e' or self.source[self.pos] == 'E');
         self.pos += 1;
-        var negative = false;
         if (self.pos < self.len and
             (self.source[self.pos] == '+' or self.source[self.pos] == '-'))
         {
-            negative = self.source[self.pos] == '-';
             self.pos += 1;
         }
-        var exp: i32 = 0;
-        var digits: u32 = 0;
-        while (self.pos < self.len) {
-            const c = self.source[self.pos];
-            if (c == '_') {
-                if (digits == 0) return error.UnexpectedChar;
-                if (self.pos + 1 >= self.len or !std.ascii.isDigit(self.source[self.pos + 1])) {
-                    return error.UnexpectedChar;
-                }
-                self.pos += 1;
-                continue;
-            }
-            if (!std.ascii.isDigit(c)) break;
-            if (exp < 10000) exp = exp * 10 + @as(i32, c - '0');
-            digits += 1;
-            self.pos += 1;
-        }
+        const digits = try self.read_decimal_digits();
         if (digits == 0) return error.UnexpectedChar;
-        return if (negative) -exp else exp;
     }
 
     fn read_decimal_number(self: *Lexer, leading_dot: bool) Error!Token {
         const start = self.pos;
-        var n: f64 = 0;
-        var scale: f64 = 0;
         const int_digits: u32 = if (leading_dot)
             0
         else
-            try self.read_decimal_digits(&n, &scale);
+            try self.read_decimal_digits();
         if (self.pos < self.len and self.source[self.pos] == '.') {
             self.pos += 1;
-            scale = 0.1;
-            _ = try self.read_decimal_digits(&n, &scale);
+            _ = try self.read_decimal_digits();
         }
         if (int_digits == 0 and !leading_dot) return error.UnexpectedChar;
         if (self.pos < self.len and
             (self.source[self.pos] == 'e' or self.source[self.pos] == 'E'))
         {
-            const exp = try self.read_exponent();
-            n *= std.math.pow(f64, 10, @floatFromInt(exp));
+            try self.read_exponent();
         }
         if (self.pos + 1 < self.len and
             self.source[self.pos] == '.' and std.ascii.isDigit(self.source[self.pos + 1]))
@@ -859,6 +883,7 @@ const Lexer = struct {
         }
         const text = self.source[start..self.pos];
         assert(text.len > 0);
+        const n: f64 = if (self.scan_only) 0 else try self.decimal_value(text);
         return .{ .kind = .number, .text = text, .number = n };
     }
 
