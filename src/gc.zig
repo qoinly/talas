@@ -112,6 +112,28 @@ pub const PendingFinalizer = struct {
     held: Value,
 };
 
+pub const NativeMeta = struct {
+    name: []const u8,
+    length: f64,
+};
+
+pub const NativeOverride = struct {
+    value: Value,
+    flags: u8,
+    order: u64,
+};
+
+pub const NativeProp = enum { length, name };
+
+const NativePropKey = struct {
+    fn_key: usize,
+    prop: NativeProp,
+};
+
+fn native_key(fn_ptr: value.NativeFn) usize {
+    return @intFromPtr(fn_ptr);
+}
+
 pub const Heap = struct {
     gpa: std.mem.Allocator,
     // The interned property-key table (engine-durable, NOT GC-managed). Hung off the
@@ -149,6 +171,14 @@ pub const Heap = struct {
     // external roots the collector never decrefs, so a held proto survives collection.
     kind_proto: [@typeInfo(value.Kind).@"enum".fields.len]?*value.Object =
         .{null} ** @typeInfo(value.Kind).@"enum".fields.len,
+    // Static metadata for native function values. Names are code-owned literals; the table
+    // lets compact native Value slots answer `name`/`length` without boxing every function.
+    native_meta: std.AutoHashMapUnmanaged(usize, NativeMeta) = .{},
+    // Sparse own data props created only when a configurable virtual native prop is deleted
+    // and then assigned. The normal built-in path stays compact and allocation-free.
+    native_overrides: std.AutoHashMapUnmanaged(NativePropKey, NativeOverride) = .{},
+    next_native_override_order: u64 = 2,
+    native_deleted: std.AutoHashMapUnmanaged(NativePropKey, void) = .{},
     list: ?*GCHeader = null,
     weak_list: ?*value.WeakRef = null,
     // Every FinalizationRegistry, threaded so a freed object can find the cells
@@ -171,6 +201,103 @@ pub const Heap = struct {
 
     pub fn init(gpa: std.mem.Allocator) Heap {
         return .{ .gpa = gpa };
+    }
+
+    pub fn register_native_meta(
+        self: *Heap,
+        fn_ptr: value.NativeFn,
+        name: []const u8,
+        length: f64,
+    ) !void {
+        assert(name.len > 0);
+        assert(length >= 0);
+        try self.native_meta.put(
+            self.gpa,
+            native_key(fn_ptr),
+            .{ .name = name, .length = length },
+        );
+    }
+
+    pub fn native_metadata(self: *const Heap, fn_ptr: value.NativeFn) ?NativeMeta {
+        return self.native_meta.get(native_key(fn_ptr));
+    }
+
+    pub fn native_prop_from_name(name: []const u8) ?NativeProp {
+        if (std.mem.eql(u8, name, "length")) return .length;
+        if (std.mem.eql(u8, name, "name")) return .name;
+        return null;
+    }
+
+    pub fn native_prop_deleted(
+        self: *const Heap,
+        fn_ptr: value.NativeFn,
+        prop: NativeProp,
+    ) bool {
+        return self.native_deleted.contains(.{ .fn_key = native_key(fn_ptr), .prop = prop });
+    }
+
+    pub fn native_prop_present(
+        self: *const Heap,
+        fn_ptr: value.NativeFn,
+        prop: NativeProp,
+    ) bool {
+        if (self.native_overrides.contains(.{ .fn_key = native_key(fn_ptr), .prop = prop }))
+            return true;
+        return !self.native_prop_deleted(fn_ptr, prop);
+    }
+
+    pub fn delete_native_prop(self: *Heap, fn_ptr: value.NativeFn, prop: NativeProp) !bool {
+        const key = NativePropKey{ .fn_key = native_key(fn_ptr), .prop = prop };
+        if (self.native_overrides.get(key)) |entry| {
+            if (entry.flags & value.attr_configurable == 0) return false;
+        }
+        if (self.native_overrides.fetchRemove(key)) |entry| drop(self, entry.value.value);
+        try self.native_deleted.put(self.gpa, key, {});
+        return true;
+    }
+
+    pub fn restore_native_prop(self: *Heap, fn_ptr: value.NativeFn, prop: NativeProp) void {
+        _ = self.native_deleted.remove(.{ .fn_key = native_key(fn_ptr), .prop = prop });
+    }
+
+    pub fn native_override(
+        self: *const Heap,
+        fn_ptr: value.NativeFn,
+        prop: NativeProp,
+    ) ?NativeOverride {
+        return self.native_overrides.get(.{ .fn_key = native_key(fn_ptr), .prop = prop });
+    }
+
+    pub fn set_native_override(
+        self: *Heap,
+        fn_ptr: value.NativeFn,
+        prop: NativeProp,
+        v: Value,
+        flags: u8,
+    ) !void {
+        assert(flags & value.attr_accessor == 0); // a virtual is always a data property
+        assert(self.next_native_override_order >= 2);
+        const key = NativePropKey{ .fn_key = native_key(fn_ptr), .prop = prop };
+        dup(v);
+        if (self.native_overrides.getPtr(key)) |slot| {
+            const old = slot.value;
+            const order = slot.order;
+            slot.* = .{ .value = v, .flags = flags, .order = order };
+            drop(self, old);
+            _ = self.native_deleted.remove(key);
+            return;
+        }
+        const order = self.next_native_override_order;
+        self.native_overrides.put(
+            self.gpa,
+            key,
+            .{ .value = v, .flags = flags, .order = order },
+        ) catch |err| {
+            drop(self, v);
+            return err;
+        };
+        self.next_native_override_order += 1;
+        _ = self.native_deleted.remove(key);
     }
 
     /// Live USER cells: the total minus internal cells - the shape cells (root + shared
@@ -208,6 +335,9 @@ pub const Heap = struct {
             drop(self, pf.held);
         }
         self.pending_finalizers.deinit(self.gpa);
+        var native_overrides = self.native_overrides.valueIterator();
+        while (native_overrides.next()) |entry| drop(self, entry.value);
+        self.native_overrides.clearRetainingCapacity();
         // Drop the engine-rooted intrinsic prototypes (their native-fn slots are
         // immediates; their owning shape chains release back toward root_shape). Before
         // root_shape, since a proto's shapes own root as their chain's parent.
@@ -254,6 +384,9 @@ pub const Heap = struct {
         self.symbol_registry.deinit(self.gpa);
         self.symbol_keys.map.deinit(self.gpa);
         self.symbol_keys.symbols.deinit(self.gpa);
+        self.native_overrides.deinit(self.gpa);
+        self.native_deleted.deinit(self.gpa);
+        self.native_meta.deinit(self.gpa);
         self.atoms.deinit(self.gpa);
     }
 

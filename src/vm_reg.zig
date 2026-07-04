@@ -579,6 +579,18 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_load_new_target => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const v = if (frame.is_construct and frame.closure != null) target: {
+                    const target = Value.ref(frame.closure.?);
+                    gc.dup(target);
+                    break :target target;
+                } else Value.undef;
+                self.write(base + i.dst, v);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_load_global => {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -755,6 +767,20 @@ pub const VmReg = struct {
                 const index = self.reg[base + i.b];
                 assert(self.host.pending_error.is(.undef));
                 const out = abstract_ops.iterate_step(self.host, state, index);
+                if (!self.host.pending_error.is(.undef)) {
+                    gc.drop(self.heap, out);
+                    return self.raise_pending();
+                }
+                self.write(base + i.dst, out);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_for_in_keys => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const src = self.reg[base + i.a];
+                assert(self.host.pending_error.is(.undef));
+                const out = try abstract_ops.for_in_keys(self.host, src);
                 if (!self.host.pending_error.is(.undef)) {
                     gc.drop(self.heap, out);
                     return self.raise_pending();
@@ -1228,6 +1254,8 @@ pub const VmReg = struct {
                 const obj = self.reg[base + i.a];
                 const ok = if (obj.is(.object))
                     try value.delete_key(self.heap, obj.as(value.Object), atom_id)
+                else if (obj.is(.native))
+                    try self.delete_native_atom(obj.as_native(), atom_id)
                 else
                     true;
                 self.write(base + i.dst, Value.from_bool(ok));
@@ -1243,6 +1271,8 @@ pub const VmReg = struct {
                     if (try self.key_atom_lookup(self.reg[base + i.b])) |atom_id| {
                         ok = try value.delete_key(self.heap, obj.as(value.Object), atom_id);
                     }
+                } else if (obj.is(.native)) {
+                    ok = try self.delete_native_key(obj.as_native(), self.reg[base + i.b]);
                 }
                 self.write(base + i.dst, Value.from_bool(ok));
                 ip += 1;
@@ -1520,6 +1550,35 @@ pub const VmReg = struct {
         };
     }
 
+    fn delete_native_atom(self: *VmReg, fn_ptr: value.NativeFn, atom_id: u32) Error!bool {
+        const prop = gc.Heap.native_prop_from_name(self.heap.atoms.name(atom_id)) orelse
+            return true;
+        return self.heap.delete_native_prop(fn_ptr, prop) catch return error.OutOfMemory;
+    }
+
+    fn delete_native_key(self: *VmReg, fn_ptr: value.NativeFn, key: Value) Error!bool {
+        if (key.is(.symbol)) return true;
+        if (key.is(.string)) {
+            const prop = gc.Heap.native_prop_from_name(key.as(value.String).bytes) orelse
+                return true;
+            return self.heap.delete_native_prop(fn_ptr, prop) catch return error.OutOfMemory;
+        }
+        if (key.is(.object)) {
+            const prim = try self.key_to_primitive(key);
+            defer gc.drop(self.heap, prim);
+            if (prim.is(.symbol)) return true;
+            const s = if (prim.is(.string))
+                prim.as(value.String).bytes
+            else
+                value.to_string(self.arena, prim) catch return error.OutOfMemory;
+            const prop = gc.Heap.native_prop_from_name(s) orelse return true;
+            return self.heap.delete_native_prop(fn_ptr, prop) catch return error.OutOfMemory;
+        }
+        const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
+        const prop = gc.Heap.native_prop_from_name(s) orelse return true;
+        return self.heap.delete_native_prop(fn_ptr, prop) catch return error.OutOfMemory;
+    }
+
     // The instanceof relation: ctor must be callable, then x's prototype chain is walked to ctor's
     // prototype. A script closure uses its (auto-vivified) `prototype` - the SAME object
     // get_prop("prototype") resolves, so `f.prototype` and `x instanceof f` agree on identity. A
@@ -1570,12 +1629,47 @@ pub const VmReg = struct {
             }
             return Value.from_bool(self.proto_lookup(.array, a) != null);
         }
+        if (obj.is(.native)) {
+            return Value.from_bool(try self.native_has_property_key(obj.as_native(), key));
+        }
         if (!obj.is(.object)) {
             self.err_message = "Cannot use 'in' operator on a non-object";
             return error.TypeError;
         }
         const atom_id = (try self.key_atom_lookup(key)) orelse return Value.from_bool(false);
         return Value.from_bool(value.has_property(self.heap, obj.as(value.Object), atom_id));
+    }
+
+    fn native_has_property_key(self: *VmReg, fn_ptr: value.NativeFn, key: Value) Error!bool {
+        if (key.is(.string))
+            return self.native_has_property_name(fn_ptr, key.as(value.String).bytes);
+        if (key.is(.symbol)) return self.native_has_property_symbol(key.as(value.Symbol));
+        if (key.is(.object)) {
+            const prim = try self.key_to_primitive(key);
+            defer gc.drop(self.heap, prim);
+            if (prim.is(.string))
+                return self.native_has_property_name(fn_ptr, prim.as(value.String).bytes);
+            if (prim.is(.symbol)) return self.native_has_property_symbol(prim.as(value.Symbol));
+            const s = value.to_string(self.arena, prim) catch return error.OutOfMemory;
+            return self.native_has_property_name(fn_ptr, s);
+        }
+        const s = value.to_string(self.arena, key) catch return error.OutOfMemory;
+        return self.native_has_property_name(fn_ptr, s);
+    }
+
+    fn native_has_property_name(self: *VmReg, fn_ptr: value.NativeFn, name: []const u8) bool {
+        // A deleted virtual (tombstone) is only an OWN absence: `in` still
+        // walks the prototype chain, like any other missing own key.
+        if (gc.Heap.native_prop_from_name(name)) |prop| {
+            if (self.heap.native_prop_present(fn_ptr, prop)) return true;
+        }
+        const atom_id = self.heap.atoms.lookup(name) orelse return false;
+        return self.proto_lookup(.native, atom_id) != null;
+    }
+
+    fn native_has_property_symbol(self: *VmReg, sym: *value.Symbol) bool {
+        const key = self.heap.symbol_keys.lookup(sym) orelse return false;
+        return self.proto_lookup(.native, key) != null;
     }
 
     // The interned atom for a property key, or null if it was never interned (so it is the
@@ -2695,9 +2789,26 @@ pub const VmReg = struct {
             },
             .native => {
                 if (self.is_named(atom, "name")) {
-                    return Value.ref(try value.new_string(self.heap, ""));
+                    if (self.heap.native_override(obj.as_native(), .name)) |own| {
+                        gc.dup(own.value);
+                        return own.value;
+                    }
+                    if (self.heap.native_prop_present(obj.as_native(), .name)) {
+                        const meta = self.heap.native_metadata(obj.as_native());
+                        const name = if (meta) |m| m.name else "";
+                        return Value.ref(try value.new_string(self.heap, name));
+                    }
                 }
-                if (self.is_length(atom)) return Value.num(0);
+                if (self.is_length(atom)) {
+                    if (self.heap.native_override(obj.as_native(), .length)) |own| {
+                        gc.dup(own.value);
+                        return own.value;
+                    }
+                    if (self.heap.native_prop_present(obj.as_native(), .length)) {
+                        const meta = self.heap.native_metadata(obj.as_native());
+                        return Value.num(if (meta) |m| m.length else 0);
+                    }
+                }
                 if (self.is_named(atom, "prototype")) return Value.undef;
                 if (self.proto_lookup(.native, atom)) |hit| return self.proto_get(hit, obj);
                 return Value.undef;
@@ -2851,9 +2962,26 @@ pub const VmReg = struct {
             // not a constructor with its own prototype). Everything else falls through.
             .native => {
                 if (self.is_named(ic.atom, "name")) {
-                    return Value.ref(try value.new_string(self.heap, ""));
+                    if (self.heap.native_override(obj.as_native(), .name)) |own| {
+                        gc.dup(own.value);
+                        return own.value;
+                    }
+                    if (self.heap.native_prop_present(obj.as_native(), .name)) {
+                        const meta = self.heap.native_metadata(obj.as_native());
+                        const name = if (meta) |m| m.name else "";
+                        return Value.ref(try value.new_string(self.heap, name));
+                    }
                 }
-                if (self.is_length(ic.atom)) return Value.num(0);
+                if (self.is_length(ic.atom)) {
+                    if (self.heap.native_override(obj.as_native(), .length)) |own| {
+                        gc.dup(own.value);
+                        return own.value;
+                    }
+                    if (self.heap.native_prop_present(obj.as_native(), .length)) {
+                        const meta = self.heap.native_metadata(obj.as_native());
+                        return Value.num(if (meta) |m| m.length else 0);
+                    }
+                }
                 if (self.is_named(ic.atom, "prototype")) return Value.undef;
                 if (self.proto_lookup(.native, ic.atom)) |hit| {
                     return self.proto_get(hit, obj);
@@ -2946,6 +3074,30 @@ pub const VmReg = struct {
                     return e;
                 };
                 return;
+            }
+            if (obj.is(.native)) {
+                const name = self.heap.atoms.name(ic.atom);
+                if (gc.Heap.native_prop_from_name(name)) |prop| {
+                    if (self.heap.native_override(obj.as_native(), prop)) |own| {
+                        if (own.flags & value.attr_writable != 0) {
+                            try self.heap.set_native_override(
+                                obj.as_native(),
+                                prop,
+                                v,
+                                own.flags,
+                            );
+                        }
+                        return;
+                    }
+                    if (self.heap.native_prop_present(obj.as_native(), prop)) return;
+                    try self.heap.set_native_override(
+                        obj.as_native(),
+                        prop,
+                        v,
+                        value.attr_default,
+                    );
+                    return;
+                }
             }
             self.err_message = std.fmt.allocPrint(
                 self.arena,

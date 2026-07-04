@@ -5,8 +5,8 @@
 //! Non-obvious points:
 //! - The pass-rate is PASSED / (PASSED + FAILED): a test that does not parse is a
 //!   SKIP, never a pass and never a fail, so an unparseable corpus inflates nothing.
-//! - The leading `/*--- ---*/` YAML frontmatter is stripped before running; Talas
-//!   has no block comments, so leaving it in would fail every file.
+//! - The leading `/*--- ---*/` YAML frontmatter is stripped before running so
+//!   metadata never becomes part of the tested program.
 //! - A SKIPPED parse failure is split by re-parsing the body alone: a body that
 //!   parses but is blocked by the prepended prologue (assert.js + sta.js, which open
 //!   with `function` declarations Talas cannot parse) is `harness-block`; a body that

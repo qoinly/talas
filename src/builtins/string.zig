@@ -163,6 +163,10 @@ fn string_to_upper(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.ref(s);
 }
 
+fn string_to_locale_upper(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    return string_to_upper(ctx, this, args);
+}
+
 fn string_to_lower(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const src = this_string(host, this) orelse return Value.undef;
@@ -170,6 +174,10 @@ fn string_to_lower(ctx: *anyopaque, this: Value, _: []const Value) Value {
     for (src, 0..) |c, i| buf[i] = std.ascii.toLower(c);
     const s = value.new_string(host.heap, buf) catch return Value.undef; // copies to the heap
     return Value.ref(s);
+}
+
+fn string_to_locale_lower(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    return string_to_lower(ctx, this, args);
 }
 
 fn string_char_at(ctx: *anyopaque, this: Value, args: []const Value) Value {
@@ -605,6 +613,10 @@ fn string_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
         }
     }
     return Value.undef;
+}
+
+fn string_to_string(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    return string_value_of(ctx, this, args);
 }
 
 fn utf8_char_len(first: u8) usize {
@@ -1231,6 +1243,64 @@ fn string_sup(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return string_create_html(host, this, "sup", "", Value.undef);
 }
 
+fn register_string_proto_meta(heap: *gc.Heap) gc.Error!void {
+    try heap.register_native_meta(&string_to_upper, "toUpperCase", 0);
+    try heap.register_native_meta(&string_to_locale_upper, "toLocaleUpperCase", 0);
+    try heap.register_native_meta(&string_to_lower, "toLowerCase", 0);
+    try heap.register_native_meta(&string_to_locale_lower, "toLocaleLowerCase", 0);
+    try heap.register_native_meta(&string_char_at, "charAt", 1);
+    try heap.register_native_meta(&string_at, "at", 1);
+    try heap.register_native_meta(&string_char_code_at, "charCodeAt", 1);
+    try heap.register_native_meta(&string_code_point_at, "codePointAt", 1);
+    try heap.register_native_meta(&string_slice, "slice", 2);
+    try heap.register_native_meta(&string_substring, "substring", 2);
+    try heap.register_native_meta(&string_substr, "substr", 2);
+    try heap.register_native_meta(&string_index_of, "indexOf", 1);
+    try heap.register_native_meta(&string_last_index_of, "lastIndexOf", 1);
+    try heap.register_native_meta(&string_includes, "includes", 1);
+    try heap.register_native_meta(&string_starts_with, "startsWith", 1);
+    try heap.register_native_meta(&string_ends_with, "endsWith", 1);
+    try heap.register_native_meta(&string_trim, "trim", 0);
+    try heap.register_native_meta(&string_trim_start, "trimStart", 0);
+    try heap.register_native_meta(&string_trim_end, "trimEnd", 0);
+    try heap.register_native_meta(&string_repeat, "repeat", 1);
+    try heap.register_native_meta(&string_concat, "concat", 1);
+    try heap.register_native_meta(&string_pad_start, "padStart", 1);
+    try heap.register_native_meta(&string_pad_end, "padEnd", 1);
+    try heap.register_native_meta(&string_normalize, "normalize", 0);
+    try heap.register_native_meta(&string_replace, "replace", 2);
+    try heap.register_native_meta(&string_replace_all, "replaceAll", 2);
+    try heap.register_native_meta(&string_split, "split", 2);
+    try register_string_proto_meta_tail(heap);
+}
+
+fn register_string_proto_meta_tail(heap: *gc.Heap) gc.Error!void {
+    try heap.register_native_meta(&string_search, "search", 1);
+    try heap.register_native_meta(&string_match, "match", 1);
+    try heap.register_native_meta(&string_match_all, "matchAll", 1);
+    try heap.register_native_meta(&string_is_well_formed, "isWellFormed", 0);
+    try heap.register_native_meta(&string_to_well_formed, "toWellFormed", 0);
+    try heap.register_native_meta(&string_locale_compare, "localeCompare", 1);
+    try heap.register_native_meta(&string_to_string, "toString", 0);
+    try heap.register_native_meta(&string_value_of, "valueOf", 0);
+    try heap.register_native_meta(&string_iterator, "[Symbol.iterator]", 0);
+    try heap.register_native_meta(&string_iter_next, "next", 0);
+    try heap.register_native_meta(&string_iterator_identity, "[Symbol.iterator]", 0);
+    try heap.register_native_meta(&string_anchor, "anchor", 1);
+    try heap.register_native_meta(&string_link, "link", 1);
+    try heap.register_native_meta(&string_fontcolor, "fontcolor", 1);
+    try heap.register_native_meta(&string_fontsize, "fontsize", 1);
+    try heap.register_native_meta(&string_big, "big", 0);
+    try heap.register_native_meta(&string_blink, "blink", 0);
+    try heap.register_native_meta(&string_bold, "bold", 0);
+    try heap.register_native_meta(&string_fixed, "fixed", 0);
+    try heap.register_native_meta(&string_italics, "italics", 0);
+    try heap.register_native_meta(&string_small, "small", 0);
+    try heap.register_native_meta(&string_strike, "strike", 0);
+    try heap.register_native_meta(&string_sub_html, "sub", 0);
+    try heap.register_native_meta(&string_sup, "sup", 0);
+}
+
 pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
@@ -1267,13 +1337,13 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "search", Value.from_native(&string_search));
     try p.set_named(heap, "match", Value.from_native(&string_match));
     try p.set_named(heap, "matchAll", Value.from_native(&string_match_all));
-    // toLocale{Upper,Lower}Case have no locale data here, so they are the plain ASCII casers.
-    try p.set_named(heap, "toLocaleUpperCase", Value.from_native(&string_to_upper));
-    try p.set_named(heap, "toLocaleLowerCase", Value.from_native(&string_to_lower));
+    // toLocale{Upper,Lower}Case have no locale data here, so they delegate to the ASCII casers.
+    try p.set_named(heap, "toLocaleUpperCase", Value.from_native(&string_to_locale_upper));
+    try p.set_named(heap, "toLocaleLowerCase", Value.from_native(&string_to_locale_lower));
     try p.set_named(heap, "isWellFormed", Value.from_native(&string_is_well_formed));
     try p.set_named(heap, "toWellFormed", Value.from_native(&string_to_well_formed));
     try p.set_named(heap, "localeCompare", Value.from_native(&string_locale_compare));
-    try p.set_named(heap, "toString", Value.from_native(&string_value_of));
+    try p.set_named(heap, "toString", Value.from_native(&string_to_string));
     try p.set_named(heap, "valueOf", Value.from_native(&string_value_of));
     try value.set_well_known(heap, p, .iterator, Value.from_native(&string_iterator));
     // Annex B B.2.3 HTML wrapper methods: each returns a string of HTML wrapping the receiver.
@@ -1351,6 +1421,12 @@ pub fn build_string(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     return o;
 }
 
+fn register_string_static_meta(heap: *gc.Heap) gc.Error!void {
+    try heap.register_native_meta(&string_from_char_code, "fromCharCode", 1);
+    try heap.register_native_meta(&string_from_code_point, "fromCodePoint", 1);
+    try heap.register_native_meta(&string_raw, "raw", 1);
+}
+
 /// The `String` global called as a plain function (this is undefined): String(x) coerces x
 /// to a primitive string. With no argument it is the empty string. The arguments are
 /// BORROWED (the VM drops them), so the already-a-string fast path DUPs rather than reallocs;
@@ -1375,6 +1451,7 @@ pub fn js_string(ctx: *anyopaque, _: Value, args: []const Value) Value {
 /// Installs the intrinsic `String.prototype` into heap.kind_proto (which owns the ref). A
 /// host that omits this registrar leaves the slot null, so string methods are DCE'd.
 pub fn register_string_proto(heap: *gc.Heap) !void {
+    try register_string_proto_meta(heap);
     host_iface.set_kind_proto(heap, .string, try build_string_proto(heap));
 }
 
@@ -1388,8 +1465,104 @@ pub fn register_string(globals: *Globals, heap: *gc.Heap) !void {
         try host_iface.define_native(globals, heap, "String", &js_string);
         return;
     };
+    try register_string_static_meta(heap);
     const obj = try build_string(heap, proto);
     try host_iface.define_global(globals, heap, "String", Value.ref(obj));
+}
+
+test "String static and method native metadata matches both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "String.fromCharCode.name + ':' + String(String.fromCharCode.length)",
+            "fromCharCode:1",
+        },
+        .{
+            "String.fromCodePoint.name + ':' + String(String.fromCodePoint.length)",
+            "fromCodePoint:1",
+        },
+        .{ "String.raw.name + ':' + String(String.raw.length)", "raw:1" },
+        .{
+            "String.prototype.charAt.name + ':' + String(String.prototype.charAt.length)",
+            "charAt:1",
+        },
+        .{
+            "String.prototype.slice.name + ':' + String(String.prototype.slice.length)",
+            "slice:2",
+        },
+        .{
+            "String.prototype.replace.name + ':' + String(String.prototype.replace.length)",
+            "replace:2",
+        },
+        .{
+            "String.prototype.matchAll.name + ':' + String(String.prototype.matchAll.length)",
+            "matchAll:1",
+        },
+        .{
+            "String.prototype.toString.name + ':' + String(String.prototype.toString.length)",
+            "toString:0",
+        },
+        .{
+            "String.prototype.valueOf.name + ':' + String(String.prototype.valueOf.length)",
+            "valueOf:0",
+        },
+        .{
+            "String.prototype[Symbol.iterator].name + ':' +" ++
+                " String(String.prototype[Symbol.iterator].length)",
+            "[Symbol.iterator]:0",
+        },
+        .{
+            "var d=Object.getOwnPropertyDescriptor(String.prototype.slice,'length');" ++
+                "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+':'+ " ++
+                "String(d.configurable)",
+            "2:false:false:true",
+        },
+        .{
+            "delete String.prototype.charAt.length; String.prototype.charAt.length='x';" ++
+                "String(String.prototype.charAt.length)+':'+ " ++
+                "String(Object.keys(String.prototype.charAt))",
+            "x:length",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "String native alias metadata matches both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "String.prototype.toLocaleUpperCase.name + ':' +" ++
+                " String(String.prototype.toLocaleUpperCase.length)",
+            "toLocaleUpperCase:0",
+        },
+        .{
+            "String.prototype.toLocaleLowerCase.name + ':' +" ++
+                " String(String.prototype.toLocaleLowerCase.length)",
+            "toLocaleLowerCase:0",
+        },
+        .{
+            "String.prototype.trimLeft === String.prototype.trimStart ? " ++
+                "String.prototype.trimLeft.name : 'bad'",
+            "trimStart",
+        },
+        .{
+            "String.prototype.trimRight === String.prototype.trimEnd ? " ++
+                "String.prototype.trimRight.name : 'bad'",
+            "trimEnd",
+        },
+        .{
+            "String.prototype.bold.name + ':' + String(String.prototype.bold.length)",
+            "bold:0",
+        },
+        .{
+            "String.prototype.fontcolor.name + ':' +" ++
+                " String(String.prototype.fontcolor.length)",
+            "fontcolor:1",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
 
 test "String.prototype: the expanded method battery matches the oracle on both backends" {

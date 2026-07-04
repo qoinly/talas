@@ -50,6 +50,9 @@ const NameSet = struct {
     }
 };
 
+const LabeledJump = struct { name: []const u8, index: u32 };
+const LabelRegion = struct { name: []const u8, is_loop: bool, switch_depth: u32, try_depth: u32 };
+
 // The capture-and-assign pre-pass. For one function it answers: which of the function's own
 // locals are BOTH captured by a nested function AND assigned somewhere (its own body or a
 // nested closure)? Such a local needs a shared heap cell so the declaring frame and every
@@ -128,6 +131,7 @@ const BoxScan = struct {
                     try self.walk_stmts(case.body, d + 1);
                 }
             },
+            .label => |l| try self.walk_stmt(l.body.*, d + 1),
             .break_, .continue_ => {},
         }
     }
@@ -135,7 +139,7 @@ const BoxScan = struct {
     fn walk_expr(self: *BoxScan, expr: *const ast.Expr, d: u32) Error!void {
         if (d >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (expr.*) {
-            .number, .string, .boolean, .null_, .undefined_, .this_ => {},
+            .number, .string, .boolean, .null_, .undefined_, .this_, .new_target => {},
             .ident => |name| try self.on_ref(name),
             .array => |elems| for (elems) |e| try self.walk_expr(e, d + 1),
             .object => |props| for (props) |p| {
@@ -199,6 +203,7 @@ const BoxScan = struct {
                 try self.walk_expr(at.state, d + 1);
                 try self.walk_expr(at.index, d + 1);
             },
+            .for_in_keys => |src| try self.walk_expr(src, d + 1),
             .spread => |src| try self.walk_expr(src, d + 1),
             .super_call => |args| for (args) |a| try self.walk_expr(a, d + 1),
             .super_forward => |a| try self.walk_expr(a, d + 1),
@@ -250,6 +255,11 @@ const BoxScan = struct {
         switch (t) {
             .ident => |name| try self.on_assign(name),
             .member => |m| try self.walk_expr(m.object, d + 1),
+            .index => |ix| {
+                try self.walk_expr(ix.object, d + 1);
+                try self.walk_expr(ix.key, d + 1);
+            },
+            .private_member => |m| try self.walk_expr(m.object, d + 1),
             .nested => |p| try self.walk_pattern(p, d + 1),
         }
     }
@@ -307,6 +317,7 @@ fn collect_own(
             if (t.finally_block) |fb| try collect_own(arena, fb, out, d + 1);
         },
         .switch_ => |sw| for (sw.cases) |case| try collect_own(arena, case.body, out, d + 1),
+        .label => |l| try collect_own_stmt(arena, l.body.*, out, d + 1),
         .expr, .return_, .throw_, .break_, .continue_ => {},
     };
 }
@@ -385,6 +396,7 @@ fn references_arguments_stmt(stmt: ast.Stmt, d: u32) Error!bool {
             }
             break :blk false;
         },
+        .label => |l| references_arguments_stmt(l.body.*, d + 1),
         .fn_decl, .break_, .continue_ => false,
     };
 }
@@ -393,7 +405,7 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
     if (d >= limits.parse_depth_max) return error.NestingTooDeep;
     return switch (expr.*) {
         .ident => |name| name_is_arguments(name),
-        .number, .string, .boolean, .null_, .undefined_, .this_ => false,
+        .number, .string, .boolean, .null_, .undefined_, .this_, .new_target => false,
         .array => |elems| blk: {
             for (elems) |e| if (try references_arguments_expr(e, d + 1)) break :blk true;
             break :blk false;
@@ -452,6 +464,7 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         .dstr_rest => |at| references_arguments_expr(at.source, d + 1),
         .iter_step => |at| (try references_arguments_expr(at.state, d + 1)) or
             (try references_arguments_expr(at.index, d + 1)),
+        .for_in_keys => |src| references_arguments_expr(src, d + 1),
         .spread => |src| references_arguments_expr(src, d + 1),
         .class_expr => false, // a class body is its own function scope
         .super_call => |args| blk: {
@@ -588,6 +601,22 @@ const Compiler = struct {
     // it needs no such compensation.
     switch_depth: u32 = 0,
     loop_switch_depth: u32 = 0,
+    // The try depth at the innermost breakable region / loop entry: a
+    // break/continue that jumps OUT of try regions must discard their armed
+    // handlers on the way (the difference from try_depth counts them).
+    break_try_depth: u32 = 0,
+    loop_try_depth: u32 = 0,
+    labels: std.ArrayList(LabelRegion) = .empty,
+    // The top-level `var` names of this program, collected before the body
+    // compiles: a LOAD of one selects load_global_or_undef, so a read before
+    // the binding's line yields undefined (the spec's hoist) with ZERO runtime
+    // declare work - the set is compile-time knowledge, owned by the root.
+    hoisted_globals: std.StringHashMapUnmanaged(void) = .{},
+    labeled_break_sites: std.ArrayList(LabeledJump) = .empty,
+    labeled_continue_sites: std.ArrayList(LabeledJump) = .empty,
+    // The loop-label CHAIN pending for the next loop: every name in
+    // `a: b: while` patches its continues to that one loop.
+    pending_loop_labels: std.ArrayList([]const u8) = .empty,
 
     fn emit(self: *Compiler, op: bc.Op, operand: u32) Error!void {
         if (self.code.items.len >= limits.code_len_max) return error.CodeTooLong;
@@ -661,6 +690,93 @@ const Compiler = struct {
         assert(self.local_const.items.len == self.locals.items.len);
         assert(self.local_boxed.items.len == self.locals.items.len);
         return slot;
+    }
+
+    fn predeclare_vars(self: *Compiler, stmts: []const ast.Stmt, depth: u32) Error!void {
+        assert(self.enclosing == null);
+        assert(self.top_level_locals);
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |stmt| try self.predeclare_var_stmt(stmt, depth);
+    }
+
+    fn predeclare_var_stmt(self: *Compiler, stmt: ast.Stmt, depth: u32) Error!void {
+        assert(self.enclosing == null);
+        assert(self.top_level_locals);
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (stmt) {
+            .var_decl => |decl| {
+                if (decl.is_var and self.resolve_local(decl.name) == null) {
+                    _ = try self.declare_local(decl.name, false);
+                }
+            },
+            .block => |stmts| try self.predeclare_vars(stmts, depth + 1),
+            .while_ => |w| try self.predeclare_var_stmt(w.body.*, depth + 1),
+            .do_while => |dw| try self.predeclare_var_stmt(dw.body.*, depth + 1),
+            .for_ => |f| {
+                if (f.init) |init_stmt| try self.predeclare_var_stmt(init_stmt.*, depth + 1);
+                try self.predeclare_var_stmt(f.body.*, depth + 1);
+            },
+            .if_ => |i| {
+                try self.predeclare_var_stmt(i.then.*, depth + 1);
+                if (i.else_) |else_stmt| try self.predeclare_var_stmt(else_stmt.*, depth + 1);
+            },
+            .try_ => |t| {
+                try self.predeclare_vars(t.block, depth + 1);
+                if (t.catch_block) |cb| try self.predeclare_vars(cb, depth + 1);
+                if (t.finally_block) |fb| try self.predeclare_vars(fb, depth + 1);
+            },
+            .switch_ => |sw| for (sw.cases) |case| try self.predeclare_vars(case.body, depth + 1),
+            .label => |l| try self.predeclare_var_stmt(l.body.*, depth + 1),
+            .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
+        }
+    }
+
+    fn collect_global_vars(self: *Compiler, stmts: []const ast.Stmt, depth: u32) Error!void {
+        assert(self.enclosing == null);
+        assert(!self.top_level_locals);
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |stmt| try self.collect_global_var_stmt(stmt, depth);
+    }
+
+    fn collect_global_var_stmt(self: *Compiler, stmt: ast.Stmt, depth: u32) Error!void {
+        assert(self.enclosing == null);
+        assert(!self.top_level_locals);
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (stmt) {
+            .var_decl => |decl| {
+                if (decl.is_var) {
+                    try self.hoisted_globals.put(self.arena, decl.name, {});
+                }
+            },
+            .block => |s| try self.collect_global_vars(s, depth + 1),
+            .while_ => |w| try self.collect_global_var_stmt(w.body.*, depth + 1),
+            .do_while => |dw| try self.collect_global_var_stmt(dw.body.*, depth + 1),
+            .for_ => |f| {
+                if (f.init) |i| try self.collect_global_var_stmt(i.*, depth + 1);
+                try self.collect_global_var_stmt(f.body.*, depth + 1);
+            },
+            .if_ => |i| {
+                try self.collect_global_var_stmt(i.then.*, depth + 1);
+                if (i.else_) |e| try self.collect_global_var_stmt(e.*, depth + 1);
+            },
+            .try_ => |t| {
+                try self.collect_global_vars(t.block, depth + 1);
+                if (t.catch_block) |cb| try self.collect_global_vars(cb, depth + 1);
+                if (t.finally_block) |fb| try self.collect_global_vars(fb, depth + 1);
+            },
+            .switch_ => |sw| for (sw.cases) |case| {
+                try self.collect_global_vars(case.body, depth + 1);
+            },
+            .label => |l| try self.collect_global_var_stmt(l.body.*, depth + 1),
+            .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
+        }
+    }
+
+    // The load op for a global name: a collected top-level `var` reads
+    // undefined before its line instead of throwing.
+    fn load_global_op(self: *Compiler, name: []const u8) bc.Op {
+        if (self.root().hoisted_globals.contains(name)) return .load_global_or_undef;
+        return .load_global;
     }
 
     // The outermost compiler (the top-level program), which owns const_globals; a
@@ -763,6 +879,23 @@ const Compiler = struct {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
             .var_decl => |decl| {
+                const top_local = self.enclosing == null and self.top_level_locals;
+                const top_global = self.enclosing == null and
+                    !self.top_level_locals and
+                    !decl.is_synthetic;
+                if (decl.value == null and decl.is_var and (top_local or top_global)) {
+                    if (top_local) {
+                        // Redeclaring an EXISTING const binding must never
+                        // strip its const-ness (`const c; var c;` errors); a
+                        // fresh declare is its own first binding.
+                        if (self.resolve_local(decl.name)) |slot| {
+                            if (self.local_const.items[slot]) return error.AssignToConst;
+                        } else {
+                            _ = try self.declare_local(decl.name, decl.is_const);
+                        }
+                    }
+                    return;
+                }
                 if (decl.value) |expr| {
                     try self.compile_expr(expr, 0);
                 } else {
@@ -772,11 +905,17 @@ const Compiler = struct {
                 // the subset's spec model) is a globalThis property; a script run with no
                 // functions makes it a frame LOCAL instead (top_level_locals) for speed.
                 // Inside a function it is always a frame local.
-                if (self.enclosing == null and !self.top_level_locals) {
+                if (self.enclosing == null and !self.top_level_locals and !decl.is_synthetic) {
                     if (decl.is_const) try self.const_globals.append(self.arena, decl.name);
                     try self.emit(.store_global, try self.add_constant(.{ .bytes = decl.name }));
                 } else {
-                    const slot = try self.declare_local(decl.name, decl.is_const);
+                    const existing = self.resolve_local(decl.name);
+                    if (existing) |slot| {
+                        if (self.local_const.items[slot]) return error.AssignToConst;
+                    }
+                    const slot = existing orelse
+                        try self.declare_local(decl.name, decl.is_const);
+                    self.local_const.items[slot] = decl.is_const;
                     // A boxed (captured-and-assigned) local stores into a fresh cell; a plain
                     // local stores the value directly.
                     if (self.local_boxed.items[slot]) {
@@ -810,19 +949,42 @@ const Compiler = struct {
             },
             .try_ => |t| try self.compile_try(t, depth),
             .switch_ => |sw| try self.compile_switch(sw, depth),
-            .break_ => {
+            .label => |label| try self.compile_label(label, depth),
+            .break_ => |label| {
+                if (label) |name| {
+                    const target = self.find_label(name) orelse return error.IllegalBreak;
+                    try self.pop_crossed_trys(target.try_depth);
+                    try self.pop_crossed_switches(target.switch_depth);
+                    const j = try self.emit_jump(.jump);
+                    try self.labeled_break_sites.append(self.arena, .{ .name = name, .index = j });
+                    return;
+                }
                 // A break outside any switch/loop is a syntax error; else emit a forward jump
                 // (target patched to the enclosing region's end) and record it.
                 if (self.break_depth == 0) return error.IllegalBreak;
+                try self.pop_crossed_trys(self.break_try_depth);
                 const j = try self.emit_jump(.jump);
                 try self.break_sites.append(self.arena, j);
             },
-            .continue_ => {
+            .continue_ => |label| {
+                if (label) |name| {
+                    const target = self.find_label(name) orelse return error.IllegalContinue;
+                    if (!target.is_loop) return error.IllegalContinue;
+                    try self.pop_crossed_trys(target.try_depth);
+                    try self.pop_crossed_switches(target.switch_depth);
+                    const j = try self.emit_jump(.jump);
+                    try self.labeled_continue_sites.append(
+                        self.arena,
+                        .{ .name = name, .index = j },
+                    );
+                    return;
+                }
                 // A continue outside any loop is a syntax error; else pop the discriminant of
                 // every switch it crosses on the way out (those pushes would otherwise leak on
                 // the value stack), then emit a jump recorded for the nearest enclosing loop to
                 // patch to its continue target.
                 if (self.continue_depth == 0) return error.IllegalContinue;
+                try self.pop_crossed_trys(self.loop_try_depth);
                 assert(self.switch_depth >= self.loop_switch_depth);
                 var crossed = self.switch_depth - self.loop_switch_depth;
                 while (crossed > 0) : (crossed -= 1) try self.emit(.pop, 0);
@@ -830,6 +992,89 @@ const Compiler = struct {
                 try self.continue_sites.append(self.arena, j);
             },
         }
+    }
+
+    fn find_label(self: *const Compiler, name: []const u8) ?LabelRegion {
+        var i = self.labels.items.len;
+        while (i > 0) {
+            i -= 1;
+            const label = self.labels.items[i];
+            if (std.mem.eql(u8, label.name, name)) return label;
+        }
+        return null;
+    }
+
+    fn pop_crossed_switches(self: *Compiler, target_switch_depth: u32) Error!void {
+        assert(self.switch_depth >= target_switch_depth);
+        var crossed = self.switch_depth - target_switch_depth;
+        while (crossed > 0) : (crossed -= 1) try self.emit(.pop, 0);
+    }
+
+    // A jump that exits try regions leaves their handlers armed unless each is
+    // discarded here; a leaked handler makes a DEAD catch swallow a later
+    // unrelated throw (the pre-existing leak the labeled jumps widened).
+    fn pop_crossed_trys(self: *Compiler, target_try_depth: u32) Error!void {
+        assert(self.try_depth >= target_try_depth);
+        var crossed = self.try_depth - target_try_depth;
+        while (crossed > 0) : (crossed -= 1) try self.emit(.pop_handler, 0);
+    }
+
+    fn compile_label(self: *Compiler, label: ast.Stmt.Label, depth: u32) Error!void {
+        if (self.find_label(label.name) != null) return error.IllegalBreak;
+        const break_base = self.labeled_break_sites.items.len;
+        const continue_base = self.labeled_continue_sites.items.len;
+        try self.labels.append(self.arena, .{
+            .name = label.name,
+            .is_loop = label.is_loop,
+            .switch_depth = self.switch_depth,
+            .try_depth = self.try_depth,
+        });
+        const pending_base = self.pending_loop_labels.items.len;
+        if (label.is_loop) try self.pending_loop_labels.append(self.arena, label.name);
+        try self.compile_stmt(label.body.*, depth + 1);
+        if (self.pending_loop_labels.items.len > pending_base) {
+            self.pending_loop_labels.shrinkRetainingCapacity(pending_base);
+        }
+        _ = self.labels.pop();
+        self.patch_labeled_breaks(label.name, break_base);
+        self.discard_unpatched_continues(label.name, continue_base);
+    }
+
+    fn patch_labeled_breaks(self: *Compiler, name: []const u8, base: usize) void {
+        var write = base;
+        for (self.labeled_break_sites.items[base..]) |site| {
+            if (std.mem.eql(u8, site.name, name)) {
+                self.patch_jump(site.index);
+            } else {
+                self.labeled_break_sites.items[write] = site;
+                write += 1;
+            }
+        }
+        self.labeled_break_sites.shrinkRetainingCapacity(write);
+    }
+
+    fn patch_labeled_continues(self: *Compiler, name: []const u8, base: usize, target: u32) void {
+        var write = base;
+        for (self.labeled_continue_sites.items[base..]) |site| {
+            if (std.mem.eql(u8, site.name, name)) {
+                self.patch_jump_to(site.index, target);
+            } else {
+                self.labeled_continue_sites.items[write] = site;
+                write += 1;
+            }
+        }
+        self.labeled_continue_sites.shrinkRetainingCapacity(write);
+    }
+
+    fn discard_unpatched_continues(self: *Compiler, name: []const u8, base: usize) void {
+        var write = base;
+        for (self.labeled_continue_sites.items[base..]) |site| {
+            if (!std.mem.eql(u8, site.name, name)) {
+                self.labeled_continue_sites.items[write] = site;
+                write += 1;
+            }
+        }
+        self.labeled_continue_sites.shrinkRetainingCapacity(write);
     }
 
     // A `switch`: the discriminant is compiled once and LEFT on the stack for the whole
@@ -862,6 +1107,8 @@ const Compiler = struct {
         const default_jump = try self.emit_jump(.jump);
         const break_base = self.break_sites.items.len;
         self.break_depth += 1;
+        const break_try_save = self.break_try_depth;
+        self.break_try_depth = self.try_depth;
         // The discriminant is live on the value stack across every case body; a continue in a
         // body must pop it on the way out to the enclosing loop.
         self.switch_depth += 1;
@@ -872,6 +1119,7 @@ const Compiler = struct {
         }
         self.switch_depth -= 1;
         self.break_depth -= 1;
+        self.break_try_depth = break_try_save;
         if (sw.default_index == null) self.patch_jump(default_jump);
         // Patch every break emitted in this switch's bodies to here (the pop), then forget
         // them - they belong to this switch only.
@@ -920,12 +1168,17 @@ const Compiler = struct {
             .var_decl => |decl| {
                 assert(decl.name.len > 0);
                 try self.compile_stmt(stmt, 0);
+                if (decl.value == null) {
+                    try self.emit(.push_undef, 0);
+                    return;
+                }
                 // Re-load the just-declared binding as the completion value the SAME way
                 // compile_stmt stored it: a script-mode top-level local, else the global.
-                if (self.top_level_locals) {
+                if (self.top_level_locals or decl.is_synthetic) {
                     try self.emit(.load_local, self.resolve_local(decl.name).?);
                 } else {
-                    try self.emit(.load_global, try self.add_constant(.{ .bytes = decl.name }));
+                    const name_c = try self.add_constant(.{ .bytes = decl.name });
+                    try self.emit(self.load_global_op(decl.name), name_c);
                 }
             },
             else => {
@@ -940,19 +1193,29 @@ const Compiler = struct {
     // sites to `continue_target`, then trims both back. break/continue inside the body append
     // to these stacks; a nested loop/switch claims its own base, so each region patches only
     // its own sites (LIFO).
-    const LoopRegion = struct { break_base: usize, continue_base: usize, switch_save: u32 };
+    const LoopRegion = struct {
+        break_base: usize,
+        continue_base: usize,
+        switch_save: u32,
+        break_try_save: u32,
+        loop_try_save: u32,
+    };
 
     fn enter_loop(self: *Compiler) LoopRegion {
         const region: LoopRegion = .{
             .break_base = self.break_sites.items.len,
             .continue_base = self.continue_sites.items.len,
             .switch_save = self.loop_switch_depth,
+            .break_try_save = self.break_try_depth,
+            .loop_try_save = self.loop_try_depth,
         };
         self.break_depth += 1;
         self.continue_depth += 1;
         // A continue inside this loop measures crossed switches from HERE (no switch of an
-        // OUTER loop is between this loop and a continue in it).
+        // OUTER loop is between this loop and a continue in it); crossed trys likewise.
         self.loop_switch_depth = self.switch_depth;
+        self.break_try_depth = self.try_depth;
+        self.loop_try_depth = self.try_depth;
         return region;
     }
 
@@ -963,6 +1226,8 @@ const Compiler = struct {
         self.break_depth -= 1;
         self.continue_depth -= 1;
         self.loop_switch_depth = region.switch_save;
+        self.break_try_depth = region.break_try_save;
+        self.loop_try_depth = region.loop_try_save;
         for (self.continue_sites.items[region.continue_base..]) |j| {
             self.patch_jump_to(j, continue_target);
         }
@@ -973,7 +1238,17 @@ const Compiler = struct {
         assert(self.break_sites.items.len == region.break_base);
     }
 
+    // The label chain naming the loop being compiled; the caller patches its
+    // continues for EVERY name, then the chain is spent.
+    fn consume_loop_labels(self: *Compiler) Error![]const []const u8 {
+        const names = try self.arena.dupe([]const u8, self.pending_loop_labels.items);
+        self.pending_loop_labels.clearRetainingCapacity();
+        return names;
+    }
+
     fn compile_while(self: *Compiler, w: ast.Stmt.While, depth: u32) Error!void {
+        const label_names = try self.consume_loop_labels();
+        const labeled_continue_base = self.labeled_continue_sites.items.len;
         const loop_start: u32 = @intCast(self.code.items.len);
         try self.compile_expr(w.cond, 0);
         const exit = try self.emit_jump(.jump_if_false);
@@ -983,11 +1258,16 @@ const Compiler = struct {
         self.patch_jump(exit);
         // continue re-tests the condition: its target is the loop's cond test (loop_start).
         self.exit_loop(region, loop_start);
+        for (label_names) |name| {
+            self.patch_labeled_continues(name, labeled_continue_base, loop_start);
+        }
     }
 
     // `do { body } while (cond)`: the body runs once, then a conditional back-edge repeats it
     // while cond stays truthy. continue jumps to the cond test (continue_target).
     fn compile_do_while(self: *Compiler, dw: ast.Stmt.DoWhile, depth: u32) Error!void {
+        const label_names = try self.consume_loop_labels();
+        const labeled_continue_base = self.labeled_continue_sites.items.len;
         const loop_start: u32 = @intCast(self.code.items.len);
         const region = self.enter_loop();
         try self.compile_stmt(dw.body.*, depth + 1);
@@ -998,9 +1278,14 @@ const Compiler = struct {
         try self.emit(.jump, loop_start);
         self.patch_jump(exit);
         self.exit_loop(region, continue_target);
+        for (label_names) |name| {
+            self.patch_labeled_continues(name, labeled_continue_base, continue_target);
+        }
     }
 
     fn compile_for(self: *Compiler, f: ast.Stmt.For, depth: u32) Error!void {
+        const label_names = try self.consume_loop_labels();
+        const labeled_continue_base = self.labeled_continue_sites.items.len;
         if (f.init) |init_stmt| try self.compile_stmt(init_stmt.*, depth + 1);
         const loop_start: u32 = @intCast(self.code.items.len);
         var exit: ?u32 = null;
@@ -1017,6 +1302,9 @@ const Compiler = struct {
         try self.emit(.jump, loop_start);
         if (exit) |e| self.patch_jump(e);
         self.exit_loop(region, continue_target);
+        for (label_names) |name| {
+            self.patch_labeled_continues(name, labeled_continue_base, continue_target);
+        }
     }
 
     fn compile_if(self: *Compiler, i: ast.Stmt.If, depth: u32) Error!void {
@@ -1061,7 +1349,8 @@ const Compiler = struct {
             },
             .global => {
                 if (self.is_const_global(u.target)) return error.AssignToConst;
-                try self.emit(.load_global, try self.add_constant(.{ .bytes = u.target }));
+                const target_c = try self.add_constant(.{ .bytes = u.target });
+                try self.emit(self.load_global_op(u.target), target_c);
                 if (!u.prefix) try self.emit(.dup, 0);
                 try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
                 try self.emit(.sub, 0);
@@ -1173,7 +1462,10 @@ const Compiler = struct {
                     index,
                 ),
                 .self => try self.emit(.load_self, 0),
-                .global => try self.emit(.load_global, try self.add_constant(.{ .bytes = name })),
+                .global => try self.emit(
+                    self.load_global_op(name),
+                    try self.add_constant(.{ .bytes = name }),
+                ),
             },
             .array => |elems| {
                 var has_spread = false;
@@ -1247,6 +1539,10 @@ const Compiler = struct {
                 try self.compile_expr(at.state, depth + 1);
                 try self.compile_expr(at.index, depth + 1);
                 try self.emit(.iter_step, 0);
+            },
+            .for_in_keys => |source| {
+                try self.compile_expr(source, depth + 1);
+                try self.emit(.for_in_keys, 0);
             },
             // A destructuring assignment is lowered to a block at statement position; a residual
             // one (used as a nested sub-expression value) has no codegen.
@@ -1499,6 +1795,7 @@ const Compiler = struct {
                 try self.compile_expr(exprs[exprs.len - 1], depth + 1);
             },
             .this_ => try self.emit(.load_this, 0),
+            .new_target => try self.emit(.load_new_target, 0),
             // new evaluates the callee, then each arg, then constructs: callee before args.
             .new_ => |n| {
                 assert(n.args.len <= limits.call_args_max);
@@ -1659,6 +1956,7 @@ const Compiler = struct {
                 if (t.finally_block) |fb| try self.hoist_fn_decls(fb, depth + 1);
             },
             .switch_ => |sw| for (sw.cases) |case| try self.hoist_fn_decls(case.body, depth + 1),
+            .label => |l| try self.hoist_fn_stmt(l.body.*, depth + 1),
             // A var, an expression statement (incl. a nested function expression, its own
             // scope), a return, a throw, a break, and a continue declare no function in THIS
             // scope.
@@ -1710,6 +2008,8 @@ pub fn compile(
     if (program.len == 0) {
         try compiler.emit(.push_undef, 0);
     } else {
+        if (top_level_locals) try compiler.predeclare_vars(program, 0);
+        if (!top_level_locals) try compiler.collect_global_vars(program, 0);
         // Hoist top-level function declarations to globals before the body runs, so a call
         // before the declaration's line resolves (the prologue defines its helpers this way).
         try compiler.hoist_fn_decls(program, 0);
@@ -1739,7 +2039,9 @@ test "compile resolves a top-level var as a global, a function var as a local" {
         var saw_load_global = false;
         for (chunk.code) |inst| {
             if (inst.op == .store_global) saw_store_global = true;
-            if (inst.op == .load_global) saw_load_global = true;
+            // A hoisted top-level var loads through the or_undef form (a read
+            // before its line is undefined, not a throw).
+            if (inst.op == .load_global_or_undef) saw_load_global = true;
         }
         try std.testing.expect(saw_store_global);
         try std.testing.expect(saw_load_global);

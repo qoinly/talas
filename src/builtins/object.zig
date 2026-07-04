@@ -111,6 +111,7 @@ fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
     // the atom table.
     const ck = (to_property_key(host, common.arg_at(args, 0), false) catch
         return Value.from_bool(false)) orelse return Value.from_bool(false);
+    if (this.is(.native)) return Value.from_bool(native_virtual_key(host, this.as_native(), ck));
     if (this.is(.array)) {
         return Value.from_bool(array_has_own_key(host, this.as(value.Array), ck));
     }
@@ -118,6 +119,14 @@ fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const key = (coerced_key_id(host, ck, false) catch
         return Value.from_bool(false)) orelse return Value.from_bool(false);
     return Value.from_bool(abstract_ops.has_own_property(obj, key)); // sec.7.3.13
+}
+
+fn native_virtual_key(host: *Host, fn_ptr: value.NativeFn, key: CoercedKey) bool {
+    const prop = switch (key) {
+        .id => return false,
+        .name => |name| gc.Heap.native_prop_from_name(name) orelse return false,
+    };
+    return host.heap.native_prop_present(fn_ptr, prop);
 }
 
 // The `[object Tag]` body of Object.prototype.toString for `this`. The builtin tag is read
@@ -234,6 +243,18 @@ fn object_property_is_enumerable(ctx: *anyopaque, this: Value, args: []const Val
             "Object.prototype.propertyIsEnumerable called on null or undefined",
         );
         return Value.undef;
+    }
+    if (this.is(.native)) {
+        const ck = (to_property_key(host, common.arg_at(args, 0), false) catch
+            return Value.from_bool(false)) orelse return Value.from_bool(false);
+        const name = switch (ck) {
+            .id => return Value.from_bool(false),
+            .name => |n| n,
+        };
+        const prop = gc.Heap.native_prop_from_name(name) orelse return Value.from_bool(false);
+        const own = host.heap.native_override(this.as_native(), prop) orelse
+            return Value.from_bool(false);
+        return Value.from_bool(own.flags & value.attr_enumerable != 0);
     }
     const obj = reflect_object(this) orelse return Value.from_bool(false);
     const ck = (to_property_key(host, common.arg_at(args, 0), false) catch
@@ -404,6 +425,16 @@ fn object_lookup_setter(ctx: *anyopaque, this: Value, args: []const Value) Value
 pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
+    try heap.register_native_meta(&object_has_own, "hasOwnProperty", 1);
+    try heap.register_native_meta(&object_to_string, "toString", 0);
+    try heap.register_native_meta(&object_to_locale_string, "toLocaleString", 0);
+    try heap.register_native_meta(&object_value_of, "valueOf", 0);
+    try heap.register_native_meta(&object_is_prototype_of, "isPrototypeOf", 1);
+    try heap.register_native_meta(&object_property_is_enumerable, "propertyIsEnumerable", 1);
+    try heap.register_native_meta(&object_define_getter, "__defineGetter__", 2);
+    try heap.register_native_meta(&object_define_setter, "__defineSetter__", 2);
+    try heap.register_native_meta(&object_lookup_getter, "__lookupGetter__", 1);
+    try heap.register_native_meta(&object_lookup_setter, "__lookupSetter__", 1);
     try p.set_named(heap, "hasOwnProperty", Value.from_native(&object_has_own));
     try p.set_named(heap, "toString", Value.from_native(&object_to_string));
     try p.set_named(heap, "toLocaleString", Value.from_native(&object_to_locale_string));
@@ -461,6 +492,148 @@ fn object_array_of(heap: *gc.Heap, items: []Value) Value {
         return Value.undef;
     };
     return Value.ref(arr);
+}
+
+fn native_virtual_names(host: *Host, fn_ptr: value.NativeFn) Value {
+    const has_length: u32 = @intFromBool(host.heap.native_prop_present(fn_ptr, .length));
+    const has_name: u32 = @intFromBool(host.heap.native_prop_present(fn_ptr, .name));
+    const n = has_length + has_name;
+    if (n == 0) return object_empty_array(host.heap);
+    const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+    var built: u32 = 0;
+    const props = native_ordered_props(host, fn_ptr);
+    for (props) |p| {
+        if (native_append_name(host, fn_ptr, p.prop, p.name, items, &built) == null)
+            return object_unwind(host.heap, items, built);
+    }
+    assert(built == n);
+    return object_array_of(host.heap, items);
+}
+
+const NativeNamedProp = struct {
+    prop: gc.NativeProp,
+    name: []const u8,
+};
+
+fn native_prop_order(host: *Host, fn_ptr: value.NativeFn, prop: gc.NativeProp) u64 {
+    if (host.heap.native_override(fn_ptr, prop)) |own| return own.order;
+    return switch (prop) {
+        .length => 0,
+        .name => 1,
+    };
+}
+
+fn native_ordered_props(host: *Host, fn_ptr: value.NativeFn) [2]NativeNamedProp {
+    const length = NativeNamedProp{ .prop = .length, .name = "length" };
+    const name = NativeNamedProp{ .prop = .name, .name = "name" };
+    if (native_prop_order(host, fn_ptr, .length) <= native_prop_order(host, fn_ptr, .name))
+        return .{ length, name };
+    return .{ name, length };
+}
+
+fn native_enum_count(host: *Host, fn_ptr: value.NativeFn) u32 {
+    var n: u32 = 0;
+    if (host.heap.native_override(fn_ptr, .length)) |own|
+        n += @intFromBool(own.flags & value.attr_enumerable != 0);
+    if (host.heap.native_override(fn_ptr, .name)) |own|
+        n += @intFromBool(own.flags & value.attr_enumerable != 0);
+    return n;
+}
+
+fn native_enum_names(host: *Host, fn_ptr: value.NativeFn) Value {
+    const n = native_enum_count(host, fn_ptr);
+    if (n == 0) return object_empty_array(host.heap);
+    const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+    var built: u32 = 0;
+    const props = native_ordered_props(host, fn_ptr);
+    for (props) |p| {
+        if (native_enum_name(host, fn_ptr, p.prop, p.name, items, &built) == null)
+            return object_unwind(host.heap, items, built);
+    }
+    assert(built == n);
+    return object_array_of(host.heap, items);
+}
+
+fn native_enum_name(
+    host: *Host,
+    fn_ptr: value.NativeFn,
+    prop: gc.NativeProp,
+    name: []const u8,
+    items: []Value,
+    built: *u32,
+) ?void {
+    const own = host.heap.native_override(fn_ptr, prop) orelse return;
+    if (own.flags & value.attr_enumerable == 0) return;
+    const s = value.new_string(host.heap, name) catch return null;
+    items[built.*] = Value.ref(s);
+    built.* += 1;
+}
+
+fn native_enum_values(host: *Host, fn_ptr: value.NativeFn) Value {
+    const n = native_enum_count(host, fn_ptr);
+    if (n == 0) return object_empty_array(host.heap);
+    const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+    var built: u32 = 0;
+    const props = native_ordered_props(host, fn_ptr);
+    for (props) |p| native_enum_value(host, fn_ptr, p.prop, items, &built);
+    assert(built == n);
+    return object_array_of(host.heap, items);
+}
+
+fn native_enum_value(
+    host: *Host,
+    fn_ptr: value.NativeFn,
+    prop: gc.NativeProp,
+    items: []Value,
+    built: *u32,
+) void {
+    const own = host.heap.native_override(fn_ptr, prop) orelse return;
+    if (own.flags & value.attr_enumerable == 0) return;
+    gc.dup(own.value);
+    items[built.*] = own.value;
+    built.* += 1;
+}
+
+fn native_enum_entries(host: *Host, fn_ptr: value.NativeFn) Value {
+    const n = native_enum_count(host, fn_ptr);
+    if (n == 0) return object_empty_array(host.heap);
+    const items = host.heap.gpa.alloc(Value, n) catch return Value.undef;
+    var built: u32 = 0;
+    const props = native_ordered_props(host, fn_ptr);
+    for (props) |p| {
+        if (native_enum_entry(host, fn_ptr, p.prop, p.name, items, &built) == null)
+            return object_unwind(host.heap, items, built);
+    }
+    assert(built == n);
+    return object_array_of(host.heap, items);
+}
+
+fn native_enum_entry(
+    host: *Host,
+    fn_ptr: value.NativeFn,
+    prop: gc.NativeProp,
+    name: []const u8,
+    items: []Value,
+    built: *u32,
+) ?void {
+    const own = host.heap.native_override(fn_ptr, prop) orelse return;
+    if (own.flags & value.attr_enumerable == 0) return;
+    items[built.*] = object_entry_pair(host, name, own.value) orelse return null;
+    built.* += 1;
+}
+
+fn native_append_name(
+    host: *Host,
+    fn_ptr: value.NativeFn,
+    prop: gc.NativeProp,
+    name: []const u8,
+    items: []Value,
+    built: *u32,
+) ?void {
+    if (!host.heap.native_prop_present(fn_ptr, prop)) return;
+    const s = value.new_string(host.heap, name) catch return null;
+    items[built.*] = Value.ref(s);
+    built.* += 1;
 }
 
 // Drop the first `built` elements of a partly-filled items slice and free it, returning
@@ -610,6 +783,10 @@ fn object_string_keys(host: *Host, arg: Value, with_length: bool) Value {
     // getOwnPropertyNames (with_length) reports every own key; keys reports enumerable only. A
     // plain object or a function (its own-property object) takes the named-key path.
     if (reflect_object(arg) != null) return object_own_keys(host, arg, !with_length);
+    if (arg.is(.native)) {
+        if (with_length) return native_virtual_names(host, arg.as_native());
+        return native_enum_names(host, arg.as_native());
+    }
     const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
     if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
     const n: u32 = @intCast(indexed);
@@ -666,6 +843,7 @@ fn object_values(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     }
     const obj = reflect_object(arg) orelse {
+        if (arg.is(.native)) return native_enum_values(host, arg.as_native());
         const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
         if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
         const n: u32 = @intCast(indexed);
@@ -758,6 +936,7 @@ fn object_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     }
     const obj = reflect_object(arg) orelse {
+        if (arg.is(.native)) return native_enum_entries(host, arg.as_native());
         const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
         if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
         const n: u32 = @intCast(indexed);
@@ -1052,8 +1231,30 @@ fn assign_sources(host: *Host, target: *Object, args: []const Value) gc.Error!vo
             try object_copy_into(host, target, src.as(Object));
         } else if (object_indexed_len(src) != null) {
             try object_copy_indexed_into(host, target, src);
+        } else if (src.is(.native)) {
+            // A native's own enumerables are exactly its overrides.
+            const keys = abstract_ops.native_enum_keys(host, src.as_native());
+            for (keys.props[0..keys.count]) |prop| {
+                const own = host.heap.native_override(src.as_native(), prop).?;
+                // Intern BEFORE the dup, so no fallible step sits between the
+                // dup and the ownership transfer.
+                const atom_id = try prop_atom(host, prop);
+                gc.dup(own.value);
+                target.set(host.heap, atom_id, own.value) catch |e| {
+                    gc.drop(host.heap, own.value);
+                    return e;
+                };
+            }
         }
     }
+}
+
+fn prop_atom(host: *Host, prop: gc.NativeProp) gc.Error!u32 {
+    const name = switch (prop) {
+        .length => "length",
+        .name => "name",
+    };
+    return host.heap.atoms.intern(host.heap.gpa, name);
 }
 
 const StagedDescriptor = struct {
@@ -1269,6 +1470,13 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
         }
         return object_return_self(args);
     }
+    if (o.is(.native)) {
+        if (!define_on_native(host, o.as_native(), ck, dd)) {
+            host.throw_error(.type_error, "Cannot redefine property");
+            return Value.undef;
+        }
+        return object_return_self(args);
+    }
     // The definable property object behind O: a plain object is itself; a function defines on its
     // own-property object (vivified here); any other kind carries no definable named slots in this
     // subset, so it is a no-op.
@@ -1290,6 +1498,33 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     return object_return_self(args);
 }
 
+// Object.defineProperty on a NATIVE function: a live override redefines under
+// its own flags; a tombstoned or never-registered virtual defines fresh; a
+// still-virtual name/length only accepts a descriptor compatible with the
+// default virtual shape (then restores it). Reports success; the caller
+// throws on false. A non-virtual key on a native is a silent no-op (true).
+fn define_on_native(
+    host: *Host,
+    fn_ptr: value.NativeFn,
+    ck: CoercedKey,
+    dd: common.DataDescriptor,
+) bool {
+    assert(host.pending_error.is(.undef));
+    const prop = switch (ck) {
+        .id => null,
+        .name => |name| gc.Heap.native_prop_from_name(name),
+    } orelse return true;
+    if (host.heap.native_override(fn_ptr, prop)) |own| {
+        return native_define_override(host, fn_ptr, prop, own, dd);
+    }
+    if (!host.heap.native_prop_present(fn_ptr, prop)) {
+        return native_define_override(host, fn_ptr, prop, null, dd);
+    }
+    if (!native_descriptor_compatible(host, fn_ptr, prop, dd)) return false;
+    host.heap.restore_native_prop(fn_ptr, prop);
+    return true;
+}
+
 // ToPropertyDescriptor's well-formedness checks for the accessor case: a descriptor that
 // specifies a `get` or `set` may not also specify `value` or `writable` (the spec's "cannot both
 // specify accessors and a value or writable attribute" TypeError), and each `get`/`set` must be
@@ -1298,6 +1533,67 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
 // defineProperty surface so the two agree.
 fn validate_descriptor(host: *Host, dd: common.DataDescriptor) bool {
     return common.validate_property_descriptor(host, dd);
+}
+
+fn native_descriptor_compatible(
+    host: *Host,
+    fn_ptr: value.NativeFn,
+    prop: gc.NativeProp,
+    dd: common.DataDescriptor,
+) bool {
+    if (dd.has_get or dd.has_set) return false;
+    if (dd.present & value.attr_writable != 0 and dd.flags & value.attr_writable != 0)
+        return false;
+    if (dd.present & value.attr_enumerable != 0 and dd.flags & value.attr_enumerable != 0)
+        return false;
+    if (dd.present & value.attr_configurable != 0 and dd.flags & value.attr_configurable == 0)
+        return false;
+    if (!dd.has_value) return host.heap.native_prop_present(fn_ptr, prop);
+    const meta = host.heap.native_metadata(fn_ptr);
+    return switch (prop) {
+        .length => dd.value.is(.number) and
+            dd.value.as_number() == (if (meta) |m| m.length else 0),
+        .name => blk: {
+            if (!dd.value.is(.string)) break :blk false;
+            const want = if (meta) |m| m.name else "";
+            break :blk std.mem.eql(u8, dd.value.as(value.String).bytes, want);
+        },
+    };
+}
+
+fn native_override_flags(base: u8, dd: common.DataDescriptor) u8 {
+    assert(dd.present & ~value.attr_default == 0);
+    return (base & ~dd.present) | dd.flags;
+}
+
+fn native_define_override(
+    host: *Host,
+    fn_ptr: value.NativeFn,
+    prop: gc.NativeProp,
+    existing: ?gc.NativeOverride,
+    dd: common.DataDescriptor,
+) bool {
+    if (common.descriptor_is_accessor(dd)) return false;
+    if (existing) |own| {
+        const current_configurable = own.flags & value.attr_configurable != 0;
+        if (!current_configurable) {
+            if (dd.present & value.attr_configurable != 0 and
+                dd.flags & value.attr_configurable != 0) return false;
+            if (dd.present & value.attr_enumerable != 0 and
+                (dd.flags ^ own.flags) & value.attr_enumerable != 0) return false;
+            const current_writable = own.flags & value.attr_writable != 0;
+            if (!current_writable) {
+                if (dd.present & value.attr_writable != 0 and
+                    dd.flags & value.attr_writable != 0) return false;
+                if (dd.has_value and !abstract_ops.same_value(dd.value, own.value)) return false;
+            }
+        }
+    }
+    const base_flags = if (existing) |own| own.flags else 0;
+    const flags = native_override_flags(base_flags, dd);
+    const v = if (dd.has_value) dd.value else if (existing) |own| own.value else Value.undef;
+    host.heap.set_native_override(fn_ptr, prop, v, flags) catch return false;
+    return true;
 }
 
 // A fresh property descriptor for the slot value `v` with attribute bits `flags`. An ACCESSOR key
@@ -1404,6 +1700,65 @@ fn string_own_descriptors(host: *Host, s: *value.String) Value {
     return Value.ref(out);
 }
 
+fn native_virtual_descriptor(host: *Host, fn_ptr: value.NativeFn, key: CoercedKey) gc.Error!?Value {
+    const name = switch (key) {
+        .id => return null,
+        .name => |n| n,
+    };
+    const prop = gc.Heap.native_prop_from_name(name) orelse return null;
+    if (host.heap.native_override(fn_ptr, prop)) |own| {
+        return try object_descriptor_of(host, own.value, own.flags);
+    }
+    if (!host.heap.native_prop_present(fn_ptr, prop)) return null;
+    if (prop == .length) {
+        const meta = host.heap.native_metadata(fn_ptr);
+        return try object_descriptor_of(
+            host,
+            Value.num(if (meta) |m| m.length else 0),
+            value.attr_configurable,
+        );
+    }
+    if (prop == .name) {
+        const meta = host.heap.native_metadata(fn_ptr);
+        const text = if (meta) |m| m.name else "";
+        const s = try value.new_string(host.heap, text);
+        const desc = object_descriptor_of(host, Value.ref(s), value.attr_configurable) catch |err| {
+            gc.drop(host.heap, Value.ref(s));
+            return err;
+        };
+        gc.drop(host.heap, Value.ref(s));
+        return desc;
+    }
+    unreachable;
+}
+
+fn native_virtual_descriptors(host: *Host, fn_ptr: value.NativeFn) Value {
+    const out = value.new_object(host.heap) catch return Value.undef;
+    if (!native_set_descriptor(host, out, fn_ptr, "length")) return Value.undef;
+    if (!native_set_descriptor(host, out, fn_ptr, "name")) return Value.undef;
+    assert(out.header.ref_count == 1);
+    return Value.ref(out);
+}
+
+fn native_set_descriptor(host: *Host, out: *Object, fn_ptr: value.NativeFn, name: []const u8) bool {
+    const ck: CoercedKey = .{ .name = name };
+    const desc = (native_virtual_descriptor(host, fn_ptr, ck) catch {
+        gc.drop(host.heap, Value.ref(out));
+        return false;
+    }) orelse return true;
+    const key = host.heap.atoms.intern(host.heap.gpa, name) catch {
+        gc.drop(host.heap, desc);
+        gc.drop(host.heap, Value.ref(out));
+        return false;
+    };
+    out.set(host.heap, key, desc) catch {
+        gc.drop(host.heap, desc);
+        gc.drop(host.heap, Value.ref(out));
+        return false;
+    };
+    return true;
+}
+
 /// Object.getOwnPropertyDescriptor(o, key): for an own data property, a fresh descriptor
 /// {value, writable, enumerable, configurable} reporting the key's real attribute bits;
 /// undefined when the key is not an own property.
@@ -1431,6 +1786,10 @@ fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Val
         const desc = string_descriptor_of(host, o.as(value.String), ck) catch return Value.undef;
         return desc orelse Value.undef;
     }
+    if (o.is(.native)) {
+        const desc = native_virtual_descriptor(host, o.as_native(), ck) catch return Value.undef;
+        return desc orelse Value.undef;
+    }
     // ToObject for the read: a plain object reads its own slots, a function its own-property
     // object; a primitive (or undefined top-level `this`) has no readable own data property here.
     const obj = reflect_object(o) orelse return Value.undef;
@@ -1456,6 +1815,7 @@ fn object_get_own_descriptors(ctx: *anyopaque, _: Value, args: []const Value) Va
         return Value.undef;
     }
     if (a0.is(.string)) return string_own_descriptors(host, a0.as(value.String));
+    if (a0.is(.native)) return native_virtual_descriptors(host, a0.as_native());
     if (!a0.is(.object)) {
         const empty = value.new_object(host.heap) catch return Value.undef;
         return Value.ref(empty);
@@ -1509,6 +1869,7 @@ fn object_has_own_static(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const ck = (to_property_key(host, common.arg_at(args, 1), false) catch
         return Value.from_bool(false)) orelse return Value.from_bool(false);
     if (o.is(.array)) return Value.from_bool(array_has_own_key(host, o.as(value.Array), ck));
+    if (o.is(.native)) return Value.from_bool(native_virtual_key(host, o.as_native(), ck));
     const obj = reflect_object(o) orelse return Value.from_bool(false);
     const key = (coerced_key_id(host, ck, false) catch
         return Value.from_bool(false)) orelse return Value.from_bool(false);
@@ -1875,6 +2236,31 @@ fn define_object_ctor_data(heap: *gc.Heap, obj: *Object) gc.Error!void {
     gc.drop(heap, Value.ref(name));
 }
 
+fn register_object_static_meta(heap: *gc.Heap) gc.Error!void {
+    try heap.register_native_meta(&object_is, "is", 2);
+    try heap.register_native_meta(&object_from_entries, "fromEntries", 1);
+    try heap.register_native_meta(&object_define_properties, "defineProperties", 2);
+    try heap.register_native_meta(&object_keys, "keys", 1);
+    try heap.register_native_meta(&object_values, "values", 1);
+    try heap.register_native_meta(&object_entries, "entries", 1);
+    try heap.register_native_meta(&object_assign, "assign", 2);
+    try heap.register_native_meta(&object_create, "create", 2);
+    try heap.register_native_meta(&object_get_proto, "getPrototypeOf", 1);
+    try heap.register_native_meta(&object_set_proto, "setPrototypeOf", 2);
+    try heap.register_native_meta(&object_get_own_names, "getOwnPropertyNames", 1);
+    try heap.register_native_meta(&object_define_property, "defineProperty", 3);
+    try heap.register_native_meta(&object_get_own_descriptor, "getOwnPropertyDescriptor", 2);
+    try heap.register_native_meta(&object_get_own_descriptors, "getOwnPropertyDescriptors", 1);
+    try heap.register_native_meta(&object_has_own_static, "hasOwn", 2);
+    try heap.register_native_meta(&object_prevent_extensions, "preventExtensions", 1);
+    try heap.register_native_meta(&object_is_extensible, "isExtensible", 1);
+    try heap.register_native_meta(&object_get_own_symbols, "getOwnPropertySymbols", 1);
+    try heap.register_native_meta(&object_seal, "seal", 1);
+    try heap.register_native_meta(&object_freeze, "freeze", 1);
+    try heap.register_native_meta(&object_is_sealed, "isSealed", 1);
+    try heap.register_native_meta(&object_is_frozen, "isFrozen", 1);
+}
+
 /// Builds the `Object` constructor object on the GC heap: the static reflection methods as
 /// natives, plus a `prototype` property that IS the intrinsic Object.prototype (`proto`) and
 /// the matching `prototype.constructor === Object` back-link. That back-link forms an
@@ -1889,6 +2275,7 @@ pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     try obj.set_named(heap, value.call_handler_key, Value.from_native(&js_object));
     try obj.set_named(heap, value.construct_handler_key, Value.from_native(&js_object));
     try define_object_ctor_data(heap, obj);
+    try register_object_static_meta(heap);
     try obj.set_named(heap, "is", Value.from_native(&object_is));
     try obj.set_named(heap, "fromEntries", Value.from_native(&object_from_entries));
     try obj.set_named(heap, "defineProperties", Value.from_native(&object_define_properties));
@@ -2157,6 +2544,69 @@ test "property attributes: the defineProperty/freeze/seal battery matches the or
         .{ "var p={};Object.defineProperty(p,\"x\",{value:1,writable:false});" ++
             "var o=Object.create(p);o.x=2;String(o.x)", "1" },
         .{ "var p={};p.x=1;var o=Object.create(p);o.x=2;String(o.x)+\",\"+String(p.x)", "2,1" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object prototype native function metadata matches both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "Object.prototype.propertyIsEnumerable.name", "propertyIsEnumerable" },
+        .{ "String(Object.prototype.propertyIsEnumerable.length)", "1" },
+        .{ "String(Object.prototype.toString.name)+':'+" ++
+            "String(Object.prototype.toString.length)", "toString:0" },
+        .{ "String(Object.prototype.propertyIsEnumerable.hasOwnProperty('length'))", "true" },
+        .{ "String(Object.hasOwn(Object.prototype.propertyIsEnumerable,'length'))", "true" },
+        .{ "String(Object.prototype.propertyIsEnumerable." ++
+            "propertyIsEnumerable('length'))", "false" },
+        .{ "String('length' in Object.prototype.propertyIsEnumerable)+':'+String(" ++
+            "'name' in Object.prototype.propertyIsEnumerable)", "true:true" },
+        .{ "String('call' in Object.prototype.propertyIsEnumerable)", "true" },
+        .{ "String(Symbol.hasInstance in Object.prototype.propertyIsEnumerable)", "true" },
+        .{ "String(Object.keys(Object.prototype.propertyIsEnumerable).length)", "0" },
+        .{ "String(Object.getOwnPropertyNames(" ++
+            "Object.prototype.propertyIsEnumerable))", "length,name" },
+        .{ "var d=Object.getOwnPropertyDescriptor(" ++
+            "Object.prototype.propertyIsEnumerable,'length');" ++
+            "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+':'+String(" ++
+            "d.configurable)", "1:false:false:true" },
+        .{ "var d=Object.getOwnPropertyDescriptor(" ++
+            "Object.prototype.propertyIsEnumerable,'name');" ++
+            "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+':'+String(" ++
+            "d.configurable)", "propertyIsEnumerable:false:false:true" },
+        .{ "var ds=Object.getOwnPropertyDescriptors(Object.prototype.propertyIsEnumerable);" ++
+            "String(ds.length.value)+':'+String(ds.name.value)", "1:propertyIsEnumerable" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Object static native function metadata matches both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "Object.assign.name+':'+String(Object.assign.length)", "assign:2" },
+        .{ "Object.values.name+':'+String(Object.values.length)", "values:1" },
+        .{ "Object.defineProperty.name+':'+String(" ++
+            "Object.defineProperty.length)", "defineProperty:3" },
+        .{ "String(Object.hasOwn(Object.assign,'length'))+':'+String(" ++
+            "Object.assign.propertyIsEnumerable('length'))", "true:false" },
+        .{ "String('call' in Object.assign)+':'+String(" ++
+            "Symbol.hasInstance in Object.assign)", "true:true" },
+        .{ "String(Object.getOwnPropertyNames(Object.assign))", "length,name" },
+        .{ "var d=Object.getOwnPropertyDescriptor(Object.assign,'length');" ++
+            "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+':'+String(" ++
+            "d.configurable)", "2:false:false:true" },
+        .{ "delete Object.assign.length;String(Object.hasOwn(" ++
+            "Object.assign,'length'))+':'+String(" ++
+            "Object.assign.length)", "false:undefined" },
+        .{ "delete Object.assign.length;Object.defineProperty(Object.assign,'length',{value:2});" ++
+            "String(Object.hasOwn(Object.assign,'length'))+':'+String(" ++
+            "Object.assign.length)", "true:2" },
+        .{ "var ok=false;try{Object.defineProperty(Object.assign,'length',{" ++
+            "configurable:false})}catch(e){ok=e instanceof TypeError}String(ok)", "true" },
+        .{ "delete Object.assign.name;Object.defineProperty(Object.assign,'name',{" ++
+            "value:'assign',configurable:true});Object.assign.name", "assign" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

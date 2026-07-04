@@ -512,7 +512,17 @@ fn number_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(obj);
 }
 
+fn register_number_proto_meta(heap: *gc.Heap) gc.Error!void {
+    try heap.register_native_meta(&number_to_string_method, "toString", 1);
+    try heap.register_native_meta(&number_to_fixed, "toFixed", 1);
+    try heap.register_native_meta(&number_to_precision, "toPrecision", 1);
+    try heap.register_native_meta(&number_to_exponential, "toExponential", 1);
+    try heap.register_native_meta(&number_to_locale_string, "toLocaleString", 0);
+    try heap.register_native_meta(&number_value_of, "valueOf", 0);
+}
+
 pub fn build_number_proto(heap: *gc.Heap) gc.Error!*Object {
+    try register_number_proto_meta(heap);
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
     try p.set_named(heap, "toString", Value.from_native(&number_to_string_method));
@@ -552,10 +562,22 @@ fn define_number_constant(heap: *gc.Heap, obj: *Object, name: []const u8, n: f64
     try value.define(heap, obj, key, Value.num(n), 0);
 }
 
+fn register_number_static_meta(heap: *gc.Heap) gc.Error!void {
+    try heap.register_native_meta(&number_is_finite, "isFinite", 1);
+    try heap.register_native_meta(&number_is_nan, "isNaN", 1);
+    try heap.register_native_meta(&number_is_integer, "isInteger", 1);
+    try heap.register_native_meta(&number_is_safe_integer, "isSafeInteger", 1);
+    try heap.register_native_meta(&js_parse_int, "parseInt", 2);
+    try heap.register_native_meta(&js_parse_float, "parseFloat", 1);
+    try heap.register_native_meta(&global_is_nan, "isNaN", 1);
+    try heap.register_native_meta(&global_is_finite, "isFinite", 1);
+}
+
 // Builds the `Number` namespace object: the static predicates/parsers, the numeric
 // constants, and a `prototype` link to `proto` (which it dups - the kind_proto table owns
 // the other ref). Structurally like Math, with number-valued properties added.
 pub fn build_number(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
+    try register_number_static_meta(heap);
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
     if (heap.kind_proto[@intFromEnum(value.Kind.closure)]) |fp| try value.set_proto(heap, o, fp);
@@ -652,6 +674,69 @@ test "Number: static predicates, constants, and parsers match both backends" {
         .{ "String(Number.parseFloat(\"3.14\"))", "3.14" },
         .{ "String(Number.parseFloat(\"  1.5e3abc\"))", "1500" },
         .{ "String(parseFloat(\".5\"))", "0.5" },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Number native metadata matches both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "Number.isFinite.name + ':' + String(Number.isFinite.length)", "isFinite:1" },
+        .{ "Number.isNaN.name + ':' + String(Number.isNaN.length)", "isNaN:1" },
+        .{ "Number.isInteger.name + ':' + String(Number.isInteger.length)", "isInteger:1" },
+        .{
+            "Number.isSafeInteger.name + ':' + String(Number.isSafeInteger.length)",
+            "isSafeInteger:1",
+        },
+        .{ "Number.parseInt.name + ':' + String(Number.parseInt.length)", "parseInt:2" },
+        .{ "Number.parseFloat.name + ':' + String(Number.parseFloat.length)", "parseFloat:1" },
+        .{ "parseInt.name + ':' + String(parseInt.length)", "parseInt:2" },
+        .{ "parseFloat.name + ':' + String(parseFloat.length)", "parseFloat:1" },
+        .{ "isNaN.name + ':' + String(isNaN.length)", "isNaN:1" },
+        .{ "isFinite.name + ':' + String(isFinite.length)", "isFinite:1" },
+        .{
+            "Number.prototype.toString.name + ':' +" ++
+                " String(Number.prototype.toString.length)",
+            "toString:1",
+        },
+        .{
+            "Number.prototype.toLocaleString.name + ':' +" ++
+                " String(Number.prototype.toLocaleString.length)",
+            "toLocaleString:0",
+        },
+        .{
+            "Number.prototype.toExponential.name + ':' +" ++
+                " String(Number.prototype.toExponential.length)",
+            "toExponential:1",
+        },
+        .{
+            "Number.prototype.toFixed.name + ':' +" ++
+                " String(Number.prototype.toFixed.length)",
+            "toFixed:1",
+        },
+        .{
+            "Number.prototype.toPrecision.name + ':' +" ++
+                " String(Number.prototype.toPrecision.length)",
+            "toPrecision:1",
+        },
+        .{
+            "Number.prototype.valueOf.name + ':' +" ++
+                " String(Number.prototype.valueOf.length)",
+            "valueOf:0",
+        },
+        .{
+            "var d=Object.getOwnPropertyDescriptor(Number.isSafeInteger,'length');" ++
+                "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+':'+ " ++
+                "String(d.configurable)",
+            "1:false:false:true",
+        },
+        .{
+            "delete Number.isInteger.length; Number.isInteger.length='x';" ++
+                "Number.isInteger.length='y'; String(Number.isInteger.length)+':'+ " ++
+                "String(Object.keys(Number.isInteger))",
+            "y:length",
+        },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

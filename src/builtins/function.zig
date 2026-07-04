@@ -288,7 +288,16 @@ fn function_has_instance(ctx: *anyopaque, this: Value, args: []const Value) Valu
     return ordinary_has_instance(host, this, common.arg_at(args, 0));
 }
 
+fn register_function_proto_meta(heap: *gc.Heap) gc.Error!void {
+    try heap.register_native_meta(&function_call, "call", 1);
+    try heap.register_native_meta(&function_apply, "apply", 2);
+    try heap.register_native_meta(&function_bind, "bind", 1);
+    try heap.register_native_meta(&function_to_string, "toString", 0);
+    try heap.register_native_meta(&function_has_instance, "[Symbol.hasInstance]", 1);
+}
+
 pub fn build_function_proto(heap: *gc.Heap) gc.Error!*Object {
+    try register_function_proto_meta(heap);
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
     try p.set_named(heap, "call", Value.from_native(&function_call));
@@ -403,6 +412,125 @@ test "Function.prototype Symbol.hasInstance matches both backends" {
             "String(Object.getOwnPropertyDescriptor(Function.prototype," ++
                 "Symbol.hasInstance).configurable)",
             "false",
+        },
+    };
+    for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Function.prototype native metadata matches both backends" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "Function.prototype.call.name + ':' +" ++
+                " String(Function.prototype.call.length)",
+            "call:1",
+        },
+        .{
+            "Function.prototype.apply.name + ':' +" ++
+                " String(Function.prototype.apply.length)",
+            "apply:2",
+        },
+        .{
+            "Function.prototype.bind.name + ':' +" ++
+                " String(Function.prototype.bind.length)",
+            "bind:1",
+        },
+        .{
+            "Function.prototype.toString.name + ':' + String(Function.prototype.toString.length)",
+            "toString:0",
+        },
+        .{
+            "Function.prototype[Symbol.hasInstance].name + ':' +" ++
+                " String(Function.prototype[Symbol.hasInstance].length)",
+            "[Symbol.hasInstance]:1",
+        },
+        .{
+            "var d=Object.getOwnPropertyDescriptor(Function.prototype.call,'length');" ++
+                "String(d.value)+':'+String(d.writable)+':'+String(d.enumerable)+':'+ " ++
+                "String(d.configurable)",
+            "1:false:false:true",
+        },
+        .{
+            "delete Function.prototype.call.length;" ++
+                "String(Object.hasOwn(Function.prototype.call,'length'))+':'+ " ++
+                "String(Function.prototype.call.length)",
+            "false:undefined",
+        },
+        .{
+            "var f=Function.prototype.bind; f.length='x'; f.name='y';" ++
+                "f.name+':'+String(f.length)",
+            "bind:1",
+        },
+        .{
+            "var f=Function.prototype.bind; f['length']='x'; f['name']='y';" ++
+                "f.name+':'+String(f.length)",
+            "bind:1",
+        },
+        .{
+            "var f=Function.prototype.call; delete f.length; f.length='x';" ++
+                "f.length='y';String(f.length)",
+            "y",
+        },
+        .{
+            "var f=Function.prototype.call; delete f.length; f['length']='x';" ++
+                "f['length']='y';String(f.length)",
+            "y",
+        },
+        .{
+            "var f=Function.prototype.call; delete f.length; f.length='x';" ++
+                "var d=Object.getOwnPropertyDescriptor(f,'length');" ++
+                "String(Object.hasOwn(f,'length'))+':'+String(f.length)+':'+ " ++
+                "String(d.writable)+':'+String(d.enumerable)+':'+String(d.configurable)",
+            "true:x:true:true:true",
+        },
+        .{
+            "var f=Function.prototype.call; delete f.length; f.length='x';" ++
+                "String(Object.keys(f))+':'+String(Object.values(f))+':'+ " ++
+                "String(f.propertyIsEnumerable('length'))",
+            "length:x:true",
+        },
+        .{
+            "var f=Function.prototype.call; delete f.length; f.length='x';" ++
+                "JSON.stringify(Object.entries(f))",
+            "[[\"length\",\"x\"]]",
+        },
+        .{
+            "var f=Function.prototype.call; delete f.name; delete f.length;" ++
+                "f.name='n'; f.length='l';" ++
+                "String(Object.keys(f))+':'+JSON.stringify(Object.entries(f))",
+            "name,length:[[\"name\",\"n\"],[\"length\",\"l\"]]",
+        },
+        .{
+            "var f=Function.prototype.call; delete f.length;" ++
+                "Object.defineProperty(f,'length',{value:'q',writable:true});" ++
+                "var d=Object.getOwnPropertyDescriptor(f,'length');" ++
+                "f.length='r';String(f.length)+':'+String(d.writable)+':'+ " ++
+                "String(d.enumerable)+':'+String(d.configurable)",
+            "r:true:false:false",
+        },
+        .{
+            "var f=Function.prototype.call; delete f.name;" ++
+                "Object.defineProperty(f,'name',{value:'q'});f.name='r';f.name",
+            "q",
+        },
+        .{
+            "var f=Function.prototype.call; delete f.name;" ++
+                "Object.defineProperty(f,'name',{value:'q'});" ++
+                "var ok=false;try{Object.defineProperty(f,'name',{value:'r'})}" ++
+                "catch(e){ok=e instanceof TypeError}String(ok)+':'+f.name",
+            "true:q",
+        },
+        .{
+            "var f=Function.prototype.call; delete f.name;" ++
+                "Object.defineProperty(f,'name',{value:'q'});" ++
+                "String(delete f.name)+':'+f.name",
+            "false:q",
+        },
+        .{
+            "var f=Function.prototype.call; delete f.name; f['name']='z';" ++
+                "String(Object.hasOwn(f,'name'))+':'+f.name",
+            "true:z",
         },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);

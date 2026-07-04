@@ -251,6 +251,7 @@ pub fn set_computed(host: *Host, target: Value, key: Value, v: Value) void {
         .object => store_object_keyed(host, target, key_id, v),
         .array => store_props_keyed(host, target, value.Kind.array, key_id, v),
         .closure => store_props_keyed(host, target, value.Kind.closure, key_id, v),
+        .native => store_native_keyed(host, target.as_native(), key_id, v),
         else => {
             host.throw_error(.type_error, "cannot set a property of this value");
         },
@@ -467,6 +468,38 @@ pub fn define_class_member(
 /// slots; an array contributes its elements as index keys plus its named
 /// enumerables; a string its characters; null/undefined and other primitives
 /// contribute nothing, per spec.
+/// A native function's own ENUMERABLE keys, in creation order: only its
+/// name/length OVERRIDES qualify (the virgin virtuals are non-enumerable).
+/// At most two entries; `count` says how many are filled.
+pub const NativeEnumKeys = struct {
+    props: [2]gc.NativeProp = undefined,
+    count: u32 = 0,
+};
+
+pub fn native_enum_keys(host: *const Host, fn_ptr: value.NativeFn) NativeEnumKeys {
+    var out: NativeEnumKeys = .{};
+    var orders: [2]u64 = undefined;
+    for ([_]gc.NativeProp{ .length, .name }) |prop| {
+        const own = host.heap.native_override(fn_ptr, prop) orelse continue;
+        if (own.flags & value.attr_enumerable == 0) continue;
+        out.props[out.count] = prop;
+        orders[out.count] = own.order;
+        out.count += 1;
+    }
+    if (out.count == 2 and orders[0] > orders[1]) {
+        std.mem.swap(gc.NativeProp, &out.props[0], &out.props[1]);
+    }
+    assert(out.count <= 2);
+    return out;
+}
+
+fn native_prop_name(prop: gc.NativeProp) []const u8 {
+    return switch (prop) {
+        .length => "length",
+        .name => "name",
+    };
+}
+
 pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
     assert(host.pending_error.is(.undef));
     if (!target.is(.object)) {
@@ -476,6 +509,20 @@ pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
     const out = target.as(value.Object);
     if (source.is(.object)) {
         copy_enumerable_slots(host, out, source.as(value.Object), source);
+        return;
+    }
+    if (source.is(.native)) {
+        const keys = native_enum_keys(host, source.as_native());
+        for (keys.props[0..keys.count]) |prop| {
+            const own = host.heap.native_override(source.as_native(), prop).?;
+            const key_id = host.heap.atoms.intern(host.heap.gpa, native_prop_name(prop)) catch
+                return;
+            gc.dup(own.value);
+            value.define(host.heap, out, key_id, own.value, value.attr_default) catch {
+                gc.drop(host.heap, own.value);
+                return;
+            };
+        }
         return;
     }
     if (source.is(.array)) {
@@ -525,7 +572,10 @@ fn copy_enumerable_slots(
 ) void {
     const n = src.shape.prop_count;
     assert(n <= limits.property_count_max);
-    const keys = host.arena.alloc(u32, n) catch return;
+    // Transient snapshot on the gpa, freed here: spread inside a loop must
+    // not consume run-arena memory per iteration.
+    const keys = host.heap.gpa.alloc(u32, n) catch return;
+    defer host.heap.gpa.free(keys);
     const count = value.own_enum_atoms(src, keys);
     var i: u32 = 0;
     while (i < count) : (i += 1) {
@@ -641,6 +691,20 @@ fn computed_key_id(host: *Host, key: Value) ?u32 {
     const id = host.heap.atoms.intern(host.heap.gpa, s) catch return null;
     assert(id & value.symbol_key_bit == 0);
     return id;
+}
+
+fn store_native_keyed(host: *Host, fn_ptr: value.NativeFn, key_id: u32, v: Value) void {
+    const prop = gc.Heap.native_prop_from_name(host.heap.atoms.name(key_id)) orelse {
+        host.throw_error(.type_error, "cannot set a property of this value");
+        return;
+    };
+    if (host.heap.native_override(fn_ptr, prop)) |own| {
+        if (own.flags & value.attr_writable != 0)
+            host.heap.set_native_override(fn_ptr, prop, v, own.flags) catch return;
+        return;
+    }
+    if (host.heap.native_prop_present(fn_ptr, prop)) return;
+    host.heap.set_native_override(fn_ptr, prop, v, value.attr_default) catch return;
 }
 
 fn store_object_keyed(host: *Host, target: Value, key_id: u32, v: Value) void {
@@ -915,6 +979,233 @@ pub fn iterate_step(host: *Host, state: Value, index_v: Value) Value {
     const element = dstr_step(host, obj) orelse return Value.undef;
     const done = obj.get_named(&host.heap.atoms, dstr_done_key).is_truthy();
     return step_result(host, element, done);
+}
+
+const KeyList = std.ArrayList(u32);
+
+const KeyFlag = struct {
+    atom: u32,
+    flags: u8,
+};
+
+fn canonical_index(name: []const u8) ?u32 {
+    if (name.len == 0 or name.len > 10) return null;
+    if (name[0] == '0') return if (name.len == 1) 0 else null;
+    var v: u64 = 0;
+    for (name) |c| {
+        if (c < '0' or c > '9') return null;
+        v = v * 10 + (c - '0');
+    }
+    if (v >= 0xffff_ffff) return null;
+    return @intCast(v);
+}
+
+fn for_in_entry_less(host: *Host, left: KeyFlag, right: KeyFlag) bool {
+    const li = canonical_index(host.heap.atoms.name(left.atom));
+    const ri = canonical_index(host.heap.atoms.name(right.atom));
+    if (li) |lv| {
+        if (ri) |rv| return lv < rv;
+        return true;
+    }
+    return false;
+}
+
+fn order_for_in_entries(host: *Host, entries: []KeyFlag) void {
+    const n = entries.len;
+    assert(n <= limits.property_count_max);
+    if (n < 2) return;
+    var i: usize = 1;
+    while (i < n) : (i += 1) {
+        const entry = entries[i];
+        var j = i;
+        while (j > 0 and for_in_entry_less(host, entry, entries[j - 1])) : (j -= 1) {
+            entries[j] = entries[j - 1];
+        }
+        entries[j] = entry;
+    }
+}
+
+fn key_seen(keys: []const u32, key: u32) bool {
+    for (keys) |k| if (k == key) return true;
+    return false;
+}
+
+fn append_for_in_atom(
+    host: *Host,
+    seen: *KeyList,
+    keys: *KeyList,
+    key: u32,
+    enumerable: bool,
+) gc.Error!bool {
+    assert(seen.items.len <= limits.property_count_max);
+    assert(seen.items.len >= keys.items.len);
+    if (value.is_symbol_key(key)) return true;
+    const name = host.heap.atoms.name(key);
+    if (name.len != 0 and name[0] == 0) return true;
+    if (key_seen(seen.items, key)) return true;
+    if (seen.items.len >= limits.property_count_max) {
+        host.throw_error(.range_error, "for-in key count exceeds implementation limit");
+        return false;
+    }
+    seen.append(host.heap.gpa, key) catch return error.OutOfMemory;
+    if (!enumerable) return true;
+    assert(keys.items.len <= seen.items.len);
+    if (keys.items.len >= limits.property_count_max) {
+        host.throw_error(.range_error, "for-in key count exceeds implementation limit");
+        return false;
+    }
+    keys.append(host.heap.gpa, key) catch return error.OutOfMemory;
+    return true;
+}
+
+fn append_for_in_indices(host: *Host, seen: *KeyList, keys: *KeyList, len: usize) gc.Error!bool {
+    assert(seen.items.len >= keys.items.len); // every visible key was seen first
+    if (len > limits.property_count_max) {
+        host.throw_error(.range_error, "for-in key count exceeds implementation limit");
+        return false;
+    }
+    var i: usize = 0;
+    while (i < len) : (i += 1) {
+        var buf: [16]u8 = undefined;
+        const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return false;
+        const key = try host.heap.atoms.intern(host.heap.gpa, name);
+        if (!try append_for_in_atom(host, seen, keys, key, true)) return false;
+    }
+    return true;
+}
+
+fn append_for_in_object(
+    host: *Host,
+    seen: *KeyList,
+    keys: *KeyList,
+    obj: *const value.Object,
+) gc.Error!bool {
+    const n = obj.shape.prop_count;
+    assert(n <= limits.property_count_max);
+    if (n == 0) return true;
+    const scratch = host.heap.gpa.alloc(u32, n) catch return error.OutOfMemory;
+    defer host.heap.gpa.free(scratch);
+    const flags = host.heap.gpa.alloc(u8, n) catch return error.OutOfMemory;
+    defer host.heap.gpa.free(flags);
+    const raw = value.own_atoms_flags(obj, scratch, flags);
+    const entries = host.heap.gpa.alloc(KeyFlag, raw) catch return error.OutOfMemory;
+    defer host.heap.gpa.free(entries);
+    var count: u32 = 0;
+    for (scratch[0..raw], flags[0..raw]) |atom, attr| {
+        if (value.is_symbol_key(atom)) continue;
+        const name = host.heap.atoms.name(atom);
+        if (name.len != 0 and name[0] == 0) continue;
+        entries[count] = .{ .atom = atom, .flags = attr };
+        count += 1;
+    }
+    order_for_in_entries(host, entries[0..count]);
+    for (entries[0..count]) |entry| {
+        const enumerable = entry.flags & value.attr_enumerable != 0;
+        if (!try append_for_in_atom(host, seen, keys, entry.atom, enumerable)) return false;
+    }
+    return true;
+}
+
+fn for_in_own_object(v: Value) ?*value.Object {
+    return switch (v.kind()) {
+        .object => v.as(value.Object),
+        .array => if (v.as(value.Array).props) |p| p else null,
+        .closure => if (v.as(value.Closure).props) |p| p else null,
+        else => null,
+    };
+}
+
+fn for_in_proto_start(host: *Host, v: Value) ?*value.Object {
+    return switch (v.kind()) {
+        .object => v.as(value.Object).shape.proto orelse
+            host.heap.kind_proto[@intFromEnum(value.Kind.object)],
+        .array => host.heap.kind_proto[@intFromEnum(value.Kind.array)],
+        .string => host.heap.kind_proto[@intFromEnum(value.Kind.string)],
+        .number => host.heap.kind_proto[@intFromEnum(value.Kind.number)],
+        .boolean => host.heap.kind_proto[@intFromEnum(value.Kind.boolean)],
+        .symbol => host.heap.kind_proto[@intFromEnum(value.Kind.symbol)],
+        .closure, .native => host.heap.kind_proto[@intFromEnum(value.Kind.closure)],
+        .promise => host.heap.kind_proto[@intFromEnum(value.Kind.promise)],
+        else => null,
+    };
+}
+
+fn append_for_in_proto(
+    host: *Host,
+    seen: *KeyList,
+    keys: *KeyList,
+    start: ?*value.Object,
+) gc.Error!bool {
+    const intrinsic = host.heap.kind_proto[@intFromEnum(value.Kind.object)];
+    var holder = start orelse return true;
+    var depth: u32 = 0;
+    while (true) {
+        if (depth >= limits.proto_chain_max) return true;
+        depth += 1;
+        if (!try append_for_in_object(host, seen, keys, holder)) return false;
+        if (holder.shape.proto) |next| {
+            holder = next;
+        } else if (intrinsic) |obj_proto| {
+            if (holder == obj_proto) return true;
+            holder = obj_proto;
+        } else return true;
+    }
+}
+
+fn for_in_array(host: *Host, keys: []const u32) gc.Error!Value {
+    assert(keys.len <= limits.property_count_max); // append_for_in_atom's real cap
+    if (keys.len == 0) {
+        return Value.ref(try value.new_array(host.heap, &.{}));
+    }
+    const items = try host.heap.gpa.alloc(Value, keys.len);
+    var built: usize = 0;
+    for (keys, 0..) |key, i| {
+        const s = value.new_string(host.heap, host.heap.atoms.name(key)) catch |e| {
+            for (items[0..built]) |item| gc.drop(host.heap, item);
+            host.heap.gpa.free(items);
+            return e;
+        };
+        items[i] = Value.ref(s);
+        built += 1;
+    }
+    const arr = value.new_array(host.heap, items) catch |e| {
+        for (items[0..built]) |item| gc.drop(host.heap, item);
+        host.heap.gpa.free(items);
+        return e;
+    };
+    return Value.ref(arr);
+}
+
+pub fn for_in_keys(host: *Host, source: Value) gc.Error!Value {
+    assert(host.pending_error.is(.undef));
+    if (source.is(.undef) or source.is(.nul)) return try for_in_array(host, &.{});
+    // The key lists are TRANSIENT: they live on the gpa and free here, never
+    // on the run arena - a for-in inside a loop must not consume arena per
+    // iteration (the leak this replaces exhausted 4MB in ~20k iterations).
+    var seen: KeyList = .empty;
+    defer seen.deinit(host.heap.gpa);
+    var keys: KeyList = .empty;
+    defer keys.deinit(host.heap.gpa);
+    if (source.is(.array)) {
+        const len = source.as(value.Array).items.len;
+        if (!try append_for_in_indices(host, &seen, &keys, len)) return Value.undef;
+    } else if (source.is(.string)) {
+        const len = source.as(value.String).bytes.len;
+        if (!try append_for_in_indices(host, &seen, &keys, len)) return Value.undef;
+    }
+    if (source.is(.native)) {
+        const enum_keys = native_enum_keys(host, source.as_native());
+        for (enum_keys.props[0..enum_keys.count]) |prop| {
+            const key = try host.heap.atoms.intern(host.heap.gpa, native_prop_name(prop));
+            if (!try append_for_in_atom(host, &seen, &keys, key, true)) return Value.undef;
+        }
+    }
+    if (for_in_own_object(source)) |obj| {
+        if (!try append_for_in_object(host, &seen, &keys, obj)) return Value.undef;
+    }
+    const start = for_in_proto_start(host, source);
+    if (!try append_for_in_proto(host, &seen, &keys, start)) return Value.undef;
+    return try for_in_array(host, keys.items);
 }
 
 /// Splice `iterable`'s elements onto `arr_v` (an array literal under

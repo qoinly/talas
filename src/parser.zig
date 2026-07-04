@@ -7,9 +7,11 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const lexer = @import("lexer.zig");
 const limits = @import("limits.zig");
+const value_mod = @import("value.zig");
 
 const Token = lexer.Token;
 const TokenKind = lexer.TokenKind;
+const regexp_literal_global = "\x00RegExp";
 
 pub const Error = error{
     UnexpectedToken,
@@ -164,7 +166,14 @@ const Parser = struct {
             .kw_continue => return self.parse_continue(),
             .kw_class => return self.parse_class_decl(),
             .lbrace => return self.parse_block(),
+            .semicolon => {
+                _ = self.advance();
+                return .{ .block = &.{} };
+            },
             else => {
+                if (self.peek().kind == .ident and self.peek_at_kind(1) == .colon) {
+                    return self.parse_label();
+                }
                 // An expression statement admits the comma operator: `a, b;` evaluates both
                 // and yields b.
                 const expr = try self.parse_sequence(0);
@@ -199,6 +208,29 @@ const Parser = struct {
         }
     }
 
+    fn parse_label(self: *Parser) Error!ast.Stmt {
+        const name = self.advance().text;
+        _ = try self.expect(.colon);
+        // The peek must run BEFORE the body parses: for-of/for-in desugar to a
+        // block, so only the source token names the loop.
+        const peek_loop = switch (self.peek().kind) {
+            .kw_while, .kw_do, .kw_for => true,
+            else => false,
+        };
+        const body = try self.parse_stmt_ptr();
+        // A label CHAIN names one loop: `a: b: while` continues to either
+        // name, so loop-ness inherits through an inner label.
+        const is_loop = peek_loop or switch (body.*) {
+            .label => |l| l.is_loop,
+            else => false,
+        };
+        return .{ .label = .{
+            .name = name,
+            .body = body,
+            .is_loop = is_loop,
+        } };
+    }
+
     fn parse_stmt_ptr(self: *Parser) Error!*ast.Stmt {
         const node = try self.arena.create(ast.Stmt);
         node.* = try self.parse_stmt();
@@ -206,31 +238,33 @@ const Parser = struct {
     }
 
     fn parse_var_decl(self: *Parser) Error!ast.Stmt {
-        const is_const = self.advance().kind == .kw_const;
-        const first = try self.parse_one_binding(is_const);
+        const kind = self.advance().kind;
+        const stmt = try self.parse_binding_list(kind == .kw_const, kind == .kw_var);
+        _ = self.eat_semicolon();
+        return stmt;
+    }
+
+    fn parse_binding_list(self: *Parser, is_const: bool, is_var: bool) Error!ast.Stmt {
+        const first = try self.parse_one_binding(is_const, is_var);
         // A single binding (the common case) returns a plain var_decl. A comma list
         // (`var a, b = 1`) collects into a block of var_decls: the subset has no block scoping
         // and `var` hoists to function scope, so a wrapping block is observationally identical.
-        if (self.peek().kind != .comma) {
-            _ = self.eat_semicolon();
-            return first;
-        }
+        if (self.peek().kind != .comma) return first;
         var decls: std.ArrayList(ast.Stmt) = .empty;
         try decls.append(self.arena, first);
         while (self.peek().kind == .comma) {
             _ = self.advance();
-            try decls.append(self.arena, try self.parse_one_binding(is_const));
+            try decls.append(self.arena, try self.parse_one_binding(is_const, is_var));
         }
-        _ = self.eat_semicolon();
         return .{ .block = decls.items };
     }
 
     // One binding of a var/let/const declaration. A plain `name [= init]` is a var_decl (the
     // initializer stops at a comma, so a comma list re-enters this per binding). A `[..]` / `{..}`
     // pattern binding is a destructuring declaration, lowered to a block of plain decls.
-    fn parse_one_binding(self: *Parser, is_const: bool) Error!ast.Stmt {
+    fn parse_one_binding(self: *Parser, is_const: bool, is_var: bool) Error!ast.Stmt {
         if (self.peek().kind == .lbracket or self.peek().kind == .lbrace) {
-            return self.parse_destructure_binding(is_const);
+            return self.parse_destructure_binding(is_const, is_var);
         }
         const name = (try self.expect(.ident)).text;
         var value: ?*ast.Expr = null;
@@ -239,33 +273,53 @@ const Parser = struct {
             value = try self.parse_expr(0);
         }
         if (value) |v| if (v.* == .yield_star) {
-            return self.expand_yield_star(v.yield_star, .{ .declare = name });
+            return self.expand_yield_star(v.yield_star, .{ .declare = .{
+                .name = name,
+                .kind = .{ .is_const = is_const, .is_var = is_var },
+            } });
         };
         if (value) |v| if (v.* == .class_expr) {
-            return self.expand_class(v.class_expr, .{ .declare = name });
+            return self.expand_class(v.class_expr, .{ .declare = .{
+                .name = name,
+                .kind = .{ .is_const = is_const, .is_var = is_var },
+            } });
         };
-        return .{ .var_decl = .{ .name = name, .value = value, .is_const = is_const } };
+        return .{ .var_decl = .{
+            .name = name,
+            .value = value,
+            .is_const = is_const,
+            .is_var = is_var,
+        } };
     }
 
     // A `var/let/const PATTERN = init` destructuring declaration: evaluate `init` ONCE into a
     // synthetic source temp, then lower the pattern against it into a block of plain var decls
     // (indexed get for arrays, property get for objects), ternary defaults, and the rest
     // primitives. An initializer is required (a bare `var [a]` has nothing to destructure).
-    fn parse_destructure_binding(self: *Parser, is_const: bool) Error!ast.Stmt {
+    fn parse_destructure_binding(self: *Parser, is_const: bool, is_var: bool) Error!ast.Stmt {
         const pattern = try self.parse_pattern(0);
         _ = try self.expect(.assign);
         const value = try self.parse_expr(0);
         var out: std.ArrayList(ast.Stmt) = .empty;
         const src = try self.synth_name();
         const src_ref = try self.mk_ident(src);
-        try out.append(self.arena, .{ .var_decl = .{ .name = src, .value = value } });
-        try self.desugar_pattern(&out, .{ .declare = is_const }, pattern, src_ref, 0);
+        try out.append(self.arena, .{ .var_decl = .{
+            .name = src,
+            .value = value,
+            .is_var = false,
+            .is_synthetic = true,
+        } });
+        try self.desugar_pattern(&out, .{ .declare = .{
+            .is_const = is_const,
+            .is_var = is_var,
+        } }, pattern, src_ref, 0);
         return .{ .block = out.items };
     }
 
     // The destructuring lowering target: DECLARE each leaf as a fresh binding (carrying the
-    // declaration's const-ness), or ASSIGN it to an existing binding / member.
-    const BindKind = union(enum) { declare: bool, assign };
+    // declaration keyword metadata), or ASSIGN it to an existing binding / member.
+    const DeclKind = struct { is_const: bool, is_var: bool };
+    const BindKind = union(enum) { declare: DeclKind, assign };
 
     // Parse a pattern - `[..]` (array) or `{..}` (object) - consuming the opening bracket.
     fn parse_pattern(self: *Parser, depth: u32) Error!*const ast.Pattern {
@@ -322,10 +376,11 @@ const Parser = struct {
                 break; // a rest element is the last element
             }
             const key_tok = self.advance();
-            if (key_tok.kind != .ident and key_tok.kind != .string) {
+            if (key_tok.kind != .ident and key_tok.kind != .string and key_tok.kind != .number) {
                 self.err_pos = key_tok.pos;
                 return error.UnexpectedToken;
             }
+            const key = try self.literal_key_name(key_tok);
             var target: ast.Pattern.Target = undefined;
             if (self.peek().kind == .colon) {
                 _ = self.advance();
@@ -344,7 +399,7 @@ const Parser = struct {
                 def = try self.parse_expr(depth + 1);
             }
             try props.append(self.arena, .{
-                .key = key_tok.text,
+                .key = key,
                 .target = target,
                 .default = def,
             });
@@ -390,7 +445,12 @@ const Parser = struct {
                 // is consumed exactly as far as the pattern reaches.
                 const mat = try self.synth_name();
                 try out.append(self.arena, .{
-                    .var_decl = .{ .name = mat, .value = try self.mk_dstr_open(source) },
+                    .var_decl = .{
+                        .name = mat,
+                        .value = try self.mk_dstr_open(source),
+                        .is_var = false,
+                        .is_synthetic = true,
+                    },
                 });
                 for (elems, 0..) |elem, i| {
                     if (elem.target == null and !elem.is_rest) continue; // a hole reads nothing
@@ -408,7 +468,13 @@ const Parser = struct {
             },
             .object => |op| {
                 for (op.props) |prop| {
-                    var v = try self.mk_member(source, prop.key);
+                    // A canonical index key reads through the INDEX path so an
+                    // array or string source yields its ELEMENT ({0: a} =
+                    // ["x"]); a named read misses indexed storage.
+                    var v = if (all_digit_index(prop.key)) |idx|
+                        try self.mk_index(source, idx)
+                    else
+                        try self.mk_member(source, prop.key);
                     if (prop.default) |d| v = try self.mk_default(v, d);
                     try self.desugar_bind(out, kind, prop.target, v, depth);
                 }
@@ -418,7 +484,12 @@ const Parser = struct {
                     const scratch = try self.synth_name();
                     const clone = try self.mk_obj_rest(source);
                     try out.append(self.arena, .{
-                        .var_decl = .{ .name = scratch, .value = clone },
+                        .var_decl = .{
+                            .name = scratch,
+                            .value = clone,
+                            .is_var = false,
+                            .is_synthetic = true,
+                        },
                     });
                     for (op.props) |prop| {
                         const del = try self.mk_delete_member(try self.mk_ident(scratch), prop.key);
@@ -443,8 +514,13 @@ const Parser = struct {
     ) Error!void {
         switch (target) {
             .ident => |name| switch (kind) {
-                .declare => |is_const| try out.append(self.arena, .{
-                    .var_decl = .{ .name = name, .value = value, .is_const = is_const },
+                .declare => |decl| try out.append(self.arena, .{
+                    .var_decl = .{
+                        .name = name,
+                        .value = value,
+                        .is_const = decl.is_const,
+                        .is_var = decl.is_var,
+                    },
                 }),
                 .assign => try out.append(self.arena, .{ .expr = try self.mk_assign(name, value) }),
             },
@@ -454,10 +530,29 @@ const Parser = struct {
                     .expr = try self.mk_set_prop(m.object, m.name, value),
                 }),
             },
+            .index => |ix| switch (kind) {
+                .declare => return error.UnexpectedToken,
+                .assign => {
+                    const lhs = try self.new_expr(.{ .index = ix });
+                    try out.append(self.arena, .{ .expr = try self.mk_store(lhs, value) });
+                },
+            },
+            .private_member => |m| switch (kind) {
+                .declare => return error.UnexpectedToken,
+                .assign => {
+                    const lhs = try self.new_expr(.{ .private_member = m });
+                    try out.append(self.arena, .{ .expr = try self.mk_store(lhs, value) });
+                },
+            },
             .nested => |sub| {
                 // Materialize the extracted sub-source into a fresh temp, then recurse.
                 const t = try self.synth_name();
-                try out.append(self.arena, .{ .var_decl = .{ .name = t, .value = value } });
+                try out.append(self.arena, .{ .var_decl = .{
+                    .name = t,
+                    .value = value,
+                    .is_var = false,
+                    .is_synthetic = true,
+                } });
                 try self.desugar_pattern(out, kind, sub, try self.mk_ident(t), depth + 1);
             },
         }
@@ -517,6 +612,8 @@ const Parser = struct {
         switch (e.*) {
             .ident => |n| return .{ .ident = n },
             .member => |m| return .{ .member = m },
+            .index => |ix| return .{ .index = ix },
+            .private_member => |m| return .{ .private_member = m },
             .array, .object => return .{ .nested = try self.expr_to_pattern(e, depth + 1) },
             else => return error.UnexpectedToken,
         }
@@ -535,7 +632,8 @@ const Parser = struct {
 
     fn peek_next_is_star(self: *const Parser) bool {
         if (self.pos + 1 >= self.tokens.len) return false;
-        return self.tokens[self.pos + 1].kind == .star;
+        const next = self.tokens[self.pos + 1];
+        return next.kind == .star and !next.line_before;
     }
 
     // `class [name] [extends E] { body }` after the kw_class token (already
@@ -637,7 +735,7 @@ const Parser = struct {
                 return error.UnexpectedToken;
             }
             switch (key_tok.kind) {
-                .number, .string, .ident => key = key_tok.text,
+                .number, .string, .ident => key = try self.literal_key_name(key_tok),
                 .private_name => key = try self.private_key(key_tok.text),
                 else => {
                     // A reserved word is a valid member name (`delete(){}`).
@@ -693,7 +791,8 @@ const Parser = struct {
         return .{ .key = key, .computed = computed, .kind = kind, .value = m };
     }
 
-    const ClassTarget = union(enum) { discard, assign: []const u8, declare: []const u8 };
+    const DeclTarget = struct { name: []const u8, kind: DeclKind };
+    const ClassTarget = union(enum) { discard, assign: []const u8, declare: DeclTarget };
 
     // `class C { ... }` at statement position (a declaration, or the lowered
     // var/assign-value form): the constructor closure binds first, then each
@@ -749,15 +848,28 @@ const Parser = struct {
 
     fn expand_class(self: *Parser, cls: *const ast.Expr.Class, target: ClassTarget) Error!ast.Stmt {
         const bind_name: []const u8 = switch (target) {
-            .declare => |n| n,
+            .declare => |d| d.name,
             .assign => |n| n,
             .discard => cls.name orelse try self.synth_name(),
         };
         var out: std.ArrayList(ast.Stmt) = .empty;
         const ctor = try self.class_constructor(cls);
         switch (target) {
-            .declare, .discard => try out.append(self.arena, .{
-                .var_decl = .{ .name = bind_name, .value = ctor },
+            .declare => |d| try out.append(self.arena, .{
+                .var_decl = .{
+                    .name = bind_name,
+                    .value = ctor,
+                    .is_const = d.kind.is_const,
+                    .is_var = d.kind.is_var,
+                },
+            }),
+            .discard => try out.append(self.arena, .{
+                .var_decl = .{
+                    .name = bind_name,
+                    .value = ctor,
+                    .is_var = false,
+                    .is_synthetic = true,
+                },
             }),
             .assign => |n| try out.append(self.arena, .{
                 .expr = try self.mk_assign(n, ctor),
@@ -953,10 +1065,13 @@ const Parser = struct {
         _ = self.advance(); // kw_class
         const cls = try self.parse_class_tail(0);
         if (cls.name == null) return error.UnexpectedToken; // a declaration needs a name
-        return self.expand_class(cls, .{ .declare = cls.name.? });
+        return self.expand_class(cls, .{ .declare = .{
+            .name = cls.name.?,
+            .kind = .{ .is_const = false, .is_var = false },
+        } });
     }
 
-    const YieldStarTarget = union(enum) { discard, assign: []const u8, declare: []const u8 };
+    const YieldStarTarget = union(enum) { discard, assign: []const u8, declare: DeclTarget };
 
     // `yield* e` at statement position (bare, an assignment's value, or a var
     // initializer): open the delegate, loop plain-yielding each stepped value,
@@ -974,14 +1089,21 @@ const Parser = struct {
         try out.append(self.arena, .{ .var_decl = .{
             .name = state,
             .value = try self.new_expr(.{ .delegate_open = delegate }),
+            .is_var = false,
+            .is_synthetic = true,
         } });
         const step = try self.synth_name();
-        try out.append(self.arena, .{ .var_decl = .{ .name = step, .value = try self.mk_num(0) } });
+        try out.append(self.arena, .{ .var_decl = .{
+            .name = step,
+            .value = try self.mk_num(0),
+            .is_var = false,
+            .is_synthetic = true,
+        } });
         var loop: std.ArrayList(ast.Stmt) = .empty;
         const step_call = try self.new_expr(.{ .delegate_step = try self.mk_ident(state) });
         try loop.append(self.arena, .{ .expr = try self.mk_assign(step, step_call) });
         const brk = try self.arena.create(ast.Stmt);
-        brk.* = .break_;
+        brk.* = .{ .break_ = null };
         try loop.append(self.arena, .{ .if_ = .{
             .cond = try self.mk_member(try self.mk_ident(step), "done"),
             .then = brk,
@@ -1001,10 +1123,15 @@ const Parser = struct {
                 const done_value = try self.mk_member(try self.mk_ident(step), "value");
                 try out.append(self.arena, .{ .expr = try self.mk_assign(n, done_value) });
             },
-            .declare => |n| {
+            .declare => |d| {
                 const done_value = try self.mk_member(try self.mk_ident(step), "value");
                 try out.append(self.arena, .{
-                    .var_decl = .{ .name = n, .value = done_value },
+                    .var_decl = .{
+                        .name = d.name,
+                        .value = done_value,
+                        .is_const = d.kind.is_const,
+                        .is_var = d.kind.is_var,
+                    },
                 });
             },
         }
@@ -1016,7 +1143,12 @@ const Parser = struct {
     fn expand_destructure_assign(self: *Parser, da: *const ast.DestructureAssign) Error!ast.Stmt {
         var out: std.ArrayList(ast.Stmt) = .empty;
         const src = try self.synth_name();
-        try out.append(self.arena, .{ .var_decl = .{ .name = src, .value = da.value } });
+        try out.append(self.arena, .{ .var_decl = .{
+            .name = src,
+            .value = da.value,
+            .is_var = false,
+            .is_synthetic = true,
+        } });
         try self.desugar_pattern(&out, .assign, da.pattern, try self.mk_ident(src), 0);
         return .{ .block = out.items };
     }
@@ -1037,6 +1169,17 @@ const Parser = struct {
         const n = self.synth_count;
         self.synth_count += 1;
         return std.fmt.allocPrint(self.arena, " d{d}", .{n});
+    }
+
+    fn all_digit_index(key: []const u8) ?u32 {
+        if (key.len == 0 or key.len > 9) return null;
+        var n: u32 = 0;
+        for (key) |c| {
+            if (c < '0' or c > '9') return null;
+            n = n * 10 + (c - '0');
+        }
+        assert(n <= 999_999_999);
+        return n;
     }
 
     fn mk_ident(self: *Parser, name: []const u8) Error!*ast.Expr {
@@ -1191,6 +1334,7 @@ const Parser = struct {
     fn parse_for(self: *Parser) Error!ast.Stmt {
         _ = self.advance();
         _ = try self.expect(.lparen);
+        if (try self.parse_for_in()) |stmt| return stmt;
         if (try self.parse_for_of()) |stmt| return stmt;
         var init_stmt: ?*ast.Stmt = null;
         if (self.peek().kind != .semicolon) init_stmt = try self.parse_for_init();
@@ -1203,6 +1347,133 @@ const Parser = struct {
         _ = try self.expect(.rparen);
         const body = try self.parse_stmt_ptr();
         return .{ .for_ = .{ .init = init_stmt, .cond = cond, .update = update, .body = body } };
+    }
+
+    const ForInTarget = union(enum) {
+        ident: []const u8,
+        expr: *ast.Expr,
+        pattern: *const ast.Pattern,
+    };
+
+    fn parse_for_in(self: *Parser) Error!?ast.Stmt {
+        const save = self.pos;
+        // The speculative parse below may set err_pos before rewinding; a
+        // later UNRELATED error must not report this stale position.
+        const err_save = self.err_pos;
+        const declares = self.peek().kind == .kw_var;
+        var target: ForInTarget = undefined;
+        if (declares) {
+            _ = self.advance();
+            switch (self.peek().kind) {
+                .ident => target = .{ .ident = self.advance().text },
+                .lbracket, .lbrace => {
+                    const pattern = self.parse_pattern(0) catch {
+                        self.pos = save;
+                        self.err_pos = err_save;
+                        return null;
+                    };
+                    target = .{ .pattern = pattern };
+                },
+                else => {
+                    self.pos = save;
+                    self.err_pos = err_save;
+                    return null;
+                },
+            }
+        } else {
+            const lhs = self.parse_postfix(0) catch {
+                self.pos = save;
+                self.err_pos = err_save;
+                return null;
+            };
+            if (self.peek().kind != .kw_in) {
+                self.pos = save;
+                self.err_pos = err_save;
+                return null;
+            }
+            switch (lhs.*) {
+                .ident, .member, .index, .private_member => {
+                    target = .{ .expr = lhs };
+                },
+                .array, .object => {
+                    target = .{ .pattern = try self.expr_to_pattern(lhs, 0) };
+                },
+                else => return error.UnexpectedToken,
+            }
+        }
+        if (self.peek().kind != .kw_in) {
+            self.pos = save;
+            self.err_pos = err_save;
+            return null;
+        }
+        _ = self.advance();
+        const source = try self.parse_expr(0);
+        _ = try self.expect(.rparen);
+        const body = try self.parse_stmt_ptr();
+        return try self.desugar_for_in(declares, target, source, body);
+    }
+
+    fn desugar_for_in(
+        self: *Parser,
+        declares: bool,
+        target: ForInTarget,
+        source: *ast.Expr,
+        body: *ast.Stmt,
+    ) Error!ast.Stmt {
+        var out: std.ArrayList(ast.Stmt) = .empty;
+        const keys = try self.synth_name();
+        try out.append(self.arena, .{ .var_decl = .{
+            .name = keys,
+            .value = try self.new_expr(.{ .for_in_keys = source }),
+            .is_var = false,
+            .is_synthetic = true,
+        } });
+        const counter = try self.synth_name();
+        try out.append(self.arena, .{ .var_decl = .{
+            .name = counter,
+            .value = try self.mk_num(0),
+            .is_var = false,
+            .is_synthetic = true,
+        } });
+        var loop: std.ArrayList(ast.Stmt) = .empty;
+        const key_at = try self.new_expr(.{ .index = .{
+            .object = try self.mk_ident(keys),
+            .key = try self.mk_ident(counter),
+        } });
+        const bump = try self.new_expr(.{ .binary = .{
+            .op = .add,
+            .left = try self.mk_ident(counter),
+            .right = try self.mk_num(1),
+        } });
+        switch (target) {
+            .ident => |name| if (declares) {
+                try loop.append(self.arena, .{ .var_decl = .{ .name = name, .value = key_at } });
+            } else {
+                try loop.append(self.arena, .{ .expr = try self.mk_assign(name, key_at) });
+            },
+            .expr => |expr| {
+                assert(!declares);
+                try loop.append(self.arena, .{ .expr = try self.mk_store(expr, key_at) });
+            },
+            .pattern => |pattern| {
+                const bind: BindKind = if (declares) .{ .declare = .{
+                    .is_const = false,
+                    .is_var = true,
+                } } else .assign;
+                try self.desugar_pattern(&loop, bind, pattern, key_at, 0);
+            },
+        }
+        try loop.append(self.arena, .{ .expr = try self.mk_assign(counter, bump) });
+        try loop.append(self.arena, body.*);
+        const loop_body = try self.arena.create(ast.Stmt);
+        loop_body.* = .{ .block = loop.items };
+        const cond = try self.new_expr(.{ .binary = .{
+            .op = .lt,
+            .left = try self.mk_ident(counter),
+            .right = try self.mk_member(try self.mk_ident(keys), "length"),
+        } });
+        try out.append(self.arena, .{ .while_ = .{ .cond = cond, .body = loop_body } });
+        return .{ .block = out.items };
     }
 
     // `for ([var] TARGET of EXPR) BODY`, tried after `for (`; null (cursor
@@ -1252,15 +1523,30 @@ const Parser = struct {
         var out: std.ArrayList(ast.Stmt) = .empty;
         const state = try self.synth_name();
         try out.append(self.arena, .{
-            .var_decl = .{ .name = state, .value = try self.mk_dstr_open(iterable) },
+            .var_decl = .{
+                .name = state,
+                .value = try self.mk_dstr_open(iterable),
+                .is_var = false,
+                .is_synthetic = true,
+            },
         });
         const counter = try self.synth_name();
         try out.append(self.arena, .{
-            .var_decl = .{ .name = counter, .value = try self.mk_num(0) },
+            .var_decl = .{
+                .name = counter,
+                .value = try self.mk_num(0),
+                .is_var = false,
+                .is_synthetic = true,
+            },
         });
         const step = try self.synth_name();
         try out.append(self.arena, .{
-            .var_decl = .{ .name = step, .value = try self.mk_num(0) },
+            .var_decl = .{
+                .name = step,
+                .value = try self.mk_num(0),
+                .is_var = false,
+                .is_synthetic = true,
+            },
         });
         var loop: std.ArrayList(ast.Stmt) = .empty;
         const step_call = try self.mk_iter_step(
@@ -1269,7 +1555,7 @@ const Parser = struct {
         );
         try loop.append(self.arena, .{ .expr = try self.mk_assign(step, step_call) });
         const brk = try self.arena.create(ast.Stmt);
-        brk.* = .break_;
+        brk.* = .{ .break_ = null };
         try loop.append(self.arena, .{ .if_ = .{
             .cond = try self.mk_member(try self.mk_ident(step), "done"),
             .then = brk,
@@ -1289,7 +1575,10 @@ const Parser = struct {
                 try loop.append(self.arena, .{ .expr = try self.mk_assign(n, step_value) });
             }
         } else {
-            const bind: BindKind = if (declares) .{ .declare = false } else .assign;
+            const bind: BindKind = if (declares) .{ .declare = .{
+                .is_const = false,
+                .is_var = true,
+            } } else .assign;
             try self.desugar_pattern(&loop, bind, pattern.?, step_value, 0);
         }
         try loop.append(self.arena, body.*);
@@ -1303,15 +1592,12 @@ const Parser = struct {
     // The for-init declaration owns no trailing semicolon; the for loop owns it.
     fn parse_for_init(self: *Parser) Error!*ast.Stmt {
         const node = try self.arena.create(ast.Stmt);
-        if (self.peek().kind == .kw_var) {
-            _ = self.advance();
-            const name = (try self.expect(.ident)).text;
-            var value: ?*ast.Expr = null;
-            if (self.peek().kind == .assign) {
-                _ = self.advance();
-                value = try self.parse_expr(0);
-            }
-            node.* = .{ .var_decl = .{ .name = name, .value = value } };
+        if (self.peek().kind == .kw_var or
+            self.peek().kind == .kw_let or
+            self.peek().kind == .kw_const)
+        {
+            const kind = self.advance().kind;
+            node.* = try self.parse_binding_list(kind == .kw_const, kind == .kw_var);
         } else {
             // A bare for-init admits the comma operator: `for (i = 0, j = 10; ...)`.
             node.* = .{ .expr = try self.parse_sequence(0) };
@@ -1378,7 +1664,10 @@ const Parser = struct {
         }
         if (self.peek().kind == .kw_yield) {
             _ = self.advance();
-            const value = try self.parse_assign(depth + 1);
+            const value = if (self.yield_has_operand())
+                try self.parse_assign(depth + 1)
+            else
+                try self.new_expr(.undefined_);
             return self.new_expr(.{ .yield_ = value });
         }
         const left = try self.parse_binary(depth, 1);
@@ -1418,6 +1707,16 @@ const Parser = struct {
             return self.mk_store(left, combined);
         }
         return left;
+    }
+
+    fn yield_has_operand(self: *const Parser) bool {
+        assert(self.pos < self.tokens.len);
+        assert(self.tokens[self.tokens.len - 1].kind == .eof);
+        if (self.peek().line_before) return false;
+        return switch (self.peek().kind) {
+            .semicolon, .rbrace, .rparen, .rbracket, .comma, .colon, .eof => false,
+            else => true,
+        };
     }
 
     // Precedence climbing: one loop handles every left-associative binary
@@ -1559,6 +1858,7 @@ const Parser = struct {
                 try args.append(self.arena, try self.parse_expr(depth + 1));
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
+                if (self.peek().kind == .rparen) break;
             }
         }
         _ = try self.expect(.rparen);
@@ -1570,6 +1870,12 @@ const Parser = struct {
     // parse_unary, which applies any further postfix chain (`new C().m()`).
     fn parse_new(self: *Parser, depth: u32) Error!*ast.Expr {
         _ = self.advance(); // new
+        if (self.peek().kind == .dot) {
+            _ = self.advance();
+            const target = try self.expect(.ident);
+            if (!std.mem.eql(u8, target.text, "target")) return error.UnexpectedToken;
+            return self.new_expr(.new_target);
+        }
         var callee = try self.parse_primary(depth);
         while (true) {
             switch (self.peek().kind) {
@@ -1597,7 +1903,9 @@ const Parser = struct {
         if (self.peek().kind != .rbracket) {
             while (true) {
                 if (items.items.len >= limits.array_len_max) return error.TooManyElements;
-                if (self.peek().kind == .dotdotdot) {
+                if (self.peek().kind == .comma) {
+                    try items.append(self.arena, try self.new_expr(.undefined_));
+                } else if (self.peek().kind == .dotdotdot) {
                     _ = self.advance();
                     const inner = try self.parse_expr(depth + 1);
                     try items.append(self.arena, try self.new_expr(.{ .spread = inner }));
@@ -1606,6 +1914,7 @@ const Parser = struct {
                 }
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
+                if (self.peek().kind == .rbracket) break;
             }
         }
         _ = try self.expect(.rbracket);
@@ -1613,8 +1922,8 @@ const Parser = struct {
     }
 
     // An object literal `{ key: value, ... }` at expression position (a `{` at
-    // statement position is a block). Keys are identifiers, string literals, or
-    // numeric literals; shorthand `{x}`, method shorthand `{m(){}}` (with
+    // statement position is a block). Literal keys are identifier names, string
+    // literals, or numeric literals; shorthand `{x}`, method shorthand `{m(){}}` (with
     // generator/async modifiers), and `{x = e}` (the destructuring-pattern
     // reinterpretation form) all parse; a trailing comma is allowed.
     fn parse_object(self: *Parser, depth: u32) Error!*ast.Expr {
@@ -1710,14 +2019,7 @@ const Parser = struct {
         depth: u32,
     ) Error!ast.Expr.Property {
         const key_tok = self.advance();
-        const key: []const u8 = switch (key_tok.kind) {
-            .ident, .string, .kw_async => key_tok.text,
-            .number => key_tok.text,
-            else => {
-                self.err_pos = key_tok.pos;
-                return error.UnexpectedToken;
-            },
-        };
+        const key = try self.literal_property_key(key_tok);
         assert(key_tok.kind != .lbracket); // the computed arm consumed those
         if (self.peek().kind == .lparen) {
             // Method shorthand: the value is an anonymous function expression
@@ -1743,6 +2045,25 @@ const Parser = struct {
         return .{ .key = key, .value = try self.mk_ident(key) };
     }
 
+    fn literal_property_key(self: *Parser, key_tok: Token) Error![]const u8 {
+        assert(key_tok.kind != .lbracket);
+        assert(key_tok.kind != .dotdotdot);
+        switch (key_tok.kind) {
+            .ident, .string, .number => return self.literal_key_name(key_tok),
+            else => {
+                if (lexer.is_keyword(key_tok.kind)) return key_tok.text;
+                self.err_pos = key_tok.pos;
+                return error.UnexpectedToken;
+            },
+        }
+    }
+
+    fn literal_key_name(self: *Parser, key_tok: Token) Error![]const u8 {
+        assert(key_tok.kind == .ident or key_tok.kind == .string or key_tok.kind == .number);
+        if (key_tok.kind == .number) return value_mod.number_to_string(self.arena, key_tok.number);
+        return key_tok.text;
+    }
+
     // An accessor entry after its get/set modifier: the key (ident, string,
     // number, or computed), then the method body. The spec's arity (a getter
     // takes none, a setter exactly one) is enforced at parse.
@@ -1761,13 +2082,7 @@ const Parser = struct {
             _ = try self.expect(.rbracket);
         } else {
             const key_tok = self.advance();
-            switch (key_tok.kind) {
-                .ident, .string, .number, .kw_async => key = key_tok.text,
-                else => {
-                    self.err_pos = key_tok.pos;
-                    return error.UnexpectedToken;
-                },
-            }
+            key = try self.literal_property_key(key_tok);
         }
         const m = try self.parse_method_value(false, false);
         const arity = m.func.params.len;
@@ -1809,7 +2124,12 @@ const Parser = struct {
             if (self.tokens[p].kind != .ident) return false;
             p += 1;
             switch (self.tokens[p].kind) {
-                .comma => p += 1,
+                .comma => {
+                    p += 1;
+                    if (self.tokens[p].kind == .rparen) {
+                        return self.tokens[p + 1].kind == .arrow;
+                    }
+                },
                 .rparen => return self.tokens[p + 1].kind == .arrow,
                 else => return false,
             }
@@ -1831,6 +2151,7 @@ const Parser = struct {
                 try self.parse_one_param(&params, prologue);
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
+                if (self.peek().kind == .rparen) break;
             }
         }
         _ = try self.expect(.rparen);
@@ -1854,7 +2175,10 @@ const Parser = struct {
                 try prologue.append(self.arena, try self.mk_param_default(synth, def));
             }
             const synth_ref = try self.mk_ident(synth);
-            try self.desugar_pattern(prologue, .{ .declare = false }, pattern, synth_ref, 0);
+            try self.desugar_pattern(prologue, .{ .declare = .{
+                .is_const = false,
+                .is_var = true,
+            } }, pattern, synth_ref, 0);
             return;
         }
         const name = (try self.expect(.ident)).text;
@@ -2003,18 +2327,26 @@ const Parser = struct {
         } };
     }
 
-    // `break ;` - exits the nearest enclosing loop or switch (no label grammar).
+    // `break [label] ;` - exits the nearest enclosing loop/switch, or the named target.
     fn parse_break(self: *Parser) Error!ast.Stmt {
         _ = self.advance(); // break
+        const label = if (!self.peek().line_before and self.peek().kind == .ident)
+            self.advance().text
+        else
+            null;
         _ = self.eat_semicolon();
-        return .break_;
+        return .{ .break_ = label };
     }
 
-    // `continue ;` - jumps to the nearest enclosing loop's continue target (no label grammar).
+    // `continue [label] ;` - jumps to the nearest enclosing loop's continue target, or named loop.
     fn parse_continue(self: *Parser) Error!ast.Stmt {
         _ = self.advance(); // continue
+        const label = if (!self.peek().line_before and self.peek().kind == .ident)
+            self.advance().text
+        else
+            null;
         _ = self.eat_semicolon();
-        return .continue_;
+        return .{ .continue_ = label };
     }
 
     // Parses the tail of a `function` form once the `function` keyword is consumed and
@@ -2094,6 +2426,7 @@ const Parser = struct {
         return switch (token.kind) {
             .number => self.new_expr(.{ .number = token.number }),
             .string => self.new_expr(.{ .string = token.text }),
+            .regex => try self.parse_regex_literal(token),
             .kw_true => self.new_expr(.{ .boolean = true }),
             .kw_false => self.new_expr(.{ .boolean = false }),
             .kw_null => self.new_expr(.null_),
@@ -2162,6 +2495,17 @@ const Parser = struct {
             },
         };
     }
+
+    fn parse_regex_literal(self: *Parser, token: Token) Error!*ast.Expr {
+        assert(token.kind == .regex);
+        const callee = try self.new_expr(.{ .ident = regexp_literal_global });
+        const pattern = try self.new_expr(.{ .string = token.text });
+        const flags = try self.new_expr(.{ .string = token.regex_flags() });
+        const args = try self.arena.alloc(*ast.Expr, 2);
+        args[0] = pattern;
+        args[1] = flags;
+        return self.new_expr(.{ .call = .{ .callee = callee, .args = args } });
+    }
 };
 
 pub fn parse(arena: std.mem.Allocator, tokens: []const Token) Error![]ast.Stmt {
@@ -2226,6 +2570,19 @@ test "parse rejects nesting past the depth cap" {
     try std.testing.expectError(error.NestingTooDeep, parse(a, tokens));
 }
 
+test "parse rejects label nesting past the depth cap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source: std.ArrayList(u8) = .empty;
+    const depth = limits.parse_depth_max + 5;
+    var i: u32 = 0;
+    while (i < depth) : (i += 1) try source.appendSlice(a, "x:");
+    try source.appendSlice(a, "0;");
+    const tokens = try lexer.tokenize(a, source.items);
+    try std.testing.expectError(error.NestingTooDeep, parse(a, tokens));
+}
+
 test "parse rejects too many call arguments" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2251,6 +2608,127 @@ test "parse array literal and index" {
     try std.testing.expect(expr.* == .index);
     try std.testing.expect(expr.index.object.* == .array);
     try std.testing.expectEqual(@as(usize, 2), expr.index.object.array.len);
+}
+
+test "parse trailing commas in arrays calls and params" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const array = (try parse(a, try lexer.tokenize(a, "[1, 2, ]")))[0].expr;
+    try std.testing.expect(array.* == .array);
+    try std.testing.expectEqual(@as(usize, 2), array.array.len);
+
+    const call = (try parse(a, try lexer.tokenize(a, "f(a,)(b,)")))[0].expr;
+    try std.testing.expect(call.* == .call);
+    try std.testing.expectEqual(@as(usize, 1), call.call.args.len);
+    try std.testing.expect(call.call.callee.* == .call);
+    try std.testing.expectEqual(@as(usize, 1), call.call.callee.call.args.len);
+
+    const new_expr = (try parse(a, try lexer.tokenize(a, "new C(a,)")))[0].expr;
+    try std.testing.expect(new_expr.* == .new_);
+    try std.testing.expectEqual(@as(usize, 1), new_expr.new_.args.len);
+
+    const fn_decl = (try parse(a, try lexer.tokenize(a, "function f(a,){}")))[0];
+    try std.testing.expect(fn_decl == .fn_decl);
+    try std.testing.expectEqual(@as(usize, 1), fn_decl.fn_decl.params.len);
+
+    const arrow = (try parse(a, try lexer.tokenize(a, "(a,) => a")))[0].expr;
+    try std.testing.expect(arrow.* == .arrow);
+    try std.testing.expectEqual(@as(usize, 1), arrow.arrow.params.len);
+}
+
+test "parse rejects lone commas in calls and params" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectError(error.UnexpectedToken, parse(a, try lexer.tokenize(a, "f(,)")));
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        parse(a, try lexer.tokenize(a, "function f(,){}")),
+    );
+}
+
+test "parse reserved words as object literal keys only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const obj = (try parse(
+        a,
+        try lexer.tokenize(a, "({ return: f, if: 1, typeof: 2, new: 3 })"),
+    ))[0].expr;
+    try std.testing.expect(obj.* == .object);
+    try std.testing.expectEqual(@as(usize, 4), obj.object.len);
+    try std.testing.expectEqualStrings("return", obj.object[0].key);
+    try std.testing.expectEqualStrings("if", obj.object[1].key);
+    try std.testing.expectEqualStrings("typeof", obj.object[2].key);
+    try std.testing.expectEqualStrings("new", obj.object[3].key);
+
+    const accessors = (try parse(
+        a,
+        try lexer.tokenize(a, "({ get if(){ return 5; } })"),
+    ))[0].expr;
+    try std.testing.expect(accessors.* == .object);
+    try std.testing.expectEqual(@as(usize, 1), accessors.object.len);
+    try std.testing.expectEqualStrings("if", accessors.object[0].key);
+    try std.testing.expect(accessors.object[0].kind == .get);
+
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        parse(a, try lexer.tokenize(a, "({return})")),
+    );
+}
+
+test "parse yield without an operand as undefined" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cases = [_][]const u8{
+        "function* g(){ yield; }",
+        "function* g(){ if (true) { yield } }",
+        "function* g(){ var x = (yield); }",
+        "function* g(){ var x = [yield]; }",
+        "function* g(){ var x = (yield, 1); }",
+        "function* g(){ var x = true ? yield : 1; }",
+        "function* g(){ yield\n1; }",
+        "function* g(){ yield /*\n*/ 1; }",
+    };
+    for (cases) |source| {
+        const program = try parse(a, try lexer.tokenize(a, source));
+        try std.testing.expect(program.len == 1);
+        try std.testing.expect(program[0] == .fn_decl);
+    }
+
+    const expr = (try parse(a, try lexer.tokenize(a, "function* g(){ yield 1; }")))[0];
+    try std.testing.expect(expr == .fn_decl);
+
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        parse(a, try lexer.tokenize(a, "function* g(){ yield\n* [1]; }")),
+    );
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        parse(a, try lexer.tokenize(a, "function* g(){ yield /*\n*/ * [1]; }")),
+    );
+}
+
+test "parse array literal elisions as undefined elements" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const program = try parse(a, try lexer.tokenize(a, "[, 1, ,]"));
+    try std.testing.expectEqual(@as(usize, 1), program.len);
+    try std.testing.expect(program[0] == .expr);
+    const expr = program[0].expr;
+    try std.testing.expect(expr.* == .array);
+    try std.testing.expectEqual(@as(usize, 3), expr.array.len);
+    try std.testing.expect(expr.array[0].* == .undefined_);
+    try std.testing.expect(expr.array[1].* == .number);
+    try std.testing.expect(expr.array[2].* == .undefined_);
 }
 
 test "parse rejects an array literal past the element cap" {
@@ -2334,6 +2812,35 @@ test "parse comma-separated var declarations as a block of var_decls" {
     try std.testing.expect(many.block[0].var_decl.value == null);
     try std.testing.expect(many.block[1].var_decl.value != null);
     try std.testing.expectEqualStrings("c", many.block[2].var_decl.name);
+
+    const loop_tokens = try lexer.tokenize(a, "for (var i = 0, j = 1; i < 1; i = i + 1) {}");
+    const loop = (try parse(a, loop_tokens))[0];
+    try std.testing.expect(loop == .for_);
+    try std.testing.expect(loop.for_.init != null);
+    try std.testing.expect(loop.for_.init.?.* == .block);
+    try std.testing.expectEqual(@as(usize, 2), loop.for_.init.?.block.len);
+    try std.testing.expectEqualStrings("i", loop.for_.init.?.block[0].var_decl.name);
+    try std.testing.expect(loop.for_.init.?.block[0].var_decl.value != null);
+    try std.testing.expectEqualStrings("j", loop.for_.init.?.block[1].var_decl.name);
+    try std.testing.expect(loop.for_.init.?.block[1].var_decl.value != null);
+}
+
+test "parse empty statements as empty blocks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tokens = try lexer.tokenize(a, "; class C {}; while (false) ;");
+    const program = try parse(a, tokens);
+    try std.testing.expectEqual(@as(usize, 4), program.len);
+    try std.testing.expect(program[0] == .block);
+    try std.testing.expectEqual(@as(usize, 0), program[0].block.len);
+    try std.testing.expect(program[1] == .block);
+    try std.testing.expect(program[2] == .block);
+    try std.testing.expectEqual(@as(usize, 0), program[2].block.len);
+    try std.testing.expect(program[3] == .while_);
+    try std.testing.expect(program[3].while_.body.* == .block);
+    try std.testing.expectEqual(@as(usize, 0), program[3].while_.body.block.len);
 }
 
 test "parse new, this, and the new-call postfix chain" {
@@ -2363,6 +2870,18 @@ test "parse new, this, and the new-call postfix chain" {
         const expr = (try parse(a, try lexer.tokenize(a, "this")))[0].expr;
         try std.testing.expect(expr.* == .this_);
     }
+    {
+        const expr = (try parse(a, try lexer.tokenize(a, "new.target")))[0].expr;
+        try std.testing.expect(expr.* == .new_target);
+    }
+    {
+        const expr = (try parse(a, try lexer.tokenize(a, "new.target.name")))[0].expr;
+        try std.testing.expect(expr.* == .member);
+        try std.testing.expect(expr.member.object.* == .new_target);
+        try std.testing.expect(std.mem.eql(u8, expr.member.name, "name"));
+    }
+    try std.testing.expectError(error.UnexpectedToken, parse(a, try lexer.tokenize(a, "new.foo")));
+    try std.testing.expectError(error.UnexpectedToken, parse(a, try lexer.tokenize(a, "new.true")));
 }
 
 test "parse instanceof at the relational band" {
@@ -2414,6 +2933,22 @@ test "parse throw, try/catch/finally, switch, and break" {
     {
         const stmt = (try parse(a, try lexer.tokenize(a, "break;")))[0];
         try std.testing.expect(stmt == .break_);
+        try std.testing.expect(stmt.break_ == null);
+    }
+    {
+        const stmt = (try parse(a, try lexer.tokenize(a, "outer: while (x) break outer;")))[0];
+        try std.testing.expect(stmt == .label);
+        try std.testing.expect(std.mem.eql(u8, stmt.label.name, "outer"));
+        try std.testing.expect(stmt.label.is_loop);
+        try std.testing.expect(stmt.label.body.* == .while_);
+        try std.testing.expect(stmt.label.body.while_.body.* == .break_);
+        try std.testing.expect(std.mem.eql(u8, stmt.label.body.while_.body.break_.?, "outer"));
+    }
+    {
+        const program = try parse(a, try lexer.tokenize(a, "break\nouter: x;"));
+        try std.testing.expect(program[0] == .break_);
+        try std.testing.expect(program[0].break_ == null);
+        try std.testing.expect(program[1] == .label);
     }
 }
 

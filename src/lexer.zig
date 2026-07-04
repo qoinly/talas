@@ -60,6 +60,7 @@ pub const TokenKind = enum {
     kw_in,
     kw_delete,
     kw_void,
+    regex,
     plus,
     minus,
     star,
@@ -130,7 +131,22 @@ pub const Token = struct {
     number: f64 = 0,
     // Byte offset of the token's start in the original source, for error positions.
     pos: u32 = 0,
+    // A regex token's flag-run length; the letters sit in the source right
+    // after `text` and its closing slash, so a LENGTH recovers them without
+    // widening every token by another slice (16 bytes on the hot lex path).
+    flags_len: u8 = 0,
+    line_before: bool = false,
+
+    pub fn regex_flags(self: Token) []const u8 {
+        assert(self.kind == .regex);
+        assert(self.text.len > 0 or self.flags_len == 0); // an empty regex has no flags
+        return (self.text.ptr + self.text.len + 1)[0..self.flags_len];
+    }
 };
+
+// Real regex flags are at most a handful of letters; the cap keeps the token's
+// u8 length honest as a REAL check (a longer run is malformed input).
+pub const regex_flags_max: u32 = 255;
 
 /// Where a tokenize/parse run failed: a byte offset into the original source. The
 /// run path passes one to tokenize_diag/parse_diag so the engine can report WHERE
@@ -142,6 +158,8 @@ pub const Token = struct {
 pub const Diagnostic = struct { pos: u32 = 0, has_functions: bool = false };
 
 const Lexer = struct {
+    const PendingBody = struct { after_close: bool, paren_depth: u32 };
+
     source: []const u8,
     len: u32,
     pos: u32 = 0,
@@ -149,21 +167,75 @@ const Lexer = struct {
     // The span pass scans strings without decoding (zero allocation), so the
     // per-keystroke highlighter never touches an allocator.
     scan_only: bool = false,
+    regex_allowed: bool = true,
+    prev_kind: ?TokenKind = null,
+    paren_is_control: [limits.parse_depth_max]bool = undefined,
+    paren_depth: u32 = 0,
+    brace_is_block: [limits.parse_depth_max]bool = undefined,
+    brace_depth: u32 = 0,
+    pending_bodies: [limits.parse_depth_max]PendingBody = undefined,
+    pending_body_count: u32 = 0,
+    pending_async_decl: ?bool = null,
+    pending_function_decl: ?bool = null,
+
+    fn is_line_terminator(c: u8) bool {
+        return c == '\n' or c == '\r';
+    }
 
     fn is_ident_start(c: u8) bool {
-        return std.ascii.isAlphabetic(c) or c == '_' or c == '$';
+        return std.ascii.isAlphabetic(c) or c == '_' or c == '$' or is_non_ascii_ident_byte(c);
     }
 
     fn is_ident_part(c: u8) bool {
-        return std.ascii.isAlphanumeric(c) or c == '_' or c == '$';
+        return std.ascii.isAlphanumeric(c) or c == '_' or c == '$' or is_non_ascii_ident_byte(c);
+    }
+
+    fn is_non_ascii_ident_byte(c: u8) bool {
+        return c >= 0x80;
+    }
+
+    const UniSpace = struct { len: u32, terminator: bool };
+
+    // The multi-byte trivia the spec separates from identifiers: the common Zs
+    // spaces (NBSP is ubiquitous in web-pasted source), the BOM, and the two
+    // Unicode line terminators. Everything else >= 0x80 stays an identifier
+    // byte (the pragmatic v1 documented in the arc report).
+    fn unicode_space(self: *const Lexer) UniSpace {
+        assert(self.pos < self.len);
+        const s = self.source[self.pos..];
+        assert(s[0] >= 0x80);
+        if (s.len >= 2 and s[0] == 0xC2 and s[1] == 0xA0) {
+            return .{ .len = 2, .terminator = false };
+        }
+        if (s.len >= 3 and s[0] == 0xE2 and s[1] == 0x80) {
+            if (s[2] == 0xA8 or s[2] == 0xA9) return .{ .len = 3, .terminator = true };
+            if ((s[2] >= 0x80 and s[2] <= 0x8A) or s[2] == 0xAF) {
+                return .{ .len = 3, .terminator = false };
+            }
+        }
+        if (s.len >= 3 and s[0] == 0xE2 and s[1] == 0x81 and s[2] == 0x9F) {
+            return .{ .len = 3, .terminator = false };
+        }
+        if (s.len >= 3 and s[0] == 0xE3 and s[1] == 0x80 and s[2] == 0x80) {
+            return .{ .len = 3, .terminator = false };
+        }
+        if (s.len >= 3 and s[0] == 0xEF and s[1] == 0xBB and s[2] == 0xBF) {
+            return .{ .len = 3, .terminator = false };
+        }
+        return .{ .len = 0, .terminator = false };
     }
 
     fn next(self: *Lexer) Error!Token {
-        self.skip_trivia();
+        const line_before = try self.skip_trivia();
         const start = self.pos;
-        if (self.pos >= self.len) return .{ .kind = .eof, .pos = start };
+        if (self.pos >= self.len) {
+            return .{ .kind = .eof, .pos = start, .line_before = line_before };
+        }
         var tok = try self.scan_token();
         tok.pos = start;
+        tok.line_before = line_before;
+        self.regex_allowed = self.regex_allowed_after(tok.kind);
+        self.prev_kind = tok.kind;
         return tok;
     }
 
@@ -178,9 +250,10 @@ const Lexer = struct {
             '+' => return self.read_plus_minus('+', .plus, .plus_eq, .plus_plus),
             '-' => return self.read_plus_minus('-', .minus, .minus_eq, .minus_minus),
             '*' => return self.read_star(),
-            // A `//` comment was already consumed by skip_trivia, so a `/` here
-            // is the division operator (or `/=`).
-            '/' => return self.read_op_eq(.slash, .slash_eq),
+            '/' => return if (self.regex_allowed)
+                self.read_regex()
+            else
+                self.read_op_eq(.slash, .slash_eq),
             '%' => return self.read_op_eq(.percent, .percent_eq),
             '=' => return self.read_eq(),
             '.' => return self.read_dot(),
@@ -216,19 +289,59 @@ const Lexer = struct {
         return .{ .kind = kind };
     }
 
-    fn skip_trivia(self: *Lexer) void {
+    fn skip_trivia(self: *Lexer) Error!bool {
+        var line_before = false;
         while (self.pos < self.len) {
             const c = self.source[self.pos];
             if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+                line_before = line_before or is_line_terminator(c);
                 self.pos += 1;
                 continue;
             }
+            if (c >= 0x80) {
+                const w = self.unicode_space();
+                if (w.len == 0) break;
+                line_before = line_before or w.terminator;
+                self.pos += w.len;
+                continue;
+            }
             if (c == '/' and self.pos + 1 < self.len and self.source[self.pos + 1] == '/') {
-                while (self.pos < self.len and self.source[self.pos] != '\n') self.pos += 1;
+                while (self.pos < self.len and !is_line_terminator(self.source[self.pos])) {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            if (c == '/' and self.pos + 1 < self.len and self.source[self.pos + 1] == '*') {
+                const block_has_line = try self.skip_block_comment();
+                line_before = line_before or block_has_line;
                 continue;
             }
             break;
         }
+        return line_before;
+    }
+
+    fn skip_block_comment(self: *Lexer) Error!bool {
+        assert(self.pos + 1 < self.len);
+        assert(self.source[self.pos] == '/');
+        assert(self.source[self.pos + 1] == '*');
+        const start = self.pos;
+        var has_line = false;
+        self.pos += 2;
+        while (self.pos + 1 < self.len) {
+            assert(self.pos <= self.len);
+            if (self.source[self.pos] == '*' and self.source[self.pos + 1] == '/') {
+                self.pos += 2;
+                assert(self.pos <= self.len);
+                return has_line;
+            }
+            has_line = has_line or is_line_terminator(self.source[self.pos]);
+            self.pos += 1;
+        }
+        // More input CAN complete a block comment, so the REPL's
+        // keep-reading category applies (the regex case is the opposite).
+        self.pos = start;
+        return error.UnexpectedEof;
     }
 
     // `.`: the bare member dot, `...` rest/spread, or a leading-dot number like `.5`.
@@ -392,6 +505,183 @@ const Lexer = struct {
         return self.read_op_eq(.pipe, .pipe_eq);
     }
 
+    fn read_regex(self: *Lexer) Error!Token {
+        assert(self.source[self.pos] == '/');
+        const pattern_start = self.pos + 1;
+        self.pos += 1;
+        var in_class = false;
+        while (self.pos < self.len) {
+            const c = self.source[self.pos];
+            // A regex can never span lines, so a terminator is a HARD error
+            // (UnexpectedEof would trap the REPL in can-never-complete reads);
+            // the Unicode terminators count too.
+            if (is_line_terminator(c) or
+                (c >= 0x80 and self.unicode_space().terminator))
+            {
+                self.pos = pattern_start - 1;
+                return error.UnexpectedChar;
+            }
+            if (c == '\\') {
+                if (self.pos + 1 >= self.len) return error.UnexpectedEof;
+                if (is_line_terminator(self.source[self.pos + 1])) return error.UnexpectedChar;
+                self.pos += 2;
+                continue;
+            }
+            if (c == '[') in_class = true;
+            if (c == ']') in_class = false;
+            if (c == '/' and !in_class) {
+                const pattern = self.source[pattern_start..self.pos];
+                self.pos += 1;
+                const flags_start = self.pos;
+                while (self.pos < self.len and is_ident_part(self.source[self.pos])) self.pos += 1;
+                if (self.pos - flags_start > regex_flags_max) return error.UnexpectedChar;
+                return .{
+                    .kind = .regex,
+                    .text = pattern,
+                    .flags_len = @intCast(self.pos - flags_start),
+                };
+            }
+            self.pos += 1;
+        }
+        self.pos = pattern_start - 1;
+        return error.UnexpectedEof;
+    }
+
+    // Comptime lookup: one array read per token on the hot lex path, instead
+    // of a switch (the disambiguation runs for EVERY token).
+    const regex_allowed_table = blk: {
+        var table = [_]bool{true} ** @typeInfo(TokenKind).@"enum".fields.len;
+        for ([_]TokenKind{
+            .ident,   .private_name, .number,  .string,       .regex,
+            .kw_true, .kw_false,     .kw_null, .kw_undefined, .kw_this,
+            .rparen,  .rbracket,     .rbrace,  .plus_plus,    .minus_minus,
+        }) |k| table[@intFromEnum(k)] = false;
+        break :blk table;
+    };
+
+    fn token_allows_regex_after(kind: TokenKind) bool {
+        return regex_allowed_table[@intFromEnum(kind)];
+    }
+
+    fn regex_allowed_after(self: *Lexer, kind: TokenKind) bool {
+        var allowed = token_allows_regex_after(kind);
+        switch (kind) {
+            .kw_async => self.pending_async_decl = is_declaration_context(self.prev_kind),
+            .kw_function => {
+                self.pending_function_decl = if (self.prev_kind == .kw_async)
+                    (self.pending_async_decl orelse false)
+                else
+                    is_declaration_context(self.prev_kind);
+                self.pending_async_decl = null;
+            },
+            .kw_class => self.push_pending_body(is_declaration_context(self.prev_kind)),
+            .lparen => {
+                self.maybe_push_function_body();
+                self.push_paren(is_control_head(self.prev_kind));
+            },
+            .rparen => {
+                if (self.pop_paren()) allowed = true;
+            },
+            .lbrace => {
+                if (self.pop_pending_body()) |after_close| {
+                    self.push_brace(after_close);
+                } else {
+                    self.push_brace(self.is_statement_block(self.prev_kind, self.regex_allowed));
+                }
+            },
+            .rbrace => {
+                if (self.pop_brace()) allowed = true;
+            },
+            else => {},
+        }
+        return allowed;
+    }
+
+    fn push_paren(self: *Lexer, is_control: bool) void {
+        if (self.paren_depth >= limits.parse_depth_max) return;
+        self.paren_is_control[self.paren_depth] = is_control;
+        self.paren_depth += 1;
+    }
+
+    fn pop_paren(self: *Lexer) bool {
+        if (self.paren_depth == 0) return false;
+        self.paren_depth -= 1;
+        return self.paren_is_control[self.paren_depth];
+    }
+
+    fn push_brace(self: *Lexer, is_block: bool) void {
+        if (self.brace_depth >= limits.parse_depth_max) return;
+        self.brace_is_block[self.brace_depth] = is_block;
+        self.brace_depth += 1;
+    }
+
+    fn pop_brace(self: *Lexer) bool {
+        if (self.brace_depth == 0) return false;
+        self.brace_depth -= 1;
+        return self.brace_is_block[self.brace_depth];
+    }
+
+    fn push_pending_body(self: *Lexer, after_close: bool) void {
+        if (self.pending_body_count >= limits.parse_depth_max) return;
+        self.pending_bodies[self.pending_body_count] = .{
+            .after_close = after_close,
+            .paren_depth = self.paren_depth,
+        };
+        self.pending_body_count += 1;
+    }
+
+    fn maybe_push_function_body(self: *Lexer) void {
+        const decl = self.pending_function_decl orelse return;
+        const named = self.prev_kind == .ident;
+        const anonymous = self.prev_kind == .kw_function or self.prev_kind == .star;
+        if (!named and !anonymous) return;
+        self.push_pending_body(named and decl);
+        self.pending_function_decl = null;
+    }
+
+    fn pop_pending_body(self: *Lexer) ?bool {
+        if (self.pending_body_count == 0) return null;
+        const i = self.pending_body_count - 1;
+        if (self.pending_bodies[i].paren_depth != self.paren_depth) return null;
+        self.pending_body_count = i;
+        return self.pending_bodies[i].after_close;
+    }
+
+    fn is_control_head(kind: ?TokenKind) bool {
+        const k = kind orelse return false;
+        return k == .kw_if or k == .kw_while or k == .kw_for or
+            k == .kw_switch or k == .kw_catch;
+    }
+
+    fn is_declaration_context(prev: ?TokenKind) bool {
+        const k = prev orelse return true;
+        return k == .semicolon or k == .lbrace or k == .rbrace or k == .kw_else or
+            k == .kw_case or k == .kw_default or k == .rparen;
+    }
+
+    fn is_statement_block(self: *const Lexer, prev: ?TokenKind, expression_start: bool) bool {
+        if (!expression_start) return false;
+        const k = prev orelse return true;
+        return switch (k) {
+            // After a value-position token an opening brace is an object
+            // literal: assignment-ish, grouping, and every binary/unary
+            // operator (`c ? {} : x`, `1 + {} / 2`).
+            .assign, .comma, .lparen, .lbracket, .kw_return, .kw_throw => false,
+            .question, .plus, .minus, .star, .star_star, .slash, .percent => false,
+            .amp, .pipe, .caret, .tilde, .bang => false,
+            .lt, .gt, .le, .ge, .eq, .ne, .strict_eq, .strict_ne => false,
+            .and_and, .or_or, .lt_lt, .gt_gt, .gt_gt_gt => false,
+            .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq => false,
+            .star_star_eq, .amp_eq, .pipe_eq, .caret_eq => false,
+            .lt_lt_eq, .gt_gt_eq, .gt_gt_gt_eq => false,
+            // A colon inside an OBJECT brace introduces a property value; in a
+            // block context it closes a case/label, so a brace after it opens
+            // a statement block.
+            .colon => self.brace_depth == 0 or self.brace_is_block[self.brace_depth - 1],
+            else => true,
+        };
+    }
+
     // `#name`: a private identifier; the token text is the bare name (no `#`).
     fn read_private(self: *Lexer) Error!Token {
         assert(self.source[self.pos] == '#');
@@ -407,7 +697,10 @@ const Lexer = struct {
 
     fn read_ident(self: *Lexer) Token {
         const start = self.pos;
-        while (self.pos < self.len and is_ident_part(self.source[self.pos])) self.pos += 1;
+        while (self.pos < self.len and is_ident_part(self.source[self.pos])) {
+            if (self.source[self.pos] >= 0x80 and self.unicode_space().len > 0) break;
+            self.pos += 1;
+        }
         const text = self.source[start..self.pos];
         assert(text.len > 0);
         return .{ .kind = keyword_kind(text), .text = text };
@@ -503,33 +796,201 @@ const Lexer = struct {
         };
     }
 
-    fn read_number(self: *Lexer) Token {
+    fn digit_in_radix(c: u8, radix: u8) ?u8 {
+        assert(radix == 2 or radix == 8 or radix == 10 or radix == 16);
+        const d: u8 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return null,
+        };
+        return if (d < radix) d else null;
+    }
+
+    fn read_radix_number(self: *Lexer, radix: u8, prefix_len: u32) Error!Token {
         const start = self.pos;
+        assert(self.pos + prefix_len <= self.len);
+        assert(radix == 2 or radix == 8 or radix == 16);
+        self.pos += prefix_len;
+        // The value accumulates EXACTLY in a u128 window; once a literal outgrows
+        // it, later digits only scale the window by 2^bits (the radix is a power
+        // of two) and any dropped nonzero digit collapses into a sticky low bit,
+        // so the single conversion below still rounds correctly. Per-digit f64
+        // accumulation (the bug this replaces) rounded on every step.
+        var acc: u128 = 0;
+        var tail_bits: u32 = 0;
+        var sticky = false;
+        var digits: u32 = 0;
+        const bits: u5 = switch (radix) {
+            16 => 4,
+            8 => 3,
+            else => 1,
+        };
         while (self.pos < self.len) {
             const c = self.source[self.pos];
-            if (!std.ascii.isDigit(c) and c != '.') break;
+            if (c == '_') {
+                if (digits == 0) return error.UnexpectedChar;
+                if (self.pos + 1 >= self.len) return error.UnexpectedChar;
+                if (digit_in_radix(self.source[self.pos + 1], radix) == null) {
+                    return error.UnexpectedChar;
+                }
+                self.pos += 1;
+                continue;
+            }
+            const d = digit_in_radix(c, radix) orelse {
+                if (std.ascii.isDigit(c)) return error.UnexpectedChar;
+                break;
+            };
+            if (tail_bits == 0 and (acc >> @intCast(128 - @as(u32, bits))) == 0) {
+                acc = (acc << bits) | d;
+            } else {
+                tail_bits += bits;
+                if (d != 0) sticky = true;
+            }
+            digits += 1;
             self.pos += 1;
+        }
+        if (digits == 0) return error.UnexpectedChar;
+        if (sticky) acc |= 1; // acc >= 2^123 here, so bit 0 only steers rounding
+        const mag: f64 = @floatFromInt(acc);
+        const n: f64 = if (tail_bits == 0) mag else std.math.ldexp(mag, @intCast(tail_bits));
+        if (self.pos < self.len and is_ident_start(self.source[self.pos])) {
+            return error.UnexpectedChar;
         }
         const text = self.source[start..self.pos];
         assert(text.len > 0);
-        const n = std.fmt.parseFloat(f64, text) catch 0;
+        assert(digits > 0);
         return .{ .kind = .number, .text = text, .number = n };
     }
 
-    fn read_leading_dot_number(self: *Lexer) Error!Token {
+    // Walk one digit run, enforcing the separator rules; the VALUE is not
+    // computed here - the whole literal text converts once at the end
+    // (decimal_value), so rounding happens exactly once.
+    fn read_decimal_digits(self: *Lexer) Error!u32 {
+        var digits: u32 = 0;
+        while (self.pos < self.len) {
+            const c = self.source[self.pos];
+            if (c == '_') {
+                if (digits == 0) return error.UnexpectedChar;
+                if (self.pos + 1 >= self.len or !std.ascii.isDigit(self.source[self.pos + 1])) {
+                    return error.UnexpectedChar;
+                }
+                self.pos += 1;
+                continue;
+            }
+            if (!std.ascii.isDigit(c)) break;
+            digits += 1;
+            self.pos += 1;
+        }
+        return digits;
+    }
+
+    // The literal's f64 value via std.fmt.parseFloat - the ONLY correctly
+    // rounded route (per-digit accumulation was 1 ulp off on 0.3). Separators
+    // strip into a stack buffer (arena for the rare oversized literal); a bare
+    // leading/trailing dot normalizes so parseFloat always sees a full form.
+    fn decimal_value(self: *Lexer, text: []const u8) Error!f64 {
+        assert(text.len > 0);
+        // The overwhelming majority of literals are small integers: below 16
+        // digits every integer sits under 2^53, so the accumulate IS the one
+        // correct rounding and parseFloat's general path is skipped.
+        if (text.len <= 15) short: {
+            var n: u64 = 0;
+            for (text) |c| {
+                if (c < '0' or c > '9') break :short;
+                n = n * 10 + (c - '0');
+            }
+            assert(n < (1 << 53));
+            return @floatFromInt(n);
+        }
+        const plain = std.mem.indexOfScalar(u8, text, '_') == null and
+            text[0] != '.' and text[text.len - 1] != '.';
+        if (plain) return std.fmt.parseFloat(f64, text) catch error.UnexpectedChar;
+        var stack_buf: [256]u8 = undefined;
+        const buf = if (text.len + 2 <= stack_buf.len)
+            stack_buf[0..]
+        else
+            try self.arena.alloc(u8, text.len + 2);
+        var used: usize = 0;
+        if (text[0] == '.') {
+            buf[used] = '0';
+            used += 1;
+        }
+        for (text) |c| {
+            if (c == '_') continue;
+            buf[used] = c;
+            used += 1;
+        }
+        if (buf[used - 1] == '.') {
+            buf[used] = '0';
+            used += 1;
+        }
+        assert(used <= buf.len);
+        return std.fmt.parseFloat(f64, buf[0..used]) catch error.UnexpectedChar;
+    }
+
+    fn read_exponent(self: *Lexer) Error!void {
+        assert(self.pos < self.len);
+        assert(self.source[self.pos] == 'e' or self.source[self.pos] == 'E');
+        self.pos += 1;
+        if (self.pos < self.len and
+            (self.source[self.pos] == '+' or self.source[self.pos] == '-'))
+        {
+            self.pos += 1;
+        }
+        const digits = try self.read_decimal_digits();
+        if (digits == 0) return error.UnexpectedChar;
+    }
+
+    fn read_decimal_number(self: *Lexer, leading_dot: bool) Error!Token {
         const start = self.pos;
-        assert(self.source[start] == '.');
-        assert(start + 1 < self.len and std.ascii.isDigit(self.source[start + 1]));
-        self.pos += 2;
-        while (self.pos < self.len and std.ascii.isDigit(self.source[self.pos])) self.pos += 1;
+        const int_digits: u32 = if (leading_dot)
+            0
+        else
+            try self.read_decimal_digits();
+        if (self.pos < self.len and self.source[self.pos] == '.') {
+            self.pos += 1;
+            _ = try self.read_decimal_digits();
+        }
+        if (int_digits == 0 and !leading_dot) return error.UnexpectedChar;
+        if (self.pos < self.len and
+            (self.source[self.pos] == 'e' or self.source[self.pos] == 'E'))
+        {
+            try self.read_exponent();
+        }
         if (self.pos + 1 < self.len and
             self.source[self.pos] == '.' and std.ascii.isDigit(self.source[self.pos + 1]))
         {
             return error.UnexpectedChar;
         }
+        if (self.pos < self.len and is_ident_start(self.source[self.pos])) {
+            return error.UnexpectedChar;
+        }
         const text = self.source[start..self.pos];
-        const n = std.fmt.parseFloat(f64, text) catch unreachable;
+        assert(text.len > 0);
+        const n: f64 = if (self.scan_only) 0 else try self.decimal_value(text);
         return .{ .kind = .number, .text = text, .number = n };
+    }
+
+    fn read_number(self: *Lexer) Error!Token {
+        assert(std.ascii.isDigit(self.source[self.pos]));
+        if (self.source[self.pos] == '0' and self.pos + 1 < self.len) {
+            return switch (self.source[self.pos + 1]) {
+                'x', 'X' => self.read_radix_number(16, 2),
+                'b', 'B' => self.read_radix_number(2, 2),
+                'o', 'O' => self.read_radix_number(8, 2),
+                else => self.read_decimal_number(false),
+            };
+        }
+        return self.read_decimal_number(false);
+    }
+
+    fn read_leading_dot_number(self: *Lexer) Error!Token {
+        const start = self.pos;
+        assert(self.source[start] == '.');
+        assert(start + 1 < self.len);
+        assert(std.ascii.isDigit(self.source[start + 1]));
+        return self.read_decimal_number(true);
     }
 
     fn read_string(self: *Lexer, quote: u8) Error!Token {
@@ -760,7 +1221,13 @@ pub fn tokenize_spans(source: []const u8, out: []Span) usize {
     };
     var n: usize = 0;
     while (n < out.len) {
-        lexer.skip_trivia();
+        _ = lexer.skip_trivia() catch |err| switch (err) {
+            error.UnexpectedChar => {
+                lexer.pos += 1;
+                continue;
+            },
+            else => break,
+        };
         const start = lexer.pos;
         if (start >= lexer.len) break;
         const tok = lexer.next() catch |err| switch (err) {
@@ -792,6 +1259,158 @@ test "tokenize maps punctuation and keywords" {
     };
     try std.testing.expectEqual(want.len, tokens.len);
     for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+}
+
+test "tokenize accepts non-ascii identifier bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tokens = try tokenize(a, "var \xc2\xb5s = 1; \xe2\x84\x98 = \xc2\xb5s;");
+    const want = [_]TokenKind{
+        .kw_var, .ident, .assign, .number, .semicolon, .ident, .assign, .ident, .semicolon, .eof,
+    };
+    try std.testing.expectEqual(want.len, tokens.len);
+    for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+    try std.testing.expectEqualStrings("\xc2\xb5s", tokens[1].text);
+    try std.testing.expectEqualStrings("\xe2\x84\x98", tokens[5].text);
+}
+
+test "tokenize regex literals with flags escapes and division chains" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const regex = try tokenize(a, "var r = /a\\/b/i; r.test('A/B');");
+    const want_regex = [_]TokenKind{
+        .kw_var, .ident,  .assign, .regex,     .semicolon, .ident, .dot, .ident,
+        .lparen, .string, .rparen, .semicolon, .eof,
+    };
+    try std.testing.expectEqual(want_regex.len, regex.len);
+    for (want_regex, 0..) |kind, i| try std.testing.expectEqual(kind, regex[i].kind);
+    try std.testing.expectEqualStrings("a\\/b", regex[3].text);
+    try std.testing.expectEqualStrings("i", regex[3].regex_flags());
+
+    const div = try tokenize(a, "x / 2 / y");
+    const want_div = [_]TokenKind{ .ident, .slash, .number, .slash, .ident, .eof };
+    try std.testing.expectEqual(want_div.len, div.len);
+    for (want_div, 0..) |kind, i| try std.testing.expectEqual(kind, div[i].kind);
+}
+
+test "tokenize regex after control heads blocks and declarations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const after_head = try tokenize(a, "if (ok) /x/.test(s); ({}) / 2;");
+    const want_after_head = [_]TokenKind{
+        .kw_if,  .lparen,    .ident,     .rparen, .regex,  .dot,    .ident,  .lparen,
+        .ident,  .rparen,    .semicolon, .lparen, .lbrace, .rbrace, .rparen, .slash,
+        .number, .semicolon, .eof,
+    };
+    try std.testing.expectEqual(want_after_head.len, after_head.len);
+    for (want_after_head, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, after_head[i].kind);
+    }
+
+    const after_block = try tokenize(a, "{} /x/.test(s); var o = {} / 2;");
+    const want_after_block = [_]TokenKind{
+        .lbrace, .rbrace, .regex,  .dot,    .ident,  .lparen, .ident,  .rparen,    .semicolon,
+        .kw_var, .ident,  .assign, .lbrace, .rbrace, .slash,  .number, .semicolon, .eof,
+    };
+    try std.testing.expectEqual(want_after_block.len, after_block.len);
+    for (want_after_block, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, after_block[i].kind);
+    }
+
+    const after_decl = try tokenize(a, "function f(){} /x/.test(s); class C{} /y/.test(s);");
+    const want_after_decl = [_]TokenKind{
+        .kw_function, .ident,  .lparen, .rparen, .lbrace,    .rbrace,   .regex,  .dot,
+        .ident,       .lparen, .ident,  .rparen, .semicolon, .kw_class, .ident,  .lbrace,
+        .rbrace,      .regex,  .dot,    .ident,  .lparen,    .ident,    .rparen, .semicolon,
+        .eof,
+    };
+    try std.testing.expectEqual(want_after_decl.len, after_decl.len);
+    for (want_after_decl, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, after_decl[i].kind);
+    }
+}
+
+test "tokenize regex around expression bodies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const expr_bodies = try tokenize(a, "var f = function(){} / 2; var C = class C{} / 3;");
+    const want_expr_bodies = [_]TokenKind{
+        .kw_var, .ident,  .assign,    .kw_function, .lparen,    .rparen, .lbrace,   .rbrace,
+        .slash,  .number, .semicolon, .kw_var,      .ident,     .assign, .kw_class, .ident,
+        .lbrace, .rbrace, .slash,     .number,      .semicolon, .eof,
+    };
+    try std.testing.expectEqual(want_expr_bodies.len, expr_bodies.len);
+    for (want_expr_bodies, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, expr_bodies[i].kind);
+    }
+
+    const param_braces = try tokenize(a, "function f({a}){} /x/.test(s); function g(a = {} / 2){}");
+    const want_param_braces = [_]TokenKind{
+        .kw_function, .ident,  .lparen, .lbrace, .ident,  .rbrace, .rparen, .lbrace,
+        .rbrace,      .regex,  .dot,    .ident,  .lparen, .ident,  .rparen, .semicolon,
+        .kw_function, .ident,  .lparen, .ident,  .assign, .lbrace, .rbrace, .slash,
+        .number,      .rparen, .lbrace, .rbrace, .eof,
+    };
+    try std.testing.expectEqual(want_param_braces.len, param_braces.len);
+    for (want_param_braces, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, param_braces[i].kind);
+    }
+
+    const async_decl = try tokenize(a, "async function f(){} /x/.test(s);");
+    const want_async_decl = [_]TokenKind{
+        .kw_async, .kw_function, .ident,  .lparen, .rparen, .lbrace,    .rbrace, .regex,
+        .dot,      .ident,       .lparen, .ident,  .rparen, .semicolon, .eof,
+    };
+    try std.testing.expectEqual(want_async_decl.len, async_decl.len);
+    for (want_async_decl, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, async_decl[i].kind);
+    }
+
+    const nested_before_body = try tokenize(a, "function f(a = function(){}){} /x/.test(s);");
+    const want_nested_before_body = [_]TokenKind{
+        .kw_function, .ident,  .lparen, .ident,  .assign, .kw_function, .lparen,
+        .rparen,      .lbrace, .rbrace, .rparen, .lbrace, .rbrace,      .regex,
+        .dot,         .ident,  .lparen, .ident,  .rparen, .semicolon,   .eof,
+    };
+    try std.testing.expectEqual(want_nested_before_body.len, nested_before_body.len);
+    for (want_nested_before_body, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, nested_before_body[i].kind);
+    }
+}
+
+test "tokenize regex around nested braces and params" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const nested_class = try tokenize(a, "class C extends (class {}) {} /x/.test(s);");
+    const want_nested_class = [_]TokenKind{
+        .kw_class, .ident,  .kw_extends, .lparen, .kw_class, .lbrace, .rbrace,
+        .rparen,   .lbrace, .rbrace,     .regex,  .dot,      .ident,  .lparen,
+        .ident,    .rparen, .semicolon,  .eof,
+    };
+    try std.testing.expectEqual(want_nested_class.len, nested_class.len);
+    for (want_nested_class, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, nested_class[i].kind);
+    }
+
+    const anonymous_exprs = try tokenize(a, "function(){} / 2; async function(){} / 3;");
+    const want_anonymous_exprs = [_]TokenKind{
+        .kw_function, .lparen,      .rparen, .lbrace, .rbrace, .slash,  .number, .semicolon,
+        .kw_async,    .kw_function, .lparen, .rparen, .lbrace, .rbrace, .slash,  .number,
+        .semicolon,   .eof,
+    };
+    try std.testing.expectEqual(want_anonymous_exprs.len, anonymous_exprs.len);
+    for (want_anonymous_exprs, 0..) |kind, i| {
+        try std.testing.expectEqual(kind, anonymous_exprs[i].kind);
+    }
 }
 
 test "tokenize maps the exception/oop/switch keywords, and this vs true" {
@@ -845,6 +1464,99 @@ test "tokenize exponent assignment and leading-dot numbers" {
     try std.testing.expectEqual(@as(f64, 0.5), tokens[2].number);
 
     try std.testing.expectError(error.UnexpectedChar, tokenize(a, ".5.6"));
+}
+
+test "tokenize numeric literal forms" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tokens = try tokenize(a, "1e5 5.9e-8 1E+3 .5e2 0xf 0b11 0o17 1_000 0xFF_FF");
+    const want = [_]f64{ 100000, 0.000000059, 1000, 50, 15, 3, 15, 1000, 65535 };
+    for (want, 0..) |n, i| {
+        try std.testing.expectEqual(TokenKind.number, tokens[i].kind);
+        try std.testing.expectApproxEqRel(n, tokens[i].number, 0.000000001);
+    }
+    try std.testing.expectEqual(TokenKind.eof, tokens[want.len].kind);
+
+    const huge = try tokenize(a, "1e999999");
+    try std.testing.expect(std.math.isInf(huge[0].number));
+}
+
+test "tokenize rejects malformed numeric literals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1e"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1e+"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "0x"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "0b2"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "0b102"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "0o18"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "0xFG"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1_"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1__0"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1_.0"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1e_1"));
+    try std.testing.expectError(error.UnexpectedChar, tokenize(a, "1n"));
+}
+
+test "tokenize a very long radix literal terminates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var src: [60002]u8 = undefined;
+    src[0] = '0';
+    src[1] = 'x';
+    @memset(src[2..], 'F');
+
+    const tokens = try tokenize(arena.allocator(), &src);
+    try std.testing.expectEqual(TokenKind.number, tokens[0].kind);
+    try std.testing.expect(std.math.isInf(tokens[0].number));
+    try std.testing.expectEqual(TokenKind.eof, tokens[1].kind);
+}
+
+test "tokenize skips block comments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tokens = try tokenize(a, "/*x*/ 1 + 1");
+    const want = [_]TokenKind{ .number, .plus, .number, .eof };
+    try std.testing.expectEqual(want.len, tokens.len);
+    for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+    try std.testing.expect(!tokens[0].line_before);
+
+    const multiline = try tokenize(a, "var a = 1 /*\n c \n*/ + 2");
+    const want_multiline = [_]TokenKind{
+        .kw_var, .ident, .assign, .number, .plus, .number, .eof,
+    };
+    try std.testing.expectEqual(want_multiline.len, multiline.len);
+    for (want_multiline, 0..) |kind, i| try std.testing.expectEqual(kind, multiline[i].kind);
+    try std.testing.expect(multiline[4].line_before);
+
+    const line_comment_cr = try tokenize(a, "yield // c\r1");
+    try std.testing.expectEqual(TokenKind.kw_yield, line_comment_cr[0].kind);
+    try std.testing.expectEqual(TokenKind.number, line_comment_cr[1].kind);
+    try std.testing.expect(line_comment_cr[1].line_before);
+
+    const non_nested = try tokenize(a, "/* * / */ 3");
+    try std.testing.expectEqual(TokenKind.number, non_nested[0].kind);
+    try std.testing.expectEqual(@as(f64, 3), non_nested[0].number);
+}
+
+test "tokenize reports unterminated block comments as completable input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diagnostic = .{};
+    // UnexpectedEof is the REPL's keep-reading category: more input CAN
+    // complete a block comment (a regex, which cannot span lines, is the
+    // opposite and stays a hard error).
+    try std.testing.expectError(
+        error.UnexpectedEof,
+        tokenize_diag(arena.allocator(), "var a = 1; /*", &diag),
+    );
+    try std.testing.expectEqual(@as(u32, 11), diag.pos);
 }
 
 test "tokenize decodes string escapes" {

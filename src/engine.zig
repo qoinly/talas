@@ -71,6 +71,11 @@ pub const Engine = struct {
     // Instruction fuel for the current tick, shared across the top-level run and
     // every microtask drained after it, so the whole tick has one budget.
     tick_fuel: u64 = limits.instruction_budget,
+    // The per-run instruction budget the fuel resets to. Production keeps the
+    // full limits.instruction_budget; a fuel-bound test shrinks it so proving
+    // "an unbounded loop terminates" costs seconds, not minutes - the bound's
+    // REALITY is what the test guards, not its size.
+    budget: u64 = limits.instruction_budget,
     globals: Globals = .{},
     // The capture buffer console.log writes to; the console GLOBAL is opt-in (see
     // register_console), but the buffer lives here so the host can read the output.
@@ -221,7 +226,7 @@ pub const Engine = struct {
         assert(source.len <= limits.source_bytes_max);
 
         // A run starts a new tick: a fresh fuel budget and a discarded arena.
-        self.tick_fuel = limits.instruction_budget;
+        self.tick_fuel = self.budget;
         self.fba.reset();
         const arena = self.fba.allocator();
         defer self.scratch_used = self.fba.end_index;
@@ -340,7 +345,7 @@ pub const Engine = struct {
         }
         assert(source.len <= limits.source_bytes_max);
 
-        self.tick_fuel = limits.instruction_budget;
+        self.tick_fuel = self.budget;
         self.fba.reset();
         const arena = self.fba.allocator();
         defer self.scratch_used = self.fba.end_index;
@@ -450,8 +455,9 @@ pub const Engine = struct {
     /// headline of the REPL `.cost` meter. The budget resets each run and is
     /// decremented per instruction, so this is the budget minus what remains.
     pub fn fuel_used(self: *const Engine) u64 {
-        assert(self.tick_fuel <= limits.instruction_budget);
-        return limits.instruction_budget - self.tick_fuel;
+        assert(self.budget > 0); // a zero budget could never have started a run
+        assert(self.tick_fuel <= self.budget);
+        return self.budget - self.tick_fuel;
     }
 
     /// The last successful run's top-level completion value, for a host to render
@@ -1114,6 +1120,11 @@ test "engine: array literal, indexing, length, and string length" {
     for (want, 0..) |w, i| try std.testing.expectEqualStrings(w, engine.console.items[i]);
 }
 
+test "engine: non-ascii identifier bytes bind and load" {
+    const ta = std.testing.allocator;
+    try expect_fn_num(ta, "var \xc2\xb5s = 4; var \xe2\x84\x98 = 5; \xc2\xb5s + \xe2\x84\x98", 9);
+}
+
 test "engine: arrow IIFE, params, and a closure capturing an outer local" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
@@ -1180,13 +1191,68 @@ test "engine: script-mode top-level locals are observationally identical to REPL
     try lc.run_script("var w = 42;");
     try std.testing.expectEqual(@as(f64, 42), gc2.completion().as_number());
     try std.testing.expectEqual(gc2.completion().as_number(), lc.completion().as_number());
-    // A forward reference (the subset does not hoist) errors in BOTH modes - so the
-    // locals path introduces no observable change there either.
+    // A single run predeclares top-level vars, so a forward reference sees undefined
+    // instead of missing the binding. REPL mode still keeps globals across runs.
     var c = try Engine.init(ta);
     defer c.deinit();
     try register_console(&c);
-    try std.testing.expectError(error.ReferenceError, c.run("z; var z = 1;"));
-    try std.testing.expectError(error.ReferenceError, c.run_script("z; var z = 1;"));
+    try c.run("z; var z = 1;");
+    try std.testing.expectEqual(@as(f64, 1), c.completion().as_number());
+    try c.run_script("z; var z = 1;");
+    try std.testing.expectEqual(@as(f64, 1), c.completion().as_number());
+}
+
+test "engine: top-level var hoist does not apply to let or const" {
+    const ta = std.testing.allocator;
+    const cases = [_][]const u8{
+        "x; let x = 1;",
+        "x; const x = 1;",
+        "x; let [x] = [1];",
+        "x; const {x} = {x: 1};",
+        "C; class C {}",
+    };
+    for (cases) |src| {
+        var globals = try Engine.init(ta);
+        defer globals.deinit();
+        try std.testing.expectError(error.ReferenceError, globals.run(src));
+
+        var locals = try Engine.init(ta);
+        defer locals.deinit();
+        try std.testing.expectError(error.ReferenceError, locals.run_script(src));
+    }
+}
+
+test "engine: global var hoist preserves existing bindings" {
+    const ta = std.testing.allocator;
+
+    var value_engine = try Engine.init(ta);
+    defer value_engine.deinit();
+    try value_engine.run("var x = 5;");
+    try value_engine.run("var x; x");
+    try std.testing.expectEqual(@as(f64, 5), value_engine.completion().as_number());
+    try value_engine.run("var x;");
+    try std.testing.expect(value_engine.completion().is(.undef));
+    try value_engine.run("x");
+    try std.testing.expectEqual(@as(f64, 5), value_engine.completion().as_number());
+
+    var fn_engine = try Engine.init(ta);
+    defer fn_engine.deinit();
+    try fn_engine.run("function f(){ return 1; }");
+    try fn_engine.run("var f; f()");
+    try std.testing.expectEqual(@as(f64, 1), fn_engine.completion().as_number());
+}
+
+test "engine: parser synthetic bindings do not persist as globals" {
+    const ta = std.testing.allocator;
+    var engine = try Engine.init(ta);
+    defer engine.deinit();
+    try engine.run("var a; [a] = [1]; a");
+    try std.testing.expectEqual(@as(f64, 1), engine.completion().as_number());
+    try std.testing.expect(engine.globals.get(" d0") == null);
+
+    try engine.run("let {x} = {x: 2}; x");
+    try std.testing.expectEqual(@as(f64, 2), engine.completion().as_number());
+    try std.testing.expect(engine.globals.get(" d0") == null);
 }
 
 test "engine: assignment as a value keeps its result (discard optimization is safe)" {
@@ -1210,6 +1276,7 @@ test "engine: an unbounded loop hits the instruction budget" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    engine.budget = 200_000; // the bound fires in milliseconds, same REAL check
     // The fuel bound moved off the per-op path onto the loop back-edge (the jump op);
     // an infinite loop must still terminate with FuelExhausted, not hang.
     const loop = "var i = 0; while (i < 1) { i = i; }";
@@ -2253,12 +2320,12 @@ pub fn register_date(engine: *Engine) !void {
     try date_b.register_date(&engine.globals, &engine.heap);
 }
 
-/// Registers the minimal `RegExp` global constructor. Pattern matching is out of subset; the
-/// surface exists so truthy/object identity and prototype checks behave like JS.
+/// Registers the generator prototype used by generator-function closures.
 pub fn register_generator(engine: *Engine) !void {
     try generator_b.register_generator(&engine.heap);
 }
 
+/// Registers the RegExp global constructor and its bounded Pike-VM matcher.
 pub fn register_regexp(engine: *Engine) !void {
     try regexp_b.register_regexp(&engine.globals, &engine.heap);
 }
@@ -2751,6 +2818,10 @@ test "register backend: destructuring matches the stack oracle and is leak-clean
         .{ .src = "var {a,...r}={a:1,b:2,c:3}; r.b+r.c", .want = 5 }, // an object rest
         .{ .src = "var [{x}]=[{x:8}]; x", .want = 8 }, // nesting: a pattern element
         .{ .src = "var {a:[b,c]}={a:[1,2]}; b+c", .want = 3 }, // nesting: a pattern property
+        .{ .src = "var {0:x,1:y}={0:4,1:5}; x+y", .want = 9 }, // numeric property keys
+        .{ .src = "var {0:x,...r}={0:4,1:5}; x+r[1]", .want = 9 }, // numeric key plus rest
+        .{ .src = "var {1e0:x}={'1':7}; x", .want = 7 }, // canonical numeric property key
+        .{ .src = "var {0x10:x,...r}={'16':8,y:3}; x+r.y", .want = 11 }, // radix key plus rest
         .{ .src = "var a=0; var b=0; [a,b]=[2,3]; a+b", .want = 5 }, // an assignment target
         .{ .src = "function f([a,b]){return a+b;} f([4,5])", .want = 9 }, // a pattern parameter
         // A pattern parameter alongside a default parameter.
@@ -2772,6 +2843,7 @@ test "register backend: destructuring matches the stack oracle and is leak-clean
     const leak_cases = [_][]const u8{
         "var [a,...r]=[1,2,3]; r.length",
         "var {a,...r}={a:1,b:2,c:3}; r.b+r.c",
+        "var {0:x,...r}={0:4,1:5}; r[1]",
         "var [{x}]=[{x:8}]; x",
     };
     for (leak_cases) |src| {
@@ -3145,6 +3217,8 @@ test "register backend: continue outside a loop errors identically on both backe
         "continue;",
         "switch (1) { case 1: continue; }",
         "if (true) continue;",
+        "continue nowhere;",
+        "block: { continue block; }",
     };
     for (bad) |src| {
         var oracle = try Engine.init(ta);
@@ -3458,27 +3532,27 @@ test "register backend: a named generator and an async function declaration matc
     );
 }
 
-test "register backend: use-before-declaration errors identically (no var hoisting)" {
+test "register backend: top-level script var hoisting matches the oracle" {
     const ta = std.testing.allocator;
-    // The subset declares a var at its point in the source - it does NOT hoist. A use BEFORE
-    // the declaration resolves PAST the local (it is not yet in scope) to a global, which is
-    // not defined: a ReferenceError on BOTH backends. The register backend pre-reserves the
-    // var's frame slot at scope entry (the perf fix that keeps a loop's cond/update temps off a
-    // body var), but keeps that slot INVISIBLE to name resolution until the declaration, so the
-    // forward reference still misses it - identical to the stack oracle.
-    const forward = [_][]const u8{
-        "y; var y = 1;", // a bare forward reference
-        "var a = b; var b = 2;", // an initializer forward-references a later var
-        "if (1) { c; } var c = 3;", // a forward reference from inside a block
-        "for (var i = 0; i < 1; i = i + 1) { d; var d = 4; }", // a loop body, before its var
+    // Top-level script vars are predeclared to undefined before the body runs. Initializers
+    // still execute at their declaration point, and duplicate vars keep one binding.
+    const cases = [_][]const u8{
+        "y; var y = 1;",
+        "var a = b; var b = 2; a",
+        "if (1) { c; } var c = 3;",
+        "for (var i = 0; i < 1; i = i + 1) { d; var d = 4; }",
+        "if (x !== undefined) { throw 1; } var x = true; x",
+        "if (x !== undefined) { throw 1; } var x = true; function f(){} x",
+        "function f(){return 1;} var f; f()",
     };
-    for (forward) |src| {
+    for (cases) |src| {
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
-        try std.testing.expectError(error.ReferenceError, oracle.run_script(src));
+        try oracle.run_script(src);
         var reg = try Engine.init(ta);
         defer reg.deinit();
-        try std.testing.expectError(error.ReferenceError, reg.run_register(src));
+        try reg.run_register(src);
+        try expect_same_completion(oracle.completion(), reg.completion());
     }
     // `typeof x` on an unresolvable identifier does NOT throw - typeof of an unresolvable
     // reference is "undefined" - so it diverges from a bare forward reference, on both backends.
@@ -3508,14 +3582,16 @@ test "register backend: var x = x resolves x to the outer/global (declare-after-
         try std.testing.expectEqual(@as(f64, 9), reg.completion().as_number());
         try expect_same_completion(oracle.completion(), reg.completion());
     }
-    // With NO outer x, the RHS forward reference is unresolved: a ReferenceError on both.
+    // With NO outer x, the RHS reads the hoisted script binding's initial undefined.
     {
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
-        try std.testing.expectError(error.ReferenceError, oracle.run_script("var z = z; z"));
+        try oracle.run_script("var z = z; z");
         var reg = try Engine.init(ta);
         defer reg.deinit();
-        try std.testing.expectError(error.ReferenceError, reg.run_register("var z = z; z"));
+        try reg.run_register("var z = z; z");
+        try expect_same_completion(oracle.completion(), reg.completion());
+        try std.testing.expect(oracle.completion().is(.undef));
     }
 }
 
@@ -3556,6 +3632,7 @@ test "register backend: fuel parity bounds an unbounded loop" {
     const ta = std.testing.allocator;
     var reg = try Engine.init(ta);
     defer reg.deinit();
+    reg.budget = 200_000; // the bound fires in milliseconds, same REAL check
     // Determinism: fuel is spent one-per-op and checked at the back-edge, exactly as the
     // stack VM, so an infinite loop terminates with FuelExhausted rather than hanging.
     const loop = "var i = 0; while (i < 1) { i = i; }";
@@ -3602,6 +3679,36 @@ test "register backend: switch and break match the stack oracle" {
         };
         try std.testing.expectEqual(oracle.gc_object_count(), reg.gc_object_count());
     }
+}
+
+test "labeled statements: break and continue match the stack oracle" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var x=0; outer: { x=1; break outer; x=2; } String(x)", "1" },
+        .{
+            "var s=0; outer: for(var i=0;i<3;i=i+1){" ++
+                " for(var j=0;j<3;j=j+1){ if(i===1 && j===1) break outer; s=s+1; } } String(s)",
+            "4",
+        },
+        .{
+            "var s=0; outer: for(var i=0;i<3;i=i+1){" ++
+                " for(var j=0;j<3;j=j+1){ if(j===1) continue outer; s=s+1; } } String(s)",
+            "3",
+        },
+        .{ "var x=0; outer: { switch(1){ case 1: x=1; break outer; } x=2; } String(x)", "1" },
+        .{
+            "var s=0; outer: for(var i=0;i<3;i=i+1){" ++
+                " switch(i){ case 1: continue outer; } s=s+1; } String(s)",
+            "2",
+        },
+        .{
+            "var s=0; outer: for (var x of [1,2,3]) {" ++
+                " if (x===2) continue outer; s+=x; } String(s)",
+            "4",
+        },
+        .{ "var s=''; outer: for (var x of [1,2,3]) { if (x===2) break outer; s+=x; } s", "1" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
 
 fn std_setup(engine: *Engine) anyerror!void {
@@ -3668,7 +3775,12 @@ test "break outside a switch or loop is a syntax error on both backends" {
     const ta = std.testing.allocator;
     // break_depth == 0 at compile time -> IllegalBreak, surfaced through the engine as the
     // same error on both backends (a top-level break, and a break inside a function body).
-    const bad = [_][]const u8{ "break;", "function f(){ break; } f()" };
+    const bad = [_][]const u8{
+        "break;",
+        "function f(){ break; } f()",
+        "break nowhere;",
+        "same: { same: { break same; } }",
+    };
     for (bad) |src| {
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
@@ -3757,8 +3869,41 @@ test "register backend: generators (sequence, state, sent values) match the orac
         \\var a = next(it); var b = next(it, 100);
         \\console.log(a.value); console.log(b.value);
         ,
+        \\var g = function*() { yield; yield };
+        \\var it = g();
+        \\var a = next(it); var b = next(it); var c = next(it);
+        \\console.log(a.value); console.log(a.done);
+        \\console.log(b.value); console.log(c.done);
+        ,
     };
     for (scripts) |src| try expect_register_drain_matches(ta, &reg_gen_setup, src);
+}
+
+test "bare yield returns undefined on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "function* g(){ yield; } String(g().next().value)", "undefined" },
+        .{ "function* g(){ yield } String(g().next().value)", "undefined" },
+        .{ "function* g(){ var x = (yield, 1); } String(g().next().value)", "undefined" },
+        .{ "function* g(){ var x = true ? yield : 1; } String(g().next().value)", "undefined" },
+        .{ "function* g(){ yield\n1; } String(g().next().value)", "undefined" },
+        .{ "function* g(){ yield /*\n*/ 1; } String(g().next().value)", "undefined" },
+        .{ "function* g(){ yield // c\r1; } String(g().next().value)", "undefined" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        oracle.run_script("function* g(){ yield\n* [1]; }"),
+    );
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        reg.run_register("function* g(){ yield /*\n*/ * [1]; }"),
+    );
 }
 
 test "register backend: async/await resumes through the microtask drain match the oracle" {
@@ -3837,6 +3982,11 @@ test "register backend: strings, objects, arrays, and property access match the 
         "var a = [10, 20, 30]; a.length", // array .length -> 3
         "var a = [10, 20, 30]; a[9]", // out-of-range index -> undefined
         "var a = [{v: 1}, {v: 2}, {v: 3}]; a[0].v + a[1].v + a[2].v", // array of objects -> 6
+        "var a = [, 10, ,]; a.length", // array elisions become undefined slots -> 3
+        "var a = [, 10, ,]; a[0]", // the leading elision reads as undefined
+        "var a = [1,]; a.length", // a trailing comma is still not an element -> 1
+        "var a = [1,,]; a.length", // one elision before the trailing comma -> 2
+        "var a = [,...[2]]; a[0]", // elision before spread still occupies one slot
         "var o = {a: 5}; var s = 0; for (var i = 0; i < 4; i = i + 1) s = s + o.a; s", // IC -> 20
     };
     for (scripts) |src| try expect_register_matches(ta, src);
@@ -4027,6 +4177,9 @@ test "this/new/instanceof: the OOP runtime battery matches the stack oracle on b
         "function f(){ return typeof this; } f()", // a plain call's `this` is undefined
         // a constructor's `this` is an instance of itself (the sta.js guard) -> true
         "function C(){ this.ok = this instanceof C; } new C().ok",
+        "function C(){ this.ok = new.target === C; } new C().ok", // constructor sees itself
+        "function C(){ return typeof new.target; } C()", // plain call has no new target
+        "var o = { m: function(){ return typeof new.target; } }; o.m()", // methods are plain calls
         // a deeper chain: an instance reaches a method two prototypes are irrelevant here, but the
         // instanceof walk and the proto method both resolve through the one prototype -> 12
         "function C(){ this.v = 5; } C.prototype.add = function(n){ return this.v + n; };" ++
@@ -4397,9 +4550,11 @@ test "exceptions: without the Error built-ins a semantic fault stays fatal and u
     }) |pair| {
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
+        oracle.budget = 200_000;
         try std.testing.expectError(pair[1], oracle.run_script(pair[0]));
         var reg = try Engine.init(ta);
         defer reg.deinit();
+        reg.budget = 200_000;
         try std.testing.expectError(pair[1], reg.run_register(pair[0]));
     }
 }
@@ -4529,10 +4684,12 @@ test "exceptions: determinism faults stay fatal past a catch even with the Error
     }) |pair| {
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
+        oracle.budget = 200_000;
         try register_std(&oracle);
         try std.testing.expectError(pair[1], oracle.run_script(pair[0]));
         var reg = try Engine.init(ta);
         defer reg.deinit();
+        reg.budget = 200_000;
         try register_std(&reg);
         try std.testing.expectError(pair[1], reg.run_register(pair[0]));
     }
@@ -4669,8 +4826,8 @@ test "native functions are first-class: call/apply/bind resolve through Function
         .{ .src = "[1,2,3].reduce.call([10,20,30],function(a,b){return a+b;},0)", .want = 60 },
         .{ .src = "typeof Array.prototype.map == \"function\" ? 1 : 0", .want = 1 }, // a native
         .{ .src = "typeof [].push.call == \"function\" ? 1 : 0", .want = 1 }, // .call is a native
-        .{ .src = "Array.prototype.map.length", .want = 0 }, // a native's intrinsic length
-        .{ .src = "Array.prototype.map.name == \"\" ? 1 : 0", .want = 1 }, // no name -> ""
+        .{ .src = "Array.prototype.map.length", .want = 1 }, // registered native metadata
+        .{ .src = "Array.prototype.map.name == \"map\" ? 1 : 0", .want = 1 },
         .{ .src = "typeof Array.prototype.map.prototype == \"undefined\" ? 1 : 0", .want = 1 },
     };
     for (cases) |c| try expect_fn_num(ta, c.src, c.want);
@@ -4753,6 +4910,42 @@ test "for-of: iterates arrays, strings, generators, and map entries" {
         .{ "var s='no'; try { for (var q of null) {} } catch(e){ s=e.name } s", "TypeError" },
         .{ "var s=''; for (var x of []) s+='x'; s+'end'", "end" },
         .{ "var s=''; for (var i=0; i<2; i=i+1) s+=i; s", "01" },
+        .{ "var s=''; for (var i=0,j=2; i<2; i=i+1) s+=i+':'+j+';'; s", "0:2;1:2;" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "for-in: iterates enumerable string keys" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var s=''; for (var k in {a:1,b:2}) s+=k; s", "ab" },
+        .{ "var k; var s=''; for (k in {x:1,y:2}) s+=k; s", "xy" },
+        .{ "var s=''; for (var k in [10,20]) s+=k; s", "01" },
+        .{ "var s=''; for (var k in 'ab') s+=k; s", "01" },
+        .{ "var p={a:1}; var o=Object.create(p); o.b=2; var s=''; for(var k in o)s+=k; s", "ba" },
+        .{ "var t={}; var s=''; for (t.k in {a:1,b:2}) s+=t.k; s", "ab" },
+        .{ "var a=[]; var i=0; for (a[i++] in {x:1,y:2}) {} a.join(',')", "x,y" },
+        .{ "var s=''; for (var [k] in {ab:1,cd:2}) s+=k; s", "ac" },
+        .{ "var k=''; for ([k] in {xy:1}) {} k", "x" },
+        .{ "var a=[]; var i=0; for ([a[i++]] in {xy:1}) {} a.join(',')", "x" },
+        .{
+            "Number.prototype.fx=1; var s=''; for (var k in 3) s+=k;" ++
+                " delete Number.prototype.fx; s",
+            "fx",
+        },
+        .{
+            "var o={a:1}; Object.defineProperty(o,'z',{value:2,enumerable:false});" ++
+                " var s=''; for (var k in o) s+=k; s",
+            "a",
+        },
+        .{
+            "var p={a:1,b:2}; var o=Object.create(p);" ++
+                " Object.defineProperty(o,'a',{value:3,enumerable:false});" ++
+                " var s=''; for (var k in o) s+=k; s",
+            "b",
+        },
+        .{ "var s=''; for (var k in {a:1,b:2,c:3}) { if(k==='b') continue; s+=k; } s", "ac" },
+        .{ "var s=''; for (var k in {a:1,b:2,c:3}) { if(k==='b') break; s+=k; } s", "a" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
@@ -4804,6 +4997,9 @@ test "object literals: shorthand properties and shorthand methods" {
         .{ "var o={m(){ return this.v; }, v: 9}; String(o.m())", "9" },
         .{ "var o={1: 'one'}; o[1]", "one" },
         .{ "var o={async: 5}; String(o.async)", "5" },
+        .{ "var o={return:function(){ return 1; }, if:2}; String(o.return()+o.if)", "3" },
+        .{ "var o={get:1, set:2, static:3, async:4}; String(o.get+o.set+o.static+o.async)", "10" },
+        .{ "var o={if(){ return 5; }}; String(o.if())", "5" },
         .{ "var {x = 9} = {}; String(x)", "9" },
         .{ "String(Object.keys({m(){}}).length)", "1" },
         .{ "var x; var o={x}; String(o.x)", "undefined" },
@@ -4824,6 +5020,7 @@ test "object literals: computed keys and accessors define through F2" {
         .{ "var s=Symbol('q'); var o={[s]: 3}; String(o[s])", "3" },
         .{ "var o={[1+1]: 'two'}; o[2]", "two" },
         .{ "var o={get ['c'+'k'](){ return 8; }}; String(o.ck)", "8" },
+        .{ "var o={get if(){ return 5; }}; String(o.if)", "5" },
         .{ "var o={[('m')](){ return 6; }}; String(o.m())", "6" },
         .{ "String(Object.keys({get g(){}, a:1}).length)", "2" },
         .{
@@ -4880,6 +5077,7 @@ test "classes: declarations, expressions, methods, accessors, statics, fields" {
         .{ "class A {} class B {} String(new A() instanceof B)", "false" },
         .{ "class C { toString(){ return 'custom'; } } String(new C())", "custom" },
         .{ "class C { delete(){ return 1; } } String(new C().delete())", "1" },
+        .{ "class C { constructor(){ this.ok = new.target === C; } } String(new C().ok)", "true" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
@@ -5086,4 +5284,81 @@ test "classes: super member reads and calls through the home object" {
         },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "jumps exiting a try region discard its armed handler on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var r = 'none'; a: { try { break a; } catch (e) { r = 'dead'; } }" ++
+                " try { throw 'X'; } catch (e) { r = e; } r",
+            "X",
+        },
+        .{
+            "var n = 0; for (var i = 0; i < 2000; i = i + 1) { try { continue; }" ++
+                " catch (e) { n = -1; } } String(n === 0)",
+            "true",
+        },
+        .{
+            "var r = 'none'; a: { try { try { break a; } catch (e) { r = 'w1'; } }" ++
+                " catch (e) { r = 'w2'; } } try { throw 'Y'; } catch (e) { r = e; } r",
+            "Y",
+        },
+        .{
+            "var hit = ''; x: for (var i = 0; i < 2; i = i + 1) { switch (i) {" ++
+                " case 0: try { continue x; } catch (e) { hit = 'w'; } } }" ++
+                " hit + String(i)",
+            "2",
+        },
+        .{
+            "var r = ''; out: for (var i = 0; i < 3; i = i + 1) {" ++
+                " try { if (i === 1) break out; } catch (e) { r = 'w'; } }" ++
+                " try { throw 'Z'; } catch (e) { r = e; } r + String(i)",
+            "Z1",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "judge sweep: literals, bindings, labels, and native reflection hold" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "String(0.3) + ' ' + String(0.1 + 0.2 === 0.3)", "0.3 false" },
+        .{ "var v = true ? {} / 1 : 2; String(v !== v)", "true" },
+        .{ "switch (1) { case 1: {} /1/.test('1'); } 'lex ok'", "lex ok" },
+        .{ "var {0: first} = ['x']; var {0: c, 1: d} = 'ab'; first + c + d", "xab" },
+        .{
+            "var s = ''; a: b: for (var i = 0; i < 3; i = i + 1) {" ++
+                " for (var j = 0; j < 3; j = j + 1) { if (j === 1) continue a;" ++
+                " s += '' + i + j; } } s",
+            "001020",
+        },
+        .{
+            "var f = Math.min; delete f.name; f.name = 'mine';" ++
+                " var s = ''; for (var k in f) s += k; f.name + ':' + s",
+            "mine:name",
+        },
+        .{
+            "var q = Math.sign; delete q.name; q.name = 'sp';" ++
+                " var o = Object.assign({}, q); var p = { ...q }; o.name + p.name",
+            "spsp",
+        },
+        .{
+            "Function.prototype.name = 'z'; var f = Math.abs; delete f.name;" ++
+                " f.name + String('name' in f)",
+            "ztrue",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "judge sweep: redeclaring a const binding rejects at compile on both backends" {
+    const ta = std.testing.allocator;
+    const src = "const c = 1; var c; c = 2;";
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.AssignToConst, oracle.run_script(src));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.AssignToConst, reg.run_register(src));
 }

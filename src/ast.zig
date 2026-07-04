@@ -57,6 +57,8 @@ pub const Expr = union(enum) {
     // One for-of step of an opened source at a counter index: yields a fresh
     // {value, done} result object whatever the mode (indexed or protocol).
     iter_step: *const StepAt,
+    // Snapshot the enumerable string keys for a `for-in` source into a fresh array.
+    for_in_keys: *Expr,
     // `...expr` inside an array literal: the element list splices the iterable
     // in place. Only the array-literal compiler consumes this node.
     spread: *Expr,
@@ -99,8 +101,9 @@ pub const Expr = union(enum) {
     // A destructuring assignment held transiently (`[a, b] = rhs`); the statement layer
     // lowers it to a block. The compilers reject a residual one (an unsupported nested use).
     destructure_assign: *const DestructureAssign,
-    // `this` inside a function body; a void tag like null_/undefined_.
+    // `this` inside a function body; void tags like null_/undefined_.
     this_,
+    new_target,
     // `new Callee(args)` / `new Callee`. The callee is the constructed function plus any
     // member/index chain (but no call - the parens bind to `new`); args is empty for `new C`.
     new_: New,
@@ -245,6 +248,8 @@ pub const Pattern = union(enum) {
     pub const Target = union(enum) {
         ident: []const u8,
         member: Expr.Member, // assignment LHS obj.name; the value is supplied at lowering
+        index: Expr.Index,
+        private_member: Expr.Member,
         nested: *const Pattern,
     };
 };
@@ -274,19 +279,28 @@ pub const Stmt = union(enum) {
     switch_: Switch,
     // `do { body } while (cond);` - runs the body once, then while cond stays truthy.
     do_while: DoWhile,
-    // `break;` - exits the nearest enclosing loop or switch; a void tag (no labels).
-    break_,
+    // `label: stmt` - names a break target; if stmt is a loop, it also names a continue target.
+    label: Label,
+    // `break [label];` - exits the nearest enclosing loop/switch, or the named target.
+    break_: ?[]const u8,
     // `continue;` - jumps to the nearest enclosing loop's continue target (its update/cond);
-    // a void tag (no labels). Unlike break, a switch is not a continue target.
-    continue_,
+    // `continue label;` jumps to a named loop. Unlike break, a switch is not a continue target.
+    continue_: ?[]const u8,
 
-    // var / let / const all declare one binding kind here; only is_const is tracked,
-    // to reject reassignment. Block scoping and TDZ are not modeled.
-    pub const VarDecl = struct { name: []const u8, value: ?*Expr, is_const: bool = false };
+    // var / let / const share one storage model here, but `var` alone hoists. Block scoping and
+    // TDZ are not modeled; is_var still prevents let/const from being predeclared as `var`.
+    pub const VarDecl = struct {
+        name: []const u8,
+        value: ?*Expr,
+        is_const: bool = false,
+        is_var: bool = true,
+        is_synthetic: bool = false,
+    };
     pub const While = struct { cond: *Expr, body: *Stmt };
     pub const DoWhile = struct { body: *Stmt, cond: *Expr };
     pub const For = struct { init: ?*Stmt, cond: ?*Expr, update: ?*Expr, body: *Stmt };
     pub const If = struct { cond: *Expr, then: *Stmt, else_: ?*Stmt };
+    pub const Label = struct { name: []const u8, body: *Stmt, is_loop: bool };
     // A try statement. catch_binding is the `catch (e)` name (null for a bare `catch {}` or a
     // try/finally with no catch); catch_block is null for try/finally; finally_block is null for
     // try/catch. The parser guarantees at least one of catch_block / finally_block is present.

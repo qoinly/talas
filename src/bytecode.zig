@@ -48,6 +48,7 @@ pub const Op = enum(u8) {
     dstr_elem, // pop an opened source, push element[operand] (indexed or one step)
     dstr_rest, // pop an opened source, push the rest from element[operand]
     iter_step, // pop an index then an opened source, push a {value, done} step object
+    for_in_keys, // pop source, push a fresh array of enumerable string keys for `for-in`
     arr_push, // pop a value, append it to the array at the top of the stack
     arr_extend, // pop an iterable, splice its elements onto the array at the top
     delegate_open, // pop a yield* delegate, push its opened iterator state
@@ -70,6 +71,7 @@ pub const Op = enum(u8) {
     call_method, // operand: argc -> pop args + method + receiver, call the method
     new_op, // operand: argc -> pop argc args + constructor, construct an instance, enter a frame
     load_this, // push a dup of the current frame's `this` binding (undefined in a plain call)
+    load_new_target, // push dup(current constructor closure), or undefined outside `new`
     instance_of, // pop ctor, pop x, push (x's prototype chain reaches ctor.prototype)
     in_op, // pop obj, pop key, push (key in obj, own or inherited); non-object obj -> TypeError
     delete_prop, // operand: property atom -> pop obj, remove the own atom, push true
@@ -164,6 +166,7 @@ pub const ROp = enum(u8) {
     r_dstr_elem, // reg[dst] = element[b] of the opened source reg[a]
     r_dstr_rest, // reg[dst] = the rest from element[b] of the opened source reg[a]
     r_iter_step, // reg[dst] = a {value, done} step of opened source reg[a] at index reg[b]
+    r_for_in_keys, // reg[dst] = a fresh array of enumerable string keys for reg[a]
     r_arr_push, // append reg[b] to the array reg[a]
     r_arr_extend, // splice iterable reg[b]'s elements onto the array reg[a]
     r_delegate_open, // reg[dst] = the opened delegate iterator state of reg[a]
@@ -188,6 +191,7 @@ pub const ROp = enum(u8) {
     r_call_method, // recv=reg[a]=this, method=reg[a+1], args=reg[a+2..a+2+b]; result -> reg[dst]
     r_new, // ctor=reg[a], args=reg[a+1..a+1+b]; the new instance is `this`; result -> reg[dst]
     r_load_this, // reg[dst] = dup(the current frame's `this`); undefined in a plain call
+    r_load_new_target, // reg[dst] = dup(current constructor closure), or undefined outside `new`
     r_return, // MOVE reg[a] out, pop the frame, deliver it to the caller's result register
     r_make_closure, // reg[dst] = closure(protos[a]); MOVE reg[b..] into the captures (R8)
     // Arithmetic (numeric coercion via ToNumber, except r_add).
