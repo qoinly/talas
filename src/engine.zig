@@ -71,6 +71,11 @@ pub const Engine = struct {
     // Instruction fuel for the current tick, shared across the top-level run and
     // every microtask drained after it, so the whole tick has one budget.
     tick_fuel: u64 = limits.instruction_budget,
+    // The per-run instruction budget the fuel resets to. Production keeps the
+    // full limits.instruction_budget; a fuel-bound test shrinks it so proving
+    // "an unbounded loop terminates" costs seconds, not minutes - the bound's
+    // REALITY is what the test guards, not its size.
+    budget: u64 = limits.instruction_budget,
     globals: Globals = .{},
     // The capture buffer console.log writes to; the console GLOBAL is opt-in (see
     // register_console), but the buffer lives here so the host can read the output.
@@ -221,7 +226,7 @@ pub const Engine = struct {
         assert(source.len <= limits.source_bytes_max);
 
         // A run starts a new tick: a fresh fuel budget and a discarded arena.
-        self.tick_fuel = limits.instruction_budget;
+        self.tick_fuel = self.budget;
         self.fba.reset();
         const arena = self.fba.allocator();
         defer self.scratch_used = self.fba.end_index;
@@ -340,7 +345,7 @@ pub const Engine = struct {
         }
         assert(source.len <= limits.source_bytes_max);
 
-        self.tick_fuel = limits.instruction_budget;
+        self.tick_fuel = self.budget;
         self.fba.reset();
         const arena = self.fba.allocator();
         defer self.scratch_used = self.fba.end_index;
@@ -450,8 +455,9 @@ pub const Engine = struct {
     /// headline of the REPL `.cost` meter. The budget resets each run and is
     /// decremented per instruction, so this is the budget minus what remains.
     pub fn fuel_used(self: *const Engine) u64 {
-        assert(self.tick_fuel <= limits.instruction_budget);
-        return limits.instruction_budget - self.tick_fuel;
+        assert(self.budget <= limits.instruction_budget);
+        assert(self.tick_fuel <= self.budget);
+        return self.budget - self.tick_fuel;
     }
 
     /// The last successful run's top-level completion value, for a host to render
@@ -1267,10 +1273,10 @@ test "engine: assignment as a value keeps its result (discard optimization is sa
 }
 
 test "engine: an unbounded loop hits the instruction budget" {
-    if (build_options.skip_slow_fuel_tests) return error.SkipZigTest;
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
+    engine.budget = 200_000; // the bound fires in milliseconds, same REAL check
     // The fuel bound moved off the per-op path onto the loop back-edge (the jump op);
     // an infinite loop must still terminate with FuelExhausted, not hang.
     const loop = "var i = 0; while (i < 1) { i = i; }";
@@ -3623,10 +3629,10 @@ test "register backend: the for-update aliasing case (r_add i,i,1) counts correc
 }
 
 test "register backend: fuel parity bounds an unbounded loop" {
-    if (build_options.skip_slow_fuel_tests) return error.SkipZigTest;
     const ta = std.testing.allocator;
     var reg = try Engine.init(ta);
     defer reg.deinit();
+    reg.budget = 200_000; // the bound fires in milliseconds, same REAL check
     // Determinism: fuel is spent one-per-op and checked at the back-edge, exactly as the
     // stack VM, so an infinite loop terminates with FuelExhausted rather than hanging.
     const loop = "var i = 0; while (i < 1) { i = i; }";
@@ -4542,12 +4548,13 @@ test "exceptions: without the Error built-ins a semantic fault stays fatal and u
         .{ typ, error.TypeError },
         .{ fuel, error.FuelExhausted },
     }) |pair| {
-        if (build_options.skip_slow_fuel_tests and pair[1] == error.FuelExhausted) continue;
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
+        oracle.budget = 200_000;
         try std.testing.expectError(pair[1], oracle.run_script(pair[0]));
         var reg = try Engine.init(ta);
         defer reg.deinit();
+        reg.budget = 200_000;
         try std.testing.expectError(pair[1], reg.run_register(pair[0]));
     }
 }
@@ -4675,13 +4682,14 @@ test "exceptions: determinism faults stay fatal past a catch even with the Error
         .{ "try { while (1) {} } catch (e) { 0 }", error.FuelExhausted },
         .{ deep, error.CallDepthExceeded },
     }) |pair| {
-        if (build_options.skip_slow_fuel_tests and pair[1] == error.FuelExhausted) continue;
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
+        oracle.budget = 200_000;
         try register_std(&oracle);
         try std.testing.expectError(pair[1], oracle.run_script(pair[0]));
         var reg = try Engine.init(ta);
         defer reg.deinit();
+        reg.budget = 200_000;
         try register_std(&reg);
         try std.testing.expectError(pair[1], reg.run_register(pair[0]));
     }

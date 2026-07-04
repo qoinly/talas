@@ -8,7 +8,6 @@
 //! GC drop) - a documented divergence from the spec.
 
 const std = @import("std");
-const build_options = @import("build_options");
 const assert = std.debug.assert;
 const value = @import("../value.zig");
 const gc = @import("../gc.zig");
@@ -140,13 +139,14 @@ test "generators: next drives the coroutine and the protocol on both backends" {
 }
 
 test "generators: an unbounded generator is fuel-bounded, never a hang" {
-    if (build_options.skip_slow_fuel_tests) return error.SkipZigTest;
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
     // The determinism gate: each resume spends shared fuel, so an infinite
-    // yield loop driven forever exhausts the budget as a clean error.
+    // yield loop driven forever exhausts the budget as a clean error. A small
+    // budget fires the same REAL bound in milliseconds.
     var eng = try engine_mod.Engine.init(ta);
     defer eng.deinit();
+    eng.budget = 200_000;
     try engine_mod.register_std(&eng);
     const src =
         "function* g(){ while (true) yield 1; } var it = g();" ++

@@ -20,14 +20,8 @@ pub fn build(b: *std.Build) void {
         "Run only tests whose name contains this text",
     );
     const test_filters: []const []const u8 = if (test_filter) |filter| &.{filter} else &.{};
-    const skip_slow_fuel_tests = b.option(
-        bool,
-        "skip_slow_fuel_tests",
-        "Skip tests that intentionally exhaust the full instruction budget",
-    ) orelse true;
     const build_options = b.addOptions();
     build_options.addOption(bool, "register_vm", register_vm);
-    build_options.addOption(bool, "skip_slow_fuel_tests", skip_slow_fuel_tests);
     const build_options_mod = build_options.createModule();
 
     // The engine library: hosts import this `talas` module, never a core file by
