@@ -2246,7 +2246,7 @@ const Parser = struct {
     fn parse_method_value(self: *Parser, is_async: bool, is_generator: bool) Error!*ast.Expr {
         _ = try self.expect(.lparen);
         var prologue: std.ArrayList(ast.Stmt) = .empty;
-        const params = try self.parse_params(&prologue);
+        const params = try self.parse_params(&prologue, true);
         const block = try self.parse_block();
         const body = try self.prepend_prologue(prologue, block.block.stmts);
         const func = try self.arena.create(ast.Expr.Func);
@@ -2293,11 +2293,19 @@ const Parser = struct {
     fn parse_params(
         self: *Parser,
         prologue: *std.ArrayList(ast.Stmt),
+        allow_rest: bool,
     ) Error![]const []const u8 {
         var params: std.ArrayList([]const u8) = .empty;
         if (self.peek().kind != .rparen) {
             while (true) {
                 if (params.items.len >= limits.call_args_max) return error.TooManyArgs;
+                if (self.peek().kind == .dotdotdot) {
+                    // An arrow's own frame has no arguments object (the binding is
+                    // lexical there), so its rest form is deferred - a loud reject.
+                    if (!allow_rest) return error.UnexpectedToken;
+                    try self.parse_rest_param(&params, prologue);
+                    break; // rest is the last parameter; a trailing comma is an error
+                }
                 try self.parse_one_param(&params, prologue);
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
@@ -2306,6 +2314,28 @@ const Parser = struct {
         }
         _ = try self.expect(.rparen);
         return params.items;
+    }
+
+    // `...rest`: binds the tail of the ACTUAL arguments as a fresh array. Desugars
+    // to a prologue `var rest = <arguments[start..]>` - referencing `arguments`
+    // also makes the compiler materialize the frame's arguments object.
+    fn parse_rest_param(
+        self: *Parser,
+        params: *std.ArrayList([]const u8),
+        prologue: *std.ArrayList(ast.Stmt),
+    ) Error!void {
+        assert(self.peek().kind == .dotdotdot);
+        _ = self.advance();
+        const name = (try self.expect(.ident)).text;
+        const ar = try self.arena.create(ast.Expr.ArrayRest);
+        ar.* = .{
+            .source = try self.mk_ident("arguments"),
+            .start = @intCast(params.items.len),
+        };
+        try prologue.append(self.arena, .{ .var_decl = .{
+            .name = name,
+            .value = try self.new_expr(.{ .args_rest = ar }),
+        } });
     }
 
     fn parse_one_param(
@@ -2351,7 +2381,7 @@ const Parser = struct {
     fn parse_arrow(self: *Parser, depth: u32) Error!*ast.Expr {
         self.has_functions = true;
         var prologue: std.ArrayList(ast.Stmt) = .empty;
-        const params = try self.parse_params(&prologue);
+        const params = try self.parse_params(&prologue, false);
         _ = try self.expect(.arrow);
         const arrow = try self.arena.create(ast.Expr.Arrow);
         if (self.peek().kind == .lbrace) {
@@ -2510,7 +2540,7 @@ const Parser = struct {
         if (self.peek().kind == .ident) name = self.advance().text;
         _ = try self.expect(.lparen);
         var prologue: std.ArrayList(ast.Stmt) = .empty;
-        const params = try self.parse_params(&prologue);
+        const params = try self.parse_params(&prologue, true);
         const block = try self.parse_block();
         const body = try self.prepend_prologue(prologue, block.block.stmts);
         const func = try self.arena.create(ast.Expr.Func);

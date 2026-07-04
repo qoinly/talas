@@ -5644,6 +5644,45 @@ test "optional chaining short-circuits the whole chain on both backends" {
     try std.testing.expectError(error.Unimplemented, reg.run_register("var o; delete o?.a"));
 }
 
+test "rest parameters bind the argument tail as a real array on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "function f(a, ...r) { return '' + a + r.length + r[0]; } f(1, 10, 20)",
+            "1210",
+        },
+        .{ "function f(...r) { return String(r.length); } f()", "0" },
+        .{
+            "function sum(...xs) { var t = 0;" ++
+                " for (var i = 0; i < xs.length; i = i + 1) t = t + xs[i];" ++
+                " return String(t); } sum(1, 2, 3)",
+            "6",
+        },
+        // fewer actuals than declared params: the rest is empty, not undefined.
+        .{ "function f(a, b, ...r) { return String(r.length); } f(1)", "0" },
+        // the rest is a REAL array (methods work), and methods can declare one.
+        .{
+            "function f(...r) { r.push(9); return '' + r.length + r[1]; } f(5)",
+            "29",
+        },
+        .{ "var o = { m: function(...xs) { return String(xs.length); } }; o.m(1, 2)", "2" },
+        // the rest coexists with an explicit `arguments` read.
+        .{
+            "function f(a, ...r) { return '' + arguments.length + ':' + r.length; } f(1, 2, 3)",
+            "3:2",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+    // An arrow's own frame has no arguments object: its rest form is a loud
+    // reject (deferred), never a silent mis-bind.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("var g = (...xs) => xs;"));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.UnexpectedToken, reg.run_register("var g = (...xs) => xs;"));
+}
+
 test "logical assignment writes only when the read decides, on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{

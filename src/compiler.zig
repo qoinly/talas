@@ -144,6 +144,7 @@ const BoxScan = struct {
         switch (expr.*) {
             .number, .string, .boolean, .null_, .undefined_, .this_, .new_target => {},
             .ident => |name| try self.on_ref(name),
+            .args_rest => |ar| try self.walk_expr(ar.source, d + 1),
             .opt_chain => |inner| try self.walk_expr(inner, d + 1),
             .template => |t| for (t.exprs) |e| try self.walk_expr(e, d + 1),
             .array => |elems| for (elems) |e| try self.walk_expr(e, d + 1),
@@ -462,6 +463,7 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         .ident => |name| name_is_arguments(name),
         .number, .string, .boolean, .null_, .undefined_, .this_, .new_target => false,
         .opt_chain => |inner| references_arguments_expr(inner, d + 1),
+        .args_rest => |ar| references_arguments_expr(ar.source, d + 1),
         .template => |t| blk: {
             for (t.exprs) |e| if (try references_arguments_expr(e, d + 1)) break :blk true;
             break :blk false;
@@ -1849,6 +1851,10 @@ const Compiler = struct {
             .array_rest => |ar| {
                 try self.compile_expr(ar.source, depth + 1);
                 try self.emit(.array_rest, ar.start);
+            },
+            .args_rest => |ar| {
+                try self.compile_expr(ar.source, depth + 1);
+                try self.emit(.args_rest, ar.start);
             },
             .obj_rest => |source| {
                 try self.compile_expr(source, depth + 1);

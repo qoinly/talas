@@ -161,8 +161,10 @@ fn b_is_reg(op: ROp) bool {
         .r_call, .r_call_method, .r_new => false,
         .r_jump_if_false, .r_jump_if_true, .r_jump_if_not_nullish, .r_jump_if_nullish => false,
         .r_yield, .r_await => false,
-        // r_array_rest's b is the start index (an immediate); r_obj_rest's b is unused.
-        .r_array_rest, .r_obj_rest, .r_dstr_open, .r_dstr_elem, .r_dstr_rest => false,
+        // r_array_rest's/r_args_rest's b is the start index (an immediate); r_obj_rest's
+        // b is unused.
+        .r_array_rest, .r_args_rest, .r_obj_rest, .r_dstr_open, .r_dstr_elem => false,
+        .r_dstr_rest => false,
         .r_delegate_open, .r_delegate_step, .r_for_in_keys => false,
         .r_iter_step => true,
         .r_arr_push, .r_arr_extend => true,
@@ -1040,6 +1042,12 @@ const RegCompiler = struct {
                 const save = self.free_reg;
                 const s = try self.operand_reg(ar.source, null, depth + 1);
                 try self.emit(.r_array_rest, dst, s, ar.start);
+                self.free_to(save);
+            },
+            .args_rest => |ar| {
+                const save = self.free_reg;
+                const s = try self.operand_reg(ar.source, null, depth + 1);
+                try self.emit(.r_args_rest, dst, s, ar.start);
                 self.free_to(save);
             },
             .obj_rest => |source| {

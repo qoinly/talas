@@ -48,6 +48,11 @@ pub const Expr = union(enum) {
     // `source`'s elements from index `start` onward (source.slice(start)). The parser lowers a
     // pattern to plain AST and emits this for the rest binding's initializer.
     array_rest: *const ArrayRest,
+    // A `...rest` PARAMETER's initializer: a fresh array of the frame's actual
+    // arguments from `start` on. The source is always the `arguments` binding
+    // (the parser desugars the parameter to a prologue var), which also makes
+    // the compiler materialize the arguments object for the frame.
+    args_rest: *const ArrayRest,
     // The rest element of an OBJECT destructuring pattern (`{a, ...r}`): a fresh object holding
     // shallow copies of `source`'s own enumerable properties. The desugaring then deletes the
     // already-bound keys from it, leaving the remaining own enumerable props.

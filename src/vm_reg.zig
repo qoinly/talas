@@ -721,6 +721,21 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_args_rest => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // `...rest` parameter: reg[a] is the frame's arguments OBJECT, b the
+                // start index. The element count is bounded by call_args_max (the
+                // same REAL bound every call obeys), so the buffer never overflows.
+                var buf: [limits.call_args_max]Value = undefined;
+                const src = self.reg[base + i.a];
+                const argc = abstract_ops.arguments_element_slice(&self.heap.atoms, src, &buf);
+                const from = @min(i.b, argc);
+                const arr = try value.new_array_dup(self.heap, buf[from..argc]);
+                self.write(base + i.dst, Value.ref(arr));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_obj_rest => {
                 const i = code[ip];
                 self.fuel -|= 1;

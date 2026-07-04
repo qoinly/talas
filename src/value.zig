@@ -863,6 +863,23 @@ pub fn new_arguments_object(heap: *gc.Heap, args: []const Value) gc.Error!*Objec
 /// element `[a, ...r]` (source.slice(start)). `start` past the end yields an empty array. Each
 /// copied element takes its own ref; on OOM the partial buffer's refs are dropped and freed.
 /// `src` is unchanged.
+/// A fresh Array holding dup'd copies of `vals` (borrowed in) - the rest-parameter
+/// builder over an arguments object's element slice.
+pub fn new_array_dup(heap: *gc.Heap, vals: []const Value) gc.Error!*Array {
+    assert(vals.len <= limits.call_args_max);
+    if (vals.len == 0) return new_array(heap, &.{});
+    const items = try heap.gpa.alloc(Value, vals.len);
+    for (items, vals) |*slot, v| {
+        gc.dup(v);
+        slot.* = v;
+    }
+    return new_array(heap, items) catch |e| {
+        for (items) |v| gc.drop(heap, v);
+        heap.gpa.free(items);
+        return e;
+    };
+}
+
 pub fn array_rest(heap: *gc.Heap, src: *const Array, start: u32) gc.Error!*Array {
     const len: u32 = @intCast(src.items.len);
     const from = @min(start, len);

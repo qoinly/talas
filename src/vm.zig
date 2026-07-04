@@ -694,6 +694,11 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .args_rest => {
+                try self.exec_args_rest(inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .dstr_open => {
                 try self.exec_dstr(.open, 0);
                 inst = self.step(frame);
@@ -2031,6 +2036,20 @@ pub const Vm = struct {
             return error.TypeError;
         }
         const arr = try value.array_rest(self.heap, src.as(value.Array), start);
+        self.push(Value.ref(arr));
+    }
+
+    // `...rest` parameter: pop the frame's arguments OBJECT, push a fresh array of
+    // its elements from `start` on. The element count is bounded by call_args_max
+    // (the same REAL bound every call obeys), so the buffer never overflows.
+    fn exec_args_rest(self: *Vm, start: u32) Error!void {
+        const src = self.pop();
+        defer gc.drop(self.heap, src);
+        assert(start <= limits.call_args_max);
+        var buf: [limits.call_args_max]Value = undefined;
+        const argc = abstract_ops.arguments_element_slice(&self.heap.atoms, src, &buf);
+        const from = @min(start, argc);
+        const arr = try value.new_array_dup(self.heap, buf[from..argc]);
         self.push(Value.ref(arr));
     }
 
