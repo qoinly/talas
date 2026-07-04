@@ -1037,6 +1037,8 @@ fn append_for_in_atom(
     key: u32,
     enumerable: bool,
 ) gc.Error!bool {
+    assert(seen.items.len <= limits.property_count_max);
+    assert(seen.items.len >= keys.items.len);
     if (value.is_symbol_key(key)) return true;
     const name = host.heap.atoms.name(key);
     if (name.len != 0 and name[0] == 0) return true;
@@ -1057,6 +1059,7 @@ fn append_for_in_atom(
 }
 
 fn append_for_in_indices(host: *Host, seen: *KeyList, keys: *KeyList, len: usize) gc.Error!bool {
+    assert(seen.items.len >= keys.items.len); // every visible key was seen first
     if (len > limits.property_count_max) {
         host.throw_error(.range_error, "for-in key count exceeds implementation limit");
         return false;
@@ -1150,6 +1153,7 @@ fn append_for_in_proto(
 }
 
 fn for_in_array(host: *Host, keys: []const u32) gc.Error!Value {
+    assert(keys.len <= limits.property_count_max); // append_for_in_atom's real cap
     if (keys.len == 0) {
         return Value.ref(try value.new_array(host.heap, &.{}));
     }
@@ -1173,6 +1177,7 @@ fn for_in_array(host: *Host, keys: []const u32) gc.Error!Value {
 }
 
 pub fn for_in_keys(host: *Host, source: Value) gc.Error!Value {
+    assert(host.pending_error.is(.undef));
     if (source.is(.undef) or source.is(.nul)) return try for_in_array(host, &.{});
     // The key lists are TRANSIENT: they live on the gpa and free here, never
     // on the run arena - a for-in inside a loop must not consume arena per

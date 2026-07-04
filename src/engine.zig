@@ -455,7 +455,7 @@ pub const Engine = struct {
     /// headline of the REPL `.cost` meter. The budget resets each run and is
     /// decremented per instruction, so this is the budget minus what remains.
     pub fn fuel_used(self: *const Engine) u64 {
-        assert(self.budget <= limits.instruction_budget);
+        assert(self.budget > 0); // a zero budget could never have started a run
         assert(self.tick_fuel <= self.budget);
         return self.budget - self.tick_fuel;
     }

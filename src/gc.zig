@@ -275,6 +275,8 @@ pub const Heap = struct {
         v: Value,
         flags: u8,
     ) !void {
+        assert(flags & value.attr_accessor == 0); // a virtual is always a data property
+        assert(self.next_native_override_order >= 2);
         const key = NativePropKey{ .fn_key = native_key(fn_ptr), .prop = prop };
         dup(v);
         if (self.native_overrides.getPtr(key)) |slot| {

@@ -1236,8 +1236,11 @@ fn assign_sources(host: *Host, target: *Object, args: []const Value) gc.Error!vo
             const keys = abstract_ops.native_enum_keys(host, src.as_native());
             for (keys.props[0..keys.count]) |prop| {
                 const own = host.heap.native_override(src.as_native(), prop).?;
+                // Intern BEFORE the dup, so no fallible step sits between the
+                // dup and the ownership transfer.
+                const atom_id = try prop_atom(host, prop);
                 gc.dup(own.value);
-                target.set(host.heap, try prop_atom(host, prop), own.value) catch |e| {
+                target.set(host.heap, atom_id, own.value) catch |e| {
                     gc.drop(host.heap, own.value);
                     return e;
                 };
@@ -1468,29 +1471,10 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
         return object_return_self(args);
     }
     if (o.is(.native)) {
-        const prop = switch (ck) {
-            .id => null,
-            .name => |name| gc.Heap.native_prop_from_name(name),
-        } orelse return object_return_self(args);
-        if (host.heap.native_override(o.as_native(), prop)) |own| {
-            if (!native_define_override(host, o.as_native(), prop, own, dd)) {
-                host.throw_error(.type_error, "Cannot redefine property");
-                return Value.undef;
-            }
-            return object_return_self(args);
-        }
-        if (!host.heap.native_prop_present(o.as_native(), prop)) {
-            if (!native_define_override(host, o.as_native(), prop, null, dd)) {
-                host.throw_error(.type_error, "Cannot redefine property");
-                return Value.undef;
-            }
-            return object_return_self(args);
-        }
-        if (!native_descriptor_compatible(host, o.as_native(), prop, dd)) {
+        if (!define_on_native(host, o.as_native(), ck, dd)) {
             host.throw_error(.type_error, "Cannot redefine property");
             return Value.undef;
         }
-        host.heap.restore_native_prop(o.as_native(), prop);
         return object_return_self(args);
     }
     // The definable property object behind O: a plain object is itself; a function defines on its
@@ -1512,6 +1496,33 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
         return Value.undef;
     }
     return object_return_self(args);
+}
+
+// Object.defineProperty on a NATIVE function: a live override redefines under
+// its own flags; a tombstoned or never-registered virtual defines fresh; a
+// still-virtual name/length only accepts a descriptor compatible with the
+// default virtual shape (then restores it). Reports success; the caller
+// throws on false. A non-virtual key on a native is a silent no-op (true).
+fn define_on_native(
+    host: *Host,
+    fn_ptr: value.NativeFn,
+    ck: CoercedKey,
+    dd: common.DataDescriptor,
+) bool {
+    assert(host.pending_error.is(.undef));
+    const prop = switch (ck) {
+        .id => null,
+        .name => |name| gc.Heap.native_prop_from_name(name),
+    } orelse return true;
+    if (host.heap.native_override(fn_ptr, prop)) |own| {
+        return native_define_override(host, fn_ptr, prop, own, dd);
+    }
+    if (!host.heap.native_prop_present(fn_ptr, prop)) {
+        return native_define_override(host, fn_ptr, prop, null, dd);
+    }
+    if (!native_descriptor_compatible(host, fn_ptr, prop, dd)) return false;
+    host.heap.restore_native_prop(fn_ptr, prop);
+    return true;
 }
 
 // ToPropertyDescriptor's well-formedness checks for the accessor case: a descriptor that

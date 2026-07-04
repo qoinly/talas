@@ -139,7 +139,7 @@ pub const Token = struct {
 
     pub fn regex_flags(self: Token) []const u8 {
         assert(self.kind == .regex);
-        assert(self.flags_len <= regex_flags_max);
+        assert(self.text.len > 0 or self.flags_len == 0); // an empty regex has no flags
         return (self.text.ptr + self.text.len + 1)[0..self.flags_len];
     }
 };
@@ -1275,7 +1275,7 @@ test "tokenize accepts non-ascii identifier bytes" {
     try std.testing.expectEqualStrings("\xe2\x84\x98", tokens[5].text);
 }
 
-test "tokenize regex literals without stealing division" {
+test "tokenize regex literals with flags escapes and division chains" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1294,6 +1294,12 @@ test "tokenize regex literals without stealing division" {
     const want_div = [_]TokenKind{ .ident, .slash, .number, .slash, .ident, .eof };
     try std.testing.expectEqual(want_div.len, div.len);
     for (want_div, 0..) |kind, i| try std.testing.expectEqual(kind, div[i].kind);
+}
+
+test "tokenize regex after control heads blocks and declarations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
 
     const after_head = try tokenize(a, "if (ok) /x/.test(s); ({}) / 2;");
     const want_after_head = [_]TokenKind{
@@ -1327,6 +1333,12 @@ test "tokenize regex literals without stealing division" {
     for (want_after_decl, 0..) |kind, i| {
         try std.testing.expectEqual(kind, after_decl[i].kind);
     }
+}
+
+test "tokenize regex around expression bodies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
 
     const expr_bodies = try tokenize(a, "var f = function(){} / 2; var C = class C{} / 3;");
     const want_expr_bodies = [_]TokenKind{
@@ -1371,6 +1383,12 @@ test "tokenize regex literals without stealing division" {
     for (want_nested_before_body, 0..) |kind, i| {
         try std.testing.expectEqual(kind, nested_before_body[i].kind);
     }
+}
+
+test "tokenize regex around nested braces and params" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
 
     const nested_class = try tokenize(a, "class C extends (class {}) {} /x/.test(s);");
     const want_nested_class = [_]TokenKind{
