@@ -337,51 +337,52 @@ fn collect_own_stmt(arena: std.mem.Allocator, stmt: ast.Stmt, out: *NameSet, d: 
 /// expression of an arrow's expression body (null for a block body). Both compilers call this so
 /// the two backends box identically. The result is arena-allocated.
 /// Whether any lexical (non-var, non-synthetic) declaration sits inside a
-/// SCOPED block - the only case the root compiler needs boxing analysis for.
+/// SCOPED region - the only case the root compiler needs boxing analysis
+/// for. `in_scope` carries scoped-ness THROUGH the parser's transparent
+/// wrappers (a multi-declarator or destructuring list inside a block still
+/// belongs to that block's scope).
 pub fn has_block_lets(stmts: []const ast.Stmt, d: u32) Error!bool {
+    return has_block_lets_in(stmts, d, false);
+}
+
+fn has_block_lets_in(stmts: []const ast.Stmt, d: u32, in_scope: bool) Error!bool {
     if (d >= limits.parse_depth_max) return error.NestingTooDeep;
-    for (stmts) |stmt| if (try stmt_has_block_lets(stmt, d)) return true;
+    for (stmts) |stmt| if (try stmt_has_block_lets(stmt, d, in_scope)) return true;
     return false;
 }
 
-fn stmt_has_block_lets(stmt: ast.Stmt, d: u32) Error!bool {
+fn stmt_has_block_lets(stmt: ast.Stmt, d: u32, in_scope: bool) Error!bool {
     if (d >= limits.parse_depth_max) return error.NestingTooDeep;
     return switch (stmt) {
-        .block => |b| blk: {
-            if (b.scoped) {
-                for (b.stmts) |s| switch (s) {
-                    .var_decl => |dd| if (!dd.is_var and !dd.is_synthetic) break :blk true,
-                    else => {},
-                };
-            }
-            break :blk try has_block_lets(b.stmts, d + 1);
-        },
-        .while_ => |w| try stmt_has_block_lets(w.body.*, d + 1),
-        .do_while => |dw| try stmt_has_block_lets(dw.body.*, d + 1),
+        .var_decl => |dd| in_scope and !dd.is_var and !dd.is_synthetic,
+        .block => |b| try has_block_lets_in(b.stmts, d + 1, in_scope or b.scoped),
+        .while_ => |w| try stmt_has_block_lets(w.body.*, d + 1, in_scope),
+        .do_while => |dw| try stmt_has_block_lets(dw.body.*, d + 1, in_scope),
         .for_ => |f| blk: {
-            if (f.init) |i| switch (i.*) {
-                .var_decl => |dd| if (!dd.is_var and !dd.is_synthetic) break :blk true,
-                else => {},
-            };
-            break :blk try stmt_has_block_lets(f.body.*, d + 1);
+            if (f.init) |i| if (try stmt_has_block_lets(i.*, d + 1, true)) break :blk true;
+            break :blk try stmt_has_block_lets(f.body.*, d + 1, in_scope);
         },
         .if_ => |i| blk: {
-            if (try stmt_has_block_lets(i.then.*, d + 1)) break :blk true;
-            if (i.else_) |e| break :blk try stmt_has_block_lets(e.*, d + 1);
+            if (try stmt_has_block_lets(i.then.*, d + 1, in_scope)) break :blk true;
+            if (i.else_) |e| break :blk try stmt_has_block_lets(e.*, d + 1, in_scope);
             break :blk false;
         },
         .try_ => |t| blk: {
-            if (try has_block_lets(t.block, d + 1)) break :blk true;
-            if (t.catch_block) |cb| if (try has_block_lets(cb, d + 1)) break :blk true;
-            if (t.finally_block) |fb| break :blk try has_block_lets(fb, d + 1);
+            if (try has_block_lets_in(t.block, d + 1, in_scope)) break :blk true;
+            if (t.catch_block) |cb| {
+                if (try has_block_lets_in(cb, d + 1, in_scope)) break :blk true;
+            }
+            if (t.finally_block) |fb| break :blk try has_block_lets_in(fb, d + 1, in_scope);
             break :blk false;
         },
         .switch_ => |sw| blk: {
-            for (sw.cases) |case| if (try has_block_lets(case.body, d + 1)) break :blk true;
+            for (sw.cases) |case| {
+                if (try has_block_lets_in(case.body, d + 1, in_scope)) break :blk true;
+            }
             break :blk false;
         },
-        .label => |l| try stmt_has_block_lets(l.body.*, d + 1),
-        .var_decl, .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => false,
+        .label => |l| try stmt_has_block_lets(l.body.*, d + 1, in_scope),
+        .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => false,
     };
 }
 

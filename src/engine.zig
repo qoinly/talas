@@ -5498,6 +5498,16 @@ test "multi declarator and destructured lets scope like single ones" {
         .{ "var a = 100; { let a = 1, b = 2; } String(a)", "100" },
         .{ "var a = 100; var r = ''; { let a = 1, b = 2; r = '' + a + b; } r + a", "12100" },
         .{ "var a = 100; { let [a, b] = [1, 2]; } String(a)", "100" },
+        .{
+            "var r = ''; { let a = 1, b = 2; function g() { a = a + 1; return a; }" ++
+                " r = '' + g() + g() + b; } r",
+            "232",
+        },
+        .{
+            "var r = ''; { let [a] = [5]; function g() { a = a + 1; return a; }" ++
+                " r = String(g()); } r",
+            "6",
+        },
         .{ "var r = ''; { const { x } = { x: 7 }; r = String(x); } r", "7" },
         .{
             "for (let i = 0, j = 10; i < j; i = i + 1, j = j - 1) {}" ++
@@ -5521,6 +5531,11 @@ test "array bounds are loud through every growth surface" {
             "RangeError:1",
         },
         .{ "var a = [1]; a.length = 300; String(a.length)", "300" },
+        .{
+            "var r = 'no'; try { new Array(60000).concat(new Array(60000)); }" ++
+                " catch (e) { r = e.name; } r",
+            "RangeError",
+        },
         .{
             "var a = new Array(65530); var r = 'no';" ++
                 " try { for (var i = 0; i < 10; i = i + 1) a.push(1); }" ++

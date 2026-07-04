@@ -932,7 +932,10 @@ fn array_concat(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const arr = recv.val.as(Array);
     var total = arr.items.len;
     for (args) |a| total += if (a.is(.array)) a.as(Array).items.len else 1;
-    if (total > limits.array_len_max) return Value.undef;
+    if (total > limits.array_len_max) {
+        host.throw_error(.range_error, "array length exceeds the implementation limit");
+        return Value.undef;
+    }
     if (total == 0) return empty_array(host.heap);
     const out = host.heap.gpa.alloc(Value, total) catch return Value.undef;
     var idx: usize = 0;
@@ -2194,7 +2197,8 @@ fn define_getter(
 // The callable `Array(...)` / `new Array(...)` handler. A single numeric argument is a length:
 // a fresh array of that many undefined holes. A length that is negative, fractional, or beyond
 // the 2^32-1 array bound is the spec's RangeError (staged on the host throw channel); a length
-// within the spec bound but past this engine's cap is ALSO a RangeError - a loud real bound. Any other argument list becomes the element list, each
+// within the spec bound but past this engine's cap is ALSO a RangeError - a
+// loud real bound. Any other argument list becomes the element list, each
 // element dup'd in. `new Array(n)` and `Array(n)` behave identically.
 fn js_array(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
@@ -2232,7 +2236,10 @@ fn js_array(ctx: *anyopaque, _: Value, args: []const Value) Value {
 // is one element, not a length). Each argument is dup'd into its slot.
 fn js_array_of(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    if (args.len > limits.array_len_max) return Value.undef;
+    if (args.len > limits.array_len_max) {
+        host.throw_error(.range_error, "array length exceeds the implementation limit");
+        return Value.undef;
+    }
     if (args.len == 0) return empty_array(host.heap);
     const items = host.heap.gpa.alloc(Value, args.len) catch return Value.undef;
     for (args, 0..) |a, i| {
