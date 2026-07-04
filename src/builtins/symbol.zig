@@ -57,8 +57,9 @@ fn js_symbol(ctx: *anyopaque, _: Value, args: []const Value) Value {
 
 // Symbol.for(key): the registry's symbol for `key`, registering a fresh one on first use, so
 // Symbol.for(k) === Symbol.for(k). The key is ToString-coerced through the shared sec.7.1.17
-// abstract op (an object runs its user toString/valueOf, a throwing one propagates); a Symbol key
-// is the spec's ToString TypeError, guarded explicitly (the abstract op renders it as text until F4).
+// abstract op (an object runs its user toString/valueOf, a throwing one propagates); a Symbol
+// key is the spec's ToString TypeError, guarded explicitly (the abstract op renders it as text
+// until F4).
 fn symbol_for(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const key_arg = arg_at(args, 0);
@@ -240,7 +241,8 @@ test "Symbol: well-known values and prototype methods match the oracle on both b
         // distinct Symbol() calls are never equal; the registry gives Symbol.for a stable identity.
         .{ "String(Symbol(\"a\") === Symbol(\"a\"))", "false" },
         .{ "String(Symbol.for(\"a\") === Symbol.for(\"a\"))", "true" },
-        .{ "String(Symbol.for(1) === Symbol.for(\"1\"))", "true" }, // the key is coerced to a string
+        // the key is coerced to a string
+        .{ "String(Symbol.for(1) === Symbol.for(\"1\"))", "true" },
         // keyFor returns the registry key for a registered symbol, undefined otherwise.
         .{ "Symbol.keyFor(Symbol.for(\"kf\"))", "kf" },
         .{ "String(Symbol.keyFor(Symbol(\"x\")))", "undefined" }, // not a registry symbol
@@ -265,14 +267,33 @@ test "Symbol: the spec throw cases surface as catchable errors on both backends"
         .{ "var r=''; try { new Symbol() } catch(e){ r = e.name } r", "TypeError" },
         .{ "var r=''; try { new Symbol(\"d\") } catch(e){ r = e.name } r", "TypeError" },
         // a prototype method on a non-Symbol `this` -> TypeError.
-        .{ "var r=''; try { Symbol.prototype.toString.call({}) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Symbol.prototype.valueOf.call(5) } catch(e){ r = e.name } r", "TypeError" },
-        .{ "var r=''; try { Symbol.prototype.description.call(\"x\") } catch(e){ r = e.name } r", "TypeError" },
+        .{
+            "var r=''; try { Symbol.prototype.toString.call({}) } catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Symbol.prototype.valueOf.call(5) } catch(e){ r = e.name } r",
+            "TypeError",
+        },
+        .{
+            "var r=''; try { Symbol.prototype.description.call(\"x\") } catch(e){ r = e.name } r",
+            "TypeError",
+        },
         // genuine instances, not just name matches.
-        .{ "var r=false; try { Symbol.keyFor(1) } catch(e){ r = e instanceof TypeError } String(r)", "true" },
-        .{ "var r=false; try { new Symbol() } catch(e){ r = e instanceof TypeError } String(r)", "true" },
+        .{
+            "var r=false; try { Symbol.keyFor(1) } catch(e){ r = e instanceof TypeError }" ++
+                " String(r)",
+            "true",
+        },
+        .{
+            "var r=false; try { new Symbol() } catch(e){ r = e instanceof TypeError } String(r)",
+            "true",
+        },
         // valid receivers still work (no throw shadows them).
-        .{ "var r=''; try { r = Symbol.keyFor(Symbol.for(\"kf2\")) } catch(e){ r = e.name } r", "kf2" },
+        .{
+            "var r=''; try { r = Symbol.keyFor(Symbol.for(\"kf2\")) } catch(e){ r = e.name } r",
+            "kf2",
+        },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

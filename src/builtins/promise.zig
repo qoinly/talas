@@ -187,7 +187,8 @@ fn promise_finally(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const p = this_promise_or_throw(host, this) orelse return Value.undef;
     const on_finally = callable_or_undef(host, arg_at(args, 0));
-    const result = job.then(host.heap, host.jobs, p, on_finally, on_finally) catch return Value.undef;
+    const result = job.then(host.heap, host.jobs, p, on_finally, on_finally) catch
+        return Value.undef;
     return Value.ref(result);
 }
 
@@ -438,7 +439,8 @@ test "Promise: the synchronous shape battery matches the oracle on both backends
     const ta = std.testing.allocator;
     // Every case leaves NO pending job and NO unhandled rejection (a settled promise with no
     // reaction, a pass-through Promise.resolve, a synchronous throw, or pure shape reads), so
-    // expect_str_method's heap-baseline follow-up run holds. Both backends must agree byte-for-byte.
+    // expect_str_method's heap-baseline follow-up run holds. Both backends must agree
+    // byte-for-byte.
     const cases = [_][2][]const u8{
         // constructor arity / name (built-in data attributes).
         .{ "String(Promise.length)", "1" },
@@ -470,11 +472,27 @@ test "Promise: the synchronous shape battery matches the oracle on both backends
         .{ "String(Promise.all([]) instanceof Promise)", "true" },
         .{ "String(Promise.race([]) instanceof Promise)", "true" },
         // the executor not being callable is a TypeError; a foreign `then` receiver too.
-        .{ "var c=false; try { new Promise(1) } catch(e){ c = e instanceof TypeError } String(c)", "true" },
-        .{ "var c=false; try { new Promise('x') } catch(e){ c = e instanceof TypeError } String(c)", "true" },
-        .{ "var c=false; try { Promise.prototype.then.call({}, function(){}) } catch(e){ c = e instanceof TypeError } String(c)", "true" },
-        // the combinators reject a non-array argument as a TypeError (generic iterables out of subset).
-        .{ "var c=false; try { Promise.all(1) } catch(e){ c = e instanceof TypeError } String(c)", "true" },
+        .{
+            "var c=false; try { new Promise(1) } catch(e){ c = e instanceof TypeError } String(c)",
+            "true",
+        },
+        .{
+            "var c=false; try { new Promise('x') } catch(e){ c = e instanceof TypeError }" ++
+                " String(c)",
+            "true",
+        },
+        .{
+            "var c=false; try { Promise.prototype.then.call({}, function(){}) }" ++
+                " catch(e){ c = e instanceof TypeError } String(c)",
+            "true",
+        },
+        // the combinators reject a non-array argument as a TypeError (generic iterables out
+        // of subset).
+        .{
+            "var c=false; try { Promise.all(1) } catch(e){ c = e instanceof TypeError }" ++
+                " String(c)",
+            "true",
+        },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
@@ -489,24 +507,39 @@ test "Promise: settlement, chaining, and combinators drain to the right values o
     // a then-chain threads the value through successive microtasks.
     try expect_drain(
         ta,
-        "Promise.resolve(1).then(function(v){ return v + 1; }).then(function(v){ console.log(v); });",
+        "Promise.resolve(1).then(function(v){ return v + 1; })" ++
+            ".then(function(v){ console.log(v); });",
         &.{"2"},
     );
     // a non-callable onFulfilled is a pass-through; the later catch sees the original rejection.
-    try expect_drain(ta, "Promise.reject(4).then(5).catch(function(e){ console.log(e); });", &.{"4"});
+    try expect_drain(
+        ta,
+        "Promise.reject(4).then(5).catch(function(e){ console.log(e); });",
+        &.{"4"},
+    );
     // new Promise settled from the executor, both paths.
-    try expect_drain(ta, "new Promise(function(res){ res(42); }).then(function(v){ console.log(v); });", &.{"42"});
-    try expect_drain(ta, "new Promise(function(res, rej){ rej('bad'); }).catch(function(e){ console.log(e); });", &.{"bad"});
+    try expect_drain(
+        ta,
+        "new Promise(function(res){ res(42); }).then(function(v){ console.log(v); });",
+        &.{"42"},
+    );
+    try expect_drain(
+        ta,
+        "new Promise(function(res, rej){ rej('bad'); }).catch(function(e){ console.log(e); });",
+        &.{"bad"},
+    );
     // resolve adopting a promise: the inner value flows through.
     try expect_drain(
         ta,
-        "new Promise(function(res){ res(Promise.resolve(9)); }).then(function(v){ console.log(v); });",
+        "new Promise(function(res){ res(Promise.resolve(9)); })" ++
+            ".then(function(v){ console.log(v); });",
         &.{"9"},
     );
     // Promise.all over promises and over plain values (each Promise.resolve'd).
     try expect_drain(
         ta,
-        "Promise.all([Promise.resolve(1), Promise.resolve(2)]).then(function(a){ console.log(a[0] + a[1]); });",
+        "Promise.all([Promise.resolve(1), Promise.resolve(2)])" ++
+            ".then(function(a){ console.log(a[0] + a[1]); });",
         &.{"3"},
     );
     try expect_drain(
@@ -517,23 +550,28 @@ test "Promise: settlement, chaining, and combinators drain to the right values o
     // all rejects on the first rejection.
     try expect_drain(
         ta,
-        "Promise.all([Promise.resolve(1), Promise.reject('x')]).catch(function(e){ console.log(e); });",
+        "Promise.all([Promise.resolve(1), Promise.reject('x')])" ++
+            ".catch(function(e){ console.log(e); });",
         &.{"x"},
     );
-    // race settles with the first input; allSettled reports each status; any takes the first fulfill.
+    // race settles with the first input; allSettled reports each status; any takes the
+    // first fulfill.
     try expect_drain(
         ta,
-        "Promise.race([Promise.resolve(10), Promise.resolve(20)]).then(function(v){ console.log(v); });",
+        "Promise.race([Promise.resolve(10), Promise.resolve(20)])" ++
+            ".then(function(v){ console.log(v); });",
         &.{"10"},
     );
     try expect_drain(
         ta,
-        "Promise.allSettled([Promise.resolve(1), Promise.reject(2)]).then(function(a){ console.log(a[0].status + a[1].status); });",
+        "Promise.allSettled([Promise.resolve(1), Promise.reject(2)])" ++
+            ".then(function(a){ console.log(a[0].status + a[1].status); });",
         &.{"fulfilledrejected"},
     );
     try expect_drain(
         ta,
-        "Promise.any([Promise.reject(1), Promise.resolve(2)]).then(function(v){ console.log(v); });",
+        "Promise.any([Promise.reject(1), Promise.resolve(2)])" ++
+            ".then(function(v){ console.log(v); });",
         &.{"2"},
     );
 }
