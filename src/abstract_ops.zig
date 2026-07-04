@@ -526,7 +526,10 @@ fn copy_enumerable_slots(
 ) void {
     const n = src.shape.prop_count;
     assert(n <= limits.property_count_max);
-    const keys = host.arena.alloc(u32, n) catch return;
+    // Transient snapshot on the gpa, freed here: spread inside a loop must
+    // not consume run-arena memory per iteration.
+    const keys = host.heap.gpa.alloc(u32, n) catch return;
+    defer host.heap.gpa.free(keys);
     const count = value.own_enum_atoms(src, keys);
     var i: u32 = 0;
     while (i < count) : (i += 1) {
@@ -996,14 +999,14 @@ fn append_for_in_atom(
         host.throw_error(.range_error, "for-in key count exceeds implementation limit");
         return false;
     }
-    seen.append(host.arena, key) catch return error.OutOfMemory;
+    seen.append(host.heap.gpa, key) catch return error.OutOfMemory;
     if (!enumerable) return true;
     assert(keys.items.len <= seen.items.len);
     if (keys.items.len >= limits.property_count_max) {
         host.throw_error(.range_error, "for-in key count exceeds implementation limit");
         return false;
     }
-    keys.append(host.arena, key) catch return error.OutOfMemory;
+    keys.append(host.heap.gpa, key) catch return error.OutOfMemory;
     return true;
 }
 
@@ -1031,10 +1034,13 @@ fn append_for_in_object(
     const n = obj.shape.prop_count;
     assert(n <= limits.property_count_max);
     if (n == 0) return true;
-    const scratch = host.arena.alloc(u32, n) catch return error.OutOfMemory;
-    const flags = host.arena.alloc(u8, n) catch return error.OutOfMemory;
+    const scratch = host.heap.gpa.alloc(u32, n) catch return error.OutOfMemory;
+    defer host.heap.gpa.free(scratch);
+    const flags = host.heap.gpa.alloc(u8, n) catch return error.OutOfMemory;
+    defer host.heap.gpa.free(flags);
     const raw = value.own_atoms_flags(obj, scratch, flags);
-    const entries = host.arena.alloc(KeyFlag, raw) catch return error.OutOfMemory;
+    const entries = host.heap.gpa.alloc(KeyFlag, raw) catch return error.OutOfMemory;
+    defer host.heap.gpa.free(entries);
     var count: u32 = 0;
     for (scratch[0..raw], flags[0..raw]) |atom, attr| {
         if (value.is_symbol_key(atom)) continue;
@@ -1122,8 +1128,13 @@ fn for_in_array(host: *Host, keys: []const u32) gc.Error!Value {
 
 pub fn for_in_keys(host: *Host, source: Value) gc.Error!Value {
     if (source.is(.undef) or source.is(.nul)) return try for_in_array(host, &.{});
+    // The key lists are TRANSIENT: they live on the gpa and free here, never
+    // on the run arena - a for-in inside a loop must not consume arena per
+    // iteration (the leak this replaces exhausted 4MB in ~20k iterations).
     var seen: KeyList = .empty;
+    defer seen.deinit(host.heap.gpa);
     var keys: KeyList = .empty;
+    defer keys.deinit(host.heap.gpa);
     if (source.is(.array)) {
         const len = source.as(value.Array).items.len;
         if (!try append_for_in_indices(host, &seen, &keys, len)) return Value.undef;
