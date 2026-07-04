@@ -35,7 +35,7 @@ const box_pass = @import("compiler.zig");
 const RInst = bc.RInst;
 const ROp = bc.ROp;
 const LabeledJump = struct { name: []const u8, index: u32 };
-const LabelRegion = struct { name: []const u8, is_loop: bool };
+const LabelRegion = struct { name: []const u8, is_loop: bool, try_depth: u32 };
 
 pub const Error = error{
     TooManyConstants,
@@ -247,6 +247,11 @@ const RegCompiler = struct {
     // `continue` outside one is a syntax error.
     continue_sites: std.ArrayList(u32) = .empty,
     continue_depth: u32 = 0,
+    // The try depth at the innermost breakable region / loop entry: a
+    // break/continue that jumps OUT of try regions must discard their armed
+    // handlers on the way (the difference from try_depth counts them).
+    break_try_depth: u32 = 0,
+    loop_try_depth: u32 = 0,
     labels: std.ArrayList(LabelRegion) = .empty,
     labeled_break_sites: std.ArrayList(LabeledJump) = .empty,
     labeled_continue_sites: std.ArrayList(LabeledJump) = .empty,
@@ -1826,7 +1831,8 @@ const RegCompiler = struct {
             .label => |label| try self.compile_label(label, depth),
             .break_ => |label| {
                 if (label) |name| {
-                    _ = self.find_label(name) orelse return error.IllegalBreak;
+                    const target = self.find_label(name) orelse return error.IllegalBreak;
+                    try self.pop_crossed_trys(target.try_depth);
                     const j = try self.emit_jump_uncond();
                     try self.labeled_break_sites.append(self.arena, .{ .name = name, .index = j });
                     return;
@@ -1834,6 +1840,7 @@ const RegCompiler = struct {
                 // A break outside any switch/loop is a syntax error; else emit a forward jump
                 // (target patched to the enclosing region's end) and record it.
                 if (self.break_depth == 0) return error.IllegalBreak;
+                try self.pop_crossed_trys(self.break_try_depth);
                 const j = try self.emit_jump_uncond();
                 try self.break_sites.append(self.arena, j);
             },
@@ -1841,6 +1848,7 @@ const RegCompiler = struct {
                 if (label) |name| {
                     const target = self.find_label(name) orelse return error.IllegalContinue;
                     if (!target.is_loop) return error.IllegalContinue;
+                    try self.pop_crossed_trys(target.try_depth);
                     const j = try self.emit_jump_uncond();
                     try self.labeled_continue_sites.append(
                         self.arena,
@@ -1851,10 +1859,20 @@ const RegCompiler = struct {
                 // A continue outside any loop is a syntax error; else emit a jump recorded for
                 // the nearest enclosing loop to patch to its continue target.
                 if (self.continue_depth == 0) return error.IllegalContinue;
+                try self.pop_crossed_trys(self.loop_try_depth);
                 const j = try self.emit_jump_uncond();
                 try self.continue_sites.append(self.arena, j);
             },
         }
+    }
+
+    // A jump that exits try regions leaves their handlers armed unless each is
+    // discarded here; a leaked handler makes a DEAD catch swallow a later
+    // unrelated throw (the pre-existing leak the labeled jumps widened).
+    fn pop_crossed_trys(self: *RegCompiler, target_try_depth: u32) Error!void {
+        assert(self.try_depth >= target_try_depth);
+        var crossed = self.try_depth - target_try_depth;
+        while (crossed > 0) : (crossed -= 1) try self.emit(.r_pop_handler, 0, 0, 0);
     }
 
     fn find_label(self: *const RegCompiler, name: []const u8) ?LabelRegion {
@@ -1874,6 +1892,7 @@ const RegCompiler = struct {
         try self.labels.append(self.arena, .{
             .name = label.name,
             .is_loop = label.is_loop,
+            .try_depth = self.try_depth,
         });
         const saved_next_loop_label = self.next_loop_label;
         if (label.is_loop) self.next_loop_label = label.name;
@@ -1959,12 +1978,15 @@ const RegCompiler = struct {
         const default_jump = try self.emit_jump_uncond();
         const break_base = self.break_sites.items.len;
         self.break_depth += 1;
+        const break_try_save = self.break_try_depth;
+        self.break_try_depth = self.try_depth;
         for (sw.cases, 0..) |case, i| {
             if (case.test_ != null) self.patch_jump_cond(body_targets[i]); // cond -> field b
             if (sw.default_index) |dd| if (dd == i) self.patch_jump_uncond(default_jump);
             for (case.body) |s| try self.compile_stmt(s, depth + 1);
         }
         self.break_depth -= 1;
+        self.break_try_depth = break_try_save;
         if (sw.default_index == null) self.patch_jump_uncond(default_jump);
         // Patch every break in this switch's bodies to here (uncond -> field a), then forget
         // them - they belong to this switch only.
@@ -2082,15 +2104,26 @@ const RegCompiler = struct {
     // exit_loop patches this loop's break sites to the loop end and its continue sites to the
     // continue target, then trims both back. A nested loop/switch claims its own base, so each
     // region patches only its own sites (LIFO).
-    const LoopRegion = struct { break_base: usize, continue_base: usize };
+    const LoopRegion = struct {
+        break_base: usize,
+        continue_base: usize,
+        break_try_save: u32,
+        loop_try_save: u32,
+    };
 
     fn enter_loop(self: *RegCompiler) LoopRegion {
         const region: LoopRegion = .{
             .break_base = self.break_sites.items.len,
             .continue_base = self.continue_sites.items.len,
+            .break_try_save = self.break_try_depth,
+            .loop_try_save = self.loop_try_depth,
         };
         self.break_depth += 1;
         self.continue_depth += 1;
+        // Crossed trys measure from HERE (no try of an OUTER region sits
+        // between this loop and a break/continue in it).
+        self.break_try_depth = self.try_depth;
+        self.loop_try_depth = self.try_depth;
         return region;
     }
 
@@ -2100,6 +2133,8 @@ const RegCompiler = struct {
     fn exit_loop(self: *RegCompiler, region: LoopRegion, continue_target: u32) void {
         self.break_depth -= 1;
         self.continue_depth -= 1;
+        self.break_try_depth = region.break_try_save;
+        self.loop_try_depth = region.loop_try_save;
         for (self.continue_sites.items[region.continue_base..]) |j| {
             self.patch_jump_uncond_to(j, continue_target);
         }

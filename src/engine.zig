@@ -5277,3 +5277,37 @@ test "classes: super member reads and calls through the home object" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "jumps exiting a try region discard its armed handler on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var r = 'none'; a: { try { break a; } catch (e) { r = 'dead'; } }" ++
+                " try { throw 'X'; } catch (e) { r = e; } r",
+            "X",
+        },
+        .{
+            "var n = 0; for (var i = 0; i < 2000; i = i + 1) { try { continue; }" ++
+                " catch (e) { n = -1; } } String(n === 0)",
+            "true",
+        },
+        .{
+            "var r = 'none'; a: { try { try { break a; } catch (e) { r = 'w1'; } }" ++
+                " catch (e) { r = 'w2'; } } try { throw 'Y'; } catch (e) { r = e; } r",
+            "Y",
+        },
+        .{
+            "var hit = ''; x: for (var i = 0; i < 2; i = i + 1) { switch (i) {" ++
+                " case 0: try { continue x; } catch (e) { hit = 'w'; } } }" ++
+                " hit + String(i)",
+            "2",
+        },
+        .{
+            "var r = ''; out: for (var i = 0; i < 3; i = i + 1) {" ++
+                " try { if (i === 1) break out; } catch (e) { r = 'w'; } }" ++
+                " try { throw 'Z'; } catch (e) { r = e; } r + String(i)",
+            "Z1",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
