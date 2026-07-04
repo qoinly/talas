@@ -1944,6 +1944,10 @@ const Parser = struct {
                     _ = try self.expect(.rbracket);
                     expr = try self.new_expr(.{ .index = .{ .object = expr, .key = key } });
                 },
+                // A template directly after an expression is a TAGGED template (the
+                // spec never inserts a semicolon before one). Unsupported: reject
+                // loudly here rather than silently splitting into two statements.
+                .template_full, .template_head => return error.UnexpectedToken,
                 else => break,
             }
         }
@@ -2529,6 +2533,9 @@ const Parser = struct {
         return switch (token.kind) {
             .number => self.new_expr(.{ .number = token.number }),
             .string => self.new_expr(.{ .string = token.text }),
+            // A substitution-free template is just its cooked chunk.
+            .template_full => self.new_expr(.{ .string = token.text }),
+            .template_head => self.parse_template(token, depth),
             .regex => try self.parse_regex_literal(token),
             .kw_true => self.new_expr(.{ .boolean = true }),
             .kw_false => self.new_expr(.{ .boolean = false }),
@@ -2605,6 +2612,28 @@ const Parser = struct {
                 break :blk if (token.kind == .eof) error.UnexpectedEof else error.UnexpectedToken;
             },
         };
+    }
+
+    // `a${e1}b${e2}c`: cooked chunks around full-Expression substitutions. The head
+    // chunk arrived as `head`; the lexer emits a middle/tail chunk at each balanced
+    // `}`, so the loop alternates expression -> chunk until the tail closes.
+    fn parse_template(self: *Parser, head: Token, depth: u32) Error!*ast.Expr {
+        assert(head.kind == .template_head);
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        var strings: std.ArrayList([]const u8) = .empty;
+        var exprs: std.ArrayList(*ast.Expr) = .empty;
+        try strings.append(self.arena, head.text);
+        while (true) {
+            try exprs.append(self.arena, try self.parse_sequence(depth + 1));
+            const chunk = self.advance();
+            try strings.append(self.arena, chunk.text);
+            if (chunk.kind == .template_tail) break;
+            if (chunk.kind != .template_middle) return error.UnexpectedToken;
+        }
+        assert(strings.items.len == exprs.items.len + 1);
+        const t = try self.arena.create(ast.Expr.Template);
+        t.* = .{ .strings = strings.items, .exprs = exprs.items };
+        return self.new_expr(.{ .template = t });
     }
 
     fn parse_regex_literal(self: *Parser, token: Token) Error!*ast.Expr {

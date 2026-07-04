@@ -11,6 +11,9 @@ pub const Error = error{
     // "incomplete, ask for more" rather than a syntax error.
     UnexpectedEof,
     TooManyTokens,
+    // Template interpolations nested past the lexer's bounded `${` stack - a REAL
+    // check (the parser reports the same name for its own nesting cap).
+    NestingTooDeep,
     OutOfMemory,
 };
 
@@ -24,6 +27,12 @@ pub const TokenKind = enum {
     private_name,
     number,
     string,
+    // Template literal chunks, emitted by the mode-aware scanner: `t` (full),
+    // `t${ (head), }t${ (middle), }t` (tail). The text is the COOKED chunk.
+    template_full,
+    template_head,
+    template_middle,
+    template_tail,
     kw_var,
     kw_while,
     kw_for,
@@ -179,6 +188,11 @@ const Lexer = struct {
     brace_depth: u32 = 0,
     pending_bodies: [limits.parse_depth_max]PendingBody = undefined,
     pending_body_count: u32 = 0,
+    // Open template literals awaiting their next chunk: each entry is the brace
+    // depth at its `${`, so the matching `}` resumes template scanning instead of
+    // closing a block. Overflow is a REAL error (push_template), not a wrap.
+    template_braces: [limits.parse_depth_max]u32 = undefined,
+    template_depth: u32 = 0,
     pending_async_decl: ?bool = null,
     pending_function_decl: ?bool = null,
 
@@ -266,7 +280,18 @@ const Lexer = struct {
             '[' => return self.punct(.lbracket),
             ']' => return self.punct(.rbracket),
             '{' => return self.punct(.lbrace),
-            '}' => return self.punct(.rbrace),
+            '}' => {
+                // Inside an open `${ }` whose inner braces are balanced, the `}`
+                // resumes the suspended template instead of closing a block.
+                if (self.template_depth > 0 and
+                    self.template_braces[self.template_depth - 1] == self.brace_depth)
+                {
+                    self.template_depth -= 1;
+                    self.pos += 1;
+                    return self.read_template_chunk(false);
+                }
+                return self.punct(.rbrace);
+            },
             ',' => return self.punct(.comma),
             ';' => return self.punct(.semicolon),
             '?' => return self.read_question(),
@@ -279,6 +304,7 @@ const Lexer = struct {
             '>' => return self.read_gt(),
             '!' => return self.read_bang(),
             '"', '\'' => return self.read_string(c),
+            '`' => return self.read_template_chunk(true),
             '#' => return self.read_private(),
             else => {},
         }
@@ -509,6 +535,80 @@ const Lexer = struct {
         return self.read_op_eq(.pipe, .pipe_eq);
     }
 
+    // A template literal chunk: from just past the opening backtick (or the `}` that
+    // resumed an interpolation) to the closing backtick (full/tail) or the next `${`
+    // (head/middle). Cooked like a string (escapes decode); a literal <CR>/<CRLF>
+    // normalizes to <LF> per spec. The raw form is not kept - tagged templates,
+    // the only consumer of raw chunks, reject at parse.
+    fn read_template_chunk(self: *Lexer, opening: bool) Error!Token {
+        assert(self.pos < self.len or !opening);
+        if (opening) {
+            assert(self.source[self.pos] == '`');
+            self.pos += 1;
+        }
+        if (self.scan_only) return self.scan_template_chunk(opening);
+        var buf: std.ArrayList(u8) = .empty;
+        while (self.pos < self.len) {
+            const c = self.source[self.pos];
+            if (c == '`') {
+                self.pos += 1;
+                const kind: TokenKind = if (opening) .template_full else .template_tail;
+                return .{ .kind = kind, .text = buf.items };
+            }
+            if (c == '$' and self.pos + 1 < self.len and self.source[self.pos + 1] == '{') {
+                try self.push_template();
+                self.pos += 2;
+                const kind: TokenKind = if (opening) .template_head else .template_middle;
+                return .{ .kind = kind, .text = buf.items };
+            }
+            if (c == '\\') {
+                try self.read_escape(&buf);
+                continue;
+            }
+            if (c == '\r') {
+                try buf.append(self.arena, '\n');
+                const crlf = self.pos + 1 < self.len and self.source[self.pos + 1] == '\n';
+                self.pos += if (crlf) 2 else 1;
+                continue;
+            }
+            try buf.append(self.arena, c);
+            self.pos += 1;
+        }
+        return error.UnexpectedEof;
+    }
+
+    // The span-pass twin of read_template_chunk: walk to the chunk's terminator
+    // without decoding or allocating, keeping the `${` stack in step so the `}`
+    // interception works for the highlighter too.
+    fn scan_template_chunk(self: *Lexer, opening: bool) Error!Token {
+        assert(self.scan_only);
+        assert(self.pos <= self.len);
+        while (self.pos < self.len) {
+            const c = self.source[self.pos];
+            if (c == '`') {
+                self.pos += 1;
+                return .{ .kind = if (opening) .template_full else .template_tail };
+            }
+            if (c == '$' and self.pos + 1 < self.len and self.source[self.pos + 1] == '{') {
+                try self.push_template();
+                self.pos += 2;
+                return .{ .kind = if (opening) .template_head else .template_middle };
+            }
+            self.pos += if (c == '\\' and self.pos + 1 < self.len) 2 else 1;
+        }
+        return error.UnexpectedEof;
+    }
+
+    // Record the `${` so the matching `}` resumes the template instead of closing a
+    // block. The cap is a REAL check: deeper nesting is a loud syntax error.
+    fn push_template(self: *Lexer) Error!void {
+        assert(self.pos + 1 < self.len);
+        assert(self.source[self.pos] == '$' and self.source[self.pos + 1] == '{');
+        if (self.template_depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        self.template_braces[self.template_depth] = self.brace_depth;
+        self.template_depth += 1;
+    }
+
     fn read_question(self: *Lexer) Error!Token {
         assert(self.source[self.pos] == '?');
         if (self.pos + 1 < self.len and self.source[self.pos + 1] == '?') {
@@ -577,9 +677,11 @@ const Lexer = struct {
     const regex_allowed_table = blk: {
         var table = [_]bool{true} ** @typeInfo(TokenKind).@"enum".fields.len;
         for ([_]TokenKind{
-            .ident,   .private_name, .number,  .string,       .regex,
-            .kw_true, .kw_false,     .kw_null, .kw_undefined, .kw_this,
-            .rparen,  .rbracket,     .rbrace,  .plus_plus,    .minus_minus,
+            .ident,         .private_name,  .number,  .string,       .regex,
+            .kw_true,       .kw_false,      .kw_null, .kw_undefined, .kw_this,
+            .rparen,        .rbracket,      .rbrace,  .plus_plus,    .minus_minus,
+            // A closed template is a value; an open head/middle stays expression position.
+            .template_full, .template_tail,
         }) |k| table[@intFromEnum(k)] = false;
         break :blk table;
     };
@@ -699,6 +801,8 @@ const Lexer = struct {
             .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq => false,
             .star_star_eq, .amp_eq, .pipe_eq, .caret_eq => false,
             .and_and_eq, .or_or_eq, .question_question_eq => false,
+            // Just past a `${` the brace opens an object literal, not a block.
+            .template_head, .template_middle => false,
             .lt_lt_eq, .gt_gt_eq, .gt_gt_gt_eq => false,
             // A colon inside an OBJECT brace introduces a property value; in a
             // block context it closes a case/label, so a brace after it opens
@@ -1740,6 +1844,31 @@ test "tokenize_spans records byte spans best-effort, no allocation" {
     try std.testing.expectEqual(TokenKind.number, buf[3].kind);
     try std.testing.expectEqual(@as(u32, 8), buf[3].start);
     try std.testing.expectEqual(@as(u32, 2), buf[3].len);
+}
+
+test "tokenize reads template literals as mode-aware chunks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tokens = try tokenize(a, "`a${x}b${ {c: 1} }d` + `plain`");
+    const want = [_]TokenKind{
+        .template_head, .ident,  .template_middle, .lbrace, .ident,         .colon,
+        .number,        .rbrace, .template_tail,   .plus,   .template_full, .eof,
+    };
+    try std.testing.expectEqual(want.len, tokens.len);
+    for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+    try std.testing.expectEqualStrings("a", tokens[0].text);
+    try std.testing.expectEqualStrings("b", tokens[2].text);
+    try std.testing.expectEqualStrings("d", tokens[8].text);
+    try std.testing.expectEqualStrings("plain", tokens[10].text);
+}
+
+test "tokenize_spans walks a template without decoding or crashing" {
+    var buf: [16]Span = undefined;
+    const n = tokenize_spans("x = `a${y}b`;", &buf);
+    try std.testing.expectEqual(@as(usize, 6), n);
+    try std.testing.expectEqual(TokenKind.template_head, buf[2].kind);
+    try std.testing.expectEqual(TokenKind.template_tail, buf[4].kind);
 }
 
 test "tokenize_spans yields an in-progress span for an open string" {

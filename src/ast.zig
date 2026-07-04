@@ -3,6 +3,10 @@
 pub const Expr = union(enum) {
     number: f64,
     string: []const u8,
+    // An untagged template literal: cooked chunks interleaved with ToString'd
+    // substitution values - strings.len == exprs.len + 1, always. A template with
+    // no substitution never builds this node (it parses straight to a string).
+    template: *const Template,
     boolean: bool,
     null_,
     undefined_,
@@ -156,6 +160,7 @@ pub const Expr = union(enum) {
     pub const SetIndex = struct { object: *Expr, key: *Expr, value: *Expr };
     pub const Index = struct { object: *Expr, key: *Expr };
     pub const Call = struct { callee: *Expr, args: []const *Expr };
+    pub const Template = struct { strings: []const []const u8, exprs: []const *Expr };
     pub const Binary = struct { op: BinaryOp, left: *Expr, right: *Expr };
     pub const BinaryOp = enum {
         add,

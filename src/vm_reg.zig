@@ -1301,6 +1301,26 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            // ToString for a template substitution: a string passes through; anything
+            // else coerces via to_primitive (hint string - user toString/valueOf run
+            // in spec order, a throw propagates), then stringifies.
+            .r_to_string => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const v = self.reg[base + i.a];
+                if (v.is(.string)) {
+                    gc.dup(v);
+                    self.write(base + i.dst, v);
+                } else {
+                    const prim = try self.to_primitive(v, .string);
+                    defer gc.drop(self.heap, prim);
+                    const bytes = value.to_string(self.host.arena, prim) catch
+                        return error.OutOfMemory;
+                    self.write(base + i.dst, Value.ref(try value.new_string(self.heap, bytes)));
+                }
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_jump => {
                 self.fuel -|= 1;
                 if (self.fuel == 0) return error.FuelExhausted;

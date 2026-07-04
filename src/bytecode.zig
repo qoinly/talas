@@ -100,6 +100,7 @@ pub const Op = enum(u8) {
     abstract_ne, // pop b, pop a, push a != b (abstract inequality)
     not, // pop a, push !truthy(a)
     type_of, // pop a, push the JS typeof string of a
+    to_string, // pop a, push ToString(a) (an object coerces via to_primitive, hint string)
     jump, // operand: target ip -> unconditional jump
     jump_if_false, // operand: target ip -> pop, jump if falsy
     jump_if_false_peek, // operand: target ip -> if top is falsy, jump and leave top
@@ -225,6 +226,7 @@ pub const ROp = enum(u8) {
     r_delete_index, // reg[dst] = true after removing own key reg[b] from reg[a]
     r_not, // reg[dst] = !truthy(reg[a])
     r_type_of, // reg[dst] = new String of reg[a]'s typeof name
+    r_to_string, // reg[dst] = ToString(reg[a]) (an object coerces via to_primitive, hint string)
     // Control flow (fuel-checked at the back-edge, exactly as the stack VM).
     r_jump, // ip = a
     r_jump_if_false, // ip = (reg[a] falsy)  ? b : ip+1

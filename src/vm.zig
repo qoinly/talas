@@ -917,6 +917,25 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            // ToString for a template substitution: a string passes through; anything
+            // else coerces via to_primitive (hint string - user toString/valueOf run
+            // in spec order, a throw propagates), then stringifies.
+            .to_string => {
+                const v = self.pop();
+                defer gc.drop(self.heap, v);
+                if (v.is(.string)) {
+                    gc.dup(v);
+                    self.push(v);
+                } else {
+                    const prim = try self.to_primitive(v, .string);
+                    defer gc.drop(self.heap, prim);
+                    const bytes = value.to_string(self.host.arena, prim) catch
+                        return error.OutOfMemory;
+                    self.push(Value.ref(try value.new_string(self.heap, bytes)));
+                }
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .jump => {
                 try self.check_fuel(); // a loop's back-edge compiles to .jump - bound it here
                 assert(inst.operand < frame.chunk.code.len);

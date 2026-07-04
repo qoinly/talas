@@ -144,6 +144,7 @@ const BoxScan = struct {
         switch (expr.*) {
             .number, .string, .boolean, .null_, .undefined_, .this_, .new_target => {},
             .ident => |name| try self.on_ref(name),
+            .template => |t| for (t.exprs) |e| try self.walk_expr(e, d + 1),
             .array => |elems| for (elems) |e| try self.walk_expr(e, d + 1),
             .object => |props| for (props) |p| {
                 if (p.computed) |k| try self.walk_expr(k, d + 1);
@@ -459,6 +460,10 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
     return switch (expr.*) {
         .ident => |name| name_is_arguments(name),
         .number, .string, .boolean, .null_, .undefined_, .this_, .new_target => false,
+        .template => |t| blk: {
+            for (t.exprs) |e| if (try references_arguments_expr(e, d + 1)) break :blk true;
+            break :blk false;
+        },
         .array => |elems| blk: {
             for (elems) |e| if (try references_arguments_expr(e, d + 1)) break :blk true;
             break :blk false;
@@ -1708,11 +1713,43 @@ const Compiler = struct {
         try self.emit(.make_string, c);
     }
 
+    // A template concatenates its cooked chunks with each substitution ToString'd
+    // (hint string: user toString/valueOf run in spec order, a throw propagates).
+    // Every operand is a string, so the adds are pure concats; empty chunks are
+    // skipped and an all-empty template still pushes "".
+    fn compile_template(
+        self: *Compiler,
+        t: *const ast.Expr.Template,
+        depth: u32,
+    ) Error!void {
+        assert(t.strings.len == t.exprs.len + 1);
+        var have_base = false;
+        for (t.exprs, 0..) |e, i| {
+            if (t.strings[i].len > 0) {
+                const c = try self.add_constant(.{ .bytes = t.strings[i] });
+                try self.emit(.make_string, c);
+                if (have_base) try self.emit(.add, 0);
+                have_base = true;
+            }
+            try self.compile_expr(e, depth + 1);
+            try self.emit(.to_string, 0);
+            if (have_base) try self.emit(.add, 0);
+            have_base = true;
+        }
+        const last = t.strings[t.exprs.len];
+        if (last.len > 0 or !have_base) {
+            const c = try self.add_constant(.{ .bytes = last });
+            try self.emit(.make_string, c);
+            if (have_base) try self.emit(.add, 0);
+        }
+    }
+
     fn compile_expr(self: *Compiler, expr: *const ast.Expr, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (expr.*) {
             .number => |n| try self.emit(.push_const, try self.add_constant(.{ .number = n })),
             .string => |s| try self.emit(.make_string, try self.add_constant(.{ .bytes = s })),
+            .template => |t| try self.compile_template(t, depth),
             .boolean => |b| try self.emit(if (b) .push_true else .push_false, 0),
             .null_ => try self.emit(.push_null, 0),
             .undefined_ => try self.emit(.push_undef, 0),

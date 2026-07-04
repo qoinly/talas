@@ -5571,6 +5571,39 @@ test "nullish coalescing keeps every non-nullish left on both backends" {
     try std.testing.expectError(error.UnexpectedToken, reg.run_register("1 ?? 2 && 3"));
 }
 
+test "template literals interpolate with ToString on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "`hello`", "hello" },
+        .{ "var x = 7; `a${x}b`", "a7b" },
+        .{ "`${'x'}${2}`", "x2" },
+        .{ "`${1 + 2}`", "3" },
+        .{ "typeof `${1}`", "string" },
+        .{ "``", "" },
+        // a nested template inside a substitution
+        .{ "var n = 1; `a${`b${n}`}c`", "ab1c" },
+        // a brace-bearing string inside the substitution must not end it
+        .{ "`${ '}' }ok`", "}ok" },
+        // an object coerces through its user toString (hint string)
+        .{ "`${ { toString: function() { return 'OBJ'; } } }`", "OBJ" },
+        // a literal newline is kept; cooked escapes decode
+        .{ "`l1\nl2`", "l1\nl2" },
+        .{ "`a\\`b\\${c`", "a`b${c" },
+        // a substitution is a full Expression (comma admitted)
+        .{ "`${1, 2}`", "2" },
+        .{ "var o = { a: 5 }; `v=${o.a ?? 0}!`", "v=5!" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+    // Tagged templates are unsupported: a loud parse reject on both backends
+    // (never a silent two-statement split).
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("String.raw`x`"));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.UnexpectedToken, reg.run_register("var f; f`x`"));
+}
+
 test "logical assignment writes only when the read decides, on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{

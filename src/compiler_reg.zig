@@ -854,6 +854,58 @@ const RegCompiler = struct {
         return t;
     }
 
+    // A template concatenates its cooked chunks with each substitution ToString'd,
+    // accumulating left-to-right in dst (the same order as the stack compiler, so
+    // the backends agree byte-for-byte). One temp carries each next piece.
+    fn compile_template_to(
+        self: *RegCompiler,
+        t: *const ast.Expr.Template,
+        dst: u32,
+        depth: u32,
+    ) Error!void {
+        assert(t.strings.len == t.exprs.len + 1);
+        const save = self.free_reg;
+        defer self.free_to(save);
+        var have_base = false;
+        for (t.exprs, 0..) |e, i| {
+            if (t.strings[i].len > 0) {
+                const c = try self.add_constant(.{ .bytes = t.strings[i] });
+                try self.emit_string_piece(c, dst, have_base);
+                have_base = true;
+            }
+            if (!have_base) {
+                try self.compile_expr_to(e, dst, depth + 1);
+                try self.emit(.r_to_string, dst, dst, 0);
+            } else {
+                const tmp = try self.reserve_reg();
+                try self.compile_expr_to(e, tmp, depth + 1);
+                try self.emit(.r_to_string, tmp, tmp, 0);
+                try self.emit(.r_add, dst, dst, tmp);
+                self.shrink_after(tmp);
+            }
+            have_base = true;
+        }
+        const last = t.strings[t.exprs.len];
+        if (last.len > 0 or !have_base) {
+            const c = try self.add_constant(.{ .bytes = last });
+            try self.emit_string_piece(c, dst, have_base);
+        }
+    }
+
+    // One cooked chunk: the first piece lands straight in dst, a later one
+    // concatenates onto it through a temp.
+    fn emit_string_piece(self: *RegCompiler, c: u32, dst: u32, have_base: bool) Error!void {
+        assert(self.free_reg >= self.local_count());
+        if (!have_base) {
+            try self.emit(.r_make_string, dst, c, 0);
+            return;
+        }
+        const tmp = try self.reserve_reg();
+        try self.emit(.r_make_string, tmp, c, 0);
+        try self.emit(.r_add, dst, dst, tmp);
+        self.shrink_after(tmp);
+    }
+
     // Materialize `e` so reg[dst] OWNS a fresh ref; dst is clobberable (a local being
     // (re)assigned, or a temp). Mirrors compiler.zig's compile_expr per AST node.
     fn compile_expr_to(self: *RegCompiler, e: *const ast.Expr, dst: u32, depth: u32) Error!void {
@@ -864,6 +916,7 @@ const RegCompiler = struct {
                 const c = try self.add_constant(.{ .bytes = s });
                 try self.emit(.r_make_string, dst, c, 0);
             },
+            .template => |t| try self.compile_template_to(t, dst, depth),
             .boolean => |b| try self.emit(if (b) .r_true else .r_false, dst, 0, 0),
             .null_ => try self.emit(.r_null, dst, 0, 0),
             .undefined_ => try self.emit(.r_undef, dst, 0, 0),
