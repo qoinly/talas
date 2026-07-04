@@ -81,6 +81,8 @@ const Capture = struct { src: CaptureSrc, is_cell: bool };
 // never be a lexer identifier, so it never collides with a user binding and all bare catches in
 // one function share the one (invisible, discard-only) slot.
 const bare_catch_name = " catch";
+const finally_catch_name = " finally";
+const finally_return_name = " retval";
 
 // The numeric/comparison op map. Short-circuit `&&`/`||` are folded into jumps, so they are
 // unreachable here, exactly as the stack compiler's binary_op_code.
@@ -250,6 +252,16 @@ const RegCompiler = struct {
     // handlers on the way (the difference from try_depth counts them).
     break_try_depth: u32 = 0,
     loop_try_depth: u32 = 0,
+    // The finalizer bodies of the ACTIVE try/finally regions, tagged with the
+    // try depth that owns them: a jump that exits a region runs its finalizer
+    // right after popping its handler; `return` runs the whole stack.
+    finalizers: std.ArrayList(Finalizer) = .empty,
+    // Non-zero while compiling a finalizer body: `return` (and any jump that
+    // would EXIT the finalizer) is rejected there - a loud v1 restriction.
+    finalizer_depth: u32 = 0,
+    // Labels below this floor belong to enclosing code a finalizer must not
+    // jump to; find_label stops here.
+    label_floor: usize = 0,
     labels: std.ArrayList(LabelRegion) = .empty,
     // The top-level `var` names of this program, collected before the body
     // compiles: a LOAD of one selects r_load_global_or_undef, so a read before
@@ -534,7 +546,16 @@ const RegCompiler = struct {
                 } else {
                     try self.prescan_vars(t.block, depth + 1);
                 }
-                if (t.finally_block) |fb| try self.prescan_vars(fb, depth + 1);
+                if (t.finally_block) |fb| {
+                    // The rethrow slot for try/finally. SHARED across regions:
+                    // only one unwind value is in flight per moment, and a
+                    // finalizer's own throw REPLACES it, which is the spec.
+                    try self.prereserve_catch(finally_catch_name);
+                    // A `return` through the region needs its operand PINNED
+                    // while the finalizer's statements recycle the temps.
+                    try self.prereserve_catch(finally_return_name);
+                    try self.prescan_vars(fb, depth + 1);
+                }
             },
             .switch_ => |sw| for (sw.cases) |case| try self.prescan_vars(case.body, depth + 1),
             .label => |l| try self.prescan_stmt(l.body.*, depth + 1),
@@ -1793,8 +1814,25 @@ const RegCompiler = struct {
             .if_ => |i| try self.compile_if(i, depth),
             .return_ => |val| {
                 // `return` is only meaningful inside a function; at the top level it is a
-                // syntax error (the oracle's ReturnOutsideFunction).
+                // syntax error (the oracle's ReturnOutsideFunction). Inside a
+                // finalizer it is a loud v1 restriction.
                 if (self.enclosing == null) return error.ReturnOutsideFunction;
+                if (self.finalizer_depth > 0) return error.Unimplemented;
+                if (self.finalizers.items.len > 0) {
+                    // The finalizers' statements recycle every temp, so the
+                    // operand parks in the prescan-pinned retval LOCAL while
+                    // they run (innermost first); the handlers die with the
+                    // frame (they carry its fp).
+                    const slot = self.find_local_any(finally_return_name).?;
+                    if (val) |v| {
+                        try self.compile_expr_to(v, slot, depth + 1);
+                    } else {
+                        try self.emit(.r_undef, slot, 0, 0);
+                    }
+                    try self.pop_crossed_trys(0);
+                    try self.emit(.r_return, 0, slot, 0);
+                    return;
+                }
                 const t = try self.reserve_reg(); // stmt_reset pinned free_reg to local_count
                 if (val) |v| {
                     try self.compile_expr_to(v, t, depth + 1);
@@ -1852,13 +1890,25 @@ const RegCompiler = struct {
         }
     }
 
-    // A jump that exits try regions leaves their handlers armed unless each is
-    // discarded here; a leaked handler makes a DEAD catch swallow a later
-    // unrelated throw (the pre-existing leak the labeled jumps widened).
+    const Finalizer = struct { stmts: []const ast.Stmt, owner_depth: u32 };
+
+    // A jump that exits try regions discards each armed handler on the way
+    // out AND runs the region's finalizer right after its pop (innermost
+    // first), so `break`/`continue`/`return` through try/finally observe the
+    // spec's cleanup order. The finalizer stack itself is restored by the
+    // enclosing compile_try_finally - only CODE is emitted here.
     fn pop_crossed_trys(self: *RegCompiler, target_try_depth: u32) Error!void {
         assert(self.try_depth >= target_try_depth);
-        var crossed = self.try_depth - target_try_depth;
-        while (crossed > 0) : (crossed -= 1) try self.emit(.r_pop_handler, 0, 0, 0);
+        var td = self.try_depth;
+        var fi = self.finalizers.items.len;
+        while (td > target_try_depth) {
+            try self.emit(.r_pop_handler, 0, 0, 0);
+            while (fi > 0 and self.finalizers.items[fi - 1].owner_depth == td) {
+                fi -= 1;
+                try self.compile_finalizer(self.finalizers.items[fi].stmts, 0);
+            }
+            td -= 1;
+        }
     }
 
     // The load op for a global name: a collected top-level `var` reads
@@ -1870,7 +1920,7 @@ const RegCompiler = struct {
 
     fn find_label(self: *const RegCompiler, name: []const u8) ?LabelRegion {
         var i = self.labels.items.len;
-        while (i > 0) {
+        while (i > self.label_floor) {
             i -= 1;
             const label = self.labels.items[i];
             if (std.mem.eql(u8, label.name, name)) return label;
@@ -1997,7 +2047,67 @@ const RegCompiler = struct {
     // at the catch entry (the binding is readable from there onward); a BARE catch leaves its
     // shared sentinel slot invisible (the value is just discarded at frame unwind).
     fn compile_try(self: *RegCompiler, t: *const ast.Stmt.Try, depth: u32) Error!void {
-        if (t.finally_block != null) return error.Unimplemented; // a finally clause is not compiled
+        if (t.finally_block) |fin| return self.compile_try_finally(t, fin, depth);
+        try self.compile_try_catch(t, depth);
+    }
+
+    // try/finally: an OUTER handler guards the whole try[/catch]; the
+    // finalizer compiles INLINE on the normal path and again on the outer
+    // catch path (run, then RETHROW the value the unwind wrote into the
+    // shared finally slot). Jumps that exit the region get their own inline
+    // copy (pop_crossed_trys), so every exit runs the finalizer exactly once.
+    fn compile_try_finally(
+        self: *RegCompiler,
+        t: *const ast.Stmt.Try,
+        fin: []const ast.Stmt,
+        depth: u32,
+    ) Error!void {
+        assert(t.finally_block != null);
+        const rethrow_slot = self.find_local_any(finally_catch_name).?;
+        assert(rethrow_slot < self.local_count());
+        const outer_push: u32 = @intCast(self.code.items.len);
+        try self.emit(.r_push_handler, rethrow_slot, 0, 0);
+        self.try_depth += 1;
+        try self.finalizers.append(self.arena, .{ .stmts = fin, .owner_depth = self.try_depth });
+        if (t.catch_block != null) {
+            try self.compile_try_catch(t, depth);
+        } else {
+            for (t.block) |s| try self.compile_stmt(s, depth + 1);
+        }
+        _ = self.finalizers.pop();
+        self.try_depth -= 1;
+        try self.emit(.r_pop_handler, 0, 0, 0);
+        try self.compile_finalizer(fin, depth);
+        const end_jump = try self.emit_jump_uncond();
+        self.patch_handler_pc(outer_push); // catch entry: the value sits in rethrow_slot
+        try self.compile_finalizer(fin, depth);
+        try self.emit(.r_throw, 0, rethrow_slot, 0);
+        self.patch_jump_uncond(end_jump);
+    }
+
+    // A finalizer body compiles with the jump surface CLOSED: bare break and
+    // continue see no enclosing region, outer labels sit below the floor, and
+    // `return` rejects - the finalizer runs to completion (or throws, which
+    // per spec REPLACES the in-flight completion) on every path it is inlined.
+    fn compile_finalizer(self: *RegCompiler, fin: []const ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        self.finalizer_depth += 1;
+        const saved_break = self.break_depth;
+        const saved_continue = self.continue_depth;
+        const saved_floor = self.label_floor;
+        self.break_depth = 0;
+        self.continue_depth = 0;
+        self.label_floor = self.labels.items.len;
+        defer {
+            self.finalizer_depth -= 1;
+            self.break_depth = saved_break;
+            self.continue_depth = saved_continue;
+            self.label_floor = saved_floor;
+        }
+        for (fin) |s| try self.compile_stmt(s, depth + 1);
+    }
+
+    fn compile_try_catch(self: *RegCompiler, t: *const ast.Stmt.Try, depth: u32) Error!void {
         const catch_block = t.catch_block orelse return error.Unimplemented; // a catch is required
         const catch_slot = self.find_local_any(t.catch_binding orelse bare_catch_name).?;
         assert(catch_slot < self.local_count());

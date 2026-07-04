@@ -195,7 +195,9 @@ pub const Engine = struct {
         if (build_options.register_vm) {
             self.run_reg(source, script_mode) catch |err| {
                 if (err == error.Unimplemented) {
-                    self.err_message = error_what(error.NotCallable);
+                    // The CODE stays NotCallable (the public set is total),
+                    // but the MESSAGE says what actually happened.
+                    self.err_message = "unsupported construct";
                     return error.NotCallable;
                 }
                 return @as(RunError, @errorCast(err));
@@ -204,7 +206,7 @@ pub const Engine = struct {
         }
         self.run_stack(source, script_mode) catch |err| {
             if (err == error.Unimplemented) {
-                self.err_message = error_what(error.NotCallable);
+                self.err_message = "unsupported construct";
                 return error.NotCallable;
             }
             return err;
@@ -5361,4 +5363,71 @@ test "judge sweep: redeclaring a const binding rejects at compile on both backen
     var reg = try Engine.init(ta);
     defer reg.deinit();
     try std.testing.expectError(error.AssignToConst, reg.run_register(src));
+}
+
+test "finally runs on every exit path on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var s = ''; try { s += 't'; } finally { s += 'f'; } s", "tf" },
+        .{
+            "var s = ''; try { s += 't'; throw 'X'; } catch (e) { s += 'c'; }" ++
+                " finally { s += 'f'; } s",
+            "tcf",
+        },
+        .{
+            "var s = ''; try { try { throw 'X'; } finally { s += 'f'; } }" ++
+                " catch (e) { s += 'c:' + e; } s",
+            "fc:X",
+        },
+        .{
+            "var s = ''; try { try { throw 'A'; } catch (e) { throw 'B'; }" ++
+                " finally { s += 'f'; } } catch (e) { s += e; } s",
+            "fB",
+        },
+        .{
+            "var s = ''; for (var i = 0; i < 3; i = i + 1) {" ++
+                " try { if (i === 1) break; s += i; } finally { s += 'f'; } } s",
+            "0ff",
+        },
+        .{
+            "var s = ''; for (var i = 0; i < 3; i = i + 1) {" ++
+                " try { if (i === 1) continue; s += i; } finally { s += 'f'; } } s",
+            "0ff2f",
+        },
+        .{
+            "var log = ''; function g() { try { return 'ret'; }" ++
+                " finally { log += 'F'; } } g() + log",
+            "retF",
+        },
+        .{
+            "var log = ''; function g() { try { try { return 7; }" ++
+                " finally { log += '1'; } } finally { log += '2'; } }" ++
+                " String(g()) + log",
+            "712",
+        },
+        .{
+            "var s = ''; try { try { throw 'in'; } finally { throw 'override'; } }" ++
+                " catch (e) { s = e; } s",
+            "override",
+        },
+        .{
+            "var s = ''; a: { try { break a; } finally { s += 'f'; } } s",
+            "f",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "finally rejects the jumps that would exit it, on both backends" {
+    const ta = std.testing.allocator;
+    const src = "function g(){ try { return 1; } finally { return 2; } } g();";
+    // The public API folds Unimplemented into NotCallable (a total error
+    // set); the message says "unsupported construct". run() exercises the
+    // public fold; run_register keeps the raw backend error visible.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.NotCallable, oracle.run(src));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.Unimplemented, reg.run_register(src));
 }

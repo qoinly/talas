@@ -606,6 +606,16 @@ const Compiler = struct {
     // handlers on the way (the difference from try_depth counts them).
     break_try_depth: u32 = 0,
     loop_try_depth: u32 = 0,
+    // The finalizer bodies of the ACTIVE try/finally regions, tagged with the
+    // try depth that owns them: a jump that exits a region runs its finalizer
+    // right after popping its handler; `return` runs the whole stack.
+    finalizers: std.ArrayList(Finalizer) = .empty,
+    // Non-zero while compiling a finalizer body: `return` (and any jump that
+    // would EXIT the finalizer) is rejected there - a loud v1 restriction.
+    finalizer_depth: u32 = 0,
+    // Labels below this floor belong to enclosing code a finalizer must not
+    // jump to; find_label stops here.
+    label_floor: usize = 0,
     labels: std.ArrayList(LabelRegion) = .empty,
     // The top-level `var` names of this program, collected before the body
     // compiles: a LOAD of one selects load_global_or_undef, so a read before
@@ -935,9 +945,16 @@ const Compiler = struct {
             .if_ => |i| try self.compile_if(i, depth),
             .return_ => |val| {
                 // `return` is only meaningful inside a function (enclosing != null);
-                // at the top level it is a syntax error.
+                // at the top level it is a syntax error. Inside a finalizer it
+                // is a loud v1 restriction (a finally that overrides the
+                // completion is not modeled).
                 if (self.enclosing == null) return error.ReturnOutsideFunction;
+                if (self.finalizer_depth > 0) return error.Unimplemented;
                 if (val) |v| try self.compile_expr(v, depth + 1) else try self.emit(.push_undef, 0);
+                // The operand is already on the stack; every active finalizer
+                // runs (innermost first) before the frame returns. The armed
+                // handlers die with the frame (they carry its fp).
+                try self.pop_crossed_trys(0);
                 try self.emit(.return_, 0);
             },
             // Already bound by the scope's hoist pre-pass (callable before its line).
@@ -996,7 +1013,7 @@ const Compiler = struct {
 
     fn find_label(self: *const Compiler, name: []const u8) ?LabelRegion {
         var i = self.labels.items.len;
-        while (i > 0) {
+        while (i > self.label_floor) {
             i -= 1;
             const label = self.labels.items[i];
             if (std.mem.eql(u8, label.name, name)) return label;
@@ -1010,13 +1027,25 @@ const Compiler = struct {
         while (crossed > 0) : (crossed -= 1) try self.emit(.pop, 0);
     }
 
-    // A jump that exits try regions leaves their handlers armed unless each is
-    // discarded here; a leaked handler makes a DEAD catch swallow a later
-    // unrelated throw (the pre-existing leak the labeled jumps widened).
+    const Finalizer = struct { stmts: []const ast.Stmt, owner_depth: u32 };
+
+    // A jump that exits try regions discards each armed handler on the way
+    // out AND runs the region's finalizer right after its pop (innermost
+    // first), so `break`/`continue`/`return` through try/finally observe the
+    // spec's cleanup order. The finalizer stack itself is restored by the
+    // enclosing compile_try_finally - only CODE is emitted here.
     fn pop_crossed_trys(self: *Compiler, target_try_depth: u32) Error!void {
         assert(self.try_depth >= target_try_depth);
-        var crossed = self.try_depth - target_try_depth;
-        while (crossed > 0) : (crossed -= 1) try self.emit(.pop_handler, 0);
+        var td = self.try_depth;
+        var fi = self.finalizers.items.len;
+        while (td > target_try_depth) {
+            try self.emit(.pop_handler, 0);
+            while (fi > 0 and self.finalizers.items[fi - 1].owner_depth == td) {
+                fi -= 1;
+                try self.compile_finalizer(self.finalizers.items[fi].stmts, 0);
+            }
+            td -= 1;
+        }
     }
 
     fn compile_label(self: *Compiler, label: ast.Stmt.Label, depth: u32) Error!void {
@@ -1136,7 +1165,11 @@ const Compiler = struct {
     // or declares a fresh one (the no-block-scope subset, matching the register backend's
     // dedup); a BARE catch discards it with pop.
     fn compile_try(self: *Compiler, t: *const ast.Stmt.Try, depth: u32) Error!void {
-        if (t.finally_block != null) return error.Unimplemented; // a finally clause is not compiled
+        if (t.finally_block) |fin| return self.compile_try_finally(t, fin, depth);
+        try self.compile_try_catch(t, depth);
+    }
+
+    fn compile_try_catch(self: *Compiler, t: *const ast.Stmt.Try, depth: u32) Error!void {
         const catch_block = t.catch_block orelse return error.Unimplemented; // a catch is required
         const push_idx = try self.emit_jump(.push_handler); // operand = catch_pc, patched below
         self.try_depth += 1;
@@ -1154,6 +1187,59 @@ const Compiler = struct {
         }
         for (catch_block) |s| try self.compile_stmt(s, depth + 1);
         self.patch_jump(end_jump);
+    }
+
+    // try/finally: an OUTER handler guards the whole try[/catch]; the
+    // finalizer compiles INLINE on the normal path and again on the outer
+    // catch path (run, then RETHROW the caught value still on the stack).
+    // Jumps that exit the region get their own inline copy (pop_crossed_trys),
+    // so every exit runs the finalizer exactly once.
+    fn compile_try_finally(
+        self: *Compiler,
+        t: *const ast.Stmt.Try,
+        fin: []const ast.Stmt,
+        depth: u32,
+    ) Error!void {
+        assert(t.finally_block != null);
+        const outer_push = try self.emit_jump(.push_handler);
+        self.try_depth += 1;
+        try self.finalizers.append(self.arena, .{ .stmts = fin, .owner_depth = self.try_depth });
+        if (t.catch_block != null) {
+            try self.compile_try_catch(t, depth);
+        } else {
+            for (t.block) |s| try self.compile_stmt(s, depth + 1);
+        }
+        _ = self.finalizers.pop();
+        self.try_depth -= 1;
+        try self.emit(.pop_handler, 0);
+        try self.compile_finalizer(fin, depth);
+        const end_jump = try self.emit_jump(.jump);
+        self.patch_jump(outer_push); // the thrown value is on the stack here
+        try self.compile_finalizer(fin, depth);
+        try self.emit(.throw_, 0); // rethrow: the finalizer left the value in place
+        self.patch_jump(end_jump);
+    }
+
+    // A finalizer body compiles with the jump surface CLOSED: bare break and
+    // continue see no enclosing region, outer labels sit below the floor, and
+    // `return` rejects - the finalizer runs to completion (or throws, which
+    // per spec REPLACES the in-flight completion) on every path it is inlined.
+    fn compile_finalizer(self: *Compiler, fin: []const ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        self.finalizer_depth += 1;
+        const saved_break = self.break_depth;
+        const saved_continue = self.continue_depth;
+        const saved_floor = self.label_floor;
+        self.break_depth = 0;
+        self.continue_depth = 0;
+        self.label_floor = self.labels.items.len;
+        defer {
+            self.finalizer_depth -= 1;
+            self.break_depth = saved_break;
+            self.continue_depth = saved_continue;
+            self.label_floor = saved_floor;
+        }
+        for (fin) |s| try self.compile_stmt(s, depth + 1);
     }
 
     // Compiles the last direct top-level statement so it LEAVES its completion
