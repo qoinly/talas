@@ -614,7 +614,9 @@ const Compiler = struct {
     hoisted_globals: std.StringHashMapUnmanaged(void) = .{},
     labeled_break_sites: std.ArrayList(LabeledJump) = .empty,
     labeled_continue_sites: std.ArrayList(LabeledJump) = .empty,
-    next_loop_label: ?[]const u8 = null,
+    // The loop-label CHAIN pending for the next loop: every name in
+    // `a: b: while` patches its continues to that one loop.
+    pending_loop_labels: std.ArrayList([]const u8) = .empty,
 
     fn emit(self: *Compiler, op: bc.Op, operand: u32) Error!void {
         if (self.code.items.len >= limits.code_len_max) return error.CodeTooLong;
@@ -883,9 +885,14 @@ const Compiler = struct {
                     !decl.is_synthetic;
                 if (decl.value == null and decl.is_var and (top_local or top_global)) {
                     if (top_local) {
-                        const slot = self.resolve_local(decl.name) orelse
-                            try self.declare_local(decl.name, decl.is_const);
-                        self.local_const.items[slot] = decl.is_const;
+                        // Redeclaring an EXISTING const binding must never
+                        // strip its const-ness (`const c; var c;` errors); a
+                        // fresh declare is its own first binding.
+                        if (self.resolve_local(decl.name)) |slot| {
+                            if (self.local_const.items[slot]) return error.AssignToConst;
+                        } else {
+                            _ = try self.declare_local(decl.name, decl.is_const);
+                        }
                     }
                     return;
                 }
@@ -902,7 +909,11 @@ const Compiler = struct {
                     if (decl.is_const) try self.const_globals.append(self.arena, decl.name);
                     try self.emit(.store_global, try self.add_constant(.{ .bytes = decl.name }));
                 } else {
-                    const slot = self.resolve_local(decl.name) orelse
+                    const existing = self.resolve_local(decl.name);
+                    if (existing) |slot| {
+                        if (self.local_const.items[slot]) return error.AssignToConst;
+                    }
+                    const slot = existing orelse
                         try self.declare_local(decl.name, decl.is_const);
                     self.local_const.items[slot] = decl.is_const;
                     // A boxed (captured-and-assigned) local stores into a fresh cell; a plain
@@ -1018,10 +1029,12 @@ const Compiler = struct {
             .switch_depth = self.switch_depth,
             .try_depth = self.try_depth,
         });
-        const saved_next_loop_label = self.next_loop_label;
-        if (label.is_loop) self.next_loop_label = label.name;
+        const pending_base = self.pending_loop_labels.items.len;
+        if (label.is_loop) try self.pending_loop_labels.append(self.arena, label.name);
         try self.compile_stmt(label.body.*, depth + 1);
-        self.next_loop_label = saved_next_loop_label;
+        if (self.pending_loop_labels.items.len > pending_base) {
+            self.pending_loop_labels.shrinkRetainingCapacity(pending_base);
+        }
         _ = self.labels.pop();
         self.patch_labeled_breaks(label.name, break_base);
         self.discard_unpatched_continues(label.name, continue_base);
@@ -1164,7 +1177,8 @@ const Compiler = struct {
                 if (self.top_level_locals or decl.is_synthetic) {
                     try self.emit(.load_local, self.resolve_local(decl.name).?);
                 } else {
-                    try self.emit(self.load_global_op(decl.name), try self.add_constant(.{ .bytes = decl.name }));
+                    const name_c = try self.add_constant(.{ .bytes = decl.name });
+                    try self.emit(self.load_global_op(decl.name), name_c);
                 }
             },
             else => {
@@ -1224,14 +1238,16 @@ const Compiler = struct {
         assert(self.break_sites.items.len == region.break_base);
     }
 
-    fn consume_loop_label(self: *Compiler) ?[]const u8 {
-        const label = self.next_loop_label;
-        self.next_loop_label = null;
-        return label;
+    // The label chain naming the loop being compiled; the caller patches its
+    // continues for EVERY name, then the chain is spent.
+    fn consume_loop_labels(self: *Compiler) Error![]const []const u8 {
+        const names = try self.arena.dupe([]const u8, self.pending_loop_labels.items);
+        self.pending_loop_labels.clearRetainingCapacity();
+        return names;
     }
 
     fn compile_while(self: *Compiler, w: ast.Stmt.While, depth: u32) Error!void {
-        const label_name = self.consume_loop_label();
+        const label_names = try self.consume_loop_labels();
         const labeled_continue_base = self.labeled_continue_sites.items.len;
         const loop_start: u32 = @intCast(self.code.items.len);
         try self.compile_expr(w.cond, 0);
@@ -1242,7 +1258,7 @@ const Compiler = struct {
         self.patch_jump(exit);
         // continue re-tests the condition: its target is the loop's cond test (loop_start).
         self.exit_loop(region, loop_start);
-        if (label_name) |name| {
+        for (label_names) |name| {
             self.patch_labeled_continues(name, labeled_continue_base, loop_start);
         }
     }
@@ -1250,7 +1266,7 @@ const Compiler = struct {
     // `do { body } while (cond)`: the body runs once, then a conditional back-edge repeats it
     // while cond stays truthy. continue jumps to the cond test (continue_target).
     fn compile_do_while(self: *Compiler, dw: ast.Stmt.DoWhile, depth: u32) Error!void {
-        const label_name = self.consume_loop_label();
+        const label_names = try self.consume_loop_labels();
         const labeled_continue_base = self.labeled_continue_sites.items.len;
         const loop_start: u32 = @intCast(self.code.items.len);
         const region = self.enter_loop();
@@ -1262,13 +1278,13 @@ const Compiler = struct {
         try self.emit(.jump, loop_start);
         self.patch_jump(exit);
         self.exit_loop(region, continue_target);
-        if (label_name) |name| {
+        for (label_names) |name| {
             self.patch_labeled_continues(name, labeled_continue_base, continue_target);
         }
     }
 
     fn compile_for(self: *Compiler, f: ast.Stmt.For, depth: u32) Error!void {
-        const label_name = self.consume_loop_label();
+        const label_names = try self.consume_loop_labels();
         const labeled_continue_base = self.labeled_continue_sites.items.len;
         if (f.init) |init_stmt| try self.compile_stmt(init_stmt.*, depth + 1);
         const loop_start: u32 = @intCast(self.code.items.len);
@@ -1286,7 +1302,7 @@ const Compiler = struct {
         try self.emit(.jump, loop_start);
         if (exit) |e| self.patch_jump(e);
         self.exit_loop(region, continue_target);
-        if (label_name) |name| {
+        for (label_names) |name| {
             self.patch_labeled_continues(name, labeled_continue_base, continue_target);
         }
     }
@@ -1333,7 +1349,8 @@ const Compiler = struct {
             },
             .global => {
                 if (self.is_const_global(u.target)) return error.AssignToConst;
-                try self.emit(self.load_global_op(u.target), try self.add_constant(.{ .bytes = u.target }));
+                const target_c = try self.add_constant(.{ .bytes = u.target });
+                try self.emit(self.load_global_op(u.target), target_c);
                 if (!u.prefix) try self.emit(.dup, 0);
                 try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
                 try self.emit(.sub, 0);
@@ -1445,7 +1462,10 @@ const Compiler = struct {
                     index,
                 ),
                 .self => try self.emit(.load_self, 0),
-                .global => try self.emit(self.load_global_op(name), try self.add_constant(.{ .bytes = name })),
+                .global => try self.emit(
+                    self.load_global_op(name),
+                    try self.add_constant(.{ .bytes = name }),
+                ),
             },
             .array => |elems| {
                 var has_spread = false;

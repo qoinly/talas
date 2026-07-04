@@ -258,7 +258,9 @@ const RegCompiler = struct {
     hoisted_globals: std.StringHashMapUnmanaged(void) = .{},
     labeled_break_sites: std.ArrayList(LabeledJump) = .empty,
     labeled_continue_sites: std.ArrayList(LabeledJump) = .empty,
-    next_loop_label: ?[]const u8 = null,
+    // The loop-label CHAIN pending for the next loop: every name in
+    // `a: b: while` patches its continues to that one loop.
+    pending_loop_labels: std.ArrayList([]const u8) = .empty,
 
     // The watermark allocator state.
     free_reg: u32 = 0, // high-water cursor; a freed temp is reclaimed lazily, not dropped
@@ -1885,10 +1887,12 @@ const RegCompiler = struct {
             .is_loop = label.is_loop,
             .try_depth = self.try_depth,
         });
-        const saved_next_loop_label = self.next_loop_label;
-        if (label.is_loop) self.next_loop_label = label.name;
+        const pending_base = self.pending_loop_labels.items.len;
+        if (label.is_loop) try self.pending_loop_labels.append(self.arena, label.name);
         try self.compile_stmt(label.body.*, depth + 1);
-        self.next_loop_label = saved_next_loop_label;
+        if (self.pending_loop_labels.items.len > pending_base) {
+            self.pending_loop_labels.shrinkRetainingCapacity(pending_base);
+        }
         _ = self.labels.pop();
         self.patch_labeled_breaks(label.name, break_base);
         self.discard_unpatched_continues(label.name, continue_base);
@@ -2049,7 +2053,11 @@ const RegCompiler = struct {
             self.enclosing == null and
             self.top_level_locals)
         {
-            self.local_const.items[slot] = decl.is_const;
+            // Redeclaring a const binding must never strip its const-ness
+            // (`const c; var c; c = 2` stays an error).
+            if (self.local_const.items[slot] and self.local_visible.items[slot]) {
+                return error.AssignToConst;
+            }
             self.local_visible.items[slot] = true;
             return;
         }
@@ -2071,6 +2079,9 @@ const RegCompiler = struct {
         } else {
             // Clear a stale lazy-freed temp that may occupy this slot mid-run.
             try self.emit(.r_undef, slot, 0, 0);
+        }
+        if (self.local_const.items[slot] and self.local_visible.items[slot]) {
+            return error.AssignToConst;
         }
         self.local_const.items[slot] = decl.is_const;
         self.local_visible.items[slot] = true;
@@ -2136,14 +2147,16 @@ const RegCompiler = struct {
         assert(self.break_sites.items.len == region.break_base);
     }
 
-    fn consume_loop_label(self: *RegCompiler) ?[]const u8 {
-        const label = self.next_loop_label;
-        self.next_loop_label = null;
-        return label;
+    // The label chain naming the loop being compiled; the caller patches its
+    // continues for EVERY name, then the chain is spent.
+    fn consume_loop_labels(self: *RegCompiler) Error![]const []const u8 {
+        const names = try self.arena.dupe([]const u8, self.pending_loop_labels.items);
+        self.pending_loop_labels.clearRetainingCapacity();
+        return names;
     }
 
     fn compile_while(self: *RegCompiler, w: ast.Stmt.While, depth: u32) Error!void {
-        const label_name = self.consume_loop_label();
+        const label_names = try self.consume_loop_labels();
         const labeled_continue_base = self.labeled_continue_sites.items.len;
         const loop_start: u32 = @intCast(self.code.items.len);
         const save = self.free_reg;
@@ -2157,7 +2170,7 @@ const RegCompiler = struct {
         self.patch_jump_cond(exit);
         // continue re-tests the condition: its target is the loop's cond test (loop_start).
         self.exit_loop(region, loop_start);
-        if (label_name) |name| {
+        for (label_names) |name| {
             self.patch_labeled_continues(name, labeled_continue_base, loop_start);
         }
     }
@@ -2165,7 +2178,7 @@ const RegCompiler = struct {
     // `do { body } while (cond)`: the body runs once, then a conditional back-edge repeats it
     // while cond stays truthy. continue jumps to the cond test (continue_target).
     fn compile_do_while(self: *RegCompiler, dw: ast.Stmt.DoWhile, depth: u32) Error!void {
-        const label_name = self.consume_loop_label();
+        const label_names = try self.consume_loop_labels();
         const labeled_continue_base = self.labeled_continue_sites.items.len;
         const loop_start: u32 = @intCast(self.code.items.len);
         const region = self.enter_loop();
@@ -2180,13 +2193,13 @@ const RegCompiler = struct {
         try self.emit(.r_jump, 0, loop_start, 0);
         self.patch_jump_cond(exit);
         self.exit_loop(region, continue_target);
-        if (label_name) |name| {
+        for (label_names) |name| {
             self.patch_labeled_continues(name, labeled_continue_base, continue_target);
         }
     }
 
     fn compile_for(self: *RegCompiler, f: ast.Stmt.For, depth: u32) Error!void {
-        const label_name = self.consume_loop_label();
+        const label_names = try self.consume_loop_labels();
         const labeled_continue_base = self.labeled_continue_sites.items.len;
         // The init may declare a pinned loop var; it stays in scope after the loop (the
         // subset has no block scoping, matching the oracle).
@@ -2210,7 +2223,7 @@ const RegCompiler = struct {
         try self.emit(.r_jump, 0, loop_start, 0);
         if (exit) |e| self.patch_jump_cond(e);
         self.exit_loop(region, continue_target);
-        if (label_name) |name| {
+        for (label_names) |name| {
             self.patch_labeled_continues(name, labeled_continue_base, continue_target);
         }
     }

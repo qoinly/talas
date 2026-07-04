@@ -211,13 +211,22 @@ const Parser = struct {
     fn parse_label(self: *Parser) Error!ast.Stmt {
         const name = self.advance().text;
         _ = try self.expect(.colon);
-        const is_loop = switch (self.peek().kind) {
+        // The peek must run BEFORE the body parses: for-of/for-in desugar to a
+        // block, so only the source token names the loop.
+        const peek_loop = switch (self.peek().kind) {
             .kw_while, .kw_do, .kw_for => true,
+            else => false,
+        };
+        const body = try self.parse_stmt_ptr();
+        // A label CHAIN names one loop: `a: b: while` continues to either
+        // name, so loop-ness inherits through an inner label.
+        const is_loop = peek_loop or switch (body.*) {
+            .label => |l| l.is_loop,
             else => false,
         };
         return .{ .label = .{
             .name = name,
-            .body = try self.parse_stmt_ptr(),
+            .body = body,
             .is_loop = is_loop,
         } };
     }
@@ -459,7 +468,13 @@ const Parser = struct {
             },
             .object => |op| {
                 for (op.props) |prop| {
-                    var v = try self.mk_member(source, prop.key);
+                    // A canonical index key reads through the INDEX path so an
+                    // array or string source yields its ELEMENT ({0: a} =
+                    // ["x"]); a named read misses indexed storage.
+                    var v = if (all_digit_index(prop.key)) |idx|
+                        try self.mk_index(source, idx)
+                    else
+                        try self.mk_member(source, prop.key);
                     if (prop.default) |d| v = try self.mk_default(v, d);
                     try self.desugar_bind(out, kind, prop.target, v, depth);
                 }
@@ -1156,6 +1171,17 @@ const Parser = struct {
         return std.fmt.allocPrint(self.arena, " d{d}", .{n});
     }
 
+    fn all_digit_index(key: []const u8) ?u32 {
+        if (key.len == 0 or key.len > 9) return null;
+        var n: u32 = 0;
+        for (key) |c| {
+            if (c < '0' or c > '9') return null;
+            n = n * 10 + (c - '0');
+        }
+        assert(n <= 999_999_999);
+        return n;
+    }
+
     fn mk_ident(self: *Parser, name: []const u8) Error!*ast.Expr {
         return self.new_expr(.{ .ident = name });
     }
@@ -1331,6 +1357,9 @@ const Parser = struct {
 
     fn parse_for_in(self: *Parser) Error!?ast.Stmt {
         const save = self.pos;
+        // The speculative parse below may set err_pos before rewinding; a
+        // later UNRELATED error must not report this stale position.
+        const err_save = self.err_pos;
         const declares = self.peek().kind == .kw_var;
         var target: ForInTarget = undefined;
         if (declares) {
@@ -1340,22 +1369,26 @@ const Parser = struct {
                 .lbracket, .lbrace => {
                     const pattern = self.parse_pattern(0) catch {
                         self.pos = save;
+                        self.err_pos = err_save;
                         return null;
                     };
                     target = .{ .pattern = pattern };
                 },
                 else => {
                     self.pos = save;
+                    self.err_pos = err_save;
                     return null;
                 },
             }
         } else {
             const lhs = self.parse_postfix(0) catch {
                 self.pos = save;
+                self.err_pos = err_save;
                 return null;
             };
             if (self.peek().kind != .kw_in) {
                 self.pos = save;
+                self.err_pos = err_save;
                 return null;
             }
             switch (lhs.*) {
@@ -1370,6 +1403,7 @@ const Parser = struct {
         }
         if (self.peek().kind != .kw_in) {
             self.pos = save;
+            self.err_pos = err_save;
             return null;
         }
         _ = self.advance();
