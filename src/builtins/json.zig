@@ -230,8 +230,16 @@ test "JSON.parse: malformed text is a catchable SyntaxError on both backends" {
         .{ "var r=''; try { JSON.parse('{\"a\":}') } catch(e){ r = e.name } r", "SyntaxError" },
         .{ "var r=''; try { JSON.parse('') } catch(e){ r = e.name } r", "SyntaxError" },
         // a genuine instance, not just a name match (chains to Error.prototype).
-        .{ "var r=false; try { JSON.parse('{bad}') } catch(e){ r = e instanceof SyntaxError } String(r)", "true" },
-        .{ "var r=false; try { JSON.parse('nope') } catch(e){ r = e instanceof Error } String(r)", "true" },
+        .{
+            "var r=false; try { JSON.parse('{bad}') } catch(e){ r = e instanceof SyntaxError }" ++
+                " String(r)",
+            "true",
+        },
+        .{
+            "var r=false; try { JSON.parse('nope') } catch(e){ r = e instanceof Error }" ++
+                " String(r)",
+            "true",
+        },
         // valid JSON still parses (no throw shadows the success path).
         .{ "var r=''; try { r = String(JSON.parse('[1,2,3]')[0]) } catch(e){ r = e.name } r", "1" },
     };

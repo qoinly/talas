@@ -33,6 +33,9 @@ const BinInfo = struct { prec: u8, op: ast.Expr.BinaryOp, right_assoc: bool = fa
 fn binop_info(kind: TokenKind) ?BinInfo {
     return switch (kind) {
         .or_or => .{ .prec = 1, .op = .or_ },
+        // `??` shares the `||` band; the spec's no-unparenthesized-mixing rule is
+        // enforced structurally in parse_binary (reject_short_circuit_mix).
+        .question_question => .{ .prec = 1, .op = .nullish },
         .and_and => .{ .prec = 2, .op = .and_ },
         .pipe => .{ .prec = 3, .op = .bit_or },
         .caret => .{ .prec = 4, .op = .bit_xor },
@@ -60,6 +63,17 @@ fn binop_info(kind: TokenKind) ?BinInfo {
         // `**` binds tighter than the multiplicatives and is RIGHT-associative, so
         // `2 ** 3 ** 2` parses as `2 ** (3 ** 2)`.
         .star_star => .{ .prec = 11, .op = .exp, .right_assoc = true },
+        else => null,
+    };
+}
+
+// The short-circuit op a logical-assignment token rides: `x &&= y` is `x && (x = y)`,
+// NOT `x = x && y` - the write must not happen when the read already decides.
+fn logical_assign_op(kind: TokenKind) ?ast.Expr.BinaryOp {
+    return switch (kind) {
+        .and_and_eq => .and_,
+        .or_or_eq => .or_,
+        .question_question_eq => .nullish,
         else => null,
     };
 }
@@ -104,6 +118,10 @@ const Parser = struct {
     // private_serial is the enclosing class body's serial (0 = outside any).
     class_count: u32 = 0,
     private_serial: u32 = 0,
+    // The `||`/`&&`/`??` nodes that were explicitly parenthesized. The spec forbids
+    // mixing `??` with `||`/`&&` UNLESS the crossing operand is a parenthesized
+    // group; parse_binary consults this list before rejecting a mix.
+    paren_logicals: std.ArrayList(*ast.Expr) = .empty,
 
     fn peek(self: *const Parser) Token {
         assert(self.pos < self.tokens.len);
@@ -1752,6 +1770,23 @@ const Parser = struct {
                 try self.new_expr(.{ .binary = .{ .op = binop, .left = left, .right = rhs } });
             return self.mk_store(left, combined);
         }
+        // Logical assignment desugars to `target op (target = rhs)`: the write runs
+        // only when the short-circuit read decides it must (a setter or frozen target
+        // observes NO write otherwise), and the expression yields the kept value.
+        // A member/index target re-evaluates its object (and key) for the read and
+        // the write - the compound-assignment divergence, documented there.
+        if (logical_assign_op(self.peek().kind)) |binop| {
+            switch (left.*) {
+                .ident, .member, .index, .private_member => {},
+                else => return error.UnexpectedToken,
+            }
+            _ = self.advance();
+            const rhs = try self.parse_assign(depth + 1);
+            const write = try self.mk_store(left, rhs);
+            return self.new_expr(.{
+                .binary = .{ .op = binop, .left = left, .right = write },
+            });
+        }
         return left;
     }
 
@@ -1777,11 +1812,36 @@ const Parser = struct {
             // re-enters one level tighter so it does not.
             const next_min = if (info.right_assoc) info.prec else info.prec + 1;
             const right = try self.parse_binary(depth, next_min);
+            // Only a short-circuit combine can mix; every other op skips the scan.
+            if (info.op == .or_ or info.op == .and_ or info.op == .nullish) {
+                try self.reject_short_circuit_mix(info.op, left);
+                try self.reject_short_circuit_mix(info.op, right);
+            }
             left = try self.new_expr(.{
                 .binary = .{ .op = info.op, .left = left, .right = right },
             });
         }
         return left;
+    }
+
+    // `a ?? b || c` (either nesting, either order) is a SyntaxError per spec: the
+    // developer must parenthesize which short-circuit wins. A parenthesized operand
+    // (found in paren_logicals) already chose, so it passes.
+    fn reject_short_circuit_mix(
+        self: *const Parser,
+        op: ast.Expr.BinaryOp,
+        operand: *const ast.Expr,
+    ) Error!void {
+        assert(self.pos < self.tokens.len);
+        const inner = switch (operand.*) {
+            .binary => |b| b.op,
+            else => return,
+        };
+        const mixes = (op == .nullish and (inner == .or_ or inner == .and_)) or
+            ((op == .or_ or op == .and_) and inner == .nullish);
+        if (!mixes) return;
+        for (self.paren_logicals.items) |grouped| if (grouped == operand) return;
+        return error.UnexpectedToken;
     }
 
     fn parse_unary(self: *Parser, depth: u32) Error!*ast.Expr {
@@ -1863,8 +1923,45 @@ const Parser = struct {
     // `new C().m()` applies `.m` then the call to the constructed value.
     fn parse_postfix_tail(self: *Parser, expr_in: *ast.Expr, depth: u32) Error!*ast.Expr {
         var expr = expr_in;
+        var saw_optional = false;
         while (true) {
             switch (self.peek().kind) {
+                .question_dot => {
+                    _ = self.advance();
+                    saw_optional = true;
+                    switch (self.peek().kind) {
+                        // `a?.[k]`: the computed read, optional.
+                        .lbracket => {
+                            _ = self.advance();
+                            const key = try self.parse_expr(depth + 1);
+                            _ = try self.expect(.rbracket);
+                            expr = try self.new_expr(.{ .index = .{
+                                .object = expr,
+                                .key = key,
+                                .optional = true,
+                            } });
+                        },
+                        // `f?.(args)` (the optional CALL) is unsupported: reject
+                        // loudly rather than mis-reading it as a plain call.
+                        .lparen => return error.UnexpectedToken,
+                        .private_name => {
+                            const key = try self.private_key(self.advance().text);
+                            expr = try self.new_expr(.{ .private_member = .{
+                                .object = expr,
+                                .name = key,
+                                .optional = true,
+                            } });
+                        },
+                        else => {
+                            const name = try self.expect_member_name();
+                            expr = try self.new_expr(.{ .member = .{
+                                .object = expr,
+                                .name = name,
+                                .optional = true,
+                            } });
+                        },
+                    }
+                },
                 .dot => {
                     _ = self.advance();
                     if (self.peek().kind == .private_name) {
@@ -1878,8 +1975,17 @@ const Parser = struct {
                     expr = try self.new_expr(.{ .member = .{ .object = expr, .name = name } });
                 },
                 .lparen => {
-                    const args = try self.parse_arg_list(depth);
-                    expr = try self.new_expr(.{ .call = .{ .callee = expr, .args = args } });
+                    const list = try self.parse_arg_list_spread(depth, true);
+                    if (list.has_spread) {
+                        const arr = try self.new_expr(.{ .array = list.args });
+                        const cs = try self.arena.create(ast.Expr.CallSpread);
+                        cs.* = .{ .callee = expr, .array = arr };
+                        expr = try self.new_expr(.{ .call_spread = cs });
+                    } else {
+                        expr = try self.new_expr(
+                            .{ .call = .{ .callee = expr, .args = list.args } },
+                        );
+                    }
                 },
                 .lbracket => {
                     _ = self.advance();
@@ -1887,28 +1993,54 @@ const Parser = struct {
                     _ = try self.expect(.rbracket);
                     expr = try self.new_expr(.{ .index = .{ .object = expr, .key = key } });
                 },
+                // A template directly after an expression is a TAGGED template (the
+                // spec never inserts a semicolon before one). Unsupported: reject
+                // loudly here rather than silently splitting into two statements.
+                .template_full, .template_head => return error.UnexpectedToken,
                 else => break,
             }
         }
+        // Any `?.` link makes the whole postfix run one optional chain: the wrapper
+        // is the short-circuit boundary the compilers jump to.
+        if (saw_optional) return self.new_expr(.{ .opt_chain = expr });
         return expr;
     }
 
     // Parses a parenthesized argument list `( e, e, ... )` up to and including the closing `)`.
     // Shared by a call's postfix `(args)` and `new`'s constructor arguments.
     fn parse_arg_list(self: *Parser, depth: u32) Error![]const *ast.Expr {
+        const list = try self.parse_arg_list_spread(depth, false);
+        return list.args;
+    }
+
+    const ArgList = struct { args: []const *ast.Expr, has_spread: bool };
+
+    // The argument list, optionally admitting `...spread` elements (wrapped as
+    // `.spread` nodes, the array-literal encoding). Sites that cannot expand a
+    // spread (`new`, `super`) pass allow_spread=false and reject it loudly.
+    fn parse_arg_list_spread(self: *Parser, depth: u32, allow_spread: bool) Error!ArgList {
         _ = try self.expect(.lparen);
         var args: std.ArrayList(*ast.Expr) = .empty;
+        var has_spread = false;
         if (self.peek().kind != .rparen) {
             while (true) {
                 if (args.items.len >= limits.call_args_max) return error.TooManyArgs;
-                try args.append(self.arena, try self.parse_expr(depth + 1));
+                if (self.peek().kind == .dotdotdot) {
+                    if (!allow_spread) return error.UnexpectedToken;
+                    _ = self.advance();
+                    const inner = try self.parse_expr(depth + 1);
+                    try args.append(self.arena, try self.new_expr(.{ .spread = inner }));
+                    has_spread = true;
+                } else {
+                    try args.append(self.arena, try self.parse_expr(depth + 1));
+                }
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
                 if (self.peek().kind == .rparen) break;
             }
         }
         _ = try self.expect(.rparen);
-        return args.items;
+        return .{ .args = args.items, .has_spread = has_spread };
     }
 
     // `new Callee(args)` / `new Callee`. The callee is a primary plus a member/index chain but
@@ -1939,6 +2071,9 @@ const Parser = struct {
                 else => break,
             }
         }
+        // `new a?.b()` is a SyntaxError per spec: `new` never takes an optional
+        // chain as its callee.
+        if (self.peek().kind == .question_dot) return error.UnexpectedToken;
         var args: []const *ast.Expr = &.{};
         if (self.peek().kind == .lparen) args = try self.parse_arg_list(depth);
         return self.new_expr(.{ .new_ = .{ .callee = callee, .args = args } });
@@ -2142,7 +2277,7 @@ const Parser = struct {
     fn parse_method_value(self: *Parser, is_async: bool, is_generator: bool) Error!*ast.Expr {
         _ = try self.expect(.lparen);
         var prologue: std.ArrayList(ast.Stmt) = .empty;
-        const params = try self.parse_params(&prologue);
+        const params = try self.parse_params(&prologue, true);
         const block = try self.parse_block();
         const body = try self.prepend_prologue(prologue, block.block.stmts);
         const func = try self.arena.create(ast.Expr.Func);
@@ -2189,11 +2324,19 @@ const Parser = struct {
     fn parse_params(
         self: *Parser,
         prologue: *std.ArrayList(ast.Stmt),
+        allow_rest: bool,
     ) Error![]const []const u8 {
         var params: std.ArrayList([]const u8) = .empty;
         if (self.peek().kind != .rparen) {
             while (true) {
                 if (params.items.len >= limits.call_args_max) return error.TooManyArgs;
+                if (self.peek().kind == .dotdotdot) {
+                    // An arrow's own frame has no arguments object (the binding is
+                    // lexical there), so its rest form is unsupported - a loud reject.
+                    if (!allow_rest) return error.UnexpectedToken;
+                    try self.parse_rest_param(&params, prologue);
+                    break; // rest is the last parameter; a trailing comma is an error
+                }
                 try self.parse_one_param(&params, prologue);
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
@@ -2202,6 +2345,28 @@ const Parser = struct {
         }
         _ = try self.expect(.rparen);
         return params.items;
+    }
+
+    // `...rest`: binds the tail of the ACTUAL arguments as a fresh array. Desugars
+    // to a prologue `var rest = <arguments[start..]>` - referencing `arguments`
+    // also makes the compiler materialize the frame's arguments object.
+    fn parse_rest_param(
+        self: *Parser,
+        params: *std.ArrayList([]const u8),
+        prologue: *std.ArrayList(ast.Stmt),
+    ) Error!void {
+        assert(self.peek().kind == .dotdotdot);
+        _ = self.advance();
+        const name = (try self.expect(.ident)).text;
+        const ar = try self.arena.create(ast.Expr.ArrayRest);
+        ar.* = .{
+            .source = try self.mk_ident("arguments"),
+            .start = @intCast(params.items.len),
+        };
+        try prologue.append(self.arena, .{ .var_decl = .{
+            .name = name,
+            .value = try self.new_expr(.{ .args_rest = ar }),
+        } });
     }
 
     fn parse_one_param(
@@ -2247,7 +2412,7 @@ const Parser = struct {
     fn parse_arrow(self: *Parser, depth: u32) Error!*ast.Expr {
         self.has_functions = true;
         var prologue: std.ArrayList(ast.Stmt) = .empty;
-        const params = try self.parse_params(&prologue);
+        const params = try self.parse_params(&prologue, false);
         _ = try self.expect(.arrow);
         const arrow = try self.arena.create(ast.Expr.Arrow);
         if (self.peek().kind == .lbrace) {
@@ -2406,7 +2571,7 @@ const Parser = struct {
         if (self.peek().kind == .ident) name = self.advance().text;
         _ = try self.expect(.lparen);
         var prologue: std.ArrayList(ast.Stmt) = .empty;
-        const params = try self.parse_params(&prologue);
+        const params = try self.parse_params(&prologue, true);
         const block = try self.parse_block();
         const body = try self.prepend_prologue(prologue, block.block.stmts);
         const func = try self.arena.create(ast.Expr.Func);
@@ -2472,6 +2637,9 @@ const Parser = struct {
         return switch (token.kind) {
             .number => self.new_expr(.{ .number = token.number }),
             .string => self.new_expr(.{ .string = token.text }),
+            // A substitution-free template is just its cooked chunk.
+            .template_full => self.new_expr(.{ .string = token.text }),
+            .template_head => self.parse_template(token, depth),
             .regex => try self.parse_regex_literal(token),
             .kw_true => self.new_expr(.{ .boolean = true }),
             .kw_false => self.new_expr(.{ .boolean = false }),
@@ -2530,6 +2698,14 @@ const Parser = struct {
                 // A parenthesized group admits the comma operator: `(1, 2, 3)` yields 3.
                 const inner = try self.parse_sequence(depth + 1);
                 _ = try self.expect(.rparen);
+                // A parenthesized short-circuit group may mix with `??` (spec: the
+                // no-mixing rule applies to UNPARENTHESIZED operands only).
+                switch (inner.*) {
+                    .binary => |b| if (b.op == .or_ or b.op == .and_ or b.op == .nullish) {
+                        try self.paren_logicals.append(self.arena, inner);
+                    },
+                    else => {},
+                }
                 break :blk inner;
             },
             // EOF where a value was expected is incomplete input, not a bad token.
@@ -2540,6 +2716,28 @@ const Parser = struct {
                 break :blk if (token.kind == .eof) error.UnexpectedEof else error.UnexpectedToken;
             },
         };
+    }
+
+    // `a${e1}b${e2}c`: cooked chunks around full-Expression substitutions. The head
+    // chunk arrived as `head`; the lexer emits a middle/tail chunk at each balanced
+    // `}`, so the loop alternates expression -> chunk until the tail closes.
+    fn parse_template(self: *Parser, head: Token, depth: u32) Error!*ast.Expr {
+        assert(head.kind == .template_head);
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        var strings: std.ArrayList([]const u8) = .empty;
+        var exprs: std.ArrayList(*ast.Expr) = .empty;
+        try strings.append(self.arena, head.text);
+        while (true) {
+            try exprs.append(self.arena, try self.parse_sequence(depth + 1));
+            const chunk = self.advance();
+            try strings.append(self.arena, chunk.text);
+            if (chunk.kind == .template_tail) break;
+            if (chunk.kind != .template_middle) return error.UnexpectedToken;
+        }
+        assert(strings.items.len == exprs.items.len + 1);
+        const t = try self.arena.create(ast.Expr.Template);
+        t.* = .{ .strings = strings.items, .exprs = exprs.items };
+        return self.new_expr(.{ .template = t });
     }
 
     fn parse_regex_literal(self: *Parser, token: Token) Error!*ast.Expr {

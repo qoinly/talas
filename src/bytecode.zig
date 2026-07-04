@@ -41,6 +41,9 @@ pub const Op = enum(u8) {
     // operand: start index -> pop a source array, push a fresh array of source[start..len]
     // (the `[a, ...r]` rest element). A non-array source is a TypeError.
     array_rest,
+    // operand: start index -> pop the frame's arguments OBJECT, push a fresh array of its
+    // elements [start..argc] (the `...rest` parameter binding).
+    args_rest,
     // pop a source object, push a fresh object holding shallow copies of its own enumerable
     // props (the `{a, ...r}` rest, before the bound keys are deleted); a non-object -> TypeError.
     obj_rest,
@@ -69,6 +72,10 @@ pub const Op = enum(u8) {
     make_closure, // operand: proto index -> pop captures, push a closure
     call, // operand: argc -> pop argc args + callee, push result or enter a frame
     call_method, // operand: argc -> pop args + method + receiver, call the method
+    // Spread calls: pop the compiler-built argument ARRAY, re-push its elements, and run the
+    // ordinary call path. Arity past call_args_max is a LOUD RangeError, never a clamp.
+    call_spread, // pop the args array + callee
+    call_method_spread, // pop the args array + method + receiver
     new_op, // operand: argc -> pop argc args + constructor, construct an instance, enter a frame
     load_this, // push a dup of the current frame's `this` binding (undefined in a plain call)
     load_new_target, // push dup(current constructor closure), or undefined outside `new`
@@ -100,10 +107,13 @@ pub const Op = enum(u8) {
     abstract_ne, // pop b, pop a, push a != b (abstract inequality)
     not, // pop a, push !truthy(a)
     type_of, // pop a, push the JS typeof string of a
+    to_string, // pop a, push ToString(a) (an object coerces via to_primitive, hint string)
     jump, // operand: target ip -> unconditional jump
     jump_if_false, // operand: target ip -> pop, jump if falsy
     jump_if_false_peek, // operand: target ip -> if top is falsy, jump and leave top
     jump_if_true_peek, // operand: target ip -> if top is truthy, jump and leave top
+    jump_if_not_nullish_peek, // operand: target ip -> if top is not null/undefined, jump, leave top
+    jump_if_nullish_peek, // operand: target ip -> if top is null/undefined, jump and leave top
     pop,
     return_, // pop the return value, unwind the frame, push it for the caller
     yield, // pop the yielded value, suspend the generator frame to its coroutine
@@ -189,6 +199,11 @@ pub const ROp = enum(u8) {
     // Calls, returns, closures (the register-window calling convention).
     r_call, // callee=reg[a], args=reg[a+1..a+1+b]; result -> reg[dst] after the callee unwinds
     r_call_method, // recv=reg[a]=this, method=reg[a+1], args=reg[a+2..a+2+b]; result -> reg[dst]
+    // Spread calls: the argument ARRAY sits in the window's first arg slot; the VM re-expands
+    // it in place (the compiler reserved the full call_args_max area) and runs the ordinary
+    // window call. Arity past call_args_max is a LOUD RangeError, never a clamp.
+    r_call_spread, // callee=reg[a], args array=reg[a+1]; result -> reg[dst]
+    r_call_method_spread, // recv=reg[a], method=reg[a+1], args array=reg[a+2]; result -> reg[dst]
     r_new, // ctor=reg[a], args=reg[a+1..a+1+b]; the new instance is `this`; result -> reg[dst]
     r_load_this, // reg[dst] = dup(the current frame's `this`); undefined in a plain call
     r_load_new_target, // reg[dst] = dup(current constructor closure), or undefined outside `new`
@@ -224,10 +239,14 @@ pub const ROp = enum(u8) {
     r_delete_index, // reg[dst] = true after removing own key reg[b] from reg[a]
     r_not, // reg[dst] = !truthy(reg[a])
     r_type_of, // reg[dst] = new String of reg[a]'s typeof name
+    r_to_string, // reg[dst] = ToString(reg[a]) (an object coerces via to_primitive, hint string)
     // Control flow (fuel-checked at the back-edge, exactly as the stack VM).
     r_jump, // ip = a
     r_jump_if_false, // ip = (reg[a] falsy)  ? b : ip+1
     r_jump_if_true, // ip = (reg[a] truthy) ? b : ip+1
+    r_jump_if_not_nullish, // ip = (reg[a] not null/undefined) ? b : ip+1
+    r_jump_if_nullish, // ip = (reg[a] null/undefined) ? b : ip+1
+    r_args_rest, // reg[dst] = fresh array of arguments-object reg[a]'s elements [b..]
     // Coroutines (generators / async). A SPLIT-SAVE suspend: the compiler materializes the
     // operand into the top temp t with dst == a == t and b == seg_len (the count of live
     // registers below t), so reg[a] maps to the stack VM's value-stack top and

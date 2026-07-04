@@ -5545,3 +5545,207 @@ test "array bounds are loud through every growth surface" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "nullish coalescing keeps every non-nullish left on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "String(null ?? 'd')", "d" },
+        .{ "String(undefined ?? 'd')", "d" },
+        .{ "String(0 ?? 'd') + ':' + ('' ?? 'd') + ':' + String(false ?? 'd')", "0::false" },
+        // The right side must not run when the left already decides.
+        .{ "var n = 0; function f() { n = n + 1; return 'x'; } ('kept' ?? f()) + n", "kept0" },
+        .{ "String(null ?? undefined ?? 'last')", "last" },
+        .{ "var o = { a: 0 }; String(o.a ?? 5) + ':' + String(o.b ?? 5)", "0:5" },
+        // Parenthesized groups may cross `??` and `||`/`&&` freely.
+        .{ "String((0 || null) ?? 'grouped')", "grouped" },
+        .{ "String(null ?? (0 && 1))", "0" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+    // Unparenthesized mixing of `??` with `||`/`&&` is a SyntaxError per spec,
+    // in both nesting orders.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("0 || 1 ?? 2"));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.UnexpectedToken, reg.run_register("1 ?? 2 && 3"));
+}
+
+test "template literals interpolate with ToString on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "`hello`", "hello" },
+        .{ "var x = 7; `a${x}b`", "a7b" },
+        .{ "`${'x'}${2}`", "x2" },
+        .{ "`${1 + 2}`", "3" },
+        .{ "typeof `${1}`", "string" },
+        .{ "``", "" },
+        // a nested template inside a substitution
+        .{ "var n = 1; `a${`b${n}`}c`", "ab1c" },
+        // a brace-bearing string inside the substitution must not end it
+        .{ "`${ '}' }ok`", "}ok" },
+        // an object coerces through its user toString (hint string)
+        .{ "`${ { toString: function() { return 'OBJ'; } } }`", "OBJ" },
+        // a literal newline is kept; cooked escapes decode
+        .{ "`l1\nl2`", "l1\nl2" },
+        .{ "`a\\`b\\${c`", "a`b${c" },
+        // a substitution is a full Expression (comma admitted)
+        .{ "`${1, 2}`", "2" },
+        .{ "var o = { a: 5 }; `v=${o.a ?? 0}!`", "v=5!" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+    // Tagged templates are unsupported: a loud parse reject on both backends
+    // (never a silent two-statement split).
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("String.raw`x`"));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.UnexpectedToken, reg.run_register("var f; f`x`"));
+}
+
+test "optional chaining short-circuits the whole chain on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var o = null; String(o?.a)", "undefined" },
+        .{ "String(undefined?.a?.b)", "undefined" },
+        .{ "var o = { a: { b: 5 } }; String(o?.a?.b)", "5" },
+        // one `?.` guards the WHOLE chain: the plain `.b` after it is skipped too.
+        .{ "var o = null; String(o?.a.b)", "undefined" },
+        // only null/undefined short-circuit; falsy values keep reading.
+        .{ "String(''?.length) + ':' + String(0?.constructor === Number)", "0:true" },
+        // the computed form, and its key expression is skipped when short-circuited.
+        .{ "var a = [7]; String(a?.[0])", "7" },
+        .{ "var n = 0; function k() { n = n + 1; return 0; } var o = null;" ++
+            " String(o?.[k()]) + n", "undefined0" },
+        // the method-call form: call and arguments are skipped.
+        .{ "var o = { m: function() { return 3; } }; String(o?.m())", "3" },
+        .{ "var n = 0; function f() { n = n + 1; } var o = null;" ++
+            " String(o?.m(f())) + n", "undefined0" },
+        // parentheses end the chain: the outer read really throws.
+        .{
+            "var o = null; var r = 'no'; try { (o?.a).b; } catch (e) { r = e.name; } r",
+            "TypeError",
+        },
+        // `x?.5:y` stays the ternary with the number .5, per spec.
+        .{ "var x = 1; String(x?.5:9)", "0.5" },
+        .{ "var o = { a: 0 }; String(o?.a ?? 7)", "0" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+    // Loud rejects: the optional CALL form, assignment into a chain, delete
+    // through a chain, and `new` over a chain.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("var f; f?.()"));
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("var o; o?.a = 1"));
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("var a; new a?.b()"));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.Unimplemented, reg.run_register("var o; delete o?.a"));
+}
+
+test "rest parameters bind the argument tail as a real array on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "function f(a, ...r) { return '' + a + r.length + r[0]; } f(1, 10, 20)",
+            "1210",
+        },
+        .{ "function f(...r) { return String(r.length); } f()", "0" },
+        .{
+            "function sum(...xs) { var t = 0;" ++
+                " for (var i = 0; i < xs.length; i = i + 1) t = t + xs[i];" ++
+                " return String(t); } sum(1, 2, 3)",
+            "6",
+        },
+        // fewer actuals than declared params: the rest is empty, not undefined.
+        .{ "function f(a, b, ...r) { return String(r.length); } f(1)", "0" },
+        // the rest is a REAL array (methods work), and methods can declare one.
+        .{
+            "function f(...r) { r.push(9); return '' + r.length + r[1]; } f(5)",
+            "29",
+        },
+        .{ "var o = { m: function(...xs) { return String(xs.length); } }; o.m(1, 2)", "2" },
+        // the rest coexists with an explicit `arguments` read.
+        .{
+            "function f(a, ...r) { return '' + arguments.length + ':' + r.length; } f(1, 2, 3)",
+            "3:2",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+    // An arrow's own frame has no arguments object: its rest form is a loud
+    // reject, never a silent mis-bind.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("var g = (...xs) => xs;"));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.UnexpectedToken, reg.run_register("var g = (...xs) => xs;"));
+}
+
+test "call spread expands argument arrays through the ordinary call on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "function f(a, b, c) { return '' + a + b + c; } var xs = [1, 2, 3]; f(...xs)",
+            "123",
+        },
+        // spread mixes with plain arguments, in any position.
+        .{
+            "function f(a, b, c, d) { return '' + a + b + c + d; }" ++
+                " var xs = [2, 3]; f(1, ...xs, 4)",
+            "1234",
+        },
+        // a method call keeps its receiver.
+        .{
+            "var o = { k: 10, m: function(a, b) { return String(this.k + a + b); } };" ++
+                " o.m(...[1, 2])",
+            "13",
+        },
+        // rest + spread round-trip.
+        .{
+            "function f(...xs) { return String(xs.length); } f(...[1, 2], 3, ...[4])",
+            "4",
+        },
+        // natives spread too.
+        .{ "String(Math.max(...[3, 1, 4, 1, 5]))", "5" },
+        // past the arity cap the call throws a catchable RangeError, never a clamp.
+        .{
+            "function f() { return arguments.length; } var big = new Array(20);" ++
+                " var r = 'no'; try { f(...big); } catch (e) { r = e.name; } r",
+            "RangeError",
+        },
+        // an optional receiver still short-circuits the spread call.
+        .{ "var o = null; String(o?.m(...[1, 2]))", "undefined" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+    // `new` and `super` cannot expand a spread: loud rejects.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("var C; new C(...[1])"));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.UnexpectedToken, reg.run_register("var C; new C(...[1])"));
+}
+
+test "logical assignment writes only when the read decides, on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var a = null; a ??= 5; String(a)", "5" },
+        .{ "var a = 0; a ??= 5; String(a)", "0" },
+        .{ "var a = 1; a &&= 7; var b = 0; b &&= 7; String(a) + ':' + String(b)", "7:0" },
+        .{ "var a = 0; a ||= 7; var b = 2; b ||= 7; String(a) + ':' + String(b)", "7:2" },
+        // The whole expression yields the kept value.
+        .{ "var a = null; String((a ??= 3) + 1)", "4" },
+        // A short-circuited target observes NO write: the setter never runs.
+        .{
+            "var writes = 0; var o = {};" ++
+                " Object.defineProperty(o, 'x', { get: function() { return 1; }," ++
+                " set: function(v) { writes = writes + 1; } });" ++
+                " o.x ||= 9; var a = writes; o.x &&= 9; String(a) + ':' + String(writes)",
+            "0:1",
+        },
+        .{ "var o = { a: null }; o.a ??= 'v'; var xs = [0]; xs[0] ||= 8; o.a + xs[0]", "v8" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}

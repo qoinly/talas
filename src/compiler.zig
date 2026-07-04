@@ -144,6 +144,13 @@ const BoxScan = struct {
         switch (expr.*) {
             .number, .string, .boolean, .null_, .undefined_, .this_, .new_target => {},
             .ident => |name| try self.on_ref(name),
+            .args_rest => |ar| try self.walk_expr(ar.source, d + 1),
+            .call_spread => |cs| {
+                try self.walk_expr(cs.callee, d + 1);
+                try self.walk_expr(cs.array, d + 1);
+            },
+            .opt_chain => |inner| try self.walk_expr(inner, d + 1),
+            .template => |t| for (t.exprs) |e| try self.walk_expr(e, d + 1),
             .array => |elems| for (elems) |e| try self.walk_expr(e, d + 1),
             .object => |props| for (props) |p| {
                 if (p.computed) |k| try self.walk_expr(k, d + 1);
@@ -459,6 +466,14 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
     return switch (expr.*) {
         .ident => |name| name_is_arguments(name),
         .number, .string, .boolean, .null_, .undefined_, .this_, .new_target => false,
+        .opt_chain => |inner| references_arguments_expr(inner, d + 1),
+        .args_rest => |ar| references_arguments_expr(ar.source, d + 1),
+        .call_spread => |cs| (try references_arguments_expr(cs.callee, d + 1)) or
+            try references_arguments_expr(cs.array, d + 1),
+        .template => |t| blk: {
+            for (t.exprs) |e| if (try references_arguments_expr(e, d + 1)) break :blk true;
+            break :blk false;
+        },
         .array => |elems| blk: {
             for (elems) |e| if (try references_arguments_expr(e, d + 1)) break :blk true;
             break :blk false;
@@ -565,7 +580,7 @@ fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
         .in_ => .in_op,
         .exp => .exp,
         // Short-circuit ops compile to jumps, handled before this map, so they never reach it.
-        .or_, .and_ => unreachable,
+        .or_, .and_, .nullish => unreachable,
     };
 }
 
@@ -675,6 +690,12 @@ const Compiler = struct {
     // Non-zero while compiling a finalizer body: `return` (and any jump that
     // would EXIT the finalizer) is rejected there - a loud v1 restriction.
     finalizer_depth: u32 = 0,
+    // The pending `?.` short-circuit jumps of open optional chains; each opt_chain
+    // patches its own slice (from its saved start) to its undefined arm, so chains
+    // nest by index discipline. opt_chain_depth is the REAL guard that an optional
+    // link never compiles outside a chain wrapper.
+    opt_jumps: std.ArrayList(u32) = .empty,
+    opt_chain_depth: u32 = 0,
     // Labels below this floor belong to enclosing code a finalizer must not
     // jump to; find_label stops here.
     label_floor: usize = 0,
@@ -700,6 +721,16 @@ const Compiler = struct {
         const index: u32 = @intCast(self.code.items.len);
         try self.emit(op, 0);
         return index;
+    }
+
+    // One `?.` link: the tested object is on the stack; a nullish one jumps to the
+    // enclosing chain's undefined arm (which pops it). Outside a chain wrapper the
+    // link has nowhere to land - a REAL guard, not an assert.
+    fn mark_opt_link(self: *Compiler) Error!void {
+        assert(self.code.items.len > 0);
+        if (self.opt_chain_depth == 0) return error.Unimplemented;
+        const j = try self.emit_jump(.jump_if_nullish_peek);
+        try self.opt_jumps.append(self.arena, j);
     }
 
     fn patch_jump(self: *Compiler, index: u32) void {
@@ -1643,6 +1674,10 @@ const Compiler = struct {
                 try self.emit(.delete_index, 0);
             },
             .ident => try self.emit(.push_false, 0), // a binding cannot be deleted
+            // `delete a?.b` (delete through an optional chain) is unmodeled: the
+            // generic arm below would evaluate-and-discard WITHOUT deleting, a
+            // silent lie, so it rejects loudly instead.
+            .opt_chain => return error.Unimplemented,
             else => {
                 try self.compile_expr(operand, depth + 1);
                 try self.emit(.pop, 0);
@@ -1708,11 +1743,86 @@ const Compiler = struct {
         try self.emit(.make_string, c);
     }
 
+    // A template concatenates its cooked chunks with each substitution ToString'd
+    // (hint string: user toString/valueOf run in spec order, a throw propagates).
+    // Every operand is a string, so the adds are pure concats; empty chunks are
+    // skipped and an all-empty template still pushes "".
+    fn compile_template(
+        self: *Compiler,
+        t: *const ast.Expr.Template,
+        depth: u32,
+    ) Error!void {
+        assert(t.strings.len == t.exprs.len + 1);
+        var have_base = false;
+        for (t.exprs, 0..) |e, i| {
+            if (t.strings[i].len > 0) {
+                const c = try self.add_constant(.{ .bytes = t.strings[i] });
+                try self.emit(.make_string, c);
+                if (have_base) try self.emit(.add, 0);
+                have_base = true;
+            }
+            try self.compile_expr(e, depth + 1);
+            try self.emit(.to_string, 0);
+            if (have_base) try self.emit(.add, 0);
+            have_base = true;
+        }
+        const last = t.strings[t.exprs.len];
+        if (last.len > 0 or !have_base) {
+            const c = try self.add_constant(.{ .bytes = last });
+            try self.emit(.make_string, c);
+            if (have_base) try self.emit(.add, 0);
+        }
+    }
+
+    // `f(a, ...xs)`: the callee shapes mirror the plain call arm; the arguments
+    // land as ONE array (spreads splice through the array-literal path) and the
+    // spread op re-expands it onto the ordinary call machinery.
+    fn compile_call_spread(
+        self: *Compiler,
+        cs: *const ast.Expr.CallSpread,
+        depth: u32,
+    ) Error!void {
+        assert(cs.array.* == .array);
+        if (cs.callee.* == .member) {
+            const m = cs.callee.member;
+            try self.compile_expr(m.object, depth + 1);
+            if (m.optional) try self.mark_opt_link();
+            try self.emit(.dup, 0);
+            try self.emit(.get_prop, try self.add_prop_site(m.name));
+            try self.compile_expr(cs.array, depth + 1);
+            try self.emit(.call_method_spread, 0);
+        } else if (cs.callee.* == .index) {
+            const x = cs.callee.index;
+            try self.compile_expr(x.object, depth + 1);
+            if (x.optional) try self.mark_opt_link();
+            try self.emit(.dup, 0);
+            try self.compile_expr(x.key, depth + 1);
+            try self.emit(.get_index, 0);
+            try self.compile_expr(cs.array, depth + 1);
+            try self.emit(.call_method_spread, 0);
+        } else if (cs.callee.* == .private_member) {
+            const m = cs.callee.private_member;
+            try self.compile_expr(m.object, depth + 1);
+            if (m.optional) try self.mark_opt_link();
+            try self.emit(.dup, 0);
+            try self.emit(.make_string, try self.add_constant(.{ .bytes = m.name }));
+            try self.emit(.private_get, 0);
+            try self.compile_expr(cs.array, depth + 1);
+            try self.emit(.call_method_spread, 0);
+        } else {
+            try self.compile_expr(cs.callee, depth + 1);
+            try self.compile_expr(cs.array, depth + 1);
+            try self.emit(.call_spread, 0);
+        }
+    }
+
     fn compile_expr(self: *Compiler, expr: *const ast.Expr, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (expr.*) {
             .number => |n| try self.emit(.push_const, try self.add_constant(.{ .number = n })),
             .string => |s| try self.emit(.make_string, try self.add_constant(.{ .bytes = s })),
+            .template => |t| try self.compile_template(t, depth),
+            .call_spread => |cs| try self.compile_call_spread(cs, depth),
             .boolean => |b| try self.emit(if (b) .push_true else .push_false, 0),
             .null_ => try self.emit(.push_null, 0),
             .undefined_ => try self.emit(.push_undef, 0),
@@ -1756,12 +1866,33 @@ const Compiler = struct {
             },
             .member => |m| {
                 try self.compile_expr(m.object, depth + 1);
+                if (m.optional) try self.mark_opt_link();
                 try self.emit(.get_prop, try self.add_prop_site(m.name));
             },
             .index => |idx| {
                 try self.compile_expr(idx.object, depth + 1);
+                // The link check precedes the key: `a?.[f()]` never runs f when
+                // a is nullish.
+                if (idx.optional) try self.mark_opt_link();
                 try self.compile_expr(idx.key, depth + 1);
                 try self.emit(.get_index, 0);
+            },
+            // The whole-chain short-circuit boundary: every `?.` link inside jumps
+            // here, where the tested object is dropped for the chain's undefined.
+            .opt_chain => |inner| {
+                const start = self.opt_jumps.items.len;
+                self.opt_chain_depth += 1;
+                try self.compile_expr(inner, depth + 1);
+                assert(self.opt_chain_depth > 0);
+                self.opt_chain_depth -= 1;
+                if (self.opt_jumps.items.len > start) {
+                    const done = try self.emit_jump(.jump);
+                    for (self.opt_jumps.items[start..]) |j| self.patch_jump(j);
+                    try self.emit(.pop, 0);
+                    try self.emit(.push_undef, 0);
+                    self.patch_jump(done);
+                    self.opt_jumps.shrinkRetainingCapacity(start);
+                }
             },
             // The destructuring rest primitives (the parser lowers a pattern to plain AST and
             // emits these for a rest binding's initializer): evaluate the source, then the op
@@ -1769,6 +1900,10 @@ const Compiler = struct {
             .array_rest => |ar| {
                 try self.compile_expr(ar.source, depth + 1);
                 try self.emit(.array_rest, ar.start);
+            },
+            .args_rest => |ar| {
+                try self.compile_expr(ar.source, depth + 1);
+                try self.emit(.args_rest, ar.start);
             },
             .obj_rest => |source| {
                 try self.compile_expr(source, depth + 1);
@@ -1849,6 +1984,7 @@ const Compiler = struct {
             },
             .private_member => |m| {
                 try self.compile_expr(m.object, depth + 1);
+                if (m.optional) try self.mark_opt_link();
                 try self.emit(.make_string, try self.add_constant(.{ .bytes = m.name }));
                 try self.emit(.private_get, 0);
             },
@@ -1928,9 +2064,11 @@ const Compiler = struct {
                 assert(c.args.len <= limits.call_args_max);
                 if (c.callee.* == .member) {
                     // Method call: keep the receiver for `this` by dup-ing it
-                    // under the looked-up method.
+                    // under the looked-up method. An optional receiver checks
+                    // BEFORE the dup, so the chain arm pops exactly one value.
                     const m = c.callee.member;
                     try self.compile_expr(m.object, depth + 1);
+                    if (m.optional) try self.mark_opt_link();
                     try self.emit(.dup, 0);
                     try self.emit(.get_prop, try self.add_prop_site(m.name));
                     for (c.args) |arg| try self.compile_expr(arg, depth + 1);
@@ -1940,6 +2078,7 @@ const Compiler = struct {
                     // dotted method call - dup it under the looked-up method.
                     const x = c.callee.index;
                     try self.compile_expr(x.object, depth + 1);
+                    if (x.optional) try self.mark_opt_link();
                     try self.emit(.dup, 0);
                     try self.compile_expr(x.key, depth + 1);
                     try self.emit(.get_index, 0);
@@ -1950,6 +2089,7 @@ const Compiler = struct {
                     // dup'd under the brand-checked read.
                     const m = c.callee.private_member;
                     try self.compile_expr(m.object, depth + 1);
+                    if (m.optional) try self.mark_opt_link();
                     try self.emit(.dup, 0);
                     try self.emit(.make_string, try self.add_constant(.{ .bytes = m.name }));
                     try self.emit(.private_get, 0);
@@ -2005,6 +2145,13 @@ const Compiler = struct {
                 .and_ => {
                     try self.compile_expr(b.left, depth + 1);
                     const jump = try self.emit_jump(.jump_if_false_peek);
+                    try self.emit(.pop, 0);
+                    try self.compile_expr(b.right, depth + 1);
+                    self.patch_jump(jump);
+                },
+                .nullish => {
+                    try self.compile_expr(b.left, depth + 1);
+                    const jump = try self.emit_jump(.jump_if_not_nullish_peek);
                     try self.emit(.pop, 0);
                     try self.compile_expr(b.right, depth + 1);
                     self.patch_jump(jump);

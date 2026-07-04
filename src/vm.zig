@@ -694,6 +694,11 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .args_rest => {
+                try self.exec_args_rest(inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .dstr_open => {
                 try self.exec_dstr(.open, 0);
                 inst = self.step(frame);
@@ -777,6 +782,20 @@ pub const Vm = struct {
             },
             .call_method => {
                 try self.exec_call_method(inst.operand);
+                frame = &self.frames[self.fp - 1];
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .call_spread => {
+                const argc = try self.expand_spread_args();
+                try self.exec_call(argc);
+                frame = &self.frames[self.fp - 1];
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .call_method_spread => {
+                const argc = try self.expand_spread_args();
+                try self.exec_call_method(argc);
                 frame = &self.frames[self.fp - 1];
                 inst = self.step(frame);
                 continue :dispatch inst.op;
@@ -917,6 +936,25 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            // ToString for a template substitution: a string passes through; anything
+            // else coerces via to_primitive (hint string - user toString/valueOf run
+            // in spec order, a throw propagates), then stringifies.
+            .to_string => {
+                const v = self.pop();
+                defer gc.drop(self.heap, v);
+                if (v.is(.string)) {
+                    gc.dup(v);
+                    self.push(v);
+                } else {
+                    const prim = try self.to_primitive(v, .string);
+                    defer gc.drop(self.heap, prim);
+                    const bytes = value.to_string(self.host.arena, prim) catch
+                        return error.OutOfMemory;
+                    self.push(Value.ref(try value.new_string(self.heap, bytes)));
+                }
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .jump => {
                 try self.check_fuel(); // a loop's back-edge compiles to .jump - bound it here
                 assert(inst.operand < frame.chunk.code.len);
@@ -948,6 +986,22 @@ pub const Vm = struct {
                 assert(self.sp > 0);
                 assert(inst.operand < frame.chunk.code.len);
                 if (self.stack[self.sp - 1].is_truthy()) frame.ip = inst.operand;
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .jump_if_not_nullish_peek => {
+                try self.check_fuel();
+                assert(self.sp > 0);
+                assert(inst.operand < frame.chunk.code.len);
+                if (!self.stack[self.sp - 1].is_nullish()) frame.ip = inst.operand;
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .jump_if_nullish_peek => {
+                try self.check_fuel();
+                assert(self.sp > 0);
+                assert(inst.operand < frame.chunk.code.len);
+                if (self.stack[self.sp - 1].is_nullish()) frame.ip = inst.operand;
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -1999,6 +2053,20 @@ pub const Vm = struct {
         self.push(Value.ref(arr));
     }
 
+    // `...rest` parameter: pop the frame's arguments OBJECT, push a fresh array of
+    // its elements from `start` on. The element count is bounded by call_args_max
+    // (the same REAL bound every call obeys), so the buffer never overflows.
+    fn exec_args_rest(self: *Vm, start: u32) Error!void {
+        const src = self.pop();
+        defer gc.drop(self.heap, src);
+        assert(start <= limits.call_args_max);
+        var buf: [limits.call_args_max]Value = undefined;
+        const argc = abstract_ops.arguments_element_slice(&self.heap.atoms, src, &buf);
+        const from = @min(start, argc);
+        const arr = try value.new_array_dup(self.heap, buf[from..argc]);
+        self.push(Value.ref(arr));
+    }
+
     // `{a, ...r}` rest: pop the source, push a clone of its own enumerable props (the bound keys
     // are deleted afterward by delete_prop). A non-object source is a TypeError; source dropped.
     // Splice an iterable onto the array literal under construction at the top
@@ -2094,6 +2162,27 @@ pub const Vm = struct {
             return err;
         };
         self.push(Value.ref(clo));
+    }
+
+    // `f(...xs)`: pop the compiler-built argument array and re-push its elements,
+    // so the ordinary call path runs unchanged. Both bounds are REAL checks: the
+    // arity cap is a catchable RangeError (never apply's silent clamp), and the
+    // value-stack headroom errors instead of overflowing.
+    fn expand_spread_args(self: *Vm) Error!u32 {
+        const arr_v = self.pop();
+        defer gc.drop(self.heap, arr_v);
+        assert(arr_v.is(.array)); // the compiler always builds a literal array here
+        const items = arr_v.as(value.Array).items;
+        if (items.len > limits.call_args_max) {
+            self.host.throw_error(.range_error, "too many arguments in a spread call");
+            return self.raise_pending();
+        }
+        if (self.sp + items.len > limits.value_stack_max) return error.StackOverflow;
+        for (items) |v| {
+            gc.dup(v);
+            self.push(v);
+        }
+        return @intCast(items.len);
     }
 
     fn exec_call(self: *Vm, argc: u32) Error!void {

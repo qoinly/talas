@@ -49,8 +49,9 @@ fn has_in_chain(host: *Host, obj: *Object, name: []const u8) bool {
     return value.object_proto_lookup(host.heap, obj, key) != null;
 }
 
-// ToString on a value the spec coerces with ToString (the Error message, the toString name/message):
-// routed through the shared sec.7.1.17 abstract op, so an object re-enters its user toString/valueOf
+// ToString on a value the spec coerces with ToString (the Error message, the toString
+// name/message): routed through the shared sec.7.1.17 abstract op, so an object
+// re-enters its user toString/valueOf
 // in spec order and a throwing one PROPAGATES (the old local ToPrimitive raised a generic TypeError
 // instead of the real thrown value). A symbol is the spec's ToString TypeError, guarded explicitly
 // (the abstract op renders a symbol as text until F4). Returns null on a thrown / staged coercion

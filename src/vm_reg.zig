@@ -721,6 +721,21 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_args_rest => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // `...rest` parameter: reg[a] is the frame's arguments OBJECT, b the
+                // start index. The element count is bounded by call_args_max (the
+                // same REAL bound every call obeys), so the buffer never overflows.
+                var buf: [limits.call_args_max]Value = undefined;
+                const src = self.reg[base + i.a];
+                const argc = abstract_ops.arguments_element_slice(&self.heap.atoms, src, &buf);
+                const from = @min(i.b, argc);
+                const arr = try value.new_array_dup(self.heap, buf[from..argc]);
+                self.write(base + i.dst, Value.ref(arr));
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_obj_rest => {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -997,6 +1012,30 @@ pub const VmReg = struct {
                 self.fuel -|= 1;
                 frame.ip = ip + 1;
                 try self.exec_call_reg(base + i.a, i.b, base + i.dst);
+                frame = &self.frames[self.fp - 1];
+                base = frame.reg_base;
+                code = frame.chunk.reg_code;
+                ip = frame.ip;
+                continue :dispatch code[ip].op;
+            },
+            .r_call_spread => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                frame.ip = ip + 1;
+                const argc = try self.expand_spread_args(base + i.a + 1);
+                try self.exec_call_reg(base + i.a, argc, base + i.dst);
+                frame = &self.frames[self.fp - 1];
+                base = frame.reg_base;
+                code = frame.chunk.reg_code;
+                ip = frame.ip;
+                continue :dispatch code[ip].op;
+            },
+            .r_call_method_spread => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                frame.ip = ip + 1;
+                const argc = try self.expand_spread_args(base + i.a + 2);
+                try self.exec_call_method_reg(base + i.a, argc, base + i.dst);
                 frame = &self.frames[self.fp - 1];
                 base = frame.reg_base;
                 code = frame.chunk.reg_code;
@@ -1301,6 +1340,26 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            // ToString for a template substitution: a string passes through; anything
+            // else coerces via to_primitive (hint string - user toString/valueOf run
+            // in spec order, a throw propagates), then stringifies.
+            .r_to_string => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const v = self.reg[base + i.a];
+                if (v.is(.string)) {
+                    gc.dup(v);
+                    self.write(base + i.dst, v);
+                } else {
+                    const prim = try self.to_primitive(v, .string);
+                    defer gc.drop(self.heap, prim);
+                    const bytes = value.to_string(self.host.arena, prim) catch
+                        return error.OutOfMemory;
+                    self.write(base + i.dst, Value.ref(try value.new_string(self.heap, bytes)));
+                }
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_jump => {
                 self.fuel -|= 1;
                 if (self.fuel == 0) return error.FuelExhausted;
@@ -1319,6 +1378,20 @@ pub const VmReg = struct {
                 self.fuel -|= 1;
                 if (self.fuel == 0) return error.FuelExhausted;
                 ip = if (self.reg[base + i.a].is_truthy()) i.b else ip + 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_jump_if_not_nullish => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                if (self.fuel == 0) return error.FuelExhausted;
+                ip = if (!self.reg[base + i.a].is_nullish()) i.b else ip + 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_jump_if_nullish => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                if (self.fuel == 0) return error.FuelExhausted;
+                ip = if (self.reg[base + i.a].is_nullish()) i.b else ip + 1;
                 continue :dispatch code[ip].op;
             },
             // yield/await suspend the frame into its coroutine (fp shrinks); control returns
@@ -1401,6 +1474,28 @@ pub const VmReg = struct {
     // A plain call: callee=reg[win], args=reg[win+1..win+1+argc]. A native borrows the args
     // (this is undefined), the VM reclaims the whole call window, and the owned result lands
     // in reg[ret_reg]. A closure enters a frame; a generator/async closure is not handled.
+    // `f(...xs)`: replace the argument ARRAY at its window slot with the array's
+    // elements laid into the following registers - the ordinary window call then
+    // runs unchanged. The arity cap is a catchable RangeError (never apply's
+    // silent clamp); the compiler reserved the full call_args_max area, so the
+    // writes stay inside the frame's window.
+    fn expand_spread_args(self: *VmReg, arr_slot: u32) Error!u16 {
+        const arr_v = self.reg[arr_slot];
+        assert(arr_v.is(.array)); // the compiler always builds a literal array here
+        gc.dup(arr_v); // keep the array alive: writing element 0 drops its slot ref
+        defer gc.drop(self.heap, arr_v);
+        const items = arr_v.as(value.Array).items;
+        if (items.len > limits.call_args_max) {
+            self.host.throw_error(.range_error, "too many arguments in a spread call");
+            return self.raise_pending();
+        }
+        for (items, 0..) |v, k| {
+            gc.dup(v);
+            self.write(arr_slot + @as(u32, @intCast(k)), v);
+        }
+        return @intCast(items.len);
+    }
+
     fn exec_call_reg(self: *VmReg, win: u32, argc: u16, ret_reg: u32) Error!void {
         assert(argc <= limits.call_args_max);
         const callee = self.reg[win];
