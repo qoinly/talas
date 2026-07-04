@@ -90,6 +90,9 @@ pub const TokenKind = enum {
     minus_minus,
     or_or,
     and_and,
+    or_or_eq,
+    and_and_eq,
+    question_question_eq,
     bang,
     lt,
     gt,
@@ -492,7 +495,7 @@ const Lexer = struct {
         assert(self.source[self.pos] == '&');
         if (self.pos + 1 < self.len and self.source[self.pos + 1] == '&') {
             self.pos += 2;
-            return .{ .kind = .and_and };
+            return self.trailing_eq(.and_and, .and_and_eq);
         }
         return self.read_op_eq(.amp, .amp_eq);
     }
@@ -501,7 +504,7 @@ const Lexer = struct {
         assert(self.source[self.pos] == '|');
         if (self.pos + 1 < self.len and self.source[self.pos + 1] == '|') {
             self.pos += 2;
-            return .{ .kind = .or_or };
+            return self.trailing_eq(.or_or, .or_or_eq);
         }
         return self.read_op_eq(.pipe, .pipe_eq);
     }
@@ -510,9 +513,21 @@ const Lexer = struct {
         assert(self.source[self.pos] == '?');
         if (self.pos + 1 < self.len and self.source[self.pos + 1] == '?') {
             self.pos += 2;
-            return .{ .kind = .question_question };
+            return self.trailing_eq(.question_question, .question_question_eq);
         }
         return self.punct(.question);
+    }
+
+    // A doubled short-circuit operator already consumed; a trailing `=` upgrades it
+    // to its logical-assignment form (`&&=` / `||=` / `??=`).
+    fn trailing_eq(self: *Lexer, bare: TokenKind, with_eq: TokenKind) Token {
+        assert(self.pos >= 2);
+        assert(self.source[self.pos - 1] == self.source[self.pos - 2]);
+        if (self.pos < self.len and self.source[self.pos] == '=') {
+            self.pos += 1;
+            return .{ .kind = with_eq };
+        }
+        return .{ .kind = bare };
     }
 
     fn read_regex(self: *Lexer) Error!Token {
@@ -683,6 +698,7 @@ const Lexer = struct {
             .and_and, .or_or, .question_question, .lt_lt, .gt_gt, .gt_gt_gt => false,
             .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq => false,
             .star_star_eq, .amp_eq, .pipe_eq, .caret_eq => false,
+            .and_and_eq, .or_or_eq, .question_question_eq => false,
             .lt_lt_eq, .gt_gt_eq, .gt_gt_gt_eq => false,
             // A colon inside an OBJECT brace introduces a property value; in a
             // block context it closes a case/label, so a brace after it opens
@@ -1467,6 +1483,20 @@ test "tokenize reads nullish coalescing as one token" {
     const tokens = try tokenize(a, "a ?? b ? c : d");
     const want = [_]TokenKind{
         .ident, .question_question, .ident, .question, .ident, .colon, .ident, .eof,
+    };
+    try std.testing.expectEqual(want.len, tokens.len);
+    for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+}
+
+test "tokenize splits logical assignment from its bare operator" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tokens = try tokenize(a, "a &&= b ||= c ??= d && e ?? f");
+    const want = [_]TokenKind{
+        .ident,                .and_and_eq, .ident,   .or_or_eq, .ident,
+        .question_question_eq, .ident,      .and_and, .ident,    .question_question,
+        .ident,                .eof,
     };
     try std.testing.expectEqual(want.len, tokens.len);
     for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);

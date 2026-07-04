@@ -67,6 +67,17 @@ fn binop_info(kind: TokenKind) ?BinInfo {
     };
 }
 
+// The short-circuit op a logical-assignment token rides: `x &&= y` is `x && (x = y)`,
+// NOT `x = x && y` - the write must not happen when the read already decides.
+fn logical_assign_op(kind: TokenKind) ?ast.Expr.BinaryOp {
+    return switch (kind) {
+        .and_and_eq => .and_,
+        .or_or_eq => .or_,
+        .question_question_eq => .nullish,
+        else => null,
+    };
+}
+
 // The binary op a compound-assignment token applies: `x += y` is `x = x + y`.
 fn compound_op(kind: TokenKind) ?ast.Expr.BinaryOp {
     return switch (kind) {
@@ -1758,6 +1769,23 @@ const Parser = struct {
             const combined =
                 try self.new_expr(.{ .binary = .{ .op = binop, .left = left, .right = rhs } });
             return self.mk_store(left, combined);
+        }
+        // Logical assignment desugars to `target op (target = rhs)`: the write runs
+        // only when the short-circuit read decides it must (a setter or frozen target
+        // observes NO write otherwise), and the expression yields the kept value.
+        // A member/index target re-evaluates its object (and key) for the read and
+        // the write - the compound-assignment divergence, documented there.
+        if (logical_assign_op(self.peek().kind)) |binop| {
+            switch (left.*) {
+                .ident, .member, .index, .private_member => {},
+                else => return error.UnexpectedToken,
+            }
+            _ = self.advance();
+            const rhs = try self.parse_assign(depth + 1);
+            const write = try self.mk_store(left, rhs);
+            return self.new_expr(.{
+                .binary = .{ .op = binop, .left = left, .right = write },
+            });
         }
         return left;
     }

@@ -5570,3 +5570,25 @@ test "nullish coalescing keeps every non-nullish left on both backends" {
     defer reg.deinit();
     try std.testing.expectError(error.UnexpectedToken, reg.run_register("1 ?? 2 && 3"));
 }
+
+test "logical assignment writes only when the read decides, on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var a = null; a ??= 5; String(a)", "5" },
+        .{ "var a = 0; a ??= 5; String(a)", "0" },
+        .{ "var a = 1; a &&= 7; var b = 0; b &&= 7; String(a) + ':' + String(b)", "7:0" },
+        .{ "var a = 0; a ||= 7; var b = 2; b ||= 7; String(a) + ':' + String(b)", "7:2" },
+        // The whole expression yields the kept value.
+        .{ "var a = null; String((a ??= 3) + 1)", "4" },
+        // A short-circuited target observes NO write: the setter never runs.
+        .{
+            "var writes = 0; var o = {};" ++
+                " Object.defineProperty(o, 'x', { get: function() { return 1; }," ++
+                " set: function(v) { writes = writes + 1; } });" ++
+                " o.x ||= 9; var a = writes; o.x &&= 9; String(a) + ':' + String(writes)",
+            "0:1",
+        },
+        .{ "var o = { a: null }; o.a ??= 'v'; var xs = [0]; xs[0] ||= 8; o.a + xs[0]", "v8" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
