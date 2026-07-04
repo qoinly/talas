@@ -104,6 +104,7 @@ pub const Op = enum(u8) {
     jump_if_false, // operand: target ip -> pop, jump if falsy
     jump_if_false_peek, // operand: target ip -> if top is falsy, jump and leave top
     jump_if_true_peek, // operand: target ip -> if top is truthy, jump and leave top
+    jump_if_not_nullish_peek, // operand: target ip -> if top is not null/undefined, jump, leave top
     pop,
     return_, // pop the return value, unwind the frame, push it for the caller
     yield, // pop the yielded value, suspend the generator frame to its coroutine
@@ -228,6 +229,7 @@ pub const ROp = enum(u8) {
     r_jump, // ip = a
     r_jump_if_false, // ip = (reg[a] falsy)  ? b : ip+1
     r_jump_if_true, // ip = (reg[a] truthy) ? b : ip+1
+    r_jump_if_not_nullish, // ip = (reg[a] not null/undefined) ? b : ip+1
     // Coroutines (generators / async). A SPLIT-SAVE suspend: the compiler materializes the
     // operand into the top temp t with dst == a == t and b == seg_len (the count of live
     // registers below t), so reg[a] maps to the stack VM's value-stack top and

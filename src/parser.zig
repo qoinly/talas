@@ -33,6 +33,9 @@ const BinInfo = struct { prec: u8, op: ast.Expr.BinaryOp, right_assoc: bool = fa
 fn binop_info(kind: TokenKind) ?BinInfo {
     return switch (kind) {
         .or_or => .{ .prec = 1, .op = .or_ },
+        // `??` shares the `||` band; the spec's no-unparenthesized-mixing rule is
+        // enforced structurally in parse_binary (reject_short_circuit_mix).
+        .question_question => .{ .prec = 1, .op = .nullish },
         .and_and => .{ .prec = 2, .op = .and_ },
         .pipe => .{ .prec = 3, .op = .bit_or },
         .caret => .{ .prec = 4, .op = .bit_xor },
@@ -104,6 +107,10 @@ const Parser = struct {
     // private_serial is the enclosing class body's serial (0 = outside any).
     class_count: u32 = 0,
     private_serial: u32 = 0,
+    // The `||`/`&&`/`??` nodes that were explicitly parenthesized. The spec forbids
+    // mixing `??` with `||`/`&&` UNLESS the crossing operand is a parenthesized
+    // group; parse_binary consults this list before rejecting a mix.
+    paren_logicals: std.ArrayList(*ast.Expr) = .empty,
 
     fn peek(self: *const Parser) Token {
         assert(self.pos < self.tokens.len);
@@ -1777,11 +1784,33 @@ const Parser = struct {
             // re-enters one level tighter so it does not.
             const next_min = if (info.right_assoc) info.prec else info.prec + 1;
             const right = try self.parse_binary(depth, next_min);
+            try self.reject_short_circuit_mix(info.op, left);
+            try self.reject_short_circuit_mix(info.op, right);
             left = try self.new_expr(.{
                 .binary = .{ .op = info.op, .left = left, .right = right },
             });
         }
         return left;
+    }
+
+    // `a ?? b || c` (either nesting, either order) is a SyntaxError per spec: the
+    // developer must parenthesize which short-circuit wins. A parenthesized operand
+    // (found in paren_logicals) already chose, so it passes.
+    fn reject_short_circuit_mix(
+        self: *const Parser,
+        op: ast.Expr.BinaryOp,
+        operand: *const ast.Expr,
+    ) Error!void {
+        assert(self.pos < self.tokens.len);
+        const inner = switch (operand.*) {
+            .binary => |b| b.op,
+            else => return,
+        };
+        const mixes = (op == .nullish and (inner == .or_ or inner == .and_)) or
+            ((op == .or_ or op == .and_) and inner == .nullish);
+        if (!mixes) return;
+        for (self.paren_logicals.items) |grouped| if (grouped == operand) return;
+        return error.UnexpectedToken;
     }
 
     fn parse_unary(self: *Parser, depth: u32) Error!*ast.Expr {
@@ -2530,6 +2559,14 @@ const Parser = struct {
                 // A parenthesized group admits the comma operator: `(1, 2, 3)` yields 3.
                 const inner = try self.parse_sequence(depth + 1);
                 _ = try self.expect(.rparen);
+                // A parenthesized short-circuit group may mix with `??` (spec: the
+                // no-mixing rule applies to UNPARENTHESIZED operands only).
+                switch (inner.*) {
+                    .binary => |b| if (b.op == .or_ or b.op == .and_ or b.op == .nullish) {
+                        try self.paren_logicals.append(self.arena, inner);
+                    },
+                    else => {},
+                }
                 break :blk inner;
             },
             // EOF where a value was expected is incomplete input, not a bad token.

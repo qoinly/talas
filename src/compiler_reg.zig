@@ -115,7 +115,7 @@ fn rop_of(op: ast.Expr.BinaryOp) ROp {
         .in_ => .r_in,
         .exp => .r_exp,
         // Short-circuit ops compile to jumps, handled before this map, so they never reach it.
-        .or_, .and_ => unreachable,
+        .or_, .and_, .nullish => unreachable,
     };
 }
 
@@ -126,7 +126,8 @@ fn rop_of(op: ast.Expr.BinaryOp) ROp {
 fn dst_is_reg(op: ROp) bool {
     return switch (op) {
         .r_store_global => false,
-        .r_jump, .r_jump_if_false, .r_jump_if_true, .r_halt, .r_return => false,
+        .r_jump, .r_jump_if_false, .r_jump_if_true, .r_jump_if_not_nullish => false,
+        .r_halt, .r_return => false,
         // r_pop_handler/r_throw carry no dst; r_push_handler's dst IS the catch-binding register.
         .r_pop_handler, .r_throw => false,
         // The array-append ops mutate reg[a] in place and carry no dst.
@@ -157,7 +158,7 @@ fn b_is_reg(op: ROp) bool {
     return switch (op) {
         .r_get_prop, .r_init_prop, .r_set_prop, .r_make_array => false,
         .r_call, .r_call_method, .r_new => false,
-        .r_jump_if_false, .r_jump_if_true => false,
+        .r_jump_if_false, .r_jump_if_true, .r_jump_if_not_nullish => false,
         .r_yield, .r_await => false,
         // r_array_rest's b is the start index (an immediate); r_obj_rest's b is unused.
         .r_array_rest, .r_obj_rest, .r_dstr_open, .r_dstr_elem, .r_dstr_rest => false,
@@ -311,7 +312,7 @@ const RegCompiler = struct {
     // A conditional jump tests reg[cond] and (once patched) jumps to operand `b`; the
     // target is patched when the destination ip is known. Returns the instruction index.
     fn emit_jump_cond(self: *RegCompiler, op: ROp, cond: u32) Error!u32 {
-        assert(op == .r_jump_if_false or op == .r_jump_if_true);
+        assert(op == .r_jump_if_false or op == .r_jump_if_true or op == .r_jump_if_not_nullish);
         const index: u32 = @intCast(self.code.items.len);
         try self.emit(op, 0, cond, 0);
         return index;
@@ -1197,11 +1198,17 @@ const RegCompiler = struct {
     ) Error!void {
         switch (b.op) {
             // Short-circuit: compile both sides into dst, skipping the right when the left
-            // already decides. `||` keeps a truthy left; `&&` keeps a falsy left. The
-            // skipped-over write() on the right would drop the short-circuited left.
-            .or_, .and_ => {
+            // already decides. `||` keeps a truthy left; `&&` keeps a falsy left; `??`
+            // keeps a non-nullish left. The skipped-over write() on the right would drop
+            // the short-circuited left.
+            .or_, .and_, .nullish => {
                 try self.compile_expr_to(b.left, dst, depth + 1);
-                const op: ROp = if (b.op == .or_) .r_jump_if_true else .r_jump_if_false;
+                const op: ROp = switch (b.op) {
+                    .or_ => .r_jump_if_true,
+                    .and_ => .r_jump_if_false,
+                    .nullish => .r_jump_if_not_nullish,
+                    else => unreachable,
+                };
                 const j = try self.emit_jump_cond(op, dst);
                 try self.compile_expr_to(b.right, dst, depth + 1);
                 self.patch_jump_cond(j);

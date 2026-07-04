@@ -565,7 +565,7 @@ fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
         .in_ => .in_op,
         .exp => .exp,
         // Short-circuit ops compile to jumps, handled before this map, so they never reach it.
-        .or_, .and_ => unreachable,
+        .or_, .and_, .nullish => unreachable,
     };
 }
 
@@ -2005,6 +2005,13 @@ const Compiler = struct {
                 .and_ => {
                     try self.compile_expr(b.left, depth + 1);
                     const jump = try self.emit_jump(.jump_if_false_peek);
+                    try self.emit(.pop, 0);
+                    try self.compile_expr(b.right, depth + 1);
+                    self.patch_jump(jump);
+                },
+                .nullish => {
+                    try self.compile_expr(b.left, depth + 1);
+                    const jump = try self.emit_jump(.jump_if_not_nullish_peek);
                     try self.emit(.pop, 0);
                     try self.compile_expr(b.right, depth + 1);
                     self.patch_jump(jump);

@@ -171,6 +171,7 @@ pub const Expr = union(enum) {
         ushr,
         or_,
         and_,
+        nullish, // `a ?? b`: b only when a is null/undefined (short-circuit)
         lt,
         gt,
         le,

@@ -113,6 +113,7 @@ pub const TokenKind = enum {
     comma,
     semicolon,
     question,
+    question_question,
     colon,
     eof,
 };
@@ -265,7 +266,7 @@ const Lexer = struct {
             '}' => return self.punct(.rbrace),
             ',' => return self.punct(.comma),
             ';' => return self.punct(.semicolon),
-            '?' => return self.punct(.question),
+            '?' => return self.read_question(),
             ':' => return self.punct(.colon),
             '|' => return self.read_or(),
             '&' => return self.read_and(),
@@ -505,6 +506,15 @@ const Lexer = struct {
         return self.read_op_eq(.pipe, .pipe_eq);
     }
 
+    fn read_question(self: *Lexer) Error!Token {
+        assert(self.source[self.pos] == '?');
+        if (self.pos + 1 < self.len and self.source[self.pos + 1] == '?') {
+            self.pos += 2;
+            return .{ .kind = .question_question };
+        }
+        return self.punct(.question);
+    }
+
     fn read_regex(self: *Lexer) Error!Token {
         assert(self.source[self.pos] == '/');
         const pattern_start = self.pos + 1;
@@ -670,7 +680,7 @@ const Lexer = struct {
             .question, .plus, .minus, .star, .star_star, .slash, .percent => false,
             .amp, .pipe, .caret, .tilde, .bang => false,
             .lt, .gt, .le, .ge, .eq, .ne, .strict_eq, .strict_ne => false,
-            .and_and, .or_or, .lt_lt, .gt_gt, .gt_gt_gt => false,
+            .and_and, .or_or, .question_question, .lt_lt, .gt_gt, .gt_gt_gt => false,
             .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq => false,
             .star_star_eq, .amp_eq, .pipe_eq, .caret_eq => false,
             .lt_lt_eq, .gt_gt_eq, .gt_gt_gt_eq => false,
@@ -1445,6 +1455,18 @@ test "tokenize treats logical and bitwise operators distinctly" {
         .ident, .or_or, .ident,  .pipe,  .ident,  .amp,         .ident,  .caret,
         .ident, .lt_lt, .number, .gt_gt, .number, .gt_gt_gt_eq, .number, .tilde,
         .ident, .eof,
+    };
+    try std.testing.expectEqual(want.len, tokens.len);
+    for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
+}
+
+test "tokenize reads nullish coalescing as one token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tokens = try tokenize(a, "a ?? b ? c : d");
+    const want = [_]TokenKind{
+        .ident, .question_question, .ident, .question, .ident, .colon, .ident, .eof,
     };
     try std.testing.expectEqual(want.len, tokens.len);
     for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);

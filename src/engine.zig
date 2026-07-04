@@ -5545,3 +5545,28 @@ test "array bounds are loud through every growth surface" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "nullish coalescing keeps every non-nullish left on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "String(null ?? 'd')", "d" },
+        .{ "String(undefined ?? 'd')", "d" },
+        .{ "String(0 ?? 'd') + ':' + ('' ?? 'd') + ':' + String(false ?? 'd')", "0::false" },
+        // The right side must not run when the left already decides.
+        .{ "var n = 0; function f() { n = n + 1; return 'x'; } ('kept' ?? f()) + n", "kept0" },
+        .{ "String(null ?? undefined ?? 'last')", "last" },
+        .{ "var o = { a: 0 }; String(o.a ?? 5) + ':' + String(o.b ?? 5)", "0:5" },
+        // Parenthesized groups may cross `??` and `||`/`&&` freely.
+        .{ "String((0 || null) ?? 'grouped')", "grouped" },
+        .{ "String(null ?? (0 && 1))", "0" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+    // Unparenthesized mixing of `??` with `||`/`&&` is a SyntaxError per spec,
+    // in both nesting orders.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.UnexpectedToken, oracle.run("0 || 1 ?? 2"));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.UnexpectedToken, reg.run_register("1 ?? 2 && 3"));
+}

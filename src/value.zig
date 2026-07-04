@@ -298,6 +298,15 @@ pub const Value = struct {
             .shape => unreachable, // a shape is never a user-facing Value
         };
     }
+
+    /// The nullish test behind `??`: only `null` and `undefined` defer to the
+    /// right operand; every other value - falsy 0 / '' / false included - keeps.
+    pub fn is_nullish(self: Value) bool {
+        return switch (self.kind()) {
+            .undef, .nul => true,
+            else => false,
+        };
+    }
 };
 
 comptime {
