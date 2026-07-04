@@ -533,6 +533,17 @@ const RegCompiler = struct {
     fn enter_scope(self: *RegCompiler, stmts: []const ast.Stmt) Error!LexScope {
         const base: u32 = @intCast(self.locals.items.len);
         self.scope_depth += 1;
+        try self.scope_prescan(stmts, 0);
+        if (self.free_reg < self.local_count()) self.free_reg = self.local_count();
+        return .{ .base = base };
+    }
+
+    // Collect the scope's direct lexical declarations, looking THROUGH the
+    // parser's scope-transparent wrappers (multi-declarator lists and
+    // destructuring lower to scoped=false blocks whose bindings belong to
+    // the ENCLOSING scope). Mirrors compiler.zig.
+    fn scope_prescan(self: *RegCompiler, stmts: []const ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         for (stmts) |s| switch (s) {
             .var_decl => |d| {
                 if (d.is_var or d.is_synthetic) continue;
@@ -547,10 +558,9 @@ const RegCompiler = struct {
                     try self.emit(.r_init_cell, slot, slot, 0);
                 }
             },
+            .block => |b| if (!b.scoped) try self.scope_prescan(b.stmts, depth + 1),
             else => {},
         };
-        if (self.free_reg < self.local_count()) self.free_reg = self.local_count();
-        return .{ .base = base };
     }
 
     fn exit_scope(self: *RegCompiler, sc: LexScope) void {
@@ -1943,7 +1953,8 @@ const RegCompiler = struct {
                     // operand parks in the prescan-pinned retval LOCAL while
                     // they run (innermost first); the handlers die with the
                     // frame (they carry its fp).
-                    const slot = self.find_local_any(finally_return_name).?;
+                    const slot = self.find_local_any(finally_return_name) orelse
+                        return error.Unimplemented;
                     if (val) |v| {
                         try self.compile_expr_to(v, slot, depth + 1);
                     } else {
@@ -2188,7 +2199,8 @@ const RegCompiler = struct {
         depth: u32,
     ) Error!void {
         assert(t.finally_block != null);
-        const rethrow_slot = self.find_local_any(finally_catch_name).?;
+        const rethrow_slot = self.find_local_any(finally_catch_name) orelse
+            return error.Unimplemented;
         assert(rethrow_slot < self.local_count());
         const outer_push: u32 = @intCast(self.code.items.len);
         try self.emit(.r_push_handler, rethrow_slot, 0, 0);

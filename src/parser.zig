@@ -220,10 +220,9 @@ const Parser = struct {
         const body = try self.parse_stmt_ptr();
         // Spec: a lexical declaration cannot be labeled (`L: let x` is a
         // SyntaxError); rejecting it here also keeps the block prescan's
-        // direct-declaration scan complete.
-        if (body.* == .var_decl and !body.var_decl.is_var and !body.var_decl.is_synthetic) {
-            return error.UnexpectedToken;
-        }
+        // direct-declaration scan complete. The multi-declarator form lowers
+        // to a transparent block, so look through one wrapper level.
+        if (stmt_is_lexical_decl(body.*)) return error.UnexpectedToken;
         // A label CHAIN names one loop: `a: b: while` continues to either
         // name, so loop-ness inherits through an inner label.
         const is_loop = peek_loop or switch (body.*) {
@@ -235,6 +234,21 @@ const Parser = struct {
             .body = body,
             .is_loop = is_loop,
         } };
+    }
+
+    fn stmt_is_lexical_decl(stmt: ast.Stmt) bool {
+        switch (stmt) {
+            .var_decl => |d| return !d.is_var and !d.is_synthetic,
+            .block => |b| {
+                if (b.scoped) return false;
+                for (b.stmts) |s| switch (s) {
+                    .var_decl => |d| if (!d.is_var and !d.is_synthetic) return true,
+                    else => {},
+                };
+                return false;
+            },
+            else => return false,
+        }
     }
 
     fn parse_stmt_ptr(self: *Parser) Error!*ast.Stmt {

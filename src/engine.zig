@@ -5491,3 +5491,42 @@ test "arrays grow to app scale and overflow loudly on both backends" {
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
+
+test "multi declarator and destructured lets scope like single ones" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var a = 100; { let a = 1, b = 2; } String(a)", "100" },
+        .{ "var a = 100; var r = ''; { let a = 1, b = 2; r = '' + a + b; } r + a", "12100" },
+        .{ "var a = 100; { let [a, b] = [1, 2]; } String(a)", "100" },
+        .{ "var r = ''; { const { x } = { x: 7 }; r = String(x); } r", "7" },
+        .{
+            "for (let i = 0, j = 10; i < j; i = i + 1, j = j - 1) {}" ++
+                " typeof i + typeof j",
+            "undefinedundefined",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "array bounds are loud through every growth surface" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var r = 'no'; try { new Array(70000); } catch (e) { r = e.name; } r",
+            "RangeError",
+        },
+        .{
+            "var a = [1]; var r = 'no'; try { a.length = 70000; }" ++
+                " catch (e) { r = e.name; } r + ':' + String(a.length)",
+            "RangeError:1",
+        },
+        .{ "var a = [1]; a.length = 300; String(a.length)", "300" },
+        .{
+            "var a = new Array(65530); var r = 'no';" ++
+                " try { for (var i = 0; i < 10; i = i + 1) a.push(1); }" ++
+                " catch (e) { r = e.name; } r",
+            "RangeError",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}

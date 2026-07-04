@@ -776,6 +776,16 @@ const Compiler = struct {
     fn enter_scope(self: *Compiler, stmts: []const ast.Stmt) Error!LexScope {
         const base: u32 = @intCast(self.locals.items.len);
         self.scope_depth += 1;
+        try self.scope_prescan(stmts, 0);
+        return .{ .base = base };
+    }
+
+    // Collect the scope's direct lexical declarations, looking THROUGH the
+    // parser's scope-transparent wrappers (multi-declarator lists and
+    // destructuring lower to scoped=false blocks whose bindings belong to
+    // the ENCLOSING scope).
+    fn scope_prescan(self: *Compiler, stmts: []const ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         for (stmts) |s| switch (s) {
             .var_decl => |d| {
                 if (d.is_var or d.is_synthetic) continue;
@@ -789,9 +799,9 @@ const Compiler = struct {
                     try self.emit(.init_cell, slot);
                 }
             },
+            .block => |b| if (!b.scoped) try self.scope_prescan(b.stmts, depth + 1),
             else => {},
         };
-        return .{ .base = base };
     }
 
     fn exit_scope(self: *Compiler, sc: LexScope) void {

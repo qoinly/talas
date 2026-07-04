@@ -336,7 +336,10 @@ fn array_push(ctx: *anyopaque, this: Value, args: []const Value) Value {
     }
     const arr = this.as(Array);
     const old = arr.items.len;
-    if (old + args.len > limits.array_len_max) return Value.undef;
+    if (old + args.len > limits.array_len_max) {
+        host.throw_error(.range_error, "array length exceeds the implementation limit");
+        return Value.undef;
+    }
     // Array items are not GC-charged (new_array/free_cell bill only the cell), so the
     // realloc must not account either.
     const grown = host.heap.gpa.realloc(arr.items, old + args.len) catch return Value.undef;
@@ -411,7 +414,10 @@ fn object_array_shift(host: *Host, this: Value) Value {
     };
     const obj = this.as(Object);
     const len: u64 = @intFromFloat(len_f);
-    if (len > limits.array_len_max) return Value.undef;
+    if (len > limits.array_len_max) {
+        host.throw_error(.range_error, "array length exceeds the implementation limit");
+        return Value.undef;
+    }
     if (len == 0) {
         if (!object_set_length(host, obj, 0)) return Value.undef;
         return Value.undef;
@@ -506,7 +512,10 @@ fn object_array_unshift(host: *Host, this: Value, args: []const Value) Value {
     }
     const obj = this.as(Object);
     if (arg_count > 0) {
-        if (len > limits.array_len_max) return Value.undef;
+        if (len > limits.array_len_max) {
+            host.throw_error(.range_error, "array length exceeds the implementation limit");
+            return Value.undef;
+        }
         var k = len;
         while (k > 0) {
             k -= 1;
@@ -554,7 +563,10 @@ fn array_unshift(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const len = arr.items.len;
     const n = args.len;
     if (n == 0) return Value.num(@floatFromInt(len));
-    if (len + n > limits.array_len_max) return Value.undef;
+    if (len + n > limits.array_len_max) {
+        host.throw_error(.range_error, "array length exceeds the implementation limit");
+        return Value.undef;
+    }
     const grown = host.heap.gpa.realloc(arr.items, len + n) catch return Value.undef;
     arr.items = grown;
     // dst (n..n+len) overlaps src (0..len) with dst > src: copy high-to-low.
@@ -682,7 +694,10 @@ fn array_splice(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const span = splice_span(sa.start, sa.count, len);
     const insert: []const Value = if (args.len > 2) args[2..] else &.{};
     const new_len = len - span.count + insert.len;
-    if (new_len > limits.array_len_max) return Value.undef;
+    if (new_len > limits.array_len_max) {
+        host.throw_error(.range_error, "array length exceeds the implementation limit");
+        return Value.undef;
+    }
     const removed = host.heap.gpa.alloc(Value, span.count) catch return Value.undef;
     for (0..span.count) |j| removed[j] = arr.items[span.start + j]; // refs transfer to `removed`
     const buf = host.heap.gpa.alloc(Value, new_len) catch {
@@ -2100,7 +2115,10 @@ fn array_to_spliced(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const span = splice_span(sa.start, sa.count, len);
     const insert: []const Value = if (args.len > 2) args[2..] else &.{};
     const new_len = len - span.count + insert.len;
-    if (new_len > limits.array_len_max) return Value.undef;
+    if (new_len > limits.array_len_max) {
+        host.throw_error(.range_error, "array length exceeds the implementation limit");
+        return Value.undef;
+    }
     if (new_len == 0) return empty_array(host.heap);
     const out = host.heap.gpa.alloc(Value, new_len) catch return Value.undef;
     var idx: usize = 0;
@@ -2176,8 +2194,7 @@ fn define_getter(
 // The callable `Array(...)` / `new Array(...)` handler. A single numeric argument is a length:
 // a fresh array of that many undefined holes. A length that is negative, fractional, or beyond
 // the 2^32-1 array bound is the spec's RangeError (staged on the host throw channel); a length
-// within the spec bound but past THIS subset's much smaller array cap degrades to undefined (an
-// engine limitation, not a spec throw). Any other argument list becomes the element list, each
+// within the spec bound but past this engine's cap is ALSO a RangeError - a loud real bound. Any other argument list becomes the element list, each
 // element dup'd in. `new Array(n)` and `Array(n)` behave identically.
 fn js_array(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
@@ -2190,7 +2207,12 @@ fn js_array(ctx: *anyopaque, _: Value, args: []const Value) Value {
             host.throw_error(.range_error, "Invalid array length");
             return Value.undef;
         }
-        if (n > fmax) return Value.undef; // within spec, past the subset cap: degrade to undefined
+        if (n > fmax) {
+            // Within spec but past the engine cap: a LOUD real bound, never a
+            // silent degrade.
+            host.throw_error(.range_error, "array length exceeds the implementation limit");
+            return Value.undef;
+        }
         const count: usize = @intFromFloat(n);
         if (count == 0) return empty_array(host.heap);
         const items = host.heap.gpa.alloc(Value, count) catch return Value.undef;

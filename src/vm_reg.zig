@@ -2604,13 +2604,15 @@ pub const VmReg = struct {
         const n = abstract_ops.to_number(self.host, v) catch |e| {
             return @as(Error, @errorCast(e));
         };
+        // The staged Error must ride the pending-exception channel (a bare
+        // error.Thrown with an empty channel trips the unwinder).
         if (!std.math.isFinite(n) or n < 0 or @trunc(n) != n) {
             self.host.throw_error(.range_error, "Invalid array length");
-            return error.Thrown;
+            return self.raise_pending();
         }
         if (n > @as(f64, @floatFromInt(limits.array_len_max))) {
             self.host.throw_error(.range_error, "Array length exceeds implementation limit");
-            return error.Thrown;
+            return self.raise_pending();
         }
         return @intFromFloat(n);
     }
