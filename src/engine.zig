@@ -195,7 +195,9 @@ pub const Engine = struct {
         if (build_options.register_vm) {
             self.run_reg(source, script_mode) catch |err| {
                 if (err == error.Unimplemented) {
-                    self.err_message = error_what(error.NotCallable);
+                    // The CODE stays NotCallable (the public set is total),
+                    // but the MESSAGE says what actually happened.
+                    self.err_message = "unsupported construct";
                     return error.NotCallable;
                 }
                 return @as(RunError, @errorCast(err));
@@ -204,7 +206,7 @@ pub const Engine = struct {
         }
         self.run_stack(source, script_mode) catch |err| {
             if (err == error.Unimplemented) {
-                self.err_message = error_what(error.NotCallable);
+                self.err_message = "unsupported construct";
                 return error.NotCallable;
             }
             return err;
@@ -750,6 +752,7 @@ fn error_what(e: RunError) []const u8 {
         error.TooManyCaptures => "too many captured variables",
         error.AssignToNonLocal => "cannot assign to a captured variable",
         error.AssignToConst => "assignment to a constant variable",
+        error.UseBeforeDeclaration => "cannot access a binding before its declaration",
         error.ReturnOutsideFunction => "return outside a function",
         error.YieldOutsideGenerator => "yield outside a generator function",
         error.AwaitOutsideAsync => "await outside an async function",
@@ -5361,4 +5364,184 @@ test "judge sweep: redeclaring a const binding rejects at compile on both backen
     var reg = try Engine.init(ta);
     defer reg.deinit();
     try std.testing.expectError(error.AssignToConst, reg.run_register(src));
+}
+
+test "finally runs on every exit path on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var s = ''; try { s += 't'; } finally { s += 'f'; } s", "tf" },
+        .{
+            "var s = ''; try { s += 't'; throw 'X'; } catch (e) { s += 'c'; }" ++
+                " finally { s += 'f'; } s",
+            "tcf",
+        },
+        .{
+            "var s = ''; try { try { throw 'X'; } finally { s += 'f'; } }" ++
+                " catch (e) { s += 'c:' + e; } s",
+            "fc:X",
+        },
+        .{
+            "var s = ''; try { try { throw 'A'; } catch (e) { throw 'B'; }" ++
+                " finally { s += 'f'; } } catch (e) { s += e; } s",
+            "fB",
+        },
+        .{
+            "var s = ''; for (var i = 0; i < 3; i = i + 1) {" ++
+                " try { if (i === 1) break; s += i; } finally { s += 'f'; } } s",
+            "0ff",
+        },
+        .{
+            "var s = ''; for (var i = 0; i < 3; i = i + 1) {" ++
+                " try { if (i === 1) continue; s += i; } finally { s += 'f'; } } s",
+            "0ff2f",
+        },
+        .{
+            "var log = ''; function g() { try { return 'ret'; }" ++
+                " finally { log += 'F'; } } g() + log",
+            "retF",
+        },
+        .{
+            "var log = ''; function g() { try { try { return 7; }" ++
+                " finally { log += '1'; } } finally { log += '2'; } }" ++
+                " String(g()) + log",
+            "712",
+        },
+        .{
+            "var s = ''; try { try { throw 'in'; } finally { throw 'override'; } }" ++
+                " catch (e) { s = e; } s",
+            "override",
+        },
+        .{
+            "var s = ''; a: { try { break a; } finally { s += 'f'; } } s",
+            "f",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "finally rejects the jumps that would exit it, on both backends" {
+    const ta = std.testing.allocator;
+    const src = "function g(){ try { return 1; } finally { return 2; } } g();";
+    // The public API folds Unimplemented into NotCallable (a total error
+    // set); the message says "unsupported construct". run() exercises the
+    // public fold; run_register keeps the raw backend error visible.
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try std.testing.expectError(error.NotCallable, oracle.run(src));
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try std.testing.expectError(error.Unimplemented, reg.run_register(src));
+}
+
+test "let and const scope to their blocks on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var x = 5; { let x = 6; } String(x)", "5" },
+        .{
+            "let a = 1; var s = ''; { let a = 2; { let a = 3; s += a; } s += a; }" ++
+                " s += a; s",
+            "321",
+        },
+        .{ "for (let i = 0; i < 2; i = i + 1) {} typeof i", "undefined" },
+        .{ "var r = ''; { const c = 1; } { const c = 2; r = String(c); } r", "2" },
+        .{ "var r = ''; { let x = 1; function g() { return x; } r = String(g()); } r", "1" },
+        .{
+            "var r = ''; { let x = 1; function g() { x = x + 1; return x; }" ++
+                " r = String(g()) + String(g()); } r",
+            "23",
+        },
+        .{ "var s = ''; for (let v of [1, 2, 3]) s += v; s", "123" },
+        .{ "var s = ''; for (const [a, b] of [[1, 2], [3, 4]]) s += a + b; s", "37" },
+        .{ "var s = ''; for (let k in { x: 1, y: 2 }) s += k; s", "xy" },
+        .{ "for (let v of [1]) {} typeof v", "undefined" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "the block TDZ rejects reads before the declaration on both backends" {
+    const ta = std.testing.allocator;
+    const srcs = [_][]const u8{
+        "{ q; let q = 1; }",
+        "{ let z = z; }",
+    };
+    for (srcs) |src| {
+        var oracle = try Engine.init(ta);
+        defer oracle.deinit();
+        try std.testing.expectError(error.UseBeforeDeclaration, oracle.run(src));
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try std.testing.expectError(error.UseBeforeDeclaration, reg.run_register(src));
+    }
+}
+
+test "arrays grow to app scale and overflow loudly on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var a = []; for (var i = 0; i < 5000; i = i + 1) a[a.length] = i;" ++
+                " String(a.length) + ':' + String(a[4999])",
+            "5000:4999",
+        },
+        .{
+            "var a = []; var r = 'no'; try { a[2000000] = 1; } catch (e) { r = e.name; }" ++
+                " r + ':' + String(a.length)",
+            "RangeError:0",
+        },
+        .{ "String(new Array(10000).length)", "10000" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "multi declarator and destructured lets scope like single ones" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var a = 100; { let a = 1, b = 2; } String(a)", "100" },
+        .{ "var a = 100; var r = ''; { let a = 1, b = 2; r = '' + a + b; } r + a", "12100" },
+        .{ "var a = 100; { let [a, b] = [1, 2]; } String(a)", "100" },
+        .{
+            "var r = ''; { let a = 1, b = 2; function g() { a = a + 1; return a; }" ++
+                " r = '' + g() + g() + b; } r",
+            "232",
+        },
+        .{
+            "var r = ''; { let [a] = [5]; function g() { a = a + 1; return a; }" ++
+                " r = String(g()); } r",
+            "6",
+        },
+        .{ "var r = ''; { const { x } = { x: 7 }; r = String(x); } r", "7" },
+        .{
+            "for (let i = 0, j = 10; i < j; i = i + 1, j = j - 1) {}" ++
+                " typeof i + typeof j",
+            "undefinedundefined",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "array bounds are loud through every growth surface" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{
+            "var r = 'no'; try { new Array(70000); } catch (e) { r = e.name; } r",
+            "RangeError",
+        },
+        .{
+            "var a = [1]; var r = 'no'; try { a.length = 70000; }" ++
+                " catch (e) { r = e.name; } r + ':' + String(a.length)",
+            "RangeError:1",
+        },
+        .{ "var a = [1]; a.length = 300; String(a.length)", "300" },
+        .{
+            "var r = 'no'; try { new Array(60000).concat(new Array(60000)); }" ++
+                " catch (e) { r = e.name; } r",
+            "RangeError",
+        },
+        .{
+            "var a = new Array(65530); var r = 'no';" ++
+                " try { for (var i = 0; i < 10; i = i + 1) a.push(1); }" ++
+                " catch (e) { r = e.name; } r",
+            "RangeError",
+        },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }

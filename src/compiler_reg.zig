@@ -44,6 +44,9 @@ pub const Error = error{
     TooManyCaptures,
     TooManyAtoms,
     AssignToConst,
+    // A read of a `let`/`const` binding textually before its declaration in
+    // the same scope (the compile-time face of the spec's TDZ).
+    UseBeforeDeclaration,
     AssignToNonLocal,
     ReturnOutsideFunction,
     YieldOutsideGenerator,
@@ -81,6 +84,8 @@ const Capture = struct { src: CaptureSrc, is_cell: bool };
 // never be a lexer identifier, so it never collides with a user binding and all bare catches in
 // one function share the one (invisible, discard-only) slot.
 const bare_catch_name = " catch";
+const finally_catch_name = " finally";
+const finally_return_name = " retval";
 
 // The numeric/comparison op map. Short-circuit `&&`/`||` are folded into jumps, so they are
 // unreachable here, exactly as the stack compiler's binary_op_code.
@@ -208,6 +213,15 @@ const RegCompiler = struct {
     // body-declared var and drop its live object mid-loop), but resolution stays declare-at-
     // point, matching the stack oracle.
     local_visible: std.ArrayList(bool) = .empty,
+    // Lexical-scope state parallel to `locals`: a DEAD entry belongs to an
+    // exited block (its slot stays allocated, its name never resolves again);
+    // a TDZ entry is block-prescanned but not yet declared (reading it is the
+    // compile-time TDZ error). scope_depth counts open lexical blocks - a
+    // let/const at depth 0 of a global-mode program keeps the historical
+    // top-level-global behavior.
+    local_dead: std.ArrayList(bool) = .empty,
+    local_tdz: std.ArrayList(bool) = .empty,
+    scope_depth: u32 = 0,
     // Top-level `const` names (a global has no slot); a later store to one is rejected. Held
     // on the root compiler; a nested scope reaches it through root().
     const_globals: std.ArrayList([]const u8) = .empty,
@@ -250,6 +264,16 @@ const RegCompiler = struct {
     // handlers on the way (the difference from try_depth counts them).
     break_try_depth: u32 = 0,
     loop_try_depth: u32 = 0,
+    // The finalizer bodies of the ACTIVE try/finally regions, tagged with the
+    // try depth that owns them: a jump that exits a region runs its finalizer
+    // right after popping its handler; `return` runs the whole stack.
+    finalizers: std.ArrayList(Finalizer) = .empty,
+    // Non-zero while compiling a finalizer body: `return` (and any jump that
+    // would EXIT the finalizer) is rejected there - a loud v1 restriction.
+    finalizer_depth: u32 = 0,
+    // Labels below this floor belong to enclosing code a finalizer must not
+    // jump to; find_label stops here.
+    label_floor: usize = 0,
     labels: std.ArrayList(LabelRegion) = .empty,
     // The top-level `var` names of this program, collected before the body
     // compiles: a LOAD of one selects r_load_global_or_undef, so a read before
@@ -459,9 +483,13 @@ const RegCompiler = struct {
         try self.local_const.append(self.arena, is_const);
         try self.local_visible.append(self.arena, visible);
         try self.local_boxed.append(self.arena, self.is_boxed_name(name));
+        try self.local_dead.append(self.arena, false);
+        try self.local_tdz.append(self.arena, false);
         assert(self.local_const.items.len == self.locals.items.len);
         assert(self.local_visible.items.len == self.locals.items.len);
         assert(self.local_boxed.items.len == self.locals.items.len);
+        assert(self.local_dead.items.len == self.locals.items.len);
+        assert(self.local_tdz.items.len == self.locals.items.len);
         return slot;
     }
 
@@ -470,10 +498,86 @@ const RegCompiler = struct {
         var i: u32 = @intCast(self.locals.items.len);
         while (i > 0) {
             i -= 1;
+            if (self.local_dead.items[i]) continue;
             // Skip a pre-reserved-but-not-yet-declared var (invisible): a use BEFORE its own
             // declaration resolves past it to a global, the subset's no-hoist rule.
             if (!self.local_visible.items[i]) continue;
             if (std.mem.eql(u8, self.locals.items[i], name)) return i;
+        }
+        return null;
+    }
+
+    // resolve_local plus the TDZ face: reading a block-prescanned let/const
+    // before its declaration line is the compile-time ReferenceError. Capture
+    // resolution stays TDZ-blind (a closure body compiles before the block
+    // runs; the runtime half is a documented divergence). Mirrors compiler.zig.
+    fn resolve_local_checked(self: *const RegCompiler, name: []const u8) Error!?u32 {
+        var i: u32 = @intCast(self.locals.items.len);
+        while (i > 0) {
+            i -= 1;
+            if (self.local_dead.items[i]) continue;
+            if (!std.mem.eql(u8, self.locals.items[i], name)) continue;
+            if (self.local_tdz.items[i]) return error.UseBeforeDeclaration;
+            if (!self.local_visible.items[i]) continue;
+            return i;
+        }
+        return null;
+    }
+
+    // One lexical block: entering prescans the block's DIRECT let/const
+    // declarations into TDZ slots (a fresh slot each - shadowing an outer
+    // binding never overwrites it); exiting kills their names for good while
+    // the slots stay allocated for the frame. Mirrors compiler.zig.
+    const LexScope = struct { base: u32 };
+
+    fn enter_scope(self: *RegCompiler, stmts: []const ast.Stmt) Error!LexScope {
+        const base: u32 = @intCast(self.locals.items.len);
+        self.scope_depth += 1;
+        try self.scope_prescan(stmts, 0);
+        if (self.free_reg < self.local_count()) self.free_reg = self.local_count();
+        return .{ .base = base };
+    }
+
+    // Collect the scope's direct lexical declarations, looking THROUGH the
+    // parser's scope-transparent wrappers (multi-declarator lists and
+    // destructuring lower to scoped=false blocks whose bindings belong to
+    // the ENCLOSING scope). Mirrors compiler.zig.
+    fn scope_prescan(self: *RegCompiler, stmts: []const ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |s| switch (s) {
+            .var_decl => |d| {
+                if (d.is_var or d.is_synthetic) continue;
+                const slot = try self.declare_local(d.name, d.is_const, false);
+                self.local_tdz.items[slot] = true;
+                if (self.free_reg < self.local_count()) self.free_reg = self.local_count();
+                // A BOXED binding's cell must exist before the block's nested
+                // functions capture it; the declaration later writes INTO this
+                // same cell, never replaces it.
+                if (self.local_boxed.items[slot]) {
+                    try self.emit(.r_undef, slot, 0, 0);
+                    try self.emit(.r_init_cell, slot, slot, 0);
+                }
+            },
+            .block => |b| if (!b.scoped) try self.scope_prescan(b.stmts, depth + 1),
+            else => {},
+        };
+    }
+
+    fn exit_scope(self: *RegCompiler, sc: LexScope) void {
+        assert(self.scope_depth > 0);
+        self.scope_depth -= 1;
+        var i = sc.base;
+        while (i < self.locals.items.len) : (i += 1) self.local_dead.items[i] = true;
+    }
+
+    fn peek_tdz_slot(self: *const RegCompiler, name: []const u8) ?u32 {
+        var i: u32 = @intCast(self.locals.items.len);
+        while (i > 0) {
+            i -= 1;
+            if (self.local_dead.items[i]) continue;
+            if (!std.mem.eql(u8, self.locals.items[i], name)) continue;
+            if (!self.local_tdz.items[i]) return null;
+            return i;
         }
         return null;
     }
@@ -499,28 +603,46 @@ const RegCompiler = struct {
     // name (or a param name) reuses the existing slot. Reserving every var up front fixes the
     // locals region, so the temp watermark always sits above every var slot.
     fn prescan_vars(self: *RegCompiler, stmts: []const ast.Stmt, depth: u32) Error!void {
-        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
-        for (stmts) |stmt| try self.prescan_stmt(stmt, depth);
+        return self.prescan_vars_in(stmts, depth, false);
     }
 
-    fn prescan_stmt(self: *RegCompiler, stmt: ast.Stmt, depth: u32) Error!void {
+    fn prescan_vars_in(
+        self: *RegCompiler,
+        stmts: []const ast.Stmt,
+        depth: u32,
+        in_block: bool,
+    ) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |stmt| try self.prescan_stmt(stmt, depth, in_block);
+    }
+
+    fn prescan_stmt(self: *RegCompiler, stmt: ast.Stmt, depth: u32, in_block: bool) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
-            .var_decl => |decl| try self.prereserve_var(decl),
+            .var_decl => |decl| {
+                // A block-level let/const takes a FRESH scoped slot when its
+                // block compiles (enter_scope); only vars (and function-level
+                // lets) pre-pin here.
+                if (in_block and !decl.is_var and !decl.is_synthetic) return;
+                try self.prereserve_var(decl);
+            },
             // A hoisted function declaration pins a slot (invisible until hoist_fn_decls builds
             // its closure and flips it visible). Skipped at the top level of a function-bearing
             // run, where the declaration is a global (no slot, no prescan).
             .fn_decl => |func| try self.prereserve_fn(func.name.?),
-            .block => |stmts| try self.prescan_vars(stmts, depth + 1),
-            .while_ => |w| try self.prescan_stmt(w.body.*, depth + 1),
-            .do_while => |dw| try self.prescan_stmt(dw.body.*, depth + 1),
+            // Only a SOURCE block scopes its lets; a lowering wrapper is
+            // transparent, so its declarations pre-pin like function-level ones.
+            .block => |b| try self.prescan_vars_in(b.stmts, depth + 1, in_block or b.scoped),
+            .while_ => |w| try self.prescan_stmt(w.body.*, depth + 1, in_block),
+            .do_while => |dw| try self.prescan_stmt(dw.body.*, depth + 1, in_block),
             .for_ => |f| {
-                if (f.init) |init_stmt| try self.prescan_stmt(init_stmt.*, depth + 1);
-                try self.prescan_stmt(f.body.*, depth + 1);
+                // A for-init let/const scopes to the loop (a fresh slot at compile).
+                if (f.init) |init_stmt| try self.prescan_stmt(init_stmt.*, depth + 1, true);
+                try self.prescan_stmt(f.body.*, depth + 1, in_block);
             },
             .if_ => |i| {
-                try self.prescan_stmt(i.then.*, depth + 1);
-                if (i.else_) |else_stmt| try self.prescan_stmt(else_stmt.*, depth + 1);
+                try self.prescan_stmt(i.then.*, depth + 1, in_block);
+                if (i.else_) |else_stmt| try self.prescan_stmt(else_stmt.*, depth + 1, in_block);
             },
             // A `var` inside a try/catch/finally or a switch case hoists to the enclosing scope
             // (the subset has no block scoping), so its slot must be pre-reserved too: descend
@@ -529,15 +651,26 @@ const RegCompiler = struct {
             .try_ => |t| {
                 if (t.catch_block) |cb| {
                     try self.prereserve_catch(t.catch_binding orelse bare_catch_name);
-                    try self.prescan_vars(t.block, depth + 1);
-                    try self.prescan_vars(cb, depth + 1);
+                    try self.prescan_vars_in(t.block, depth + 1, in_block);
+                    try self.prescan_vars_in(cb, depth + 1, in_block);
                 } else {
-                    try self.prescan_vars(t.block, depth + 1);
+                    try self.prescan_vars_in(t.block, depth + 1, in_block);
                 }
-                if (t.finally_block) |fb| try self.prescan_vars(fb, depth + 1);
+                if (t.finally_block) |fb| {
+                    // The rethrow slot for try/finally. SHARED across regions:
+                    // only one unwind value is in flight per moment, and a
+                    // finalizer's own throw REPLACES it, which is the spec.
+                    try self.prereserve_catch(finally_catch_name);
+                    // A `return` through the region needs its operand PINNED
+                    // while the finalizer's statements recycle the temps.
+                    try self.prereserve_catch(finally_return_name);
+                    try self.prescan_vars_in(fb, depth + 1, in_block);
+                }
             },
-            .switch_ => |sw| for (sw.cases) |case| try self.prescan_vars(case.body, depth + 1),
-            .label => |l| try self.prescan_stmt(l.body.*, depth + 1),
+            .switch_ => |sw| for (sw.cases) |case| {
+                try self.prescan_vars_in(case.body, depth + 1, in_block);
+            },
+            .label => |l| try self.prescan_stmt(l.body.*, depth + 1, in_block),
             // An expression statement (including a nested function body, its own scope), a
             // return, a throw, a break, and a continue declare no slot in THIS scope.
             .expr, .return_, .throw_, .break_, .continue_ => {},
@@ -576,7 +709,7 @@ const RegCompiler = struct {
                     try self.hoisted_globals.put(self.arena, decl.name, {});
                 }
             },
-            .block => |s| try self.collect_global_vars(s, depth + 1),
+            .block => |b| try self.collect_global_vars(b.stmts, depth + 1),
             .while_ => |w| try self.collect_global_var_stmt(w.body.*, depth + 1),
             .do_while => |dw| try self.collect_global_var_stmt(dw.body.*, depth + 1),
             .for_ => |f| {
@@ -635,7 +768,7 @@ const RegCompiler = struct {
     // function local (one level out, recording the enclosing slot so the outer function dups
     // its value at closure creation), or a global. Mirrors compiler.zig's resolve.
     fn resolve(self: *RegCompiler, name: []const u8) Error!Resolution {
-        if (self.resolve_local(name)) |slot| return .{ .local = slot };
+        if (try self.resolve_local_checked(name)) |slot| return .{ .local = slot };
         // A named function expression's own name binds AFTER its params/body locals (which
         // shadow it) but before any enclosing scope, and loads the running closure.
         if (self.self_name) |sn| if (std.mem.eql(u8, sn, name)) return .self;
@@ -1677,7 +1810,9 @@ const RegCompiler = struct {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
             .fn_decl => |func| try self.emit_fn_decl(func.*, depth),
-            .block => |stmts| try self.hoist_fn_decls(stmts, depth + 1),
+            // A block is its own lexical scope now: its fn decls bind at
+            // their statement position (see the .fn_decl compile arm).
+            .block => {},
             .while_ => |w| try self.hoist_fn_stmt(w.body.*, depth + 1),
             .do_while => |dw| try self.hoist_fn_stmt(dw.body.*, depth + 1),
             .for_ => |f| {
@@ -1786,15 +1921,49 @@ const RegCompiler = struct {
         switch (stmt) {
             .var_decl => |decl| try self.compile_var_decl(decl, depth),
             .expr => |expr| try self.compile_discard(expr, depth + 1),
-            .block => |stmts| for (stmts) |s| try self.compile_stmt(s, depth + 1),
+            .block => |b| {
+                // A lowering wrapper (scoped=false) is scope-transparent: its
+                // statements belong to the ENCLOSING lexical scope.
+                if (!b.scoped) {
+                    for (b.stmts) |s| try self.compile_stmt(s, depth + 1);
+                    return;
+                }
+                const sc = try self.enter_scope(b.stmts);
+                for (b.stmts) |s| try self.compile_stmt(s, depth + 1);
+                self.exit_scope(sc);
+            },
             .while_ => |w| try self.compile_while(w, depth),
             .do_while => |dw| try self.compile_do_while(dw, depth),
-            .for_ => |f| try self.compile_for(f, depth),
+            .for_ => |f| {
+                const init_stmts: []const ast.Stmt =
+                    if (f.init) |i| i[0..1] else &.{};
+                const sc = try self.enter_scope(init_stmts);
+                try self.compile_for(f, depth);
+                self.exit_scope(sc);
+            },
             .if_ => |i| try self.compile_if(i, depth),
             .return_ => |val| {
                 // `return` is only meaningful inside a function; at the top level it is a
-                // syntax error (the oracle's ReturnOutsideFunction).
+                // syntax error (the oracle's ReturnOutsideFunction). Inside a
+                // finalizer it is a loud v1 restriction.
                 if (self.enclosing == null) return error.ReturnOutsideFunction;
+                if (self.finalizer_depth > 0) return error.Unimplemented;
+                if (self.finalizers.items.len > 0) {
+                    // The finalizers' statements recycle every temp, so the
+                    // operand parks in the prescan-pinned retval LOCAL while
+                    // they run (innermost first); the handlers die with the
+                    // frame (they carry its fp).
+                    const slot = self.find_local_any(finally_return_name) orelse
+                        return error.Unimplemented;
+                    if (val) |v| {
+                        try self.compile_expr_to(v, slot, depth + 1);
+                    } else {
+                        try self.emit(.r_undef, slot, 0, 0);
+                    }
+                    try self.pop_crossed_trys(0);
+                    try self.emit(.r_return, 0, slot, 0);
+                    return;
+                }
                 const t = try self.reserve_reg(); // stmt_reset pinned free_reg to local_count
                 if (val) |v| {
                     try self.compile_expr_to(v, t, depth + 1);
@@ -1804,7 +1973,12 @@ const RegCompiler = struct {
                 try self.emit(.r_return, 0, t, 0);
             },
             // Already bound by the scope's hoist pre-pass (callable before its line).
-            .fn_decl => {},
+            // At the top level the hoist pre-pass already bound it; inside a
+            // lexical BLOCK it binds here, at its statement position (forward
+            // calls within a block are a documented divergence).
+            .fn_decl => |func| {
+                if (self.scope_depth > 0) try self.emit_fn_decl(func.*, depth);
+            },
             .throw_ => |operand| {
                 // Materialize the value into a temp, then throw it: the op unwinds.
                 const t = try self.reserve_reg();
@@ -1852,13 +2026,25 @@ const RegCompiler = struct {
         }
     }
 
-    // A jump that exits try regions leaves their handlers armed unless each is
-    // discarded here; a leaked handler makes a DEAD catch swallow a later
-    // unrelated throw (the pre-existing leak the labeled jumps widened).
+    const Finalizer = struct { stmts: []const ast.Stmt, owner_depth: u32 };
+
+    // A jump that exits try regions discards each armed handler on the way
+    // out AND runs the region's finalizer right after its pop (innermost
+    // first), so `break`/`continue`/`return` through try/finally observe the
+    // spec's cleanup order. The finalizer stack itself is restored by the
+    // enclosing compile_try_finally - only CODE is emitted here.
     fn pop_crossed_trys(self: *RegCompiler, target_try_depth: u32) Error!void {
         assert(self.try_depth >= target_try_depth);
-        var crossed = self.try_depth - target_try_depth;
-        while (crossed > 0) : (crossed -= 1) try self.emit(.r_pop_handler, 0, 0, 0);
+        var td = self.try_depth;
+        var fi = self.finalizers.items.len;
+        while (td > target_try_depth) {
+            try self.emit(.r_pop_handler, 0, 0, 0);
+            while (fi > 0 and self.finalizers.items[fi - 1].owner_depth == td) {
+                fi -= 1;
+                try self.compile_finalizer(self.finalizers.items[fi].stmts, 0);
+            }
+            td -= 1;
+        }
     }
 
     // The load op for a global name: a collected top-level `var` reads
@@ -1870,7 +2056,7 @@ const RegCompiler = struct {
 
     fn find_label(self: *const RegCompiler, name: []const u8) ?LabelRegion {
         var i = self.labels.items.len;
-        while (i > 0) {
+        while (i > self.label_floor) {
             i -= 1;
             const label = self.labels.items[i];
             if (std.mem.eql(u8, label.name, name)) return label;
@@ -1997,7 +2183,68 @@ const RegCompiler = struct {
     // at the catch entry (the binding is readable from there onward); a BARE catch leaves its
     // shared sentinel slot invisible (the value is just discarded at frame unwind).
     fn compile_try(self: *RegCompiler, t: *const ast.Stmt.Try, depth: u32) Error!void {
-        if (t.finally_block != null) return error.Unimplemented; // a finally clause is not compiled
+        if (t.finally_block) |fin| return self.compile_try_finally(t, fin, depth);
+        try self.compile_try_catch(t, depth);
+    }
+
+    // try/finally: an OUTER handler guards the whole try[/catch]; the
+    // finalizer compiles INLINE on the normal path and again on the outer
+    // catch path (run, then RETHROW the value the unwind wrote into the
+    // shared finally slot). Jumps that exit the region get their own inline
+    // copy (pop_crossed_trys), so every exit runs the finalizer exactly once.
+    fn compile_try_finally(
+        self: *RegCompiler,
+        t: *const ast.Stmt.Try,
+        fin: []const ast.Stmt,
+        depth: u32,
+    ) Error!void {
+        assert(t.finally_block != null);
+        const rethrow_slot = self.find_local_any(finally_catch_name) orelse
+            return error.Unimplemented;
+        assert(rethrow_slot < self.local_count());
+        const outer_push: u32 = @intCast(self.code.items.len);
+        try self.emit(.r_push_handler, rethrow_slot, 0, 0);
+        self.try_depth += 1;
+        try self.finalizers.append(self.arena, .{ .stmts = fin, .owner_depth = self.try_depth });
+        if (t.catch_block != null) {
+            try self.compile_try_catch(t, depth);
+        } else {
+            for (t.block) |s| try self.compile_stmt(s, depth + 1);
+        }
+        _ = self.finalizers.pop();
+        self.try_depth -= 1;
+        try self.emit(.r_pop_handler, 0, 0, 0);
+        try self.compile_finalizer(fin, depth);
+        const end_jump = try self.emit_jump_uncond();
+        self.patch_handler_pc(outer_push); // catch entry: the value sits in rethrow_slot
+        try self.compile_finalizer(fin, depth);
+        try self.emit(.r_throw, 0, rethrow_slot, 0);
+        self.patch_jump_uncond(end_jump);
+    }
+
+    // A finalizer body compiles with the jump surface CLOSED: bare break and
+    // continue see no enclosing region, outer labels sit below the floor, and
+    // `return` rejects - the finalizer runs to completion (or throws, which
+    // per spec REPLACES the in-flight completion) on every path it is inlined.
+    fn compile_finalizer(self: *RegCompiler, fin: []const ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        self.finalizer_depth += 1;
+        const saved_break = self.break_depth;
+        const saved_continue = self.continue_depth;
+        const saved_floor = self.label_floor;
+        self.break_depth = 0;
+        self.continue_depth = 0;
+        self.label_floor = self.labels.items.len;
+        defer {
+            self.finalizer_depth -= 1;
+            self.break_depth = saved_break;
+            self.continue_depth = saved_continue;
+            self.label_floor = saved_floor;
+        }
+        for (fin) |s| try self.compile_stmt(s, depth + 1);
+    }
+
+    fn compile_try_catch(self: *RegCompiler, t: *const ast.Stmt.Try, depth: u32) Error!void {
         const catch_block = t.catch_block orelse return error.Unimplemented; // a catch is required
         const catch_slot = self.find_local_any(t.catch_binding orelse bare_catch_name).?;
         assert(catch_slot < self.local_count());
@@ -2021,6 +2268,34 @@ const RegCompiler = struct {
     }
 
     fn compile_var_decl(self: *RegCompiler, decl: ast.Stmt.VarDecl, depth: u32) Error!void {
+        // A block-scoped let/const claims the fresh slot its block prescanned
+        // (enter_scope); the initializer compiles while the slot is still in
+        // its TDZ, so `let z = z` is the spec's error. Mirrors compiler.zig.
+        if (!decl.is_var and !decl.is_synthetic) {
+            if (self.peek_tdz_slot(decl.name)) |slot| {
+                if (self.local_boxed.items[slot]) {
+                    const save = self.free_reg;
+                    const t = try self.reserve_reg();
+                    if (decl.value) |expr| {
+                        try self.compile_expr_to(expr, t, depth + 1);
+                    } else {
+                        try self.emit(.r_undef, t, 0, 0);
+                    }
+                    // The cell was pre-made at scope entry (hoisted captures
+                    // share it); write INTO it, never replace it.
+                    try self.emit(.r_store_cell, slot, t, 0);
+                    self.free_to(save);
+                } else if (decl.value) |expr| {
+                    try self.compile_expr_to(expr, slot, depth + 1);
+                } else {
+                    try self.emit(.r_undef, slot, 0, 0);
+                }
+                self.local_tdz.items[slot] = false;
+                self.local_visible.items[slot] = true;
+                self.local_const.items[slot] = decl.is_const;
+                return;
+            }
+        }
         // A top-level `var` is a GLOBAL when the run keeps top-level globals (a closure-
         // bearing run); a script run with no functions makes it a pinned frame LOCAL. Inside
         // a function it is always a frame local.
@@ -2045,7 +2320,9 @@ const RegCompiler = struct {
         // declare-after-compile order), then flip it visible. A duplicate declaration reuses the
         // one slot, and the latest declaration's const-ness wins (matching the oracle's
         // latest-shadows resolution).
-        const slot = self.find_local_any(decl.name).?;
+        // A declaration the prescan could not see (out-of-subset input) is a
+        // REAL error, never an unchecked unwrap.
+        const slot = self.find_local_any(decl.name) orelse return error.Unimplemented;
         assert(slot < self.local_count());
         assert(self.free_reg >= self.local_count()); // stmt_reset put the watermark above the vars
         if (decl.value == null and
@@ -2344,6 +2621,12 @@ pub fn compile(
     try compiler.code.ensureTotalCapacityPrecise(arena, code_cap);
     try compiler.constants.ensureTotalCapacityPrecise(arena, const_cap);
     try compiler.locals.ensureTotalCapacityPrecise(arena, local_cap);
+    // Top-level BLOCK let/const are frame locals now, so the root needs the
+    // same boxing analysis a function body gets (mirrors compiler.zig); the
+    // full-tree walk runs only when such a binding exists at all.
+    if (try box_pass.has_block_lets(program, 0)) {
+        compiler.boxed_names = try box_pass.analyze_boxed(arena, &.{}, program, null);
+    }
     // All but the last statement run for effect; the last leaves its completion value in a
     // register for r_halt (an empty program leaves undefined).
     if (program.len == 0) {

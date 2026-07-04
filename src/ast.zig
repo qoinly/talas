@@ -262,7 +262,10 @@ pub const DestructureAssign = struct { pattern: *const Pattern, value: *Expr };
 pub const Stmt = union(enum) {
     var_decl: VarDecl,
     expr: *Expr,
-    block: []const Stmt,
+    // A statement block. `scoped` distinguishes a SOURCE block (a lexical
+    // scope for let/const) from a parser-lowering wrapper (for-of, classes,
+    // destructuring), which is scope-transparent.
+    block: Block,
     while_: While,
     for_: For,
     if_: If,
@@ -289,6 +292,8 @@ pub const Stmt = union(enum) {
 
     // var / let / const share one storage model here, but `var` alone hoists. Block scoping and
     // TDZ are not modeled; is_var still prevents let/const from being predeclared as `var`.
+    pub const Block = struct { stmts: []const Stmt, scoped: bool };
+
     pub const VarDecl = struct {
         name: []const u8,
         value: ?*Expr,
