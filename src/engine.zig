@@ -945,7 +945,7 @@ pub const Engine = struct {
             host.vm_reg = &vr;
             defer self.tick_fuel = vr.fuel;
             return vr.run() catch |err| {
-                self.err_message = vr.err_message orelse error_what_reg(err);
+                self.module_error_message(vr.err_message orelse error_what_reg(err), rec.key);
                 return err;
             };
         }
@@ -963,7 +963,7 @@ pub const Engine = struct {
         };
         defer self.tick_fuel = vm.fuel;
         vm.run() catch |err| {
-            self.err_message = vm.err_message orelse error_what(err);
+            self.module_error_message(vm.err_message orelse error_what(err), rec.key);
             return err;
         };
         const result = vm.completion;
@@ -6408,6 +6408,65 @@ fn expect_module_error(
     try register_std(&reg);
     reg.set_module_resolver(TestModules.resolve, @ptrCast(&tm));
     try std.testing.expectError(expected, reg.run_module_register(entry));
+}
+
+fn assert_module_diag(
+    msg: []const u8,
+    contains: []const []const u8,
+    absent: []const []const u8,
+) !void {
+    for (contains) |needle| try std.testing.expect(std.mem.indexOf(u8, msg, needle) != null);
+    for (absent) |needle| try std.testing.expect(std.mem.indexOf(u8, msg, needle) == null);
+}
+
+fn expect_module_diag(
+    ta: std.mem.Allocator,
+    sources: []const [2][]const u8,
+    entry: []const u8,
+    expected: anyerror,
+    contains: []const []const u8,
+    absent: []const []const u8,
+    budget: ?u64,
+) !void {
+    var tm = TestModules{ .sources = sources };
+    var stk = try Engine.init(ta);
+    defer stk.deinit();
+    try register_std(&stk);
+    if (budget) |b| stk.budget = b;
+    stk.set_module_resolver(TestModules.resolve, @ptrCast(&tm));
+    try std.testing.expectError(expected, stk.run_module(entry));
+    try assert_module_diag(stk.err_message.?, contains, absent);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_std(&reg);
+    if (budget) |b| reg.budget = b;
+    reg.set_module_resolver(TestModules.resolve, @ptrCast(&tm));
+    try std.testing.expectError(expected, reg.run_module_register(entry));
+    try assert_module_diag(reg.err_message.?, contains, absent);
+}
+
+test "module diagnostics name the failing module on both backends" {
+    const ta = std.testing.allocator;
+    // A runtime throw names the record being EVALUATED - the deepest dependency,
+    // never the intermediate that imported it nor the entry.
+    try expect_module_diag(ta, &.{
+        .{ "boom", "var x = null; x.y;" },
+        .{ "mid", "import 'boom';" },
+        .{ "main", "import 'mid';" },
+    }, "main", error.TypeError, &.{ "boom", " in '" }, &.{ "mid", "main" }, null);
+    // A throw in the entry names the entry.
+    try expect_module_diag(ta, &.{
+        .{ "main", "var x = null; x.y;" },
+    }, "main", error.TypeError, &.{ "main", " in '" }, &.{}, null);
+    // A front-end failure in a dependency keeps its position and the dep key.
+    try expect_module_diag(ta, &.{
+        .{ "dep", "@" },
+        .{ "main", "import 'dep';" },
+    }, "main", error.UnexpectedChar, &.{ "line", "dep" }, &.{}, null);
+    // A resource bound inside a module names the module, not just thrown values.
+    try expect_module_diag(ta, &.{
+        .{ "main", "while (true) {}" },
+    }, "main", error.FuelExhausted, &.{"main"}, &.{}, 200_000);
 }
 
 test "modules keep their bindings out of the globals on both backends" {
