@@ -27,8 +27,10 @@ pub const CacheToken = struct {
 /// a record enters the stack at most once.
 pub const Status = enum { linking, linked, evaluating, evaluated };
 
-/// Both slices are valid only until the hook returns; the engine copies
-/// them first, so a host may hand out transient buffers.
+/// The engine reads and copies both slices AFTER the hook returns and
+/// before the resolver is invoked again, so they must stay valid until
+/// the next resolver call (or the end of the run) - never in a stack
+/// frame the hook unwinds.
 pub const Resolved = struct {
     key: []const u8,
     source: []const u8,
