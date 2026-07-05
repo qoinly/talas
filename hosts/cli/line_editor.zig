@@ -354,7 +354,7 @@ fn sgr_for(kind: talas.TokenKind) []const u8 {
         .kw_function, .kw_yield, .kw_async, .kw_await => "\x1b[35m",
         .kw_this, .kw_new, .kw_instanceof, .kw_throw, .kw_try => "\x1b[35m",
         .kw_catch, .kw_finally, .kw_switch, .kw_case, .kw_default, .kw_break => "\x1b[35m",
-        .kw_continue, .kw_do, .kw_in, .kw_delete, .kw_void => "\x1b[35m",
+        .kw_continue, .kw_do, .kw_in, .kw_delete, .kw_void, .kw_import, .kw_export => "\x1b[35m",
         .string => "\x1b[32m", // strings: green
         .number => "\x1b[33m", // numbers: yellow
         // operators: cyan
