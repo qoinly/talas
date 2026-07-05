@@ -285,7 +285,8 @@ pub const DestructureAssign = struct { pattern: *const Pattern, value: *Expr };
 pub const Stmt = union(enum) {
     var_decl: VarDecl,
     // A module import declaration. Only parse_module_diag produces these;
-    // compilers keep them loud until module compilation lands.
+    // the script compilers reject them loudly - module ASTs go through
+    // compile_module.
     import_decl: *const ImportDecl,
     export_decl: *const ExportDecl,
     expr: *Expr,

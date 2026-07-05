@@ -467,7 +467,8 @@ pub const Engine = struct {
         if (comptime build_options.register_vm) {
             self.run_module_impl(true, specifier) catch |err| {
                 if (err == error.Unimplemented) {
-                    self.err_message = "unsupported construct";
+                    // A staged message already names the failing module.
+                    if (self.err_message == null) self.err_message = "unsupported construct";
                     return error.NotCallable;
                 }
                 return @as(RunError, @errorCast(err));
@@ -476,7 +477,7 @@ pub const Engine = struct {
         }
         self.run_module_impl(false, specifier) catch |err| {
             if (err == error.Unimplemented) {
-                self.err_message = "unsupported construct";
+                if (self.err_message == null) self.err_message = "unsupported construct";
                 return error.NotCallable;
             }
             return err;
@@ -6535,6 +6536,33 @@ test "the module graph depth bound is a loud real check" {
     defer eng.deinit();
     eng.set_module_resolver(ChainModules.resolve, @ptrCast(&chain));
     try std.testing.expectError(error.ModuleGraphTooDeep, eng.run_module("m0"));
+}
+
+const WideModules = struct {
+    entry: []const u8,
+
+    fn resolve(ctx: *anyopaque, spec: []const u8, referrer: []const u8) ?module.Resolved {
+        _ = referrer;
+        const self: *WideModules = @ptrCast(@alignCast(ctx));
+        if (std.mem.eql(u8, spec, "main")) return .{ .key = spec, .source = self.entry };
+        return .{ .key = spec, .source = "" };
+    }
+};
+
+test "the module graph count bound is a loud real check" {
+    const ta = std.testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(ta);
+    var line: [24]u8 = undefined;
+    for (0..limits.module_count_max) |i| {
+        const stmt = try std.fmt.bufPrint(&line, "import 'w{d}';", .{i});
+        try src.appendSlice(ta, stmt);
+    }
+    var wide = WideModules{ .entry = src.items };
+    var eng = try Engine.init(ta);
+    defer eng.deinit();
+    eng.set_module_resolver(WideModules.resolve, @ptrCast(&wide));
+    try std.testing.expectError(error.TooManyModules, eng.run_module("main"));
 }
 
 test "an oversized module dependency is loud and names the file" {
