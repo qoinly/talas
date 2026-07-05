@@ -1759,6 +1759,45 @@ pub fn new_finalization_registry(heap: *gc.Heap, cleanup: Value) gc.Error!*Final
     return reg;
 }
 
+/// Renders an uncaught thrown value for diagnostics: an Error-shaped object
+/// (a string `name`, own or inherited) reads "Name: message" instead of
+/// to_string's "[object Object]". Data slots only - a getter must not run
+/// on the error path.
+pub fn render_thrown(
+    arena: std.mem.Allocator,
+    heap: *gc.Heap,
+    v: Value,
+) std.mem.Allocator.Error![]const u8 {
+    if (v.is(.object)) blk: {
+        const o = v.as(Object);
+        const name = thrown_data_prop(heap, o, "name") orelse break :blk;
+        if (!name.is(.string)) break :blk;
+        const n = name.as(String).bytes;
+        if (thrown_data_prop(heap, o, "message")) |msg| {
+            if (msg.is(.string) and msg.as(String).bytes.len != 0) {
+                return std.fmt.allocPrint(arena, "{s}: {s}", .{ n, msg.as(String).bytes });
+            }
+        }
+        return n;
+    }
+    return to_string(arena, v);
+}
+
+// An own-then-inherited DATA slot read for the thrown-value renderer;
+// accessors read as absent (a getter must not run on the error path).
+fn thrown_data_prop(heap: *gc.Heap, o: *const Object, name: []const u8) ?Value {
+    const key = heap.atoms.lookup(name) orelse return null;
+    if (o.shape.find_slot_flags(key)) |sf| {
+        if (sf.flags & attr_accessor != 0) return null;
+        assert(sf.slot < o.slots.len);
+        return o.slots[sf.slot];
+    }
+    const hit = object_proto_lookup(heap, o, key) orelse return null;
+    if (hit.flags & attr_accessor != 0) return null;
+    assert(hit.slot < hit.holder.slots.len);
+    return hit.holder.slots[hit.slot];
+}
+
 /// Coerce to a string with JS-ish rules. Allocates in `arena` only for numbers
 /// and arrays; the other cases return borrowed or static text.
 pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]const u8 {

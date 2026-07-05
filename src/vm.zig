@@ -258,7 +258,8 @@ pub const Vm = struct {
     // copied into the arena so the message survives unwind_all dropping the value (to_string
     // aliases a thrown String's heap bytes, which the drop would free).
     fn set_thrown_message(self: *Vm) void {
-        const rendered = value.to_string(self.arena, self.pending_exception) catch return;
+        const rendered = value.render_thrown(self.arena, self.heap, self.pending_exception) catch
+            return;
         self.err_message = self.arena.dupe(u8, rendered) catch null;
     }
 

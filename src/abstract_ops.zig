@@ -273,10 +273,20 @@ pub fn define_computed(host: *Host, target: Value, key: Value, v: Value) void {
     }
     const key_id = computed_key_id(host, key) orelse return;
     gc.dup(v);
-    value.define(host.heap, target.as(value.Object), key_id, v, value.attr_default) catch {
+    value.define(host.heap, target.as(value.Object), key_id, v, value.attr_default) catch |err| {
         gc.drop(host.heap, v);
+        throw_if_property_flood(host, err);
         return;
     };
+}
+
+/// A dropped write past the property cap must be LOUD: the store paths and
+/// the property-building builtins route their cap failure here instead of
+/// silently no-oping (other failures keep each site's standing degrade).
+pub fn throw_if_property_flood(host: *Host, err: anyerror) void {
+    if (err != error.PropertyCountExceeded) return;
+    if (!host.pending_error.is(.undef)) return;
+    host.throw_error(.range_error, "too many properties on one object");
 }
 
 /// Wire a derived class onto its parent: C.prototype.[[Prototype]] becomes
@@ -522,8 +532,9 @@ pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
             const key_id = host.heap.atoms.intern(host.heap.gpa, native_prop_name(prop)) catch
                 return;
             gc.dup(own.value);
-            value.define(host.heap, out, key_id, own.value, value.attr_default) catch {
+            value.define(host.heap, out, key_id, own.value, value.attr_default) catch |err| {
                 gc.drop(host.heap, own.value);
+                throw_if_property_flood(host, err);
                 return;
             };
         }
@@ -537,8 +548,9 @@ pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
             const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return;
             const key_id = host.heap.atoms.intern(host.heap.gpa, name) catch return;
             gc.dup(element);
-            value.define(host.heap, out, key_id, element, value.attr_default) catch {
+            value.define(host.heap, out, key_id, element, value.attr_default) catch |err| {
                 gc.drop(host.heap, element);
+                throw_if_property_flood(host, err);
                 return;
             };
         }
@@ -556,8 +568,9 @@ pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
             const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return;
             const key_id = host.heap.atoms.intern(host.heap.gpa, name) catch return;
             const ch = value.new_string(host.heap, bytes[i .. i + 1]) catch return;
-            value.define(host.heap, out, key_id, Value.ref(ch), value.attr_default) catch {
+            value.define(host.heap, out, key_id, Value.ref(ch), value.attr_default) catch |err| {
                 gc.drop(host.heap, Value.ref(ch));
+                throw_if_property_flood(host, err);
                 return;
             };
         }
@@ -601,8 +614,9 @@ fn copy_enumerable_slots(
             v = src.slots[sf.slot];
             gc.dup(v);
         }
-        value.define(host.heap, out, keys[i], v, value.attr_default) catch {
+        value.define(host.heap, out, keys[i], v, value.attr_default) catch |err| {
             gc.drop(host.heap, v);
+            throw_if_property_flood(host, err);
             return;
         };
     }
@@ -747,8 +761,9 @@ fn store_object_keyed(host: *Host, target: Value, key_id: u32, v: Value) void {
     }
     if (!o.extensible) return; // sloppy: adding to a sealed object is a no-op
     gc.dup(v);
-    o.set(host.heap, key_id, v) catch {
+    o.set(host.heap, key_id, v) catch |err| {
         gc.drop(host.heap, v);
+        throw_if_property_flood(host, err);
         return;
     };
 }
@@ -777,8 +792,9 @@ fn store_props_keyed(
         if (sf.flags & value.attr_writable == 0) return;
     }
     gc.dup(v);
-    props.set(host.heap, key_id, v) catch {
+    props.set(host.heap, key_id, v) catch |err| {
         gc.drop(host.heap, v);
+        throw_if_property_flood(host, err);
         return;
     };
 }

@@ -69,8 +69,9 @@ fn function_call(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 // Function.prototype.apply(thisArg, argsArray): invoke `this` with `thisArg` and the elements
 // of argsArray (an array; null/undefined or an unsupported array-like object means no arguments).
-// A non-callable receiver, or a PRIMITIVE argsArray, is a TypeError (now raised natively). The
-// element count is clamped to the call-path bound (call_args_max), keeping the spread bounded.
+// A non-callable receiver, or a PRIMITIVE argsArray, is a TypeError (now raised natively). An
+// argument list past the call-path bound (call_args_max) is a REAL RangeError - dropping
+// arguments would be a silent lie.
 fn function_apply(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!is_callable(host, this)) {
@@ -81,8 +82,11 @@ fn function_apply(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const arr = common.arg_at(args, 1);
     if (arr.is(.array)) {
         const items = arr.as(Array).items;
-        const n = @min(items.len, limits.call_args_max);
-        return host.call_with_this(this, this_arg, items[0..n]) catch Value.undef;
+        if (items.len > limits.call_args_max) {
+            host.throw_error(.range_error, "too many call arguments");
+            return Value.undef;
+        }
+        return host.call_with_this(this, this_arg, items) catch Value.undef;
     }
     // null/undefined means no arguments, and an array-like object is unsupported here (treated as
     // no arguments); but a PRIMITIVE argument list is a TypeError (CreateListFromArrayLike).
@@ -95,8 +99,9 @@ fn function_apply(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 // The bound function's call handler: `this` is the bound-function object itself (the call
 // bridge passes the callable object as `this`), so it reads its own reserved slots and invokes
-// the target with the fixed boundThis and boundArgs ++ callArgs. The combined argument count is
-// clamped to call_args_max (the call path's bound), so the concat is statically bounded.
+// the target with the fixed boundThis and boundArgs ++ callArgs. A combined argument count
+// past call_args_max (the call path's bound) is a REAL RangeError - dropping arguments would
+// be a silent lie.
 fn bound_call(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(this.is(.object)); // a bound function is always invoked with its own object as this
@@ -109,13 +114,19 @@ fn bound_call(ctx: *anyopaque, this: Value, args: []const Value) Value {
     var n: u32 = 0;
     if (bound_args.is(.array)) {
         for (bound_args.as(Array).items) |a| {
-            if (n >= limits.call_args_max) break;
+            if (n >= limits.call_args_max) {
+                host.throw_error(.range_error, "too many call arguments");
+                return Value.undef;
+            }
             buf[n] = a;
             n += 1;
         }
     }
     for (args) |a| {
-        if (n >= limits.call_args_max) break;
+        if (n >= limits.call_args_max) {
+            host.throw_error(.range_error, "too many call arguments");
+            return Value.undef;
+        }
         buf[n] = a;
         n += 1;
     }
@@ -203,7 +214,6 @@ fn make_bound(
 
 // Function.prototype.bind(thisArg, ...boundArgs): a bound function fixing `this`'s receiver to
 // thisArg and prepending boundArgs. A non-callable receiver is a TypeError (now raised natively).
-// The bound-arg count is clamped to call_args_max so the partial application is statically bounded.
 fn function_bind(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!is_callable(host, this)) {
@@ -212,8 +222,7 @@ fn function_bind(ctx: *anyopaque, this: Value, args: []const Value) Value {
     }
     const this_arg = common.arg_at(args, 0);
     const bound = if (args.len > 1) args[1..] else &.{};
-    const n = @min(bound.len, limits.call_args_max);
-    const obj = make_bound(host, this, this_arg, bound[0..n]) catch return Value.undef;
+    const obj = make_bound(host, this, this_arg, bound) catch return Value.undef;
     return Value.ref(obj);
 }
 
