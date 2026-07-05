@@ -5019,7 +5019,7 @@ test "object literals: shorthand properties and shorthand methods" {
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
 
-test "object literals: computed keys and accessors define through F2" {
+test "object literals: computed keys and accessors define correctly" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{
         .{ "var k='a'+'b'; var o={[k]:5, x:1}; String(o.ab)+String(o.x)", "51" },

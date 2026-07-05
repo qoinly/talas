@@ -1431,7 +1431,7 @@ test "tokenize reserves import and export as keywords" {
     };
     try std.testing.expectEqual(want.len, tokens.len);
     for (want, 0..) |kind, i| try std.testing.expectEqual(kind, tokens[i].kind);
-    // `from` stays a contextual identifier; the parser owns that later F3 meaning.
+    // `from` stays a contextual identifier; only the parser gives it meaning.
     try std.testing.expectEqualStrings("from", tokens[2].text);
 }
 
