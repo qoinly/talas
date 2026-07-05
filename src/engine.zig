@@ -573,6 +573,7 @@ pub const Engine = struct {
                     rkeys[i] = dep.key;
                     if (!known and dep.status == .linking) {
                         try worklist.append(self.base, dep.key);
+                        assert(worklist.items.len <= self.modules.count());
                     }
                 }
             }
@@ -846,6 +847,7 @@ pub const Engine = struct {
                     dep.status = .evaluating;
                     // append may reallocate: never touch `top` after it.
                     try stack.append(self.base, .{ .rec = dep, .next = 0 });
+                    assert(stack.items.len <= self.modules.count());
                 }
                 continue;
             }
@@ -861,10 +863,10 @@ pub const Engine = struct {
             rec.status = .evaluated;
             _ = stack.pop();
         }
-        // Cycle back-edges left namespace cells undefined during their
-        // importer's own evaluation (divergence D3b in the arc notes);
-        // every dep is evaluated now, so the refill makes later reads -
-        // including through captures, cells are shared - see the snapshot.
+        // A cycle back-edge leaves an importer's namespace cell undefined
+        // during that importer's own evaluation; every dep is evaluated
+        // now, so this refill makes later reads (including shared-cell
+        // captures) observe the namespace.
         var it = self.modules.valueIterator();
         while (it.next()) |rec_ptr| {
             if (rec_ptr.*.status == .evaluated) try self.fill_namespace_cells(rec_ptr.*);
@@ -874,6 +876,7 @@ pub const Engine = struct {
     fn fill_namespace_cells(self: *Engine, rec: *module.Record) RegRunError!void {
         for (rec.meta.imports, 0..) |desc, i| {
             if (desc.kind != .namespace) continue;
+            assert(desc.request < rec.request_keys.len);
             const dep = self.modules.get(rec.request_keys[desc.request]).?;
             if (dep.status != .evaluated) continue;
             const cell = rec.import_cells[i];
@@ -6525,8 +6528,8 @@ test "cycles evaluate once and pin the back-edge divergence" {
             " String(g())" },
     }, "self", "5");
     // The back-edge module runs FIRST, so a call into the not-yet-evaluated
-    // entry sees an undefined cell (the documented cycle divergence); after
-    // the graph drains the shared cell carries the real closure.
+    // entry sees an undefined cell; after the graph drains the shared cell
+    // carries the real closure.
     try expect_module_str(ta, &.{
         .{ "a", "import { probe } from 'b'; export function af() { return 'A'; }" ++
             " probe + ':' + String(af())" },
