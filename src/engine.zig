@@ -503,9 +503,9 @@ pub const Engine = struct {
             self.err_message = error_what(error.NoModuleResolver);
             return error.NoModuleResolver;
         }
-        // The cache survives only fully successful runs: re-export aliases
-        // hold no refs of their own, so partial destruction could free a
-        // cell an evaluated survivor still exposes.
+        // The cache survives only fully successful runs: request_keys
+        // alias other records' keys, so partial destruction could free
+        // a key an evaluated survivor still reads.
         errdefer self.invalidate_all();
         const entry = try self.link_modules(use_reg, specifier);
         try self.evaluate_modules(use_reg, entry);
