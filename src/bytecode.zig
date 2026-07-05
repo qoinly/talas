@@ -330,6 +330,10 @@ pub const prop_ic_unresolved: u64 = std.math.maxInt(u64);
 // One shared type - both VMs take seed slices from the same builder.
 pub const CellSeed = struct { slot: u32, cell: *value.Cell };
 
+// Bump in the SAME commit as any Inst/RInst/Constant/Chunk/Meta layout
+// change - a stale stamp silently replays incompatible cached bytecode.
+pub const chunk_format_version: u32 = 1;
+
 pub const Chunk = struct {
     code: []const Inst,
     constants: []const Constant,

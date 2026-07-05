@@ -5,9 +5,64 @@
 //! arena - never in parser memory (compile_module deep-copies).
 
 const std = @import("std");
+const bc = @import("bytecode.zig");
+const value = @import("value.zig");
 
 /// Which backend compiled a cached chunk (dual-backend chunks differ).
 pub const Backend = enum(u8) { register, stack };
+
+pub const CacheToken = struct {
+    content_hash: u64, // Wyhash over the SOURCE bytes, never mtime
+    format_version: u32,
+    backend: Backend,
+
+    pub fn eql(a: CacheToken, b: CacheToken) bool {
+        return a.content_hash == b.content_hash and
+            a.format_version == b.format_version and
+            a.backend == b.backend;
+    }
+};
+
+/// evaluating is set at PUSH onto the evaluate stack - the cycle guard;
+/// a record enters the stack at most once.
+pub const Status = enum { linking, linked, evaluating, evaluated };
+
+/// Both slices are valid only until the hook returns; the engine copies
+/// them first, so a host may hand out transient buffers.
+pub const Resolved = struct {
+    key: []const u8,
+    source: []const u8,
+};
+
+/// referrer_key is "" only for the entry request. Null: the specifier
+/// does not resolve. Specifier syntax is entirely host business.
+pub const ResolveFn = *const fn (
+    ctx: *anyopaque,
+    specifier: []const u8,
+    referrer_key: []const u8,
+) ?Resolved;
+
+/// Never crosses engines: the chunk bakes per-engine atoms and warms
+/// per-engine inline caches.
+pub const Record = struct {
+    key: []const u8,
+    status: Status,
+    depth: u32,
+    token: CacheToken,
+    program: *bc.Program, // owns the init ref
+    meta: Meta,
+    // Maps every export name to its cell; each entry holds one ref.
+    // Aliasing names share one cell, and indirect entries (re-exports,
+    // exports of imports) share the dep record's cell the same way.
+    exports: std.StringHashMapUnmanaged(*value.Cell) = .empty,
+    // Aligned with meta.imports: named/default_ dup the dep's cell;
+    // namespace holds a fresh cell filled at evaluate.
+    import_cells: []*value.Cell = &.{},
+    // Aligned with meta.requests; entries alias the dep records' keys
+    // (safe: invalidation is always all-or-nothing).
+    request_keys: []const []const u8 = &.{},
+    namespace: value.Value = value.Value.undef, // one retained ref when built
+};
 
 pub const ImportKind = enum { named, default_, namespace };
 

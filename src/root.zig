@@ -9,6 +9,11 @@ const inspect = @import("inspect.zig");
 
 pub const Engine = engine.Engine;
 pub const RunError = engine.RunError;
+// Module embedding surface: a host registers a resolver (the engine does
+// no I/O and never interprets specifier syntax) and runs a graph by its
+// entry specifier via Engine.run_module.
+pub const ModuleResolved = engine.module.Resolved;
+pub const ModuleResolveFn = engine.module.ResolveFn;
 // Host-global registrars: every host global is opt-in (the engine builds none). A host
 // calls these after Engine.init; register_std is the default bundle (console + Math +
 // the intrinsic prototypes), or call the individual registrars for a smaller surface.

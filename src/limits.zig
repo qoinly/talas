@@ -121,6 +121,12 @@ pub const instruction_budget: u64 = 10_000_000;
 /// One fixed scratch arena, sized once at startup and reset between runs.
 pub const arena_bytes: u32 = 4 * 1024 * 1024;
 
+/// Module-graph bounds, real checks at link. Each module also obeys
+/// source_bytes_max, so total graph source is bounded without a separate
+/// byte budget.
+pub const module_count_max: u32 = 1024;
+pub const module_depth_max: u32 = 128;
+
 /// The REPL value inspector (the completion echo). Each axis bounds the render so
 /// a deep, wide, or huge value cannot overrun the host's fixed buffer or the work
 /// stack: array nesting shown, elements shown per array, and total output bytes.
