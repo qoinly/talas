@@ -759,6 +759,13 @@ fn error_what(e: RunError) []const u8 {
         error.IllegalBreak => "break outside a loop or switch",
         error.IllegalContinue => "continue outside a loop",
         error.TryAcrossYield => "yield or await inside a try region is not supported",
+        error.DynamicImportUnsupported => "dynamic import is not supported yet",
+        error.ImportMetaUnsupported => "import.meta is not supported yet",
+        error.ExportStarUnsupported => "export star is not supported yet",
+        error.ModuleOnlySyntax => "import and export are only available inside a module",
+        error.ModuleSyntaxNested => "import and export live at the top level of a module",
+        error.DuplicateExport => "duplicate export name",
+        error.DuplicateModuleBinding => "a module binding is declared twice",
         error.Unimplemented => "construct is not supported yet",
         error.CodeTooLong => "function body is too long",
         error.SourceTooLarge => "source is too large",
@@ -5748,4 +5755,32 @@ test "logical assignment writes only when the read decides, on both backends" {
         .{ "var o = { a: null }; o.a ??= 'v'; var xs = [0]; xs[0] ||= 8; o.a + xs[0]", "v8" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "module keywords stay member names on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var o = {}; o.import = 1; String(o.import)", "1" },
+        .{ "var o = { export: 2 }; String(o.export)", "2" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "module syntax rejects loudly outside modules on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_]struct { src: []const u8, err: anyerror }{
+        .{ .src = "import x from 'y'", .err = error.ModuleOnlySyntax },
+        .{ .src = "export const a = 1", .err = error.ModuleOnlySyntax },
+        .{ .src = "import('./x')", .err = error.DynamicImportUnsupported },
+        .{ .src = "var p = import('./x')", .err = error.DynamicImportUnsupported },
+        .{ .src = "import.meta", .err = error.ImportMetaUnsupported },
+    };
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    for (cases) |c| {
+        try std.testing.expectError(c.err, oracle.run(c.src));
+        try std.testing.expectError(c.err, reg.run_register(c.src));
+    }
 }

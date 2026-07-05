@@ -23,10 +23,22 @@ pub const Error = error{
     TooManyProperties,
     TooManyNodes,
     NestingTooDeep,
+    DynamicImportUnsupported,
+    ImportMetaUnsupported,
+    ExportStarUnsupported,
+    Unimplemented,
+    ModuleOnlySyntax,
+    ModuleSyntaxNested,
+    DuplicateExport,
+    DuplicateModuleBinding,
     OutOfMemory,
 };
 
 const BinInfo = struct { prec: u8, op: ast.Expr.BinaryOp, right_assoc: bool = false };
+const ParsedExportName = struct {
+    name: ast.Stmt.ExportName,
+    local_is_keyword: bool,
+};
 
 // Tightest-binding last: `||` < `&&` < `|` < `^` < `&` < equality < relational < shift <
 // additive < multiplicative < exponent. `**` is right-associative.
@@ -118,6 +130,8 @@ const Parser = struct {
     // private_serial is the enclosing class body's serial (0 = outside any).
     class_count: u32 = 0,
     private_serial: u32 = 0,
+    // Parse goal: module declarations are legal only in parse_module_diag.
+    goal: enum { script, module } = .script,
     // The `||`/`&&`/`??` nodes that were explicitly parenthesized. The spec forbids
     // mixing `??` with `||`/`&&` UNLESS the crossing operand is a parenthesized
     // group; parse_binary consults this list before rejecting a mix.
@@ -152,6 +166,29 @@ const Parser = struct {
         return self.advance().text;
     }
 
+    // `from` and `as` are contextual identifiers in module syntax.
+    fn expect_contextual(self: *Parser, text: []const u8) Error!void {
+        assert(text.len >= 2);
+        assert(self.pos < self.tokens.len);
+        const tok = self.peek();
+        if (tok.kind == .eof) return error.UnexpectedEof;
+        if (tok.kind != .ident or !std.mem.eql(u8, tok.text, text)) {
+            return error.UnexpectedToken;
+        }
+        _ = self.advance();
+    }
+
+    // A ModuleExportName: reserved words can name imported/exported bindings from a module.
+    fn expect_module_export_name(self: *Parser) Error!Token {
+        assert(self.pos < self.tokens.len);
+        const tok = self.peek();
+        if (tok.kind != .ident and !lexer.is_keyword(tok.kind)) {
+            return if (tok.kind == .eof) error.UnexpectedEof else error.UnexpectedToken;
+        }
+        assert(tok.text.len > 0);
+        return self.advance();
+    }
+
     fn new_expr(self: *Parser, e: ast.Expr) Error!*ast.Expr {
         if (self.node_count >= limits.ast_node_max) return error.TooManyNodes;
         self.node_count += 1;
@@ -183,6 +220,8 @@ const Parser = struct {
             .kw_break => return self.parse_break(),
             .kw_continue => return self.parse_continue(),
             .kw_class => return self.parse_class_decl(),
+            .kw_import => return self.parse_import_stmt(),
+            .kw_export => return self.parse_export_stmt(),
             .lbrace => return self.parse_block(),
             .semicolon => {
                 _ = self.advance();
@@ -280,6 +319,296 @@ const Parser = struct {
         const stmt = try self.parse_binding_list(kind == .kw_const, kind == .kw_var);
         _ = self.eat_semicolon();
         return stmt;
+    }
+
+    fn parse_import_stmt(self: *Parser) Error!ast.Stmt {
+        assert(self.peek().kind == .kw_import);
+        assert(self.block_depth > 0);
+        if (self.peek_at_kind(1) == .lparen) return error.DynamicImportUnsupported;
+        if (self.peek_at_kind(1) == .dot) {
+            _ = self.advance();
+            _ = self.advance();
+            const name = try self.expect(.ident);
+            if (!std.mem.eql(u8, name.text, "meta")) return error.UnexpectedToken;
+            return error.ImportMetaUnsupported;
+        }
+        if (self.goal == .script) return error.ModuleOnlySyntax;
+        if (self.block_depth != 1) return error.ModuleSyntaxNested;
+        _ = self.advance();
+        const decl = try self.parse_import_decl_tail();
+        return .{ .import_decl = decl };
+    }
+
+    fn parse_import_decl_tail(self: *Parser) Error!*const ast.Stmt.ImportDecl {
+        assert(self.goal == .module);
+        assert(self.block_depth == 1);
+        var decl = ast.Stmt.ImportDecl{};
+        switch (self.peek().kind) {
+            .string => {
+                decl.specifier = self.advance().text;
+                _ = self.eat_semicolon();
+                return self.finish_import_decl(decl);
+            },
+            .ident => {
+                decl.default_name = self.advance().text;
+                if (self.peek().kind == .comma) {
+                    _ = self.advance();
+                    try self.parse_import_tail_after_comma(&decl);
+                } else {
+                    try self.expect_contextual("from");
+                    decl.specifier = (try self.expect(.string)).text;
+                }
+            },
+            .star => {
+                try self.parse_import_namespace(&decl);
+                try self.expect_contextual("from");
+                decl.specifier = (try self.expect(.string)).text;
+            },
+            .lbrace => {
+                decl.named = try self.parse_import_named_list();
+                try self.expect_contextual("from");
+                decl.specifier = (try self.expect(.string)).text;
+            },
+            .eof => return error.UnexpectedEof,
+            else => return error.UnexpectedToken,
+        }
+        _ = self.eat_semicolon();
+        try self.check_import_duplicate_locals(decl);
+        return self.finish_import_decl(decl);
+    }
+
+    fn parse_import_tail_after_comma(self: *Parser, decl: *ast.Stmt.ImportDecl) Error!void {
+        assert(decl.default_name != null);
+        assert(decl.specifier.len == 0);
+        switch (self.peek().kind) {
+            .star => try self.parse_import_namespace(decl),
+            .lbrace => decl.named = try self.parse_import_named_list(),
+            .eof => return error.UnexpectedEof,
+            else => return error.UnexpectedToken,
+        }
+        try self.expect_contextual("from");
+        decl.specifier = (try self.expect(.string)).text;
+    }
+
+    fn parse_import_namespace(self: *Parser, decl: *ast.Stmt.ImportDecl) Error!void {
+        assert(decl.namespace_name == null);
+        _ = try self.expect(.star);
+        try self.expect_contextual("as");
+        decl.namespace_name = (try self.expect(.ident)).text;
+        assert(decl.namespace_name.?.len > 0);
+    }
+
+    fn parse_import_named_list(self: *Parser) Error![]const ast.Stmt.ImportName {
+        _ = try self.expect(.lbrace);
+        assert(self.pos > 0);
+        assert(self.tokens[self.pos - 1].kind == .lbrace);
+        var names: std.ArrayList(ast.Stmt.ImportName) = .empty;
+        while (self.peek().kind != .rbrace) {
+            if (self.peek().kind == .string) return error.Unimplemented;
+            const export_tok = try self.expect_module_export_name();
+            var local_name = export_tok.text;
+            if (self.peek().kind == .ident and std.mem.eql(u8, self.peek().text, "as")) {
+                _ = self.advance();
+                local_name = (try self.expect(.ident)).text;
+            } else if (lexer.is_keyword(export_tok.kind)) {
+                return error.UnexpectedToken;
+            }
+            try names.append(self.arena, .{
+                .export_name = export_tok.text,
+                .local_name = local_name,
+            });
+            if (self.peek().kind != .comma) break;
+            _ = self.advance();
+            if (self.peek().kind == .rbrace) break;
+        }
+        _ = try self.expect(.rbrace);
+        assert(names.items.len <= limits.ast_node_max);
+        return names.items;
+    }
+
+    fn check_import_duplicate_locals(self: *Parser, decl: ast.Stmt.ImportDecl) Error!void {
+        assert(self.pos < self.tokens.len);
+        assert(decl.named.len <= limits.ast_node_max);
+        if (decl.default_name) |d| {
+            if (decl.namespace_name) |n| if (std.mem.eql(u8, d, n))
+                return error.DuplicateModuleBinding;
+            for (decl.named) |name| if (std.mem.eql(u8, d, name.local_name))
+                return error.DuplicateModuleBinding;
+        }
+        if (decl.namespace_name) |n| {
+            for (decl.named) |name| if (std.mem.eql(u8, n, name.local_name))
+                return error.DuplicateModuleBinding;
+        }
+        for (decl.named, 0..) |a, i| {
+            for (decl.named[i + 1 ..]) |b| {
+                if (std.mem.eql(u8, a.local_name, b.local_name))
+                    return error.DuplicateModuleBinding;
+            }
+        }
+    }
+
+    fn finish_import_decl(
+        self: *Parser,
+        decl: ast.Stmt.ImportDecl,
+    ) Error!*const ast.Stmt.ImportDecl {
+        assert(self.pos < self.tokens.len);
+        assert(decl.named.len <= limits.ast_node_max);
+        const node = try self.arena.create(ast.Stmt.ImportDecl);
+        node.* = decl;
+        return node;
+    }
+
+    fn parse_export_stmt(self: *Parser) Error!ast.Stmt {
+        assert(self.peek().kind == .kw_export);
+        assert(self.block_depth > 0);
+        if (self.goal == .script) return error.ModuleOnlySyntax;
+        if (self.block_depth != 1) return error.ModuleSyntaxNested;
+        if (self.peek_at_kind(1) == .star) return error.ExportStarUnsupported;
+        _ = self.advance();
+        const decl = switch (self.peek().kind) {
+            .kw_var, .kw_let, .kw_const => try self.finish_export_decl(.{
+                .decl = try self.stmt_ptr(try self.parse_var_decl()),
+            }),
+            .kw_async, .kw_function => if (self.function_decl_ahead())
+                try self.finish_export_decl(.{
+                    .decl = try self.stmt_ptr(
+                        try self.parse_fn_decl(self.peek().kind == .kw_async),
+                    ),
+                })
+            else
+                return error.UnexpectedToken,
+            .kw_class => try self.finish_export_decl(.{
+                .decl = try self.stmt_ptr(try self.parse_class_decl()),
+            }),
+            .kw_default => try self.parse_export_default(),
+            .lbrace => try self.parse_export_braces(),
+            .eof => return error.UnexpectedEof,
+            else => return error.UnexpectedToken,
+        };
+        return .{ .export_decl = decl };
+    }
+
+    fn parse_export_default(self: *Parser) Error!*const ast.Stmt.ExportDecl {
+        assert(self.peek().kind == .kw_default);
+        assert(self.goal == .module);
+        _ = self.advance();
+        if (self.function_decl_ahead()) {
+            return self.finish_export_decl(.{
+                .default_decl = try self.stmt_ptr(
+                    try self.parse_fn_decl(self.peek().kind == .kw_async),
+                ),
+            });
+        }
+        if (self.peek().kind == .kw_class and self.peek_at_kind(1) == .ident) {
+            return self.finish_export_decl(.{
+                .default_decl = try self.stmt_ptr(try self.parse_class_decl()),
+            });
+        }
+        const expr = try self.parse_assign(0);
+        if (self.peek().kind == .comma) return error.UnexpectedToken;
+        _ = self.eat_semicolon();
+        return self.finish_export_decl(.{ .default_expr = expr });
+    }
+
+    fn parse_export_braces(self: *Parser) Error!*const ast.Stmt.ExportDecl {
+        assert(self.peek().kind == .lbrace);
+        assert(self.goal == .module);
+        const parsed = try self.parse_export_name_list();
+        const has_from = self.peek().kind == .ident and std.mem.eql(u8, self.peek().text, "from");
+        if (has_from) {
+            try self.expect_contextual("from");
+            const specifier = (try self.expect(.string)).text;
+            _ = self.eat_semicolon();
+            const names = try self.copy_export_names(parsed);
+            return self.finish_export_decl(.{ .named_from = .{
+                .names = names,
+                .specifier = specifier,
+            } });
+        }
+        for (parsed) |item| if (item.local_is_keyword) return error.UnexpectedToken;
+        _ = self.eat_semicolon();
+        const names = try self.copy_export_names(parsed);
+        return self.finish_export_decl(.{ .named = names });
+    }
+
+    fn parse_export_name_list(self: *Parser) Error![]const ParsedExportName {
+        _ = try self.expect(.lbrace);
+        assert(self.pos > 0);
+        assert(self.tokens[self.pos - 1].kind == .lbrace);
+        var names: std.ArrayList(ParsedExportName) = .empty;
+        while (self.peek().kind != .rbrace) {
+            if (self.peek().kind == .string) return error.Unimplemented;
+            const source = try self.expect_module_export_name();
+            var export_name = source.text;
+            if (self.peek().kind == .ident and std.mem.eql(u8, self.peek().text, "as")) {
+                _ = self.advance();
+                if (self.peek().kind == .string) return error.Unimplemented;
+                export_name = (try self.expect_module_export_name()).text;
+            }
+            try names.append(self.arena, .{
+                .name = .{ .local_name = source.text, .export_name = export_name },
+                .local_is_keyword = lexer.is_keyword(source.kind),
+            });
+            if (self.peek().kind != .comma) break;
+            _ = self.advance();
+            if (self.peek().kind == .rbrace) break;
+        }
+        _ = try self.expect(.rbrace);
+        try self.check_duplicate_exports(names.items);
+        assert(names.items.len <= limits.ast_node_max);
+        return names.items;
+    }
+
+    fn check_duplicate_exports(
+        self: *Parser,
+        names: []const ParsedExportName,
+    ) Error!void {
+        assert(self.pos < self.tokens.len);
+        assert(names.len <= limits.ast_node_max);
+        for (names, 0..) |a, i| {
+            for (names[i + 1 ..]) |b| {
+                if (std.mem.eql(u8, a.name.export_name, b.name.export_name))
+                    return error.DuplicateExport;
+            }
+        }
+    }
+
+    fn copy_export_names(
+        self: *Parser,
+        parsed: []const ParsedExportName,
+    ) Error![]const ast.Stmt.ExportName {
+        assert(self.pos < self.tokens.len);
+        assert(parsed.len <= limits.ast_node_max);
+        var names: std.ArrayList(ast.Stmt.ExportName) = .empty;
+        try names.ensureTotalCapacityPrecise(self.arena, parsed.len);
+        for (parsed) |item| names.appendAssumeCapacity(item.name);
+        return names.items;
+    }
+
+    fn stmt_ptr(self: *Parser, stmt: ast.Stmt) Error!*ast.Stmt {
+        assert(self.pos < self.tokens.len);
+        assert(switch (stmt) {
+            .import_decl, .export_decl => false,
+            else => true,
+        });
+        const node = try self.arena.create(ast.Stmt);
+        node.* = stmt;
+        return node;
+    }
+
+    fn finish_export_decl(
+        self: *Parser,
+        decl: ast.Stmt.ExportDecl,
+    ) Error!*const ast.Stmt.ExportDecl {
+        assert(self.pos < self.tokens.len);
+        assert(switch (decl) {
+            .named => |names| names.len <= limits.ast_node_max,
+            .named_from => |nf| nf.names.len <= limits.ast_node_max,
+            else => true,
+        });
+        const node = try self.arena.create(ast.Stmt.ExportDecl);
+        node.* = decl;
+        return node;
     }
 
     fn parse_binding_list(self: *Parser, is_const: bool, is_var: bool) Error!ast.Stmt {
@@ -2602,6 +2931,41 @@ const Parser = struct {
         return self.new_expr(.{ .func = func });
     }
 
+    fn parse_super_expr(self: *Parser) Error!*ast.Expr {
+        assert(self.pos > 0);
+        assert(self.tokens[self.pos - 1].kind == .kw_super);
+        if (self.peek().kind == .dot) {
+            _ = self.advance();
+            const name = try self.expect_member_name();
+            const sg = try self.new_expr(.{ .super_member = name });
+            if (self.peek().kind != .lparen) return sg;
+            const args = try self.parse_arg_list(0);
+            var call_args: std.ArrayList(*ast.Expr) = .empty;
+            try call_args.append(self.arena, try self.new_expr(.this_));
+            try call_args.appendSlice(self.arena, args);
+            const callee = try self.mk_member(sg, "call");
+            return self.new_expr(.{ .call = .{ .callee = callee, .args = call_args.items } });
+        }
+        if (self.peek().kind != .lparen) return error.UnexpectedToken;
+        const args = try self.parse_arg_list(0);
+        return self.new_expr(.{ .super_call = args });
+    }
+
+    fn parse_group_or_arrow_expr(self: *Parser, depth: u32) Error!*ast.Expr {
+        assert(self.pos > 0);
+        assert(self.tokens[self.pos - 1].kind == .lparen);
+        if (self.arrow_ahead()) return try self.parse_arrow(depth);
+        const inner = try self.parse_sequence(depth + 1);
+        _ = try self.expect(.rparen);
+        switch (inner.*) {
+            .binary => |b| if (b.op == .or_ or b.op == .and_ or b.op == .nullish) {
+                try self.paren_logicals.append(self.arena, inner);
+            },
+            else => {},
+        }
+        return inner;
+    }
+
     // A function DECLARATION statement: `[async] function [*] name (params) { body }`.
     // Nothing is consumed yet. Always named (function_decl_ahead checked), and hoisted by
     // the compiler to the enclosing scope.
@@ -2650,29 +3014,7 @@ const Parser = struct {
                 const cls = try self.parse_class_tail(depth + 1);
                 break :blk self.new_expr(.{ .class_expr = cls });
             },
-            .kw_super => blk: {
-                if (self.peek().kind == .dot) {
-                    _ = self.advance();
-                    const name = try self.expect_member_name();
-                    const sg = try self.new_expr(.{ .super_member = name });
-                    if (self.peek().kind != .lparen) break :blk sg;
-                    // super.m(args): the parent method runs with the CURRENT
-                    // this - lowered onto the first-class call builtin as
-                    // super.m -> .call(this, args).
-                    const args = try self.parse_arg_list(0);
-                    var call_args: std.ArrayList(*ast.Expr) = .empty;
-                    try call_args.append(self.arena, try self.new_expr(.this_));
-                    try call_args.appendSlice(self.arena, args);
-                    const callee = try self.mk_member(sg, "call");
-                    break :blk self.new_expr(
-                        .{ .call = .{ .callee = callee, .args = call_args.items } },
-                    );
-                }
-                // Otherwise only the call form is legal (super[expr] residual).
-                if (self.peek().kind != .lparen) return error.UnexpectedToken;
-                const args = try self.parse_arg_list(0);
-                break :blk self.new_expr(.{ .super_call = args });
-            },
+            .kw_super => self.parse_super_expr(),
             // A bare private name is legal only as `#x in obj` - the brand
             // test, parsed here whole so it runs the brand rule (an `in` on
             // the raw hidden key would answer true for a prototype-sharer).
@@ -2689,25 +3031,23 @@ const Parser = struct {
                 try self.parse_parenless_arrow(token.text, depth)
             else
                 self.new_expr(.{ .ident = token.text }),
+            .kw_import => blk: {
+                assert(token.text.len == "import".len);
+                assert(self.pos < self.tokens.len);
+                self.err_pos = token.pos;
+                if (self.peek().kind == .lparen) return error.DynamicImportUnsupported;
+                if (self.peek().kind == .dot) {
+                    _ = self.advance();
+                    const name = try self.expect(.ident);
+                    if (std.mem.eql(u8, name.text, "meta")) return error.ImportMetaUnsupported;
+                }
+                break :blk error.UnexpectedToken;
+            },
             .kw_function => self.parse_function_expr(),
             .kw_async => self.parse_async_function_expr(),
             .lbracket => self.parse_array(depth),
             .lbrace => self.parse_object(depth),
-            .lparen => blk: {
-                if (self.arrow_ahead()) break :blk try self.parse_arrow(depth);
-                // A parenthesized group admits the comma operator: `(1, 2, 3)` yields 3.
-                const inner = try self.parse_sequence(depth + 1);
-                _ = try self.expect(.rparen);
-                // A parenthesized short-circuit group may mix with `??` (spec: the
-                // no-mixing rule applies to UNPARENTHESIZED operands only).
-                switch (inner.*) {
-                    .binary => |b| if (b.op == .or_ or b.op == .and_ or b.op == .nullish) {
-                        try self.paren_logicals.append(self.arena, inner);
-                    },
-                    else => {},
-                }
-                break :blk inner;
-            },
+            .lparen => self.parse_group_or_arrow_expr(depth),
             // EOF where a value was expected is incomplete input, not a bad token.
             // `token` is the offender just read; record its start for WHERE (advance
             // moves the cursor past it, except on the trailing eof where it stays).
@@ -2764,9 +3104,27 @@ pub fn parse_diag(
     tokens: []const Token,
     diag: *lexer.Diagnostic,
 ) Error![]ast.Stmt {
+    var parser = Parser{ .tokens = tokens, .arena = arena };
+    return parse_with(&parser, arena, tokens, diag);
+}
+
+pub fn parse_module_diag(
+    arena: std.mem.Allocator,
+    tokens: []const Token,
+    diag: *lexer.Diagnostic,
+) Error![]ast.Stmt {
+    var parser = Parser{ .tokens = tokens, .arena = arena, .goal = .module };
+    return parse_with(&parser, arena, tokens, diag);
+}
+
+fn parse_with(
+    parser: *Parser,
+    arena: std.mem.Allocator,
+    tokens: []const Token,
+    diag: *lexer.Diagnostic,
+) Error![]ast.Stmt {
     assert(tokens.len > 0);
     assert(tokens[tokens.len - 1].kind == .eof);
-    var parser = Parser{ .tokens = tokens, .arena = arena };
     var stmts: std.ArrayList(ast.Stmt) = .empty;
     const stmt_cap = @min(@as(u32, @intCast(tokens.len)) / 4 + 4, limits.ast_node_max);
     try stmts.ensureTotalCapacityPrecise(arena, stmt_cap);
@@ -2781,6 +3139,208 @@ pub fn parse_diag(
     }
     diag.has_functions = parser.has_functions;
     return stmts.items;
+}
+
+test "parse module: import forms take their AST shapes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        "import 'bare'; import d from 'def'; import * as ns from 'star';" ++
+        "import { a, default as dflt, b as c, } from 'named';" ++
+        "import both, { x as y } from 'combo'; import main, * as all from 'all';";
+    var diag: lexer.Diagnostic = .{};
+    const program = try parse_module_diag(a, try lexer.tokenize(a, src), &diag);
+    try std.testing.expectEqual(@as(usize, 6), program.len);
+    try std.testing.expect(program[0] == .import_decl);
+    try std.testing.expectEqualStrings("bare", program[0].import_decl.specifier);
+    try std.testing.expect(program[0].import_decl.default_name == null);
+    try std.testing.expectEqual(@as(usize, 0), program[0].import_decl.named.len);
+    try std.testing.expectEqualStrings("d", program[1].import_decl.default_name.?);
+    try std.testing.expectEqualStrings("def", program[1].import_decl.specifier);
+    try std.testing.expectEqualStrings("ns", program[2].import_decl.namespace_name.?);
+    try std.testing.expectEqualStrings("star", program[2].import_decl.specifier);
+    try std.testing.expectEqual(@as(usize, 3), program[3].import_decl.named.len);
+    try std.testing.expectEqualStrings("default", program[3].import_decl.named[1].export_name);
+    try std.testing.expectEqualStrings("dflt", program[3].import_decl.named[1].local_name);
+    try std.testing.expectEqualStrings("both", program[4].import_decl.default_name.?);
+    try std.testing.expectEqualStrings("y", program[4].import_decl.named[0].local_name);
+    try std.testing.expectEqualStrings("main", program[5].import_decl.default_name.?);
+    try std.testing.expectEqualStrings("all", program[5].import_decl.namespace_name.?);
+}
+
+test "parse module: empty named import is a valid side-effect request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: lexer.Diagnostic = .{};
+    const program = try parse_module_diag(a, try lexer.tokenize(a, "import {} from 'x'"), &diag);
+    try std.testing.expectEqual(@as(usize, 1), program.len);
+    try std.testing.expect(program[0] == .import_decl);
+    try std.testing.expectEqualStrings("x", program[0].import_decl.specifier);
+    try std.testing.expectEqual(@as(usize, 0), program[0].import_decl.named.len);
+    try std.testing.expect(program[0].import_decl.default_name == null);
+    try std.testing.expect(program[0].import_decl.namespace_name == null);
+}
+
+test "parse module: string literal import names are loud unsupported" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: lexer.Diagnostic = .{};
+    try std.testing.expectError(
+        error.Unimplemented,
+        parse_module_diag(a, try lexer.tokenize(a, "import { 'x' as y from 'm'"), &diag),
+    );
+}
+
+test "parse module: import duplicates reject within one statement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: lexer.Diagnostic = .{};
+    try std.testing.expectError(
+        error.DuplicateModuleBinding,
+        parse_module_diag(a, try lexer.tokenize(a, "import { a, b as a } from 'x'"), &diag),
+    );
+    try std.testing.expectError(
+        error.DuplicateModuleBinding,
+        parse_module_diag(a, try lexer.tokenize(a, "import a, { b as a } from 'x'"), &diag),
+    );
+    try std.testing.expectError(
+        error.DuplicateModuleBinding,
+        parse_module_diag(a, try lexer.tokenize(a, "import a, * as a from 'x'"), &diag),
+    );
+}
+
+test "parse module: import nesting and goal reject" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: lexer.Diagnostic = .{};
+    try std.testing.expectError(
+        error.ModuleSyntaxNested,
+        parse_module_diag(a, try lexer.tokenize(a, "{ import 'x'; }"), &diag),
+    );
+    try std.testing.expectError(
+        error.ModuleOnlySyntax,
+        parse_diag(a, try lexer.tokenize(a, "import 'x'"), &diag),
+    );
+}
+
+test "parse module: incomplete import forms ask for more input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: lexer.Diagnostic = .{};
+    try std.testing.expectError(
+        error.UnexpectedEof,
+        parse_module_diag(a, try lexer.tokenize(a, "import { a"), &diag),
+    );
+    try std.testing.expectError(
+        error.UnexpectedEof,
+        parse_module_diag(a, try lexer.tokenize(a, "import"), &diag),
+    );
+}
+
+test "parse module: export forms take their AST shapes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        "export var a = 1; export function f(){} export class C{}" ++
+        "export default function df(){} export default 1; export default function(){}" ++
+        "export { a as default, b, }; export { default as Button, z as y, } from 'pkg';";
+    var diag: lexer.Diagnostic = .{};
+    const program = try parse_module_diag(a, try lexer.tokenize(a, src), &diag);
+    try std.testing.expectEqual(@as(usize, 8), program.len);
+    try std.testing.expect(program[0].export_decl.* == .decl);
+    try std.testing.expect(program[0].export_decl.decl.* == .var_decl);
+    try std.testing.expectEqualStrings("a", program[0].export_decl.decl.var_decl.name);
+    try std.testing.expect(program[1].export_decl.decl.* == .fn_decl);
+    try std.testing.expectEqualStrings("f", program[1].export_decl.decl.fn_decl.name.?);
+    try std.testing.expect(program[2].export_decl.decl.* == .block);
+    try std.testing.expect(program[3].export_decl.* == .default_decl);
+    try std.testing.expect(program[3].export_decl.default_decl.* == .fn_decl);
+    try std.testing.expectEqualStrings("df", program[3].export_decl.default_decl.fn_decl.name.?);
+    try std.testing.expect(program[4].export_decl.* == .default_expr);
+    try std.testing.expect(program[4].export_decl.default_expr.* == .number);
+    try std.testing.expect(program[5].export_decl.default_expr.* == .func);
+    try std.testing.expect(program[5].export_decl.default_expr.func.name == null);
+    try std.testing.expectEqual(@as(usize, 2), program[6].export_decl.named.len);
+    try std.testing.expectEqualStrings("a", program[6].export_decl.named[0].local_name);
+    try std.testing.expectEqualStrings("default", program[6].export_decl.named[0].export_name);
+    try std.testing.expectEqualStrings("b", program[6].export_decl.named[1].export_name);
+    try std.testing.expectEqualStrings("pkg", program[7].export_decl.named_from.specifier);
+    try std.testing.expectEqualStrings(
+        "default",
+        program[7].export_decl.named_from.names[0].local_name,
+    );
+    try std.testing.expectEqualStrings(
+        "Button",
+        program[7].export_decl.named_from.names[0].export_name,
+    );
+    try std.testing.expectEqualStrings("y", program[7].export_decl.named_from.names[1].export_name);
+}
+
+test "parse module: export duplicates reject within one statement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: lexer.Diagnostic = .{};
+    try std.testing.expectError(
+        error.DuplicateExport,
+        parse_module_diag(a, try lexer.tokenize(a, "export { a, b as a }"), &diag),
+    );
+    try std.testing.expectError(
+        error.DuplicateExport,
+        parse_module_diag(a, try lexer.tokenize(a, "export { a as x, b as x } from 'm'"), &diag),
+    );
+}
+
+test "parse module: string literal export names are loud unsupported" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: lexer.Diagnostic = .{};
+    try std.testing.expectError(
+        error.Unimplemented,
+        parse_module_diag(a, try lexer.tokenize(a, "export { 'x' as y }"), &diag),
+    );
+    try std.testing.expectError(
+        error.Unimplemented,
+        parse_module_diag(a, try lexer.tokenize(a, "export { x as 'y' }"), &diag),
+    );
+}
+
+test "parse module: export nesting and goal reject" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: lexer.Diagnostic = .{};
+    try std.testing.expectError(
+        error.ModuleSyntaxNested,
+        parse_module_diag(a, try lexer.tokenize(a, "{ export var x; }"), &diag),
+    );
+    try std.testing.expectError(
+        error.ModuleOnlySyntax,
+        parse_diag(a, try lexer.tokenize(a, "export const a = 1"), &diag),
+    );
+}
+
+test "parse module: incomplete export forms ask for more input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: lexer.Diagnostic = .{};
+    try std.testing.expectError(
+        error.UnexpectedEof,
+        parse_module_diag(a, try lexer.tokenize(a, "export { a as"), &diag),
+    );
+    try std.testing.expectError(
+        error.UnexpectedEof,
+        parse_module_diag(a, try lexer.tokenize(a, "export default"), &diag),
+    );
 }
 
 test "parse: || binds looser than +" {
