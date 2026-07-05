@@ -576,6 +576,7 @@ pub const Engine = struct {
                     }
                 }
             }
+            try self.resolve_indirect_exports();
             try self.bind_imports();
             var it = self.modules.valueIterator();
             while (it.next()) |rec| {
@@ -658,10 +659,8 @@ pub const Engine = struct {
             .meta = out.meta,
         };
         errdefer {
-            for (out.meta.export_bindings) |b| {
-                if (b.local_slot < out.chunk.import_count) continue;
-                if (rec.exports.get(b.names[0])) |c| gc.drop(&self.heap, Value.ref(c));
-            }
+            var eit = rec.exports.valueIterator();
+            while (eit.next()) |c| gc.drop(&self.heap, Value.ref(c.*));
             rec.exports.deinit(self.base);
         }
         for (out.meta.export_bindings) |b| {
@@ -672,7 +671,13 @@ pub const Engine = struct {
                 gc.drop(&self.heap, Value.ref(cell));
                 return err;
             };
-            for (b.names[1..]) |name| try rec.exports.put(self.base, name, cell);
+            for (b.names[1..]) |name| {
+                gc.dup(Value.ref(cell));
+                rec.exports.put(self.base, name, cell) catch |err| {
+                    gc.drop(&self.heap, Value.ref(cell));
+                    return err;
+                };
+            }
         }
         // Adoption is the LAST fallible-free step: from here the record's
         // single owner is the registry (invalidate_all releases it once).
@@ -699,15 +704,90 @@ pub const Engine = struct {
         self.module_error_message(base_msg, key);
     }
 
+    // Indirect export names (re-exports and exports of imports) alias
+    // the dep's cells; chains settle by progress, so a pass with zero
+    // new resolutions makes every leftover a genuine miss (or an
+    // ownerless indirection cycle).
+    fn resolve_indirect_exports(self: *Engine) RegRunError!void {
+        var progress = true;
+        while (progress) {
+            progress = false;
+            var it = self.modules.valueIterator();
+            while (it.next()) |rec_ptr| {
+                const rec = rec_ptr.*;
+                if (rec.status != .linking) continue;
+                for (rec.meta.re_exports) |rx| {
+                    if (rec.exports.contains(rx.export_name)) continue;
+                    const dep = self.modules.get(rec.request_keys[rx.request]).?;
+                    const cell = dep.exports.get(rx.source_name) orelse continue;
+                    try rec.exports.put(self.base, rx.export_name, cell);
+                    gc.dup(Value.ref(cell));
+                    progress = true;
+                }
+                for (rec.meta.export_bindings) |b| {
+                    if (b.local_slot >= rec.program.chunk.import_count) continue;
+                    if (rec.exports.contains(b.names[0])) continue;
+                    const desc = import_for_slot(rec, b.local_slot);
+                    var fresh: ?*value.Cell = null;
+                    const cell = if (desc.kind == .namespace) blk: {
+                        fresh = try value.new_cell(&self.heap, Value.undef);
+                        break :blk fresh.?;
+                    } else blk: {
+                        const dep = self.modules.get(rec.request_keys[desc.request]).?;
+                        break :blk dep.exports.get(desc.export_name) orelse continue;
+                    };
+                    defer if (fresh) |f| gc.drop(&self.heap, Value.ref(f));
+                    for (b.names) |name| {
+                        gc.dup(Value.ref(cell));
+                        rec.exports.put(self.base, name, cell) catch |err| {
+                            gc.drop(&self.heap, Value.ref(cell));
+                            return err;
+                        };
+                    }
+                    progress = true;
+                }
+            }
+        }
+        var it = self.modules.valueIterator();
+        while (it.next()) |rec_ptr| {
+            const rec = rec_ptr.*;
+            if (rec.status != .linking) continue;
+            for (rec.meta.re_exports) |rx| {
+                if (rec.exports.contains(rx.export_name)) continue;
+                const dep = self.modules.get(rec.request_keys[rx.request]).?;
+                return self.unknown_export(dep.key, rx.source_name);
+            }
+            for (rec.meta.export_bindings) |b| {
+                if (b.local_slot >= rec.program.chunk.import_count) continue;
+                if (rec.exports.contains(b.names[0])) continue;
+                const desc = import_for_slot(rec, b.local_slot);
+                const dep = self.modules.get(rec.request_keys[desc.request]).?;
+                return self.unknown_export(dep.key, desc.export_name);
+            }
+        }
+    }
+
+    fn import_for_slot(rec: *const module.Record, slot: u32) module.ImportDescriptor {
+        for (rec.meta.imports) |desc| {
+            if (desc.local_slot == slot) return desc;
+        }
+        unreachable;
+    }
+
+    fn unknown_export(self: *Engine, dep_key: []const u8, name: []const u8) RegRunError {
+        self.err_message = std.fmt.allocPrint(
+            self.fba.allocator(),
+            "module '{s}' has no export named '{s}'",
+            .{ dep_key, name },
+        ) catch error_what(error.UnknownExport);
+        return error.UnknownExport;
+    }
+
     fn bind_imports(self: *Engine) RegRunError!void {
         var it = self.modules.valueIterator();
         while (it.next()) |rec_ptr| {
             const rec = rec_ptr.*;
             if (rec.status != .linking) continue;
-            if (rec.meta.re_exports.len > 0) {
-                self.module_error_message("construct is not supported yet", rec.key);
-                return error.Unimplemented;
-            }
             assert(rec.import_cells.len == 0);
             const cells = try self.base.alloc(*value.Cell, rec.meta.imports.len);
             var filled: usize = 0;
@@ -717,18 +797,23 @@ pub const Engine = struct {
             }
             for (rec.meta.imports, 0..) |desc, i| {
                 if (desc.kind == .namespace) {
-                    self.module_error_message("construct is not supported yet", rec.key);
-                    return error.Unimplemented;
+                    // An alias-exported namespace slot shares the cell
+                    // minted at resolve; only unexported slots mint here.
+                    var aliased: ?*value.Cell = null;
+                    for (rec.meta.export_bindings) |b| {
+                        if (b.local_slot == desc.local_slot) {
+                            aliased = rec.exports.get(b.names[0]).?;
+                            break;
+                        }
+                    }
+                    if (aliased) |c| gc.dup(Value.ref(c));
+                    cells[i] = aliased orelse try value.new_cell(&self.heap, Value.undef);
+                    filled = i + 1;
+                    continue;
                 }
                 const dep = self.modules.get(rec.request_keys[desc.request]).?;
-                const cell = dep.exports.get(desc.export_name) orelse {
-                    self.err_message = std.fmt.allocPrint(
-                        self.fba.allocator(),
-                        "module '{s}' has no export named '{s}'",
-                        .{ dep.key, desc.export_name },
-                    ) catch error_what(error.UnknownExport);
-                    return error.UnknownExport;
-                };
+                const cell = dep.exports.get(desc.export_name) orelse
+                    return self.unknown_export(dep.key, desc.export_name);
                 gc.dup(Value.ref(cell));
                 cells[i] = cell;
                 filled = i + 1;
@@ -765,6 +850,7 @@ pub const Engine = struct {
                 continue;
             }
             const rec = top.rec;
+            try self.fill_namespace_cells(rec);
             const result = try self.run_module_vm(use_reg, rec);
             if (rec == entry) {
                 gc.drop(&self.heap, self.last_completion);
@@ -775,6 +861,53 @@ pub const Engine = struct {
             rec.status = .evaluated;
             _ = stack.pop();
         }
+        // Cycle back-edges left namespace cells undefined during their
+        // importer's own evaluation (divergence D3b in the arc notes);
+        // every dep is evaluated now, so the refill makes later reads -
+        // including through captures, cells are shared - see the snapshot.
+        var it = self.modules.valueIterator();
+        while (it.next()) |rec_ptr| {
+            if (rec_ptr.*.status == .evaluated) try self.fill_namespace_cells(rec_ptr.*);
+        }
+    }
+
+    fn fill_namespace_cells(self: *Engine, rec: *module.Record) RegRunError!void {
+        for (rec.meta.imports, 0..) |desc, i| {
+            if (desc.kind != .namespace) continue;
+            const dep = self.modules.get(rec.request_keys[desc.request]).?;
+            if (dep.status != .evaluated) continue;
+            const cell = rec.import_cells[i];
+            if (!cell.value.is(.undef)) continue;
+            const ns = try self.namespace_object(dep);
+            gc.dup(ns);
+            gc.drop(&self.heap, cell.value);
+            cell.value = ns;
+        }
+    }
+
+    /// A SNAPSHOT of the dep's exports at first touch (post-evaluation),
+    /// data properties in sorted name order.
+    fn namespace_object(self: *Engine, dep: *module.Record) RegRunError!Value {
+        if (!dep.namespace.is(.undef)) return dep.namespace;
+        const arena = self.fba.allocator();
+        var names = try arena.alloc([]const u8, dep.exports.count());
+        var it = dep.exports.keyIterator();
+        var n: usize = 0;
+        while (it.next()) |k| : (n += 1) names[n] = k.*;
+        assert(n == names.len);
+        std.mem.sort([]const u8, names, {}, string_less_than);
+        const obj = try value.new_object_sized(&self.heap, @intCast(names.len));
+        errdefer gc.drop(&self.heap, Value.ref(obj));
+        for (names) |name| {
+            const cell = dep.exports.get(name).?;
+            gc.dup(cell.value);
+            obj.set_named(&self.heap, name, cell.value) catch |err| {
+                gc.drop(&self.heap, cell.value);
+                return err;
+            };
+        }
+        dep.namespace = Value.ref(obj);
+        return dep.namespace;
     }
 
     fn run_module_vm(
@@ -835,14 +968,16 @@ pub const Engine = struct {
         return result;
     }
 
+    fn string_less_than(_: void, a: []const u8, b: []const u8) bool {
+        return std.mem.order(u8, a, b) == .lt;
+    }
+
     fn release_modules(self: *Engine) void {
         var it = self.modules.valueIterator();
         while (it.next()) |rec_ptr| {
             const rec = rec_ptr.*;
-            for (rec.meta.export_bindings) |b| {
-                if (b.local_slot < rec.program.chunk.import_count) continue;
-                gc.drop(&self.heap, Value.ref(rec.exports.get(b.names[0]).?));
-            }
+            var eit = rec.exports.valueIterator();
+            while (eit.next()) |c| gc.drop(&self.heap, Value.ref(c.*));
             for (rec.import_cells) |c| gc.drop(&self.heap, Value.ref(c));
             gc.drop(&self.heap, rec.namespace);
             rec.exports.deinit(self.base);
@@ -6355,4 +6490,86 @@ test "an oversized module dependency is loud and names the file" {
     eng.set_module_resolver(TestModules.resolve, @ptrCast(&tm));
     try std.testing.expectError(error.SourceTooLarge, eng.run_module("main"));
     try std.testing.expect(std.mem.indexOf(u8, eng.err_message.?, "big") != null);
+}
+
+test "namespace imports snapshot every export in sorted order" {
+    const ta = std.testing.allocator;
+    try expect_module_str(ta, &.{
+        .{ "d", "export var b = 2; export var a = 1; export default 9;" },
+        .{ "main", "import * as ns from 'd';" ++
+            " String(ns.a) + String(ns.b) + String(ns['default'])" },
+    }, "main", "129");
+}
+
+test "named re-exports resolve through chains and stay live" {
+    const ta = std.testing.allocator;
+    try expect_module_str(ta, &.{
+        .{ "button", "export default 'BTN'; export var size = 3;" },
+        .{ "barrel", "export { default as Button, size } from 'button';" },
+        .{ "hub", "export { Button } from 'barrel';" },
+        .{ "main", "import { Button } from 'hub'; import { size } from 'barrel';" ++
+            " Button + String(size)" },
+    }, "main", "BTN3");
+    try expect_module_str(ta, &.{
+        .{ "d", "export let v = 1; export function set(x) { v = x; }" },
+        .{ "mid", "export { v as w } from 'd';" },
+        .{ "main", "import { w } from 'mid'; import { set } from 'd';" ++
+            " set(9); String(w)" },
+    }, "main", "9");
+}
+
+test "cycles evaluate once and pin the back-edge divergence" {
+    const ta = std.testing.allocator;
+    try expect_module_str(ta, &.{
+        .{ "self", "import { f as g } from 'self'; export function f() { return 5; }" ++
+            " String(g())" },
+    }, "self", "5");
+    // The back-edge module runs FIRST, so a call into the not-yet-evaluated
+    // entry sees an undefined cell (the documented cycle divergence); after
+    // the graph drains the shared cell carries the real closure.
+    try expect_module_str(ta, &.{
+        .{ "a", "import { probe } from 'b'; export function af() { return 'A'; }" ++
+            " probe + ':' + String(af())" },
+        .{ "b", "import { af } from 'a'; var r;" ++
+            " try { r = af(); } catch (e) { r = e.name; } export var probe = r;" },
+    }, "a", "TypeError:A");
+}
+
+test "a non-exported captured sibling stays live through module cells" {
+    const ta = std.testing.allocator;
+    try expect_module_str(ta, &.{
+        .{ "m", "export function f() { return helper() + n; }" ++
+            " function helper() { return 40; } let n = 2;" },
+        .{ "main", "import { f } from 'm'; String(f())" },
+    }, "main", "42");
+}
+
+test "exporting an import aliases the dep's live cell at runtime" {
+    const ta = std.testing.allocator;
+    try expect_module_str(ta, &.{
+        .{ "d", "export let v = 1; export function set(x) { v = x; }" },
+        .{ "mid", "import { v } from 'd'; export { v as w };" },
+        .{ "main", "import { w } from 'mid'; import { set } from 'd';" ++
+            " set(9); String(w)" },
+    }, "main", "9");
+    try expect_module_str(ta, &.{
+        .{ "d", "export var a = 1;" },
+        .{ "mid", "import * as ns from 'd'; export { ns }; String(ns.a)" },
+        .{ "main", "import { ns } from 'mid'; String(ns.a)" },
+    }, "main", "1");
+}
+
+test "a second run_module over a clean graph evaluates nothing" {
+    const ta = std.testing.allocator;
+    var tm = TestModules{ .sources = &.{
+        .{ "counter", "export var runs = 0; runs = runs + 1; String(runs)" },
+    } };
+    var eng = try Engine.init(ta);
+    defer eng.deinit();
+    try register_std(&eng);
+    eng.set_module_resolver(TestModules.resolve, @ptrCast(&tm));
+    try eng.run_module("counter");
+    try std.testing.expectEqualStrings("1", eng.completion().as(value.String).bytes);
+    try eng.run_module("counter");
+    try std.testing.expect(eng.completion().is(.undef));
 }
