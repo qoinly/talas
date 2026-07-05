@@ -6635,3 +6635,143 @@ test "a second run_module over a clean graph evaluates nothing" {
     try eng.run_module("counter");
     try std.testing.expect(eng.completion().is(.undef));
 }
+
+fn expect_completion_str(eng: *Engine, want: []const u8) !void {
+    try std.testing.expectEqualStrings(want, eng.completion().as(value.String).bytes);
+}
+
+test "module cache: shared dependency evaluates once across separate entries" {
+    const ta = std.testing.allocator;
+    var tm = TestModules{ .sources = &.{
+        .{ "counter", "export var runs = 0; runs = runs + 1;" },
+        .{ "a", "import { runs } from 'counter'; String('a' + runs)" },
+        .{ "b", "import { runs } from 'counter'; String('b' + runs)" },
+    } };
+    var stk = try Engine.init(ta);
+    defer stk.deinit();
+    try register_std(&stk);
+    stk.set_module_resolver(TestModules.resolve, @ptrCast(&tm));
+    try stk.run_module("a");
+    try expect_completion_str(&stk, "a1");
+    try stk.run_module("b");
+    try expect_completion_str(&stk, "b1");
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_std(&reg);
+    reg.set_module_resolver(TestModules.resolve, @ptrCast(&tm));
+    try reg.run_module_register("a");
+    try expect_completion_str(&reg, "a1");
+    try reg.run_module_register("b");
+    try expect_completion_str(&reg, "b1");
+}
+
+const MutableCacheModules = struct {
+    dep_source: []const u8,
+
+    fn resolve(ctx: *anyopaque, spec: []const u8, referrer: []const u8) ?module.Resolved {
+        _ = referrer;
+        const self: *MutableCacheModules = @ptrCast(@alignCast(ctx));
+        if (std.mem.eql(u8, spec, "dep")) return .{ .key = spec, .source = self.dep_source };
+        if (std.mem.eql(u8, spec, "main")) {
+            return .{ .key = spec, .source = "import { v } from 'dep'; String(v)" };
+        }
+        if (std.mem.eql(u8, spec, "main2")) {
+            return .{ .key = spec, .source = "import { v } from 'dep'; String(v)" };
+        }
+        return null;
+    }
+};
+
+test "module cache: changed source invalidates when a fresh entry requests it" {
+    const ta = std.testing.allocator;
+    var ms = MutableCacheModules{ .dep_source = "export var v = 1;" };
+    var stk = try Engine.init(ta);
+    defer stk.deinit();
+    try register_std(&stk);
+    stk.set_module_resolver(MutableCacheModules.resolve, @ptrCast(&ms));
+    try stk.run_module("main");
+    try expect_completion_str(&stk, "1");
+    ms.dep_source = "export var v = 2;";
+    try stk.run_module("main");
+    try std.testing.expect(stk.completion().is(.undef));
+    try stk.run_module("main2");
+    try expect_completion_str(&stk, "2");
+    var mr = MutableCacheModules{ .dep_source = "export var v = 1;" };
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_std(&reg);
+    reg.set_module_resolver(MutableCacheModules.resolve, @ptrCast(&mr));
+    try reg.run_module_register("main");
+    try expect_completion_str(&reg, "1");
+    mr.dep_source = "export var v = 2;";
+    try reg.run_module_register("main");
+    try std.testing.expect(reg.completion().is(.undef));
+    try reg.run_module_register("main2");
+    try expect_completion_str(&reg, "2");
+}
+
+test "module cache: unchanged second entry run evaluates no modules" {
+    const ta = std.testing.allocator;
+    var tm = TestModules{ .sources = &.{
+        .{ "counter", "export var runs = 0; runs = runs + 1;" },
+        .{ "main", "import { runs } from 'counter'; String(runs)" },
+        .{ "probe", "import { runs } from 'counter'; String(runs)" },
+    } };
+    var stk = try Engine.init(ta);
+    defer stk.deinit();
+    try register_std(&stk);
+    stk.set_module_resolver(TestModules.resolve, @ptrCast(&tm));
+    try stk.run_module("main");
+    try expect_completion_str(&stk, "1");
+    try stk.run_module("main");
+    try std.testing.expect(stk.completion().is(.undef));
+    try stk.run_module("probe");
+    try expect_completion_str(&stk, "1");
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_std(&reg);
+    reg.set_module_resolver(TestModules.resolve, @ptrCast(&tm));
+    try reg.run_module_register("main");
+    try expect_completion_str(&reg, "1");
+    try reg.run_module_register("main");
+    try std.testing.expect(reg.completion().is(.undef));
+    try reg.run_module_register("probe");
+    try expect_completion_str(&reg, "1");
+}
+
+const FailingCacheModules = struct {
+    fn resolve(ctx: *anyopaque, spec: []const u8, referrer: []const u8) ?module.Resolved {
+        _ = ctx;
+        _ = referrer;
+        if (std.mem.eql(u8, spec, "counter")) {
+            return .{ .key = spec, .source = "export var runs = 0; runs = runs + 1;" };
+        }
+        if (std.mem.eql(u8, spec, "main")) {
+            return .{ .key = spec, .source = "import { runs } from 'counter'; String(runs)" };
+        }
+        return null;
+    }
+};
+
+test "module cache: failing run clears cached records before the next run" {
+    const ta = std.testing.allocator;
+    var ctx: u8 = 0;
+    var stk = try Engine.init(ta);
+    defer stk.deinit();
+    try register_std(&stk);
+    stk.set_module_resolver(FailingCacheModules.resolve, @ptrCast(&ctx));
+    try stk.run_module("main");
+    try expect_completion_str(&stk, "1");
+    try std.testing.expectError(error.ModuleResolution, stk.run_module("ghost"));
+    try stk.run_module("main");
+    try expect_completion_str(&stk, "1");
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_std(&reg);
+    reg.set_module_resolver(FailingCacheModules.resolve, @ptrCast(&ctx));
+    try reg.run_module_register("main");
+    try expect_completion_str(&reg, "1");
+    try std.testing.expectError(error.ModuleResolution, reg.run_module_register("ghost"));
+    try reg.run_module_register("main");
+    try expect_completion_str(&reg, "1");
+}
