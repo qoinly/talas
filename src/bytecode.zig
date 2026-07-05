@@ -325,6 +325,11 @@ pub const PropCache = struct {
 };
 pub const prop_ic_unresolved: u64 = std.math.maxInt(u64);
 
+// A module-frame seed: the engine writes `cell` into root-frame local
+// `slot` before the first instruction (imports and exported bindings).
+// One shared type - both VMs take seed slices from the same builder.
+pub const CellSeed = struct { slot: u32, cell: *value.Cell };
+
 pub const Chunk = struct {
     code: []const Inst,
     constants: []const Constant,

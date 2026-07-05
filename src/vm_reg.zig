@@ -161,6 +161,10 @@ pub const VmReg = struct {
     // The program owning entry_chunk's bytecode; a closure made during the run takes a ref
     // on it so its bytecode outlives the run. Null for a closure-free run and test frames.
     program: ?*bc.Program = null,
+    // Written into the root window between push_frame's zeroing and the
+    // first instruction; only the engine's module path passes a
+    // non-empty slice.
+    module_seeds: []const bc.CellSeed = &.{},
     // The shared register file: every frame's window lives at reg[reg_base + i]. locals_top
     // is the high-water of all active windows; fp the active frame count.
     reg: [limits.locals_total_max]Value = @splat(Value.undef),
@@ -294,6 +298,19 @@ pub const VmReg = struct {
             Value.undef,
             false,
         );
+        // One owned ref per seeded slot (the dup); pop_frame's per-slot
+        // drop balances it on every exit path. The window was just
+        // zeroed, so the raw assignment replaces nothing.
+        assert(self.module_seeds.len <= self.entry_chunk.local_count);
+        assert(self.frames[0].reg_base == 0); // absolute indexing below
+        for (self.module_seeds) |s| {
+            assert(s.slot < self.entry_chunk.local_count);
+            assert(s.slot < self.entry_chunk.reg_count);
+            assert(self.reg[s.slot].is(.undef)); // one seed per slot
+            const v = Value.ref(s.cell);
+            gc.dup(v);
+            self.reg[s.slot] = v;
+        }
         self.run_until(0) catch |err| {
             // An uncaught throw carries its value in pending_exception; render it into the
             // arena BEFORE unwind_all drops it (the engine reports this message).
@@ -3824,4 +3841,65 @@ test "vm_reg: a yield drops the dead operand sub-temps above it (no leak)" {
     gc.drop(&heap, Value.ref(coro));
     // The two operand objects were dropped at the yield, not leaked across the suspension.
     try testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "vm_reg: module seeds read through r_load_cell in the entry frame" {
+    var heap = gc.Heap.init(testing.allocator);
+    defer heap.deinit();
+    const cell = try value.new_cell(&heap, Value.num(42));
+    const code = [_]RInst{
+        .{ .op = .r_load_cell, .dst = 1, .a = 0 },
+        .{ .op = .r_halt, .a = 1 },
+    };
+    const chunk = bc.Chunk{
+        .code = &.{},
+        .constants = &.{},
+        .protos = &.{},
+        .local_count = 1,
+        .import_count = 1,
+        .global_ic = &.{},
+        .prop_ic = &.{},
+        .string_ic = &.{},
+        .reg_code = &code,
+        .reg_count = 2,
+    };
+    var vm = VmReg{ .heap = &heap, .entry_chunk = &chunk };
+    vm.module_seeds = &.{.{ .slot = 0, .cell = cell }};
+    const completion = try vm.run();
+    try std.testing.expectEqual(@as(f64, 42), completion.as_number());
+    gc.drop(&heap, completion);
+    gc.drop(&heap, Value.ref(cell));
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "vm_reg: module seeds write through r_store_cell so the exporter view is live" {
+    var heap = gc.Heap.init(testing.allocator);
+    defer heap.deinit();
+    const cell = try value.new_cell(&heap, Value.undef);
+    const consts = [_]bc.Constant{.{ .number = 7 }};
+    const code = [_]RInst{
+        .{ .op = .r_const, .dst = 1, .a = 0 },
+        .{ .op = .r_store_cell, .dst = 0, .a = 1 },
+        .{ .op = .r_undef, .dst = 1 },
+        .{ .op = .r_halt, .a = 1 },
+    };
+    const chunk = bc.Chunk{
+        .code = &.{},
+        .constants = &consts,
+        .protos = &.{},
+        .local_count = 1,
+        .import_count = 1,
+        .global_ic = &.{},
+        .prop_ic = &.{},
+        .string_ic = &.{},
+        .reg_code = &code,
+        .reg_count = 2,
+    };
+    var vm = VmReg{ .heap = &heap, .entry_chunk = &chunk };
+    vm.module_seeds = &.{.{ .slot = 0, .cell = cell }};
+    const completion = try vm.run();
+    gc.drop(&heap, completion);
+    try std.testing.expectEqual(@as(f64, 7), cell.value.as_number());
+    gc.drop(&heap, Value.ref(cell));
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
