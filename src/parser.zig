@@ -26,6 +26,7 @@ pub const Error = error{
     DynamicImportUnsupported,
     ImportMetaUnsupported,
     ExportStarUnsupported,
+    Unimplemented,
     ModuleOnlySyntax,
     ModuleSyntaxNested,
     DuplicateExport,
@@ -426,7 +427,7 @@ const Parser = struct {
 
     fn check_import_duplicate_locals(self: *Parser, decl: ast.Stmt.ImportDecl) Error!void {
         assert(self.pos < self.tokens.len);
-        assert(decl.default_name != null or decl.namespace_name != null or decl.named.len > 0);
+        assert(decl.named.len <= limits.ast_node_max);
         if (decl.default_name) |d| {
             if (decl.namespace_name) |n| if (std.mem.eql(u8, d, n))
                 return error.DuplicateModuleBinding;
@@ -535,10 +536,12 @@ const Parser = struct {
         assert(self.tokens[self.pos - 1].kind == .lbrace);
         var names: std.ArrayList(ParsedExportName) = .empty;
         while (self.peek().kind != .rbrace) {
+            if (self.peek().kind == .string) return error.Unimplemented;
             const source = try self.expect_module_export_name();
             var export_name = source.text;
             if (self.peek().kind == .ident and std.mem.eql(u8, self.peek().text, "as")) {
                 _ = self.advance();
+                if (self.peek().kind == .string) return error.Unimplemented;
                 export_name = (try self.expect_module_export_name()).text;
             }
             try names.append(self.arena, .{
@@ -3165,6 +3168,20 @@ test "parse module: import forms take their AST shapes" {
     try std.testing.expectEqualStrings("all", program[5].import_decl.namespace_name.?);
 }
 
+test "parse module: empty named import is a valid side-effect request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: lexer.Diagnostic = .{};
+    const program = try parse_module_diag(a, try lexer.tokenize(a, "import {} from 'x'"), &diag);
+    try std.testing.expectEqual(@as(usize, 1), program.len);
+    try std.testing.expect(program[0] == .import_decl);
+    try std.testing.expectEqualStrings("x", program[0].import_decl.specifier);
+    try std.testing.expectEqual(@as(usize, 0), program[0].import_decl.named.len);
+    try std.testing.expect(program[0].import_decl.default_name == null);
+    try std.testing.expect(program[0].import_decl.namespace_name == null);
+}
+
 test "parse module: import duplicates reject within one statement" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -3266,6 +3283,21 @@ test "parse module: export duplicates reject within one statement" {
     try std.testing.expectError(
         error.DuplicateExport,
         parse_module_diag(a, try lexer.tokenize(a, "export { a as x, b as x } from 'm'"), &diag),
+    );
+}
+
+test "parse module: string literal export names are loud unsupported" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: lexer.Diagnostic = .{};
+    try std.testing.expectError(
+        error.Unimplemented,
+        parse_module_diag(a, try lexer.tokenize(a, "export { 'x' as y }"), &diag),
+    );
+    try std.testing.expectError(
+        error.Unimplemented,
+        parse_module_diag(a, try lexer.tokenize(a, "export { x as 'y' }"), &diag),
     );
 }
 

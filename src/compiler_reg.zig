@@ -2112,11 +2112,11 @@ const RegCompiler = struct {
             .var_decl => |decl| try self.compile_var_decl(decl, depth),
             .expr => |expr| try self.compile_discard(expr, depth + 1),
             .import_decl => {
-                // module declarations compile only under module_env (T4); loud until then.
+                // module declarations compile only after module compilation is implemented.
                 return error.Unimplemented;
             },
             .export_decl => {
-                // module declarations compile only under module_env (T4); loud until then.
+                // module declarations compile only after module compilation is implemented.
                 return error.Unimplemented;
             },
             .block => |b| {

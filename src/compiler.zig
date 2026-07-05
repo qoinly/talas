@@ -1132,11 +1132,11 @@ const Compiler = struct {
             },
             .expr => |expr| try self.compile_discard(expr, 0),
             .import_decl => {
-                // module declarations compile only under module_env (T4); loud until then.
+                // module declarations compile only after module compilation is implemented.
                 return error.Unimplemented;
             },
             .export_decl => {
-                // module declarations compile only under module_env (T4); loud until then.
+                // module declarations compile only after module compilation is implemented.
                 return error.Unimplemented;
             },
             .block => |b| {
