@@ -287,6 +287,7 @@ pub const Stmt = union(enum) {
     // A module import declaration. Only parse_module_diag produces these;
     // compilers keep them loud until module compilation lands.
     import_decl: *const ImportDecl,
+    export_decl: *const ExportDecl,
     expr: *Expr,
     // A statement block. `scoped` distinguishes a SOURCE block (a lexical
     // scope for let/const) from a parser-lowering wrapper (for-of, classes,
@@ -333,6 +334,18 @@ pub const Stmt = union(enum) {
         default_name: ?[]const u8 = null,
         namespace_name: ?[]const u8 = null,
         named: []const ImportName = &.{},
+    };
+    pub const ExportName = struct { local_name: []const u8, export_name: []const u8 };
+    pub const ExportDecl = union(enum) {
+        decl: *Stmt,
+        default_decl: *Stmt,
+        default_expr: *Expr,
+        named: []const ExportName,
+        named_from: NamedFrom,
+        pub const NamedFrom = struct {
+            names: []const ExportName,
+            specifier: []const u8,
+        };
     };
     pub const While = struct { cond: *Expr, body: *Stmt };
     pub const DoWhile = struct { body: *Stmt, cond: *Expr };

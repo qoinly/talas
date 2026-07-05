@@ -135,7 +135,7 @@ const BoxScan = struct {
                 }
             },
             .label => |l| try self.walk_stmt(l.body.*, d + 1),
-            .import_decl => return error.Unimplemented,
+            .import_decl, .export_decl => return error.Unimplemented,
             .break_, .continue_ => {},
         }
     }
@@ -329,7 +329,7 @@ fn collect_own(
         },
         .switch_ => |sw| for (sw.cases) |case| try collect_own(arena, case.body, out, d + 1),
         .label => |l| try collect_own_stmt(arena, l.body.*, out, d + 1),
-        .import_decl => return error.Unimplemented,
+        .import_decl, .export_decl => return error.Unimplemented,
         .expr, .return_, .throw_, .break_, .continue_ => {},
     };
 }
@@ -391,7 +391,7 @@ fn stmt_has_block_lets(stmt: ast.Stmt, d: u32, in_scope: bool) Error!bool {
             break :blk false;
         },
         .label => |l| try stmt_has_block_lets(l.body.*, d + 1, in_scope),
-        .import_decl => return error.Unimplemented,
+        .import_decl, .export_decl => return error.Unimplemented,
         .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => false,
     };
 }
@@ -460,7 +460,7 @@ fn references_arguments_stmt(stmt: ast.Stmt, d: u32) Error!bool {
             break :blk false;
         },
         .label => |l| references_arguments_stmt(l.body.*, d + 1),
-        .import_decl => return error.Unimplemented,
+        .import_decl, .export_decl => return error.Unimplemented,
         .fn_decl, .break_, .continue_ => false,
     };
 }
@@ -897,7 +897,7 @@ const Compiler = struct {
             },
             .switch_ => |sw| for (sw.cases) |case| try self.predeclare_vars(case.body, depth + 1),
             .label => |l| try self.predeclare_var_stmt(l.body.*, depth + 1),
-            .import_decl => return error.Unimplemented,
+            .import_decl, .export_decl => return error.Unimplemented,
             .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
         }
     }
@@ -939,7 +939,7 @@ const Compiler = struct {
                 try self.collect_global_vars(case.body, depth + 1);
             },
             .label => |l| try self.collect_global_var_stmt(l.body.*, depth + 1),
-            .import_decl => return error.Unimplemented,
+            .import_decl, .export_decl => return error.Unimplemented,
             .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
         }
     }
@@ -1132,6 +1132,10 @@ const Compiler = struct {
             },
             .expr => |expr| try self.compile_discard(expr, 0),
             .import_decl => {
+                // module declarations compile only under module_env (T4); loud until then.
+                return error.Unimplemented;
+            },
+            .export_decl => {
                 // module declarations compile only under module_env (T4); loud until then.
                 return error.Unimplemented;
             },
@@ -2384,7 +2388,15 @@ const Compiler = struct {
             // A var, an expression statement (incl. a nested function expression, its own
             // scope), a return, a throw, a break, and a continue declare no function in THIS
             // scope.
-            .var_decl, .import_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
+            .var_decl,
+            .import_decl,
+            .export_decl,
+            .expr,
+            .return_,
+            .throw_,
+            .break_,
+            .continue_,
+            => {},
         }
     }
 

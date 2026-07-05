@@ -761,6 +761,7 @@ fn error_what(e: RunError) []const u8 {
         error.TryAcrossYield => "yield or await inside a try region is not supported",
         error.ModuleOnlySyntax => "import and export are only available inside a module",
         error.ModuleSyntaxNested => "import and export live at the top level of a module",
+        error.DuplicateExport => "duplicate export name",
         error.DuplicateModuleBinding => "a module binding is declared twice",
         error.Unimplemented => "construct is not supported yet",
         error.CodeTooLong => "function body is too long",
