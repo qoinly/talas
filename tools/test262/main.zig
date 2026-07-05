@@ -86,7 +86,6 @@ fn class_of(err: ?anyerror) ErrClass {
         error.TooManyAtoms,
         error.AssignToImport,
         error.UnknownExportLocal,
-        error.UseBeforeDeclaration,
         => .compile,
         error.NoModuleResolver,
         error.ModuleResolution,
@@ -650,7 +649,7 @@ const ModuleFiles = struct {
 
 fn normalize_key(arena: std.mem.Allocator, referrer: []const u8, spec: []const u8) ?[]u8 {
     assert(referrer.len > 0);
-    assert(spec.len > 0);
+    if (spec.len == 0) return null;
     if (!std.mem.startsWith(u8, spec, "./") and !std.mem.startsWith(u8, spec, "../")) {
         return null;
     }
