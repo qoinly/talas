@@ -1341,6 +1341,7 @@ fn error_what(e: RunError) []const u8 {
         error.StackOverflow => "value stack overflow",
         error.NotCallable => "value is not callable",
         error.Thrown => "uncaught exception",
+        error.PropertyCountExceeded => "too many properties on one object",
         error.HandlerOverflow => "too many active exception handlers",
         error.OutOfMemory => "out of memory",
         else => @errorName(e),
@@ -6285,7 +6286,7 @@ test "call spread expands argument arrays through the ordinary call on both back
         .{ "String(Math.max(...[3, 1, 4, 1, 5]))", "5" },
         // past the arity cap the call throws a catchable RangeError, never a clamp.
         .{
-            "function f() { return arguments.length; } var big = new Array(20);" ++
+            "function f() { return arguments.length; } var big = new Array(65);" ++
                 " var r = 'no'; try { f(...big); } catch (e) { r = e.name; } r",
             "RangeError",
         },
@@ -6802,4 +6803,55 @@ test "module cache: failing run clears cached records before the next run" {
     try std.testing.expectError(error.ModuleResolution, reg.run_module_register("ghost"));
     try reg.run_module_register("main");
     try expect_completion_str(&reg, "1");
+}
+
+test "a property flood past the cap throws a catchable RangeError" {
+    const ta = std.testing.allocator;
+    const src = "var o = {}; var i = 0; var caught = '';" ++
+        " try { while (i < 1100) { o['k' + i] = i; i = i + 1; } }" ++
+        " catch (e) { caught = e.name + ':' + i; }" ++
+        " caught + ':' + String(o.k1023)";
+    try expect_str_method(ta, src, "RangeError:1024:1023");
+}
+
+test "argument overflow throws one RangeError shape on every call path" {
+    const ta = std.testing.allocator;
+    const src = "function f() { return arguments.length; }" ++
+        " var a = []; var i = 0; while (i < 65) { a[i] = i; i = i + 1; }" ++
+        " var full = f.apply(null, a.slice(0, 64));" ++
+        " var r1 = ''; try { f.apply(null, a); } catch (e) { r1 = e.name; }" ++
+        " var r2 = ''; try { f(...a); } catch (e) { r2 = e.name; }" ++
+        " var g = f.bind(null, 1, 2);" ++
+        " var r3 = ''; try { g.apply(null, a.slice(0, 63)); } catch (e) { r3 = e.name; }" ++
+        " String(full) + ' ' + r1 + ' ' + r2 + ' ' + r3";
+    try expect_str_method(ta, src, "64 RangeError RangeError RangeError");
+}
+
+test "app-scale recursion and dense sources fit inside the caps" {
+    const ta = std.testing.allocator;
+    try expect_str_method(
+        ta,
+        "function r(n) { if (n === 0) return 0; return r(n - 1) + 1; } String(r(250))",
+        "250",
+    );
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(ta);
+    try src.appendSlice(ta, "var a = 0;");
+    for (0..5000) |_| try src.appendSlice(ta, "a = a + 1;");
+    try src.appendSlice(ta, "String(a)");
+    try expect_str_method(ta, src.items, "5000");
+}
+
+test "an uncaught error names its type and message in the diagnostic" {
+    const ta = std.testing.allocator;
+    var oracle = try Engine.init(ta);
+    defer oracle.deinit();
+    try register_std(&oracle);
+    try std.testing.expectError(error.Thrown, oracle.run_script("throw new TypeError('bad')"));
+    try std.testing.expectEqualStrings("TypeError: bad", oracle.err_message.?);
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_std(&reg);
+    try std.testing.expectError(error.Thrown, reg.run_register("throw new TypeError('bad')"));
+    try std.testing.expectEqualStrings("TypeError: bad", reg.err_message.?);
 }

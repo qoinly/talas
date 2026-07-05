@@ -1209,13 +1209,17 @@ fn object_assign(ctx: *anyopaque, _: Value, args: []const Value) Value {
     if (!t.is(.object)) {
         const box = box_primitive(host, ctx, t);
         if (!box.is(.object)) return box; // a fresh plain object (undefined/null wrapper) or OOM
-        assign_sources(host, box.as(Object), args) catch {
+        assign_sources(host, box.as(Object), args) catch |err| {
             gc.drop(host.heap, box);
+            abstract_ops.throw_if_property_flood(host, err);
             return Value.undef;
         };
         return box; // owned, transferred to the caller
     }
-    assign_sources(host, t.as(Object), args) catch return Value.undef;
+    assign_sources(host, t.as(Object), args) catch |err| {
+        abstract_ops.throw_if_property_flood(host, err);
+        return Value.undef;
+    };
     return object_return_self(args);
 }
 
@@ -1489,8 +1493,10 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     assert(obj.slots.len >= obj.shape.prop_count);
     const key = ((coerced_key_id(host, ck, true) catch return Value.undef) orelse
         return Value.undef);
-    const ok = common.validate_and_apply_descriptor(host.heap, obj, key, dd) catch
+    const ok = common.validate_and_apply_descriptor(host.heap, obj, key, dd) catch |err| {
+        abstract_ops.throw_if_property_flood(host, err);
         return Value.undef;
+    };
     if (!ok) {
         host.throw_error(.type_error, "Cannot redefine property");
         return Value.undef;

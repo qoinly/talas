@@ -127,8 +127,12 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
             throw_syntax_error(host, "Unexpected token in JSON");
             return Value.undef;
         },
-        // A resource limit or OOM is not a spec SyntaxError: degrade to undefined (the prior
-        // behavior), keeping the engine's determinism/resource bounds non-catchable.
+        error.PropertyCountExceeded => {
+            abstract_ops.throw_if_property_flood(host, err);
+            return Value.undef;
+        },
+        // OOM and the remaining resource bounds are not spec errors: degrade to
+        // undefined, keeping the engine's determinism bounds non-catchable.
         else => return Value.undef,
     };
 }

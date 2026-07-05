@@ -5,11 +5,20 @@
 //! as errors; the invariants these bounds guarantee are checked with asserts.
 
 pub const source_bytes_max: u32 = 64 * 1024;
-pub const token_count_max: u32 = 16 * 1024;
-pub const ast_node_max: u32 = 16 * 1024;
+/// Sized above one-token-per-byte of a maximal source, so the source cap is
+/// the gate a user can actually hit and this stays the backstop (a dense
+/// legal file used to die on tokens at ~49 KiB, under the advertised cap).
+pub const token_count_max: u32 = 1 << 17;
+/// Expression nodes only (statements ride the token bound). Sized so any
+/// legal maximal source fits; ultra-dense expression soup still hits it as
+/// a real check.
+pub const ast_node_max: u32 = 1 << 15;
 pub const parse_depth_max: u32 = 128;
 pub const json_depth_max: u32 = 64;
-pub const const_pool_max: u32 = 4 * 1024;
+/// Literals are pooled per occurrence (no dedup), so this must cover a dense
+/// legal source's every literal. Bounded above by the register backend's u16
+/// constant operand.
+pub const const_pool_max: u32 = 1 << 15;
 /// The RUNTIME array length cap: app-scale lists fit (64K elements = 512KB
 /// of Values per array), and exceeding it is a REAL RangeError, never a
 /// silent saturation (the subset-era 256 quietly capped growth - an
@@ -46,6 +55,12 @@ pub const string_pool_max: u32 = 1 << 14;
 /// (the parent-walk assert backstop) is kept >= it and never fires as an error here.
 /// shape_count_max bounds total LIVE shape cells; shapes are deduplicated by transition,
 /// so distinct layouts hit this instead of growing without bound.
+/// Exceeding it is a REAL thrown RangeError on every reachable add path -
+/// never a silently dropped write. The value itself must stay small: every
+/// add past shape_hashed_threshold rebuilds that shape's atom->slot table
+/// (quadratic work), and each lineage shape retains its own table
+/// (quadratic bytes) - growing this cap first needs a table policy that
+/// scales. Never above shape_depth_max (the comptime check holds the pair).
 pub const property_count_max: u32 = 1024;
 pub const shape_depth_max: u32 = 1024;
 pub const shape_count_max: u32 = 1 << 16;
@@ -68,9 +83,18 @@ pub const proto_chain_max: u32 = 64;
 pub const capture_max: u32 = 64;
 pub const local_slot_max: u32 = 256;
 pub const code_len_max: u32 = 64 * 1024;
-pub const value_stack_max: u32 = 1024;
-pub const call_args_max: u32 = 16;
-pub const call_depth_max: u32 = 64;
+pub const value_stack_max: u32 = 2048;
+/// One bound for every way arguments reach a call: literal lists reject at
+/// parse, spread/apply/bound concat throw a REAL RangeError past it - never
+/// a silent clamp. Sized for app-scale variadics; kept well under
+/// local_slot_max since parameters land in frame slots.
+pub const call_args_max: u32 = 64;
+/// Sized for app-scale recursion (tree walks, recursive renders). Effective
+/// depth is min(frames, locals pool / a frame's slots, value stack), and
+/// every axis fails loud - a lean frame reaches the full frame count inside
+/// the locals pool. The pool itself stays put: the register file is
+/// zero-initialized per run, so growing it taxes every small script.
+pub const call_depth_max: u32 = 256;
 pub const locals_total_max: u32 = 2048;
 
 /// Fail-fast ceiling on simultaneously active exception handlers (open try regions) per
@@ -142,6 +166,9 @@ pub const inspect_nodes_max: u32 = 2 * inspect_bytes_max;
 comptime {
     if (value_stack_max < parse_depth_max) @compileError("value_stack_max too small");
     if (locals_total_max < local_slot_max) @compileError("locals_total_max too small");
+    if (shape_depth_max < property_count_max) @compileError("shape walk under the key cap");
+    if (atom_count_max <= property_count_max) @compileError("atom table under the key cap");
+    if (const_pool_max > 1 << 16) @compileError("const index escapes the u16 operand");
     if (ic_poly_ways < 2) @compileError("ic_poly_ways must be polymorphic (>= 2)");
     if (ic_poly_ways > 8) @compileError("ic_poly_ways too wide for an unrolled hit scan");
 }
