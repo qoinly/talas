@@ -23,6 +23,9 @@ pub const Error = error{
     TooManyProperties,
     TooManyNodes,
     NestingTooDeep,
+    DynamicImportUnsupported,
+    ImportMetaUnsupported,
+    ExportStarUnsupported,
     ModuleOnlySyntax,
     ModuleSyntaxNested,
     DuplicateExport,
@@ -320,9 +323,13 @@ const Parser = struct {
     fn parse_import_stmt(self: *Parser) Error!ast.Stmt {
         assert(self.peek().kind == .kw_import);
         assert(self.block_depth > 0);
-        // c4 gives dynamic import / import.meta their specific errors; c2 keeps them loud.
-        if (self.peek_at_kind(1) == .lparen or self.peek_at_kind(1) == .dot) {
-            return error.UnexpectedToken;
+        if (self.peek_at_kind(1) == .lparen) return error.DynamicImportUnsupported;
+        if (self.peek_at_kind(1) == .dot) {
+            _ = self.advance();
+            _ = self.advance();
+            const name = try self.expect(.ident);
+            if (!std.mem.eql(u8, name.text, "meta")) return error.UnexpectedToken;
+            return error.ImportMetaUnsupported;
         }
         if (self.goal == .script) return error.ModuleOnlySyntax;
         if (self.block_depth != 1) return error.ModuleSyntaxNested;
@@ -454,6 +461,7 @@ const Parser = struct {
         assert(self.block_depth > 0);
         if (self.goal == .script) return error.ModuleOnlySyntax;
         if (self.block_depth != 1) return error.ModuleSyntaxNested;
+        if (self.peek_at_kind(1) == .star) return error.ExportStarUnsupported;
         _ = self.advance();
         const decl = switch (self.peek().kind) {
             .kw_var, .kw_let, .kw_const => try self.finish_export_decl(.{
@@ -2919,6 +2927,41 @@ const Parser = struct {
         return self.new_expr(.{ .func = func });
     }
 
+    fn parse_super_expr(self: *Parser) Error!*ast.Expr {
+        assert(self.pos > 0);
+        assert(self.tokens[self.pos - 1].kind == .kw_super);
+        if (self.peek().kind == .dot) {
+            _ = self.advance();
+            const name = try self.expect_member_name();
+            const sg = try self.new_expr(.{ .super_member = name });
+            if (self.peek().kind != .lparen) return sg;
+            const args = try self.parse_arg_list(0);
+            var call_args: std.ArrayList(*ast.Expr) = .empty;
+            try call_args.append(self.arena, try self.new_expr(.this_));
+            try call_args.appendSlice(self.arena, args);
+            const callee = try self.mk_member(sg, "call");
+            return self.new_expr(.{ .call = .{ .callee = callee, .args = call_args.items } });
+        }
+        if (self.peek().kind != .lparen) return error.UnexpectedToken;
+        const args = try self.parse_arg_list(0);
+        return self.new_expr(.{ .super_call = args });
+    }
+
+    fn parse_group_or_arrow_expr(self: *Parser, depth: u32) Error!*ast.Expr {
+        assert(self.pos > 0);
+        assert(self.tokens[self.pos - 1].kind == .lparen);
+        if (self.arrow_ahead()) return try self.parse_arrow(depth);
+        const inner = try self.parse_sequence(depth + 1);
+        _ = try self.expect(.rparen);
+        switch (inner.*) {
+            .binary => |b| if (b.op == .or_ or b.op == .and_ or b.op == .nullish) {
+                try self.paren_logicals.append(self.arena, inner);
+            },
+            else => {},
+        }
+        return inner;
+    }
+
     // A function DECLARATION statement: `[async] function [*] name (params) { body }`.
     // Nothing is consumed yet. Always named (function_decl_ahead checked), and hoisted by
     // the compiler to the enclosing scope.
@@ -2967,29 +3010,7 @@ const Parser = struct {
                 const cls = try self.parse_class_tail(depth + 1);
                 break :blk self.new_expr(.{ .class_expr = cls });
             },
-            .kw_super => blk: {
-                if (self.peek().kind == .dot) {
-                    _ = self.advance();
-                    const name = try self.expect_member_name();
-                    const sg = try self.new_expr(.{ .super_member = name });
-                    if (self.peek().kind != .lparen) break :blk sg;
-                    // super.m(args): the parent method runs with the CURRENT
-                    // this - lowered onto the first-class call builtin as
-                    // super.m -> .call(this, args).
-                    const args = try self.parse_arg_list(0);
-                    var call_args: std.ArrayList(*ast.Expr) = .empty;
-                    try call_args.append(self.arena, try self.new_expr(.this_));
-                    try call_args.appendSlice(self.arena, args);
-                    const callee = try self.mk_member(sg, "call");
-                    break :blk self.new_expr(
-                        .{ .call = .{ .callee = callee, .args = call_args.items } },
-                    );
-                }
-                // Otherwise only the call form is legal (super[expr] residual).
-                if (self.peek().kind != .lparen) return error.UnexpectedToken;
-                const args = try self.parse_arg_list(0);
-                break :blk self.new_expr(.{ .super_call = args });
-            },
+            .kw_super => self.parse_super_expr(),
             // A bare private name is legal only as `#x in obj` - the brand
             // test, parsed here whole so it runs the brand rule (an `in` on
             // the raw hidden key would answer true for a prototype-sharer).
@@ -3006,25 +3027,23 @@ const Parser = struct {
                 try self.parse_parenless_arrow(token.text, depth)
             else
                 self.new_expr(.{ .ident = token.text }),
+            .kw_import => blk: {
+                assert(token.text.len == "import".len);
+                assert(self.pos < self.tokens.len);
+                self.err_pos = token.pos;
+                if (self.peek().kind == .lparen) return error.DynamicImportUnsupported;
+                if (self.peek().kind == .dot) {
+                    _ = self.advance();
+                    const name = try self.expect(.ident);
+                    if (std.mem.eql(u8, name.text, "meta")) return error.ImportMetaUnsupported;
+                }
+                break :blk error.UnexpectedToken;
+            },
             .kw_function => self.parse_function_expr(),
             .kw_async => self.parse_async_function_expr(),
             .lbracket => self.parse_array(depth),
             .lbrace => self.parse_object(depth),
-            .lparen => blk: {
-                if (self.arrow_ahead()) break :blk try self.parse_arrow(depth);
-                // A parenthesized group admits the comma operator: `(1, 2, 3)` yields 3.
-                const inner = try self.parse_sequence(depth + 1);
-                _ = try self.expect(.rparen);
-                // A parenthesized short-circuit group may mix with `??` (spec: the
-                // no-mixing rule applies to UNPARENTHESIZED operands only).
-                switch (inner.*) {
-                    .binary => |b| if (b.op == .or_ or b.op == .and_ or b.op == .nullish) {
-                        try self.paren_logicals.append(self.arena, inner);
-                    },
-                    else => {},
-                }
-                break :blk inner;
-            },
+            .lparen => self.parse_group_or_arrow_expr(depth),
             // EOF where a value was expected is incomplete input, not a bad token.
             // `token` is the offender just read; record its start for WHERE (advance
             // moves the cursor past it, except on the trailing eof where it stays).
