@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 
 pub const Command = union(enum) {
     run_file: []const u8,
+    run_module: []const u8,
     eval: []const u8,
     repl,
     stdin_script,
@@ -21,9 +22,10 @@ pub const max_args = 256;
 /// Classifies the arguments after argv[0] into exactly one Command. `arena` is
 /// used only to format a dynamic usage message; the returned slices alias the
 /// input. `stdin_is_tty` decides the no-argument case (interactive REPL vs piped
-/// script). At most one of {file, -e, -i} may be given.
+/// script). At most one of {file, --module, -e, -i} may be given.
 pub fn classify(args: []const []const u8, arena: std.mem.Allocator, stdin_is_tty: bool) Command {
     var file: ?[]const u8 = null;
+    var module: ?[]const u8 = null;
     var eval: ?[]const u8 = null;
     var force_repl = false;
 
@@ -39,6 +41,11 @@ pub fn classify(args: []const []const u8, arena: std.mem.Allocator, stdin_is_tty
             i += 1;
             if (i >= args.len) return .{ .usage_error = "-e needs an expression" };
             eval = args[i];
+        } else if (eql(arg, "--module")) {
+            if (module != null) return .{ .usage_error = "--module given more than once" };
+            i += 1;
+            if (i >= args.len) return .{ .usage_error = "--module needs a file" };
+            module = args[i];
         } else if (arg.len > 0 and arg[0] == '-') {
             const fmt = std.fmt.allocPrint(arena, "unknown option: {s}", .{arg});
             return .{ .usage_error = fmt catch "unknown option" };
@@ -50,11 +57,13 @@ pub fn classify(args: []const []const u8, arena: std.mem.Allocator, stdin_is_tty
 
     var modes: u32 = 0;
     if (file != null) modes += 1;
+    if (module != null) modes += 1;
     if (eval != null) modes += 1;
     if (force_repl) modes += 1;
-    if (modes > 1) return .{ .usage_error = "give at most one of a file, -e, or -i" };
+    if (modes > 1) return .{ .usage_error = "give at most one of a file, --module, -e, or -i" };
     assert(modes <= 1);
 
+    if (module) |m| return .{ .run_module = m };
     if (eval) |e| return .{ .eval = e };
     if (file) |f| return .{ .run_file = f };
     if (force_repl) return .repl;
@@ -97,6 +106,10 @@ test "classify maps each argument shape to one command" {
     try std.testing.expect(classify(&.{}, a, true) == .repl);
     try std.testing.expect(classify(&.{}, a, false) == .stdin_script);
     try std.testing.expectEqualStrings("app.js", classify(&.{"app.js"}, a, false).run_file);
+    try std.testing.expectEqualStrings(
+        "app.js",
+        classify(&.{ "--module", "app.js" }, a, false).run_module,
+    );
     try std.testing.expectEqualStrings("1 + 1", classify(&.{ "-e", "1 + 1" }, a, false).eval);
     try std.testing.expect(classify(&.{"--version"}, a, false) == .version);
     try std.testing.expect(classify(&.{"-h"}, a, false) == .help);
@@ -109,6 +122,13 @@ test "classify rejects bad usage" {
     const a = arena.allocator();
     try std.testing.expect(classify(&.{"--bogus"}, a, false) == .usage_error);
     try std.testing.expect(classify(&.{ "a.js", "b.js" }, a, false) == .usage_error);
+    try std.testing.expect(classify(&.{ "--module", "a.js", "b.js" }, a, false) == .usage_error);
+    try std.testing.expect(classify(&.{ "--module", "a.js", "-e", "1" }, a, false) == .usage_error);
+    try std.testing.expect(classify(&.{ "--module", "a.js", "-i" }, a, false) == .usage_error);
+    try std.testing.expect(classify(&.{"--module"}, a, false) == .usage_error);
+    try std.testing.expect(
+        classify(&.{ "--module", "a.js", "--module", "b.js" }, a, false) == .usage_error,
+    );
     try std.testing.expect(classify(&.{ "-e", "1", "f.js" }, a, false) == .usage_error);
     try std.testing.expect(classify(&.{"-e"}, a, false) == .usage_error);
     try std.testing.expect(classify(&.{ "-e", "1", "-e", "2" }, a, false) == .usage_error);

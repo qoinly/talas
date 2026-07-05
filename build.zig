@@ -103,6 +103,17 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(editor_test).step);
 
+    const module_files_test = b.addTest(.{
+        .filters = test_filters,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("hosts/cli/module_files.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "talas", .module = mod }},
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(module_files_test).step);
+
     // The bench host, ReleaseFast regardless of the top-level optimize flag so the
     // numbers always reflect optimized code. The .js fixtures live in testdata/
     // (outside the host's package tree), so they are supplied as named embeds.
