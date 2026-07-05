@@ -51,9 +51,9 @@ pub const Record = struct {
     token: CacheToken,
     program: *bc.Program, // owns the init ref
     meta: Meta,
-    // One cell per exported SLOT, created at link so cycles can bind;
-    // aliasing names share it and only its first insertion carries a
-    // ref (import-aliased and re-export entries alias foreign cells).
+    // Maps every export name to its cell; each entry holds one ref.
+    // Aliasing names share one cell, and indirect entries (re-exports,
+    // exports of imports) share the dep record's cell the same way.
     exports: std.StringHashMapUnmanaged(*value.Cell) = .empty,
     // Aligned with meta.imports: named/default_ dup the dep's cell;
     // namespace holds a fresh cell filled at evaluate.
