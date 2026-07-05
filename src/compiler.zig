@@ -9,6 +9,7 @@ const bc = @import("bytecode.zig");
 const value = @import("value.zig");
 const limits = @import("limits.zig");
 const atom = @import("atom.zig");
+const module = @import("module.zig");
 
 pub const Error = error{
     TooManyConstants,
@@ -17,6 +18,15 @@ pub const Error = error{
     TooManyCaptures,
     AssignToNonLocal,
     AssignToConst,
+    // Module compiles: an imported binding is read-only, everywhere -
+    // including through a capture chain.
+    AssignToImport,
+    // `export { ghost }` of a name no module-scope declaration binds.
+    UnknownExportLocal,
+    // The module pre-pass re-checks the cross-statement name space the
+    // parser cannot see (its duplicate scans are per-statement).
+    DuplicateModuleBinding,
+    DuplicateExport,
     ReturnOutsideFunction,
     YieldOutsideGenerator,
     AwaitOutsideAsync,
@@ -135,7 +145,12 @@ const BoxScan = struct {
                 }
             },
             .label => |l| try self.walk_stmt(l.body.*, d + 1),
-            .import_decl, .export_decl => return error.Unimplemented,
+            .import_decl => {},
+            .export_decl => |e| switch (e.*) {
+                .decl, .default_decl => |inner| try self.walk_stmt(inner.*, d + 1),
+                .default_expr => |expr| try self.walk_expr(expr, d + 1),
+                .named, .named_from => {},
+            },
             .break_, .continue_ => {},
         }
     }
@@ -329,7 +344,11 @@ fn collect_own(
         },
         .switch_ => |sw| for (sw.cases) |case| try collect_own(arena, case.body, out, d + 1),
         .label => |l| try collect_own_stmt(arena, l.body.*, out, d + 1),
-        .import_decl, .export_decl => return error.Unimplemented,
+        .import_decl => {},
+        .export_decl => |e| switch (e.*) {
+            .decl, .default_decl => |inner| try collect_own_stmt(arena, inner.*, out, d + 1),
+            .default_expr, .named, .named_from => {},
+        },
         .expr, .return_, .throw_, .break_, .continue_ => {},
     };
 }
@@ -412,6 +431,343 @@ pub fn analyze_boxed(
         if (scan.captured.has(name) and scan.assigned.has(name)) try boxed.append(arena, name);
     }
     return boxed.items;
+}
+
+/// Every module-scope name referenced from a nested function - captured at
+/// all, unlike analyze_boxed's captured-AND-assigned. Module functions
+/// hoist before any declaration runs, so an unboxed (by-value) capture of
+/// a sibling would freeze undefined forever; cells make it late-bound.
+pub fn analyze_captured(
+    arena: std.mem.Allocator,
+    stmts: []const ast.Stmt,
+) Error![]const []const u8 {
+    var scan = BoxScan{ .arena = arena };
+    try collect_own(arena, stmts, &scan.own, 0);
+    try scan.walk_stmts(stmts, 0);
+    assert(scan.captured.items.items.len <= scan.own.items.items.len);
+    var boxed: std.ArrayList([]const u8) = .empty;
+    for (scan.own.items.items) |name| {
+        if (scan.captured.has(name)) try boxed.append(arena, name);
+    }
+    return boxed.items;
+}
+
+/// The module slot plan + link metadata. Slot index == position: imports
+/// first, then bindings in collection order - both backends predeclare
+/// from the same plan, so their numbering is identical by construction.
+pub const ModulePlan = struct {
+    names: []const []const u8,
+    is_const: []const bool,
+    is_lexical: []const bool, // let/const/class: module-root TDZ
+    import_count: u32,
+    meta: module.Meta,
+    boxed: []const []const u8, // imports + exported + captured-at-all
+};
+
+// A name may repeat only when every occurrence is plain var/fn.
+const SlotKind = enum { import_, lexical, var_or_fn };
+
+const PlanBuilder = struct {
+    arena: std.mem.Allocator,
+    names: std.ArrayList([]const u8) = .empty,
+    is_const: std.ArrayList(bool) = .empty,
+    is_lexical: std.ArrayList(bool) = .empty,
+    kinds: std.ArrayList(SlotKind) = .empty, // parallel to names
+    requests: std.ArrayList([]const u8) = .empty,
+    imports: std.ArrayList(module.ImportDescriptor) = .empty,
+    exports: std.ArrayList(BindingAcc) = .empty, // one per exported slot
+    re_exports: std.ArrayList(module.ReExport) = .empty,
+    export_names: NameSet = .{}, // duplicate-export detection, all forms
+
+    const BindingAcc = struct { slot: u32, names: std.ArrayList([]const u8) };
+
+    fn slot_of(self: *const PlanBuilder, name: []const u8) ?u32 {
+        assert(self.names.items.len == self.kinds.items.len);
+        for (self.names.items, 0..) |n, i| {
+            if (std.mem.eql(u8, n, name)) return @intCast(i);
+        }
+        return null;
+    }
+
+    fn declare(
+        self: *PlanBuilder,
+        name: []const u8,
+        kind: SlotKind,
+        is_const_decl: bool,
+    ) Error!u32 {
+        assert(name.len > 0);
+        if (self.slot_of(name)) |slot| {
+            const prior = self.kinds.items[slot];
+            if (kind == .var_or_fn and prior == .var_or_fn) return slot;
+            return error.DuplicateModuleBinding;
+        }
+        const slot: u32 = @intCast(self.names.items.len);
+        if (slot >= limits.local_slot_max) return error.TooManyLocals;
+        try self.names.append(self.arena, try self.arena.dupe(u8, name));
+        try self.kinds.append(self.arena, kind);
+        try self.is_const.append(self.arena, is_const_decl);
+        try self.is_lexical.append(self.arena, kind == .lexical);
+        return slot;
+    }
+
+    // One binding per slot; aliasing export names merge into it.
+    fn add_export(self: *PlanBuilder, slot: u32, export_name: []const u8) Error!void {
+        assert(slot < self.names.items.len);
+        if (self.export_names.has(export_name)) return error.DuplicateExport;
+        const owned = try self.arena.dupe(u8, export_name);
+        try self.export_names.add(self.arena, owned);
+        for (self.exports.items) |*acc| {
+            if (acc.slot == slot) return acc.names.append(self.arena, owned);
+        }
+        var acc = BindingAcc{ .slot = slot, .names = .empty };
+        try acc.names.append(self.arena, owned);
+        try self.exports.append(self.arena, acc);
+    }
+
+    fn add_request(self: *PlanBuilder, specifier: []const u8) Error!u32 {
+        assert(specifier.len > 0);
+        const idx: u32 = @intCast(self.requests.items.len);
+        try self.requests.append(self.arena, try self.arena.dupe(u8, specifier));
+        return idx;
+    }
+};
+
+// A bare `import 'x';` binds nothing but still appends its request: the
+// module evaluates for effect.
+fn plan_imports(pb: *PlanBuilder, stmts: []const ast.Stmt) Error!void {
+    for (stmts) |stmt| switch (stmt) {
+        .import_decl => |imp| {
+            const req = try pb.add_request(imp.specifier);
+            if (imp.default_name) |name| {
+                const slot = try pb.declare(name, .import_, false);
+                try pb.imports.append(pb.arena, .{
+                    .request = req,
+                    .export_name = "default",
+                    .local_slot = slot,
+                    .kind = .default_,
+                });
+            }
+            if (imp.namespace_name) |name| {
+                const slot = try pb.declare(name, .import_, false);
+                try pb.imports.append(pb.arena, .{
+                    .request = req,
+                    .export_name = "",
+                    .local_slot = slot,
+                    .kind = .namespace,
+                });
+            }
+            for (imp.named) |entry| {
+                const slot = try pb.declare(entry.local_name, .import_, false);
+                try pb.imports.append(pb.arena, .{
+                    .request = req,
+                    .export_name = try pb.arena.dupe(u8, entry.export_name),
+                    .local_slot = slot,
+                    .kind = .named,
+                });
+            }
+        },
+        else => {},
+    };
+    assert(pb.imports.items.len <= pb.names.items.len);
+}
+
+// Catch bindings are frame business, never module slots.
+fn plan_vars(pb: *PlanBuilder, stmts: []const ast.Stmt, d: u32) Error!void {
+    if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+    for (stmts) |stmt| try plan_vars_stmt(pb, stmt, d);
+}
+
+fn plan_vars_stmt(pb: *PlanBuilder, stmt: ast.Stmt, d: u32) Error!void {
+    if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+    switch (stmt) {
+        .var_decl => |decl| if (decl.is_var and !decl.is_synthetic) {
+            _ = try pb.declare(decl.name, .var_or_fn, false);
+        },
+        .block => |b| try plan_vars(pb, b.stmts, d + 1),
+        .while_ => |w| try plan_vars_stmt(pb, w.body.*, d + 1),
+        .do_while => |dw| try plan_vars_stmt(pb, dw.body.*, d + 1),
+        .for_ => |f| {
+            if (f.init) |i| try plan_vars_stmt(pb, i.*, d + 1);
+            try plan_vars_stmt(pb, f.body.*, d + 1);
+        },
+        .if_ => |i| {
+            try plan_vars_stmt(pb, i.then.*, d + 1);
+            if (i.else_) |e| try plan_vars_stmt(pb, e.*, d + 1);
+        },
+        .try_ => |t| {
+            try plan_vars(pb, t.block, d + 1);
+            if (t.catch_block) |cb| try plan_vars(pb, cb, d + 1);
+            if (t.finally_block) |fb| try plan_vars(pb, fb, d + 1);
+        },
+        .switch_ => |sw| for (sw.cases) |case| try plan_vars(pb, case.body, d + 1),
+        .label => |l| try plan_vars_stmt(pb, l.body.*, d + 1),
+        .export_decl => |e| switch (e.*) {
+            .decl, .default_decl => |inner| try plan_vars_stmt(pb, inner.*, d + 1),
+            .default_expr, .named, .named_from => {},
+        },
+        else => {},
+    }
+}
+
+// Must cover the same set hoist_fn_stmt hoists (skips blocks: a
+// block-level function is its block's own binding, never a module slot).
+fn plan_fns(pb: *PlanBuilder, stmts: []const ast.Stmt, d: u32) Error!void {
+    if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+    for (stmts) |stmt| try plan_fns_stmt(pb, stmt, d);
+}
+
+fn plan_fns_stmt(pb: *PlanBuilder, stmt: ast.Stmt, d: u32) Error!void {
+    if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+    switch (stmt) {
+        .fn_decl => |func| _ = try pb.declare(func.name.?, .var_or_fn, false),
+        .while_ => |w| try plan_fns_stmt(pb, w.body.*, d + 1),
+        .do_while => |dw| try plan_fns_stmt(pb, dw.body.*, d + 1),
+        .for_ => |f| {
+            if (f.init) |i| try plan_fns_stmt(pb, i.*, d + 1);
+            try plan_fns_stmt(pb, f.body.*, d + 1);
+        },
+        .if_ => |i| {
+            try plan_fns_stmt(pb, i.then.*, d + 1);
+            if (i.else_) |e| try plan_fns_stmt(pb, e.*, d + 1);
+        },
+        .try_ => |t| {
+            try plan_fns(pb, t.block, d + 1);
+            if (t.catch_block) |cb| try plan_fns(pb, cb, d + 1);
+            if (t.finally_block) |fb| try plan_fns(pb, fb, d + 1);
+        },
+        .switch_ => |sw| for (sw.cases) |case| try plan_fns(pb, case.body, d + 1),
+        .label => |l| try plan_fns_stmt(pb, l.body.*, d + 1),
+        .export_decl => |e| switch (e.*) {
+            .decl, .default_decl => |inner| try plan_fns_stmt(pb, inner.*, d + 1),
+            .default_expr, .named, .named_from => {},
+        },
+        else => {},
+    }
+}
+
+// Direct top level only (block lexicals belong to their blocks);
+// scope-transparent lowering wrappers count as inline.
+fn plan_lexicals(pb: *PlanBuilder, stmts: []const ast.Stmt, d: u32) Error!void {
+    if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+    for (stmts) |stmt| switch (stmt) {
+        .var_decl => |decl| if (!decl.is_var and !decl.is_synthetic) {
+            _ = try pb.declare(decl.name, .lexical, decl.is_const);
+        },
+        .block => |b| if (!b.scoped) try plan_lexicals(pb, b.stmts, d + 1),
+        .export_decl => |e| switch (e.*) {
+            .decl, .default_decl => |inner| {
+                var one = [_]ast.Stmt{inner.*};
+                try plan_lexicals(pb, &one, d + 1);
+            },
+            .default_expr, .named, .named_from => {},
+        },
+        else => {},
+    };
+}
+
+// A wrapped declaration is a plain var_decl/fn_decl or a transparent
+// lowering block whose non-synthetic decls carry the bound names.
+fn plan_export_decl_names(
+    pb: *PlanBuilder,
+    stmt: ast.Stmt,
+    export_as: ?[]const u8, // null: export each name AS ITSELF
+    d: u32,
+) Error!void {
+    if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+    switch (stmt) {
+        .var_decl => |decl| if (!decl.is_synthetic) {
+            const slot = pb.slot_of(decl.name).?; // the binding walks declared it
+            try pb.add_export(slot, export_as orelse decl.name);
+        },
+        .fn_decl => |func| {
+            const slot = pb.slot_of(func.name.?).?;
+            try pb.add_export(slot, export_as orelse func.name.?);
+        },
+        .block => |b| {
+            assert(!b.scoped); // only lowering wrappers reach here
+            for (b.stmts) |inner| try plan_export_decl_names(pb, inner, export_as, d + 1);
+        },
+        else => {},
+    }
+}
+
+fn plan_exports(pb: *PlanBuilder, stmts: []const ast.Stmt) Error!void {
+    for (stmts) |stmt| switch (stmt) {
+        .export_decl => |e| switch (e.*) {
+            .decl => |inner| try plan_export_decl_names(pb, inner.*, null, 0),
+            // The declaration's own slot exports as "default"; its name is
+            // not exported unless separately listed.
+            .default_decl => |inner| try plan_export_decl_names(pb, inner.*, "default", 0),
+            .default_expr => {
+                const slot = try pb.declare(default_export_name, .lexical, true);
+                try pb.add_export(slot, "default");
+            },
+            .named => |names| for (names) |n| {
+                const slot = pb.slot_of(n.local_name) orelse
+                    return error.UnknownExportLocal;
+                try pb.add_export(slot, n.export_name);
+            },
+            .named_from => |nf| {
+                const req = try pb.add_request(nf.specifier);
+                for (nf.names) |n| {
+                    if (pb.export_names.has(n.export_name)) return error.DuplicateExport;
+                    const owned = try pb.arena.dupe(u8, n.export_name);
+                    try pb.export_names.add(pb.arena, owned);
+                    try pb.re_exports.append(pb.arena, .{
+                        .request = req,
+                        .source_name = try pb.arena.dupe(u8, n.local_name),
+                        .export_name = owned,
+                    });
+                }
+            },
+        },
+        else => {},
+    };
+}
+
+// Space-led: no user identifier can collide.
+pub const default_export_name = " default";
+
+/// `arena` is the durable Program arena: every stored string is
+/// deep-copied into it (the AST dies with the parse, Meta must not).
+pub fn module_prepass(
+    arena: std.mem.Allocator,
+    stmts: []const ast.Stmt,
+) Error!ModulePlan {
+    var pb = PlanBuilder{ .arena = arena };
+    try plan_imports(&pb, stmts);
+    const import_count: u32 = @intCast(pb.names.items.len);
+    try plan_vars(&pb, stmts, 0);
+    try plan_fns(&pb, stmts, 0);
+    try plan_lexicals(&pb, stmts, 0);
+    try plan_exports(&pb, stmts);
+    assert(pb.names.items.len == pb.kinds.items.len);
+    assert(import_count <= pb.names.items.len);
+
+    var bindings = try arena.alloc(module.ExportBinding, pb.exports.items.len);
+    for (pb.exports.items, 0..) |acc, i| {
+        assert(acc.names.items.len > 0);
+        bindings[i] = .{ .local_slot = acc.slot, .names = acc.names.items };
+    }
+
+    var boxed = NameSet{};
+    for (pb.names.items[0..import_count]) |n| try boxed.add(arena, n);
+    for (bindings) |b| try boxed.add(arena, pb.names.items[b.local_slot]);
+    for (try analyze_captured(arena, stmts)) |n| try boxed.add(arena, n);
+
+    return .{
+        .names = pb.names.items,
+        .is_const = pb.is_const.items,
+        .is_lexical = pb.is_lexical.items,
+        .import_count = import_count,
+        .meta = .{
+            .requests = pb.requests.items,
+            .imports = pb.imports.items,
+            .export_bindings = bindings,
+            .re_exports = pb.re_exports.items,
+        },
+        .boxed = boxed.items.items,
+    };
 }
 
 fn name_is_arguments(name: []const u8) bool {
@@ -601,7 +957,14 @@ const CaptureSrc = union(enum) { local: u32, capture: u32 };
 // One capture slot of a function. `is_cell` records whether the source is a shared heap cell (a
 // captured-and-assigned binding) so the body emits the cell-deref load/store; a by-value capture
 // is a plain snapshot.
-const Capture = struct { src: CaptureSrc, is_cell: bool };
+const Capture = struct {
+    src: CaptureSrc,
+    is_cell: bool,
+    // Without these a nested `function g() { imported = 1; }` would
+    // mutate the exporter's live cell graph-wide with no error.
+    from_import: bool = false,
+    from_const: bool = false,
+};
 
 const Compiler = struct {
     arena: std.mem.Allocator,
@@ -646,6 +1009,12 @@ const Compiler = struct {
     // The names this function's boxing pre-pass marked for a cell (computed once at function
     // entry, before any local is declared); declare_local consults it to set local_boxed.
     boxed_names: []const []const u8 = &.{},
+    // Module compile mode: top-level bindings are cell-backed frame
+    // locals and nothing resolves to Engine.globals except undeclared
+    // names (builtins). False keeps every script path untouched.
+    module_env: bool = false,
+    // Parallel to `locals`: the slot binds a read-only import.
+    local_import: std.ArrayList(bool) = .empty,
     const_globals: std.ArrayList([]const u8) = .empty,
     protos: std.ArrayList(bc.FnProto) = .empty,
     captures: std.ArrayList(Capture) = .empty,
@@ -796,10 +1165,12 @@ const Compiler = struct {
         try self.local_boxed.append(self.arena, self.is_boxed_name(name));
         try self.local_dead.append(self.arena, false);
         try self.local_tdz.append(self.arena, false);
+        try self.local_import.append(self.arena, false);
         assert(self.local_const.items.len == self.locals.items.len);
         assert(self.local_boxed.items.len == self.locals.items.len);
         assert(self.local_dead.items.len == self.locals.items.len);
         assert(self.local_tdz.items.len == self.locals.items.len);
+        assert(self.local_import.items.len == self.locals.items.len);
         return slot;
     }
 
@@ -1008,22 +1379,33 @@ const Compiler = struct {
     fn capture_upvalue(self: *Compiler, name: []const u8) Error!?u32 {
         const enc = self.enclosing orelse return null;
         if (enc.resolve_local(name)) |slot| {
-            return try self.add_capture(.{ .local = slot }, enc.local_boxed.items[slot]);
+            return try self.add_capture(.{
+                .src = .{ .local = slot },
+                .is_cell = enc.local_boxed.items[slot],
+                .from_import = enc.local_import.items[slot],
+                .from_const = enc.local_const.items[slot],
+            });
         }
         if (try enc.capture_upvalue(name)) |enc_cap| {
-            const is_cell = enc.captures.items[enc_cap].is_cell;
-            return try self.add_capture(.{ .capture = enc_cap }, is_cell);
+            var cap = enc.captures.items[enc_cap];
+            cap.src = .{ .capture = enc_cap };
+            return try self.add_capture(cap);
         }
         return null;
     }
 
-    fn add_capture(self: *Compiler, src: CaptureSrc, is_cell: bool) Error!u32 {
-        for (self.captures.items, 0..) |cap, i| {
-            if (std.meta.eql(cap.src, src)) return @intCast(i);
+    fn add_capture(self: *Compiler, cap: Capture) Error!u32 {
+        for (self.captures.items, 0..) |existing, i| {
+            if (std.meta.eql(existing.src, cap.src)) {
+                assert(existing.is_cell == cap.is_cell); // flags are src-deterministic
+                assert(existing.from_import == cap.from_import);
+                assert(existing.from_const == cap.from_const);
+                return @intCast(i);
+            }
         }
         if (self.captures.items.len >= limits.capture_max) return error.TooManyCaptures;
         const index: u32 = @intCast(self.captures.items.len);
-        try self.captures.append(self.arena, .{ .src = src, .is_cell = is_cell });
+        try self.captures.append(self.arena, cap);
         return index;
     }
 
@@ -1066,8 +1448,10 @@ const Compiler = struct {
                 const top_local = self.enclosing == null and self.top_level_locals;
                 const top_global = self.enclosing == null and
                     !self.top_level_locals and
+                    !self.module_env and
                     !decl.is_synthetic and
                     (decl.is_var or self.scope_depth == 0);
+                const module_root = self.module_env and self.enclosing == null;
                 // A block-scoped let/const claims the slot its block
                 // prescanned; the initializer compiles while the slot is
                 // still in its TDZ, so `let z = z` is the spec's error.
@@ -1088,7 +1472,11 @@ const Compiler = struct {
                         return;
                     }
                 }
-                if (decl.value == null and decl.is_var and (top_local or top_global)) {
+                // A store here would clobber a prior `x = 5;` write - and
+                // on a seeded module slot, the cell importers share.
+                if (decl.value == null and decl.is_var and
+                    (top_local or top_global or module_root))
+                {
                     if (top_local) {
                         // Redeclaring an EXISTING const binding must never
                         // strip its const-ness (`const c; var c;` errors); a
@@ -1121,23 +1509,32 @@ const Compiler = struct {
                     const slot = existing orelse
                         try self.declare_local(decl.name, decl.is_const);
                     self.local_const.items[slot] = decl.is_const;
-                    // A boxed (captured-and-assigned) local stores into a fresh cell; a plain
-                    // local stores the value directly.
+                    // A module root writes THROUGH its cell (init_cell
+                    // severs captures); elsewhere a boxed var re-cells so
+                    // a loop re-entry gets a fresh binding.
                     if (self.local_boxed.items[slot]) {
-                        try self.emit(.init_cell, slot);
+                        try self.emit(if (module_root) .store_cell else .init_cell, slot);
                     } else {
                         try self.emit(.store_local, slot);
                     }
                 }
             },
             .expr => |expr| try self.compile_discard(expr, 0),
-            .import_decl => {
-                // module declarations compile only after module compilation is implemented.
-                return error.Unimplemented;
-            },
-            .export_decl => {
-                // module declarations compile only after module compilation is implemented.
-                return error.Unimplemented;
+            // The engine seeds import slots before the first instruction;
+            // outside module_env reaching these arms is a bug - stay loud.
+            .import_decl => if (!self.module_env) return error.Unimplemented,
+            .export_decl => |e| {
+                if (!self.module_env) return error.Unimplemented;
+                switch (e.*) {
+                    .decl, .default_decl => |inner| try self.compile_stmt(inner.*, depth + 1),
+                    .default_expr => |expr| {
+                        const slot = self.resolve_local(default_export_name).?;
+                        assert(self.local_boxed.items[slot]);
+                        try self.compile_expr(expr, depth + 1);
+                        try self.emit(.store_cell, slot);
+                    },
+                    .named, .named_from => {}, // meta-only; no code
+                }
             },
             .block => |b| {
                 // A lowering wrapper (scoped=false) is scope-transparent: its
@@ -1481,10 +1878,12 @@ const Compiler = struct {
                     try self.emit(.push_undef, 0);
                     return;
                 }
-                // Re-load the just-declared binding as the completion value the SAME way
-                // compile_stmt stored it: a script-mode top-level local, else the global.
-                if (self.top_level_locals or decl.is_synthetic) {
-                    try self.emit(.load_local, self.resolve_local(decl.name).?);
+                // Re-load the binding the same way compile_stmt stored it;
+                // a boxed slot derefs (load_local would surface the CELL).
+                if (self.top_level_locals or decl.is_synthetic or self.module_env) {
+                    const slot = self.resolve_local(decl.name).?;
+                    const boxed = self.module_env and self.local_boxed.items[slot];
+                    try self.emit(if (boxed) .load_cell else .load_local, slot);
                 } else {
                     const name_c = try self.add_constant(.{ .bytes = decl.name });
                     try self.emit(self.load_global_op(decl.name), name_c);
@@ -1637,6 +2036,7 @@ const Compiler = struct {
         const delta: f64 = if (u.inc) -1 else 1;
         switch (try self.resolve(u.target)) {
             .local => |slot| {
+                if (self.local_import.items[slot]) return error.AssignToImport;
                 if (self.local_const.items[slot]) return error.AssignToConst;
                 const boxed = self.local_boxed.items[slot];
                 try self.emit(if (boxed) .load_cell else .load_local, slot);
@@ -1649,6 +2049,9 @@ const Compiler = struct {
             // ++/-- on a captured-and-assigned binding mutates the shared cell.
             .capture => |index| {
                 if (!self.capture_is_cell(index)) return error.AssignToNonLocal;
+                if (self.captures.items[index].from_import) return error.AssignToImport;
+                if (self.module_env and self.captures.items[index].from_const)
+                    return error.AssignToConst;
                 try self.emit(.load_capture_cell, index);
                 if (!u.prefix) try self.emit(.dup, 0);
                 try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
@@ -1709,6 +2112,7 @@ const Compiler = struct {
         try self.compile_expr(a.value, depth + 1);
         switch (try self.resolve(a.name)) {
             .local => |slot| {
+                if (self.local_import.items[slot]) return error.AssignToImport;
                 if (self.local_const.items[slot]) return error.AssignToConst;
                 if (keep) try self.emit(.dup, 0);
                 // A boxed local mutates its shared cell in place; a plain local stores directly.
@@ -1719,6 +2123,11 @@ const Compiler = struct {
             // the declaring frame. A by-value capture (never boxed) stays an illegal target.
             .capture => |index| {
                 if (!self.capture_is_cell(index)) return error.AssignToNonLocal;
+                const cap = self.captures.items[index];
+                if (cap.from_import) return error.AssignToImport;
+                // Scripts accept this write (const-ness does not survive
+                // a script capture chain); only modules are stricter.
+                if (self.module_env and cap.from_const) return error.AssignToConst;
                 if (keep) try self.emit(.dup, 0);
                 try self.emit(.store_capture_cell, index);
             },
@@ -2259,6 +2668,7 @@ const Compiler = struct {
             .persist = self.persist,
             .enclosing = self,
             .durable_names = self.durable_names,
+            .module_env = self.module_env,
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
@@ -2305,6 +2715,9 @@ const Compiler = struct {
             .persist = self.persist,
             .enclosing = self,
             .durable_names = self.durable_names,
+            // Inherited so the module-only protections (const/import
+            // through a capture chain) fire inside nested functions too.
+            .module_env = self.module_env,
             .in_generator = is_gen,
             .in_async = func.is_async,
         };
@@ -2385,12 +2798,15 @@ const Compiler = struct {
             },
             .switch_ => |sw| for (sw.cases) |case| try self.hoist_fn_decls(case.body, depth + 1),
             .label => |l| try self.hoist_fn_stmt(l.body.*, depth + 1),
+            .export_decl => |e| switch (e.*) {
+                .decl, .default_decl => |inner| try self.hoist_fn_stmt(inner.*, depth + 1),
+                .default_expr, .named, .named_from => {},
+            },
             // A var, an expression statement (incl. a nested function expression, its own
             // scope), a return, a throw, a break, and a continue declare no function in THIS
             // scope.
             .var_decl,
             .import_decl,
-            .export_decl,
             .expr,
             .return_,
             .throw_,
@@ -2403,6 +2819,13 @@ const Compiler = struct {
     fn emit_fn_decl(self: *Compiler, func: ast.Expr.Func, depth: u32) Error!void {
         const name = func.name.?;
         try self.compile_func(func, depth + 1); // the closure is now on the stack
+        // A module-root function writes THROUGH its predeclared slot's
+        // cell: init_cell would sever every capture and export alias.
+        if (self.module_env and self.enclosing == null and self.scope_depth == 0) {
+            const slot = self.resolve_local(name).?;
+            try self.emit(if (self.local_boxed.items[slot]) .store_cell else .store_local, slot);
+            return;
+        }
         // A top-level declaration is a global (so it persists across REPL lines and is the
         // common path the function-bearing run takes); inside a function it is a frame local.
         if (self.enclosing == null and !self.top_level_locals) {
@@ -2462,6 +2885,71 @@ pub fn compile(
     try compiler.emit(.halt, 0);
     assert(compiler.code.items.len > 0);
     return try compiler.finish();
+}
+
+pub const ModuleOut = struct { chunk: bc.Chunk, meta: module.Meta };
+
+/// Every module top-level binding is a frame local (imports and exports
+/// ride cells; nothing touches the globals registry); Meta tells the
+/// linker which slots to seed. `arena` is the durable Program arena.
+pub fn compile_module(
+    arena: std.mem.Allocator,
+    stmts: []const ast.Stmt,
+    atoms: *atom.AtomTable,
+    persist: std.mem.Allocator,
+) Error!ModuleOut {
+    const plan = try module_prepass(arena, stmts);
+    assert(plan.import_count <= plan.names.len);
+    var compiler = Compiler{
+        .arena = arena,
+        .atoms = atoms,
+        .persist = persist,
+        .durable_names = true, // a module chunk always outlives its parse
+        .top_level_locals = false,
+        .module_env = true,
+        .boxed_names = plan.boxed, // set before any declare_local
+    };
+    const stmt_count: u32 = @intCast(stmts.len);
+    const code_cap = @min(stmt_count * 8 + 8, limits.code_len_max);
+    try compiler.code.ensureTotalCapacityPrecise(arena, code_cap);
+    const const_cap = @min(stmt_count * 4 + 4, limits.const_pool_max);
+    const local_cap = @min(stmt_count + 4, limits.local_slot_max);
+    try compiler.constants.ensureTotalCapacityPrecise(arena, const_cap);
+    try compiler.locals.ensureTotalCapacityPrecise(arena, local_cap);
+
+    // Every binding declares up front so hoisted function bodies resolve
+    // siblings as locals (a miss silently falls through to a global load).
+    for (plan.names, 0..) |name, i| {
+        const slot = try compiler.declare_local(name, plan.is_const[i]);
+        assert(slot == i);
+        compiler.local_import.items[slot] = i < plan.import_count;
+        compiler.local_tdz.items[slot] = plan.is_lexical[i];
+    }
+    // Boxed non-seeded slots need their cells before any hoisted closure
+    // captures them; seeded slots get theirs from the engine.
+    var seeded = [_]bool{false} ** limits.local_slot_max;
+    for (plan.meta.export_bindings) |b| seeded[b.local_slot] = true;
+    var i: u32 = 0;
+    while (i < plan.import_count) : (i += 1) seeded[i] = true;
+    for (plan.names, 0..) |_, slot| {
+        if (compiler.local_boxed.items[slot] and !seeded[slot]) {
+            try compiler.emit(.push_undef, 0);
+            try compiler.emit(.init_cell, @intCast(slot));
+        }
+    }
+
+    if (stmts.len == 0) {
+        try compiler.emit(.push_undef, 0);
+    } else {
+        try compiler.hoist_fn_decls(stmts, 0);
+        for (stmts[0 .. stmts.len - 1]) |stmt| try compiler.compile_stmt(stmt, 0);
+        try compiler.emit_completion(stmts[stmts.len - 1]);
+    }
+    try compiler.emit(.halt, 0);
+    assert(compiler.code.items.len > 0);
+    var chunk = try compiler.finish();
+    chunk.import_count = plan.import_count;
+    return .{ .chunk = chunk, .meta = plan.meta };
 }
 
 test "compile resolves a top-level var as a global, a function var as a local" {
@@ -2599,4 +3087,169 @@ test "compile while emits a conditional and a backward jump" {
         if (inst.op == .jump) saw_jump = true;
     }
     try std.testing.expect(saw_jif and saw_jump);
+}
+
+const ModuleTestOut = struct { out: ModuleOut, stmts: []const ast.Stmt };
+
+fn compile_module_for_test(a: std.mem.Allocator, src: []const u8) !ModuleTestOut {
+    const lexer = @import("lexer.zig");
+    const parser = @import("parser.zig");
+    var diag: lexer.Diagnostic = .{};
+    const tokens = try lexer.tokenize(a, src);
+    const stmts = try parser.parse_module_diag(a, tokens, &diag);
+    var atoms: atom.AtomTable = .{}; // arena-backed: freed with the arena
+    return .{ .out = try compile_module(a, stmts, &atoms, a), .stmts = stmts };
+}
+
+test "compile_module: slot plan and meta cover every import and export form" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try compile_module_for_test(a,
+        \\import d, { a as b } from './x'; import * as ns from './y';
+        \\export let n = 1; export function f() { return n; } var v = 2;
+        \\export { v as w }; export default v + 1;
+        \\export { d2 as d3 } from './z';
+    );
+    const meta = r.out.meta;
+    try std.testing.expectEqual(@as(u32, 3), r.out.chunk.import_count);
+    try std.testing.expectEqual(@as(usize, 3), meta.requests.len);
+    try std.testing.expectEqualStrings("./x", meta.requests[0]);
+    try std.testing.expectEqualStrings("./z", meta.requests[2]);
+    // Meta strings are deep copies, never aliases of parser memory.
+    try std.testing.expect(meta.requests[0].ptr != r.stmts[0].import_decl.specifier.ptr);
+    try std.testing.expectEqual(@as(usize, 3), meta.imports.len);
+    try std.testing.expectEqual(module.ImportKind.default_, meta.imports[0].kind);
+    try std.testing.expectEqualStrings("default", meta.imports[0].export_name);
+    try std.testing.expectEqualStrings("a", meta.imports[1].export_name);
+    try std.testing.expectEqual(@as(u32, 1), meta.imports[1].local_slot);
+    try std.testing.expectEqual(module.ImportKind.namespace, meta.imports[2].kind);
+    try std.testing.expectEqual(@as(usize, 4), meta.export_bindings.len);
+    var default_names: usize = 0;
+    var w_seen = false;
+    for (meta.export_bindings) |bind| {
+        for (bind.names) |name| {
+            if (std.mem.eql(u8, name, "default")) default_names += 1;
+            if (std.mem.eql(u8, name, "w")) w_seen = true;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), default_names);
+    try std.testing.expect(w_seen);
+    try std.testing.expectEqual(@as(usize, 1), meta.re_exports.len);
+    try std.testing.expectEqual(@as(u32, 2), meta.re_exports[0].request);
+    try std.testing.expectEqualStrings("d2", meta.re_exports[0].source_name);
+    try std.testing.expectEqualStrings("d3", meta.re_exports[0].export_name);
+}
+
+test "compile_module: seeded slots never re-cell; captured locals prologue-cell once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try compile_module_for_test(a,
+        \\export function f() { return helper() + n; }
+        \\function helper() { return 1; } let n = 3;
+    );
+    // f is exported (seeded); helper and n are captured but not exported,
+    // so each gets exactly one prologue init_cell and f gets none.
+    var seeded = [_]bool{false} ** limits.local_slot_max;
+    for (r.out.meta.export_bindings) |bind| seeded[bind.local_slot] = true;
+    var init_cells: usize = 0;
+    for (r.out.chunk.code) |inst| {
+        if (inst.op == .make_cell) return error.TestUnexpectedResult;
+        if (inst.op == .init_cell) {
+            try std.testing.expect(!seeded[inst.operand]);
+            init_cells += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), init_cells);
+}
+
+fn chunk_loads_global(chunk: *const bc.Chunk, name: []const u8) bool {
+    for (chunk.code) |inst| {
+        if (inst.op == .load_global or inst.op == .load_global_or_undef) {
+            if (std.mem.eql(u8, chunk.constants[inst.operand].bytes, name)) return true;
+        }
+    }
+    for (chunk.protos) |proto| {
+        if (chunk_loads_global(&proto.chunk, name)) return true;
+    }
+    return false;
+}
+
+test "compile_module: sibling functions resolve as locals, scripts as globals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lexer = @import("lexer.zig");
+    const parser = @import("parser.zig");
+    const r = try compile_module_for_test(a,
+        \\export function f() { return helper(); }
+        \\function helper() { return 1; }
+    );
+    try std.testing.expect(!chunk_loads_global(&r.out.chunk, "helper"));
+    // The script twin goes late-bound through a global - the module slot
+    // plan is what makes the sibling a local.
+    var diag: lexer.Diagnostic = .{};
+    const tokens = try lexer.tokenize(
+        a,
+        "function f() { return helper(); } function helper() { return 1; }",
+    );
+    const script = try parser.parse_diag(a, tokens, &diag);
+    var atoms: atom.AtomTable = .{};
+    const chunk = try compile(a, script, false, false, &atoms, a);
+    try std.testing.expect(chunk_loads_global(&chunk, "helper"));
+}
+
+test "compile_module: the loud module errors fire on both write paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { src: []const u8, err: anyerror }{
+        .{ .src = "import { a } from 'x'; var a = 1;", .err = error.DuplicateModuleBinding },
+        .{
+            .src = "import { a } from 'x'; import { b as a } from 'y';",
+            .err = error.DuplicateModuleBinding,
+        },
+        .{ .src = "export { ghost };", .err = error.UnknownExportLocal },
+        .{ .src = "import { a } from 'x'; a = 1;", .err = error.AssignToImport },
+        .{ .src = "import { a } from 'x'; a++;", .err = error.AssignToImport },
+        .{ .src = "import { a } from 'x'; function g() { a = 1; }", .err = error.AssignToImport },
+        .{ .src = "export const c = 1; c = 2;", .err = error.AssignToConst },
+        .{ .src = "export const c = 1; function g() { c = 2; }", .err = error.AssignToConst },
+        .{ .src = "n; export let n = 1;", .err = error.UseBeforeDeclaration },
+    };
+    for (cases) |case| {
+        try std.testing.expectError(case.err, compile_module_for_test(a, case.src));
+    }
+}
+
+test "compile_module: module AST through the script compiler stays loud" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const decl = ast.Stmt.ImportDecl{
+        .specifier = "x",
+        .default_name = null,
+        .namespace_name = null,
+        .named = &.{},
+    };
+    const stmts = [_]ast.Stmt{.{ .import_decl = &decl }};
+    var atoms: atom.AtomTable = .{};
+    try std.testing.expectError(error.Unimplemented, compile(a, &stmts, false, false, &atoms, a));
+}
+
+test "compile_module: exporting an import is an alias binding, never a second cell" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try compile_module_for_test(a, "import { a } from 'x'; export { a as b };");
+    try std.testing.expectEqual(@as(u32, 1), r.out.chunk.import_count);
+    try std.testing.expectEqual(@as(usize, 1), r.out.meta.export_bindings.len);
+    const bind = r.out.meta.export_bindings[0];
+    try std.testing.expect(bind.local_slot < r.out.chunk.import_count);
+    try std.testing.expectEqual(@as(usize, 1), bind.names.len);
+    try std.testing.expectEqualStrings("b", bind.names[0]);
+    for (r.out.chunk.code) |inst| {
+        try std.testing.expect(inst.op != .init_cell and inst.op != .make_cell);
+    }
 }

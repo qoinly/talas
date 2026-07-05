@@ -330,6 +330,11 @@ pub const Chunk = struct {
     constants: []const Constant,
     protos: []const FnProto,
     local_count: u32,
+    // Leading local slots the ENGINE seeds with module cells before the
+    // first instruction (imports; exported bindings ride cells too and
+    // seed by slot). The compiler never emits init_cell for a seeded
+    // slot. Zero for every non-module chunk.
+    import_count: u32 = 0,
     // The register backend's parallel code stream and frame-window size. The stack
     // backend leaves these at their defaults (it reads `code`/`local_count` and never
     // touches `reg_code`); a register chunk leaves `code` empty and carries its program

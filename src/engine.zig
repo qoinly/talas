@@ -766,6 +766,8 @@ fn error_what(e: RunError) []const u8 {
         error.ModuleSyntaxNested => "import and export live at the top level of a module",
         error.DuplicateExport => "duplicate export name",
         error.DuplicateModuleBinding => "a module binding is declared twice",
+        error.AssignToImport => "cannot assign to an imported binding",
+        error.UnknownExportLocal => "export of an undeclared binding",
         error.Unimplemented => "construct is not supported yet",
         error.CodeTooLong => "function body is too long",
         error.SourceTooLarge => "source is too large",

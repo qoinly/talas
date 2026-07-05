@@ -44,6 +44,12 @@ pub const Error = error{
     TooManyCaptures,
     TooManyAtoms,
     AssignToConst,
+    // Module compiles: raised by the shared pre-pass and the mirrored
+    // module arms so both backends reject byte-identically.
+    AssignToImport,
+    UnknownExportLocal,
+    DuplicateModuleBinding,
+    DuplicateExport,
     // A read of a `let`/`const` binding textually before its declaration in
     // the same scope (the compile-time face of the spec's TDZ).
     UseBeforeDeclaration,
@@ -77,7 +83,14 @@ const CaptureSrc = union(enum) { local: u32, capture: u32 };
 // One capture slot of a function. `is_cell` records whether the source is a shared heap cell (a
 // captured-and-assigned binding), so the body emits the cell-deref load/store. Mirrors
 // compiler.zig's Capture.
-const Capture = struct { src: CaptureSrc, is_cell: bool };
+const Capture = struct {
+    src: CaptureSrc,
+    is_cell: bool,
+    // Without these a nested `function g() { imported = 1; }` would
+    // mutate the exporter's live cell graph-wide with no error.
+    from_import: bool = false,
+    from_const: bool = false,
+};
 
 // The slot-reservation key for a BARE `catch {}` (no binding). The unwind always delivers the
 // thrown value into a register, so a bare catch still needs a slot; this leading-space name can
@@ -210,6 +223,12 @@ const RegCompiler = struct {
     // The names the boxing pre-pass marked for a cell (set once at function entry, before any
     // local is reserved); declare_local consults it to set local_boxed.
     boxed_names: []const []const u8 = &.{},
+    // Module compile mode: top-level bindings are cell-backed pinned
+    // registers and nothing resolves to Engine.globals except undeclared
+    // names (builtins). False keeps every script path untouched.
+    module_env: bool = false,
+    // Parallel to `locals`: the slot binds a read-only import.
+    local_import: std.ArrayList(bool) = .empty,
     // Parallel to `locals`: whether each slot is VISIBLE to name resolution. Params start
     // visible; a var slot the entry pre-scan reserves starts invisible and is flipped visible
     // at its own declaration, so a use BEFORE the declaration resolves past it to a global -
@@ -409,13 +428,18 @@ const RegCompiler = struct {
         return false;
     }
 
-    fn add_capture(self: *RegCompiler, src: CaptureSrc, is_cell: bool) Error!u32 {
-        for (self.captures.items, 0..) |cap, i| {
-            if (std.meta.eql(cap.src, src)) return @intCast(i);
+    fn add_capture(self: *RegCompiler, cap: Capture) Error!u32 {
+        for (self.captures.items, 0..) |existing, i| {
+            if (std.meta.eql(existing.src, cap.src)) {
+                assert(existing.is_cell == cap.is_cell); // flags are src-deterministic
+                assert(existing.from_import == cap.from_import);
+                assert(existing.from_const == cap.from_const);
+                return @intCast(i);
+            }
         }
         if (self.captures.items.len >= limits.capture_max) return error.TooManyCaptures;
         const index: u32 = @intCast(self.captures.items.len);
-        try self.captures.append(self.arena, .{ .src = src, .is_cell = is_cell });
+        try self.captures.append(self.arena, cap);
         return index;
     }
 
@@ -508,11 +532,13 @@ const RegCompiler = struct {
         try self.local_boxed.append(self.arena, self.is_boxed_name(name));
         try self.local_dead.append(self.arena, false);
         try self.local_tdz.append(self.arena, false);
+        try self.local_import.append(self.arena, false);
         assert(self.local_const.items.len == self.locals.items.len);
         assert(self.local_visible.items.len == self.locals.items.len);
         assert(self.local_boxed.items.len == self.locals.items.len);
         assert(self.local_dead.items.len == self.locals.items.len);
         assert(self.local_tdz.items.len == self.locals.items.len);
+        assert(self.local_import.items.len == self.locals.items.len);
         return slot;
     }
 
@@ -694,7 +720,13 @@ const RegCompiler = struct {
                 try self.prescan_vars_in(case.body, depth + 1, in_block);
             },
             .label => |l| try self.prescan_stmt(l.body.*, depth + 1, in_block),
-            .import_decl, .export_decl => return error.Unimplemented,
+            .import_decl => {},
+            .export_decl => |e| switch (e.*) {
+                .decl, .default_decl => |inner| {
+                    try self.prescan_stmt(inner.*, depth + 1, in_block);
+                },
+                .default_expr, .named, .named_from => {},
+            },
             // An expression statement (including a nested function body, its own scope), a
             // return, a throw, a break, and a continue declare no slot in THIS scope.
             .expr, .return_, .throw_, .break_, .continue_ => {},
@@ -808,11 +840,17 @@ const RegCompiler = struct {
     fn capture_upvalue(self: *RegCompiler, name: []const u8) Error!?u32 {
         const enc = self.enclosing orelse return null;
         if (enc.resolve_local(name)) |slot| {
-            return try self.add_capture(.{ .local = slot }, enc.local_boxed.items[slot]);
+            return try self.add_capture(.{
+                .src = .{ .local = slot },
+                .is_cell = enc.local_boxed.items[slot],
+                .from_import = enc.local_import.items[slot],
+                .from_const = enc.local_const.items[slot],
+            });
         }
         if (try enc.capture_upvalue(name)) |enc_cap| {
-            const is_cell = enc.captures.items[enc_cap].is_cell;
-            return try self.add_capture(.{ .capture = enc_cap }, is_cell);
+            var cap = enc.captures.items[enc_cap];
+            cap.src = .{ .capture = enc_cap };
+            return try self.add_capture(cap);
         }
         return null;
     }
@@ -1581,6 +1619,7 @@ const RegCompiler = struct {
         assert(a.name.len > 0);
         switch (try self.resolve(a.name)) {
             .local => |slot| {
+                if (self.local_import.items[slot]) return error.AssignToImport;
                 if (self.local_const.items[slot]) return error.AssignToConst;
                 if (self.local_boxed.items[slot]) {
                     // A boxed local mutates its shared cell: compute the value into a temp, store
@@ -1600,6 +1639,11 @@ const RegCompiler = struct {
             // declaring frame. A by-value capture (never boxed) stays an illegal target.
             .capture => |idx| {
                 if (!self.capture_is_cell(idx)) return error.AssignToNonLocal;
+                if (self.captures.items[idx].from_import) return error.AssignToImport;
+                // Scripts accept this write (const-ness does not survive
+                // a script capture chain); only modules are stricter.
+                if (self.module_env and self.captures.items[idx].from_const)
+                    return error.AssignToConst;
                 const save = self.free_reg;
                 const t = try self.reserve_reg();
                 try self.compile_expr_to(a.value, t, depth + 1);
@@ -1629,6 +1673,7 @@ const RegCompiler = struct {
         const delta: f64 = if (u.inc) -1 else 1; // x = x - delta (ToNumber-coercing, like `-`)
         switch (try self.resolve(u.target)) {
             .local => |slot| {
+                if (self.local_import.items[slot]) return error.AssignToImport;
                 if (self.local_const.items[slot]) return error.AssignToConst;
                 if (self.local_boxed.items[slot]) {
                     // A boxed local: deref the cell into a scratch, step it, and store it back.
@@ -1668,6 +1713,9 @@ const RegCompiler = struct {
             // ++/-- on a captured-and-assigned binding mutates the shared cell.
             .capture => |idx| {
                 if (!self.capture_is_cell(idx)) return error.AssignToNonLocal;
+                if (self.captures.items[idx].from_import) return error.AssignToImport;
+                if (self.module_env and self.captures.items[idx].from_const)
+                    return error.AssignToConst;
                 const save = self.free_reg;
                 if (dst) |dd| {
                     if (dd == self.free_reg) _ = try self.reserve_reg();
@@ -1868,6 +1916,7 @@ const RegCompiler = struct {
             .persist = self.persist,
             .enclosing = self,
             .durable_names = self.durable_names,
+            .module_env = self.module_env,
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
@@ -1926,6 +1975,9 @@ const RegCompiler = struct {
             .persist = self.persist,
             .enclosing = self,
             .durable_names = self.durable_names,
+            // Inherited so the module-only protections (const/import
+            // through a capture chain) fire inside nested functions too.
+            .module_env = self.module_env,
             .in_generator = is_gen,
             .in_async = func.is_async,
             // The coroutine split base: params occupy reg [0, param_count), the saved_locals
@@ -2014,9 +2066,12 @@ const RegCompiler = struct {
             },
             .switch_ => |sw| for (sw.cases) |case| try self.hoist_fn_decls(case.body, depth + 1),
             .label => |l| try self.hoist_fn_stmt(l.body.*, depth + 1),
+            .export_decl => |e| switch (e.*) {
+                .decl, .default_decl => |inner| try self.hoist_fn_stmt(inner.*, depth + 1),
+                .default_expr, .named, .named_from => {},
+            },
             .var_decl,
             .import_decl,
-            .export_decl,
             .expr,
             .return_,
             .throw_,
@@ -2028,6 +2083,22 @@ const RegCompiler = struct {
 
     fn emit_fn_decl(self: *RegCompiler, func: ast.Expr.Func, depth: u32) Error!void {
         const name = func.name.?;
+        // A module-root function writes THROUGH its predeclared slot's
+        // cell: r_init_cell would sever every capture and export alias.
+        if (self.module_env and self.enclosing == null and self.scope_depth == 0) {
+            const slot = self.find_local_any(name).?;
+            assert(self.local_visible.items[slot]);
+            if (self.local_boxed.items[slot]) {
+                const save = self.free_reg;
+                const t = try self.reserve_reg();
+                try self.compile_func(func, t, depth + 1);
+                try self.emit(.r_store_cell, slot, t, 0);
+                self.free_to(save);
+            } else {
+                try self.compile_func(func, slot, depth + 1);
+            }
+            return;
+        }
         // A top-level declaration is a global (the common path the function-bearing run takes);
         // inside a function it is the pre-reserved (visible) frame slot.
         if (self.enclosing == null and !self.top_level_locals) {
@@ -2111,13 +2182,24 @@ const RegCompiler = struct {
         switch (stmt) {
             .var_decl => |decl| try self.compile_var_decl(decl, depth),
             .expr => |expr| try self.compile_discard(expr, depth + 1),
-            .import_decl => {
-                // module declarations compile only after module compilation is implemented.
-                return error.Unimplemented;
-            },
-            .export_decl => {
-                // module declarations compile only after module compilation is implemented.
-                return error.Unimplemented;
+            // The engine seeds import slots before the first instruction;
+            // outside module_env reaching these arms is a bug - stay loud.
+            .import_decl => if (!self.module_env) return error.Unimplemented,
+            .export_decl => |e| {
+                if (!self.module_env) return error.Unimplemented;
+                switch (e.*) {
+                    .decl, .default_decl => |inner| try self.compile_stmt(inner.*, depth + 1),
+                    .default_expr => |expr| {
+                        const slot = self.find_local_any(box_pass.default_export_name).?;
+                        assert(self.local_boxed.items[slot]);
+                        const save = self.free_reg;
+                        const t = try self.reserve_reg();
+                        try self.compile_expr_to(expr, t, depth + 1);
+                        try self.emit(.r_store_cell, slot, t, 0);
+                        self.free_to(save);
+                    },
+                    .named, .named_from => {}, // meta-only; no code
+                }
             },
             .block => |b| {
                 // A lowering wrapper (scoped=false) is scope-transparent: its
@@ -2496,8 +2578,10 @@ const RegCompiler = struct {
         }
         // A top-level `var` is a GLOBAL when the run keeps top-level globals (a closure-
         // bearing run); a script run with no functions makes it a pinned frame LOCAL. Inside
-        // a function it is always a frame local.
-        if (self.enclosing == null and !self.top_level_locals and !decl.is_synthetic) {
+        // a function it is always a frame local. A module root never routes here.
+        if (self.enclosing == null and !self.top_level_locals and !self.module_env and
+            !decl.is_synthetic)
+        {
             if (decl.is_const) try self.const_globals.append(self.arena, decl.name);
             if (decl.value == null and decl.is_var) return;
             const t = try self.reserve_reg();
@@ -2523,10 +2607,12 @@ const RegCompiler = struct {
         const slot = self.find_local_any(decl.name) orelse return error.Unimplemented;
         assert(slot < self.local_count());
         assert(self.free_reg >= self.local_count()); // stmt_reset put the watermark above the vars
+        // A store here would clobber a prior `x = 5;` write - and on a
+        // seeded module slot, the cell importers share.
         if (decl.value == null and
             decl.is_var and
             self.enclosing == null and
-            self.top_level_locals)
+            (self.top_level_locals or self.module_env))
         {
             // Redeclaring a const binding must never strip its const-ness
             // (`const c; var c; c = 2` stays an error).
@@ -2547,7 +2633,11 @@ const RegCompiler = struct {
             } else {
                 try self.emit(.r_undef, t, 0, 0);
             }
-            try self.emit(.r_init_cell, slot, t, 0);
+            // A module root writes THROUGH its cell (r_init_cell severs
+            // captures); elsewhere a boxed var re-cells so a loop
+            // re-entry gets a fresh binding.
+            const module_root = self.module_env and self.enclosing == null;
+            try self.emit(if (module_root) .r_store_cell else .r_init_cell, slot, t, 0);
             self.free_to(save);
         } else if (decl.value) |expr| {
             try self.compile_expr_to(expr, slot, depth + 1);
@@ -2741,11 +2831,13 @@ const RegCompiler = struct {
                     try self.emit(.r_undef, t, 0, 0);
                     return t;
                 }
-                // Re-load the just-declared binding the SAME way compile_stmt stored it: a
-                // script-mode top-level local, else the global.
+                // Re-load the binding the same way compile_stmt stored it;
+                // a boxed slot derefs (r_mov would surface the CELL).
                 const t = try self.reserve_reg();
-                if (self.top_level_locals or decl.is_synthetic) {
-                    try self.emit(.r_mov, t, self.resolve_local(decl.name).?, 0);
+                if (self.top_level_locals or decl.is_synthetic or self.module_env) {
+                    const slot = self.resolve_local(decl.name).?;
+                    const boxed = self.module_env and self.local_boxed.items[slot];
+                    try self.emit(if (boxed) .r_load_cell else .r_mov, t, slot, 0);
                 } else {
                     const c = try self.add_constant(.{ .bytes = decl.name });
                     try self.emit(self.load_global_op(decl.name), t, c, 0);
@@ -2850,6 +2942,76 @@ pub fn compile(
     return try compiler.finish();
 }
 
+/// The register twin of compiler.zig's compile_module: the shared plan
+/// makes both backends' slot numbering identical by construction.
+pub fn compile_module(
+    arena: std.mem.Allocator,
+    stmts: []const ast.Stmt,
+    atoms: *atom.AtomTable,
+    persist: std.mem.Allocator,
+) Error!box_pass.ModuleOut {
+    const plan = try box_pass.module_prepass(arena, stmts);
+    assert(plan.import_count <= plan.names.len);
+    var compiler = RegCompiler{
+        .arena = arena,
+        .atoms = atoms,
+        .persist = persist,
+        .durable_names = true, // a module chunk always outlives its parse
+        .top_level_locals = false,
+        .module_env = true,
+        .boxed_names = plan.boxed, // set before any declare_local
+    };
+    const stmt_count: u32 = @intCast(stmts.len);
+    const code_cap = @min(stmt_count * 8 + 8, limits.code_len_max);
+    try compiler.code.ensureTotalCapacityPrecise(arena, code_cap);
+    const const_cap = @min(stmt_count * 4 + 4, limits.const_pool_max);
+    const local_cap = @min(stmt_count + 4, limits.local_slot_max);
+    try compiler.constants.ensureTotalCapacityPrecise(arena, const_cap);
+    try compiler.locals.ensureTotalCapacityPrecise(arena, local_cap);
+
+    // Every binding declares and pins BEFORE any temp: the declare index
+    // IS the register the engine seeds.
+    for (plan.names, 0..) |name, i| {
+        const slot = try compiler.declare_local(name, plan.is_const[i], true);
+        const r = try compiler.reserve_reg();
+        assert(slot == i);
+        assert(r == slot);
+        compiler.local_import.items[slot] = i < plan.import_count;
+        compiler.local_tdz.items[slot] = plan.is_lexical[i];
+    }
+    // Catch bindings and destructuring temps still need reserved slots;
+    // the plan slots dedup via find_local_any.
+    try compiler.prescan_vars(stmts, 0);
+    // Boxed non-seeded slots need their cells before any hoisted closure
+    // captures them; seeded slots get theirs from the engine.
+    var seeded = [_]bool{false} ** limits.local_slot_max;
+    for (plan.meta.export_bindings) |b| seeded[b.local_slot] = true;
+    var i: u32 = 0;
+    while (i < plan.import_count) : (i += 1) seeded[i] = true;
+    for (plan.names, 0..) |_, slot| {
+        if (compiler.local_boxed.items[slot] and !seeded[slot]) {
+            const r: u32 = @intCast(slot);
+            try compiler.emit(.r_undef, r, 0, 0);
+            try compiler.emit(.r_init_cell, r, r, 0);
+        }
+    }
+
+    if (stmts.len == 0) {
+        const t = try compiler.reserve_reg();
+        try compiler.emit(.r_undef, t, 0, 0);
+        try compiler.emit(.r_halt, 0, t, 0);
+    } else {
+        try compiler.hoist_fn_decls(stmts, 0);
+        for (stmts[0 .. stmts.len - 1]) |stmt| try compiler.compile_stmt(stmt, 0);
+        const completion = try compiler.emit_completion(stmts[stmts.len - 1]);
+        try compiler.emit(.r_halt, 0, completion, 0);
+    }
+    assert(compiler.code.items.len > 0);
+    var chunk = try compiler.finish();
+    chunk.import_count = plan.import_count;
+    return .{ .chunk = chunk, .meta = plan.meta };
+}
+
 test "compiler_reg: a top-level var pins a local register and r_halt reads the completion" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2903,4 +3065,107 @@ test "compiler_reg: a top-level var as a global emits r_store_global; an arrow m
         if (inst.op == .r_make_closure) saw_make_closure = true;
     }
     try std.testing.expect(saw_store_global and saw_make_closure);
+}
+
+fn compile_module_for_test(a: std.mem.Allocator, src: []const u8) !box_pass.ModuleOut {
+    const lexer = @import("lexer.zig");
+    const parser = @import("parser.zig");
+    var diag: lexer.Diagnostic = .{};
+    const tokens = try lexer.tokenize(a, src);
+    const stmts = try parser.parse_module_diag(a, tokens, &diag);
+    var atoms: atom.AtomTable = .{}; // arena-backed: freed with the arena
+    return compile_module(a, stmts, &atoms, a);
+}
+
+fn reg_chunk_loads_global(chunk: *const bc.Chunk, name: []const u8) bool {
+    for (chunk.reg_code) |inst| {
+        if (inst.op == .r_load_global or inst.op == .r_load_global_or_undef) {
+            if (std.mem.eql(u8, chunk.constants[inst.a].bytes, name)) return true;
+        }
+    }
+    for (chunk.protos) |proto| {
+        if (reg_chunk_loads_global(&proto.chunk, name)) return true;
+    }
+    return false;
+}
+
+test "compiler_reg module: slot plan matches the stack backend by construction" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try compile_module_for_test(a,
+        \\import d, { a as b } from './x'; import * as ns from './y';
+        \\export let n = 1; export function f() { return n; } var v = 2;
+        \\export { v as w }; export default v + 1;
+        \\export { d2 as d3 } from './z';
+    );
+    try std.testing.expectEqual(@as(u32, 3), out.chunk.import_count);
+    try std.testing.expectEqual(@as(usize, 3), out.meta.requests.len);
+    try std.testing.expectEqual(@as(usize, 3), out.meta.imports.len);
+    try std.testing.expectEqual(@as(usize, 4), out.meta.export_bindings.len);
+    try std.testing.expectEqual(@as(usize, 1), out.meta.re_exports.len);
+    try std.testing.expectEqual(@as(u32, 1), out.meta.imports[1].local_slot);
+    try std.testing.expect(out.chunk.local_count >= out.meta.export_bindings.len);
+}
+
+test "compiler_reg module: seeded slots never re-cell; captured locals cell once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try compile_module_for_test(a,
+        \\export function f() { return helper() + n; }
+        \\function helper() { return 1; } let n = 3;
+    );
+    var seeded = [_]bool{false} ** limits.local_slot_max;
+    for (out.meta.export_bindings) |bind| seeded[bind.local_slot] = true;
+    var init_cells: usize = 0;
+    for (out.chunk.reg_code) |inst| {
+        if (inst.op == .r_make_cell) return error.TestUnexpectedResult;
+        if (inst.op == .r_init_cell) {
+            try std.testing.expect(!seeded[inst.dst]);
+            init_cells += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), init_cells);
+}
+
+test "compiler_reg module: sibling functions resolve as locals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try compile_module_for_test(a,
+        \\export function f() { return helper(); }
+        \\function helper() { return 1; }
+    );
+    try std.testing.expect(!reg_chunk_loads_global(&out.chunk, "helper"));
+}
+
+test "compiler_reg module: the loud module errors mirror the stack backend" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { src: []const u8, err: anyerror }{
+        .{ .src = "import { a } from 'x'; var a = 1;", .err = error.DuplicateModuleBinding },
+        .{ .src = "export { ghost };", .err = error.UnknownExportLocal },
+        .{ .src = "import { a } from 'x'; a = 1;", .err = error.AssignToImport },
+        .{ .src = "import { a } from 'x'; function g() { a = 1; }", .err = error.AssignToImport },
+        .{ .src = "export const c = 1; function g() { c = 2; }", .err = error.AssignToConst },
+        .{ .src = "n; export let n = 1;", .err = error.UseBeforeDeclaration },
+    };
+    for (cases) |case| {
+        try std.testing.expectError(case.err, compile_module_for_test(a, case.src));
+    }
+}
+
+test "compiler_reg module: exporting an import stays an alias binding" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try compile_module_for_test(a, "import { a } from 'x'; export { a as b };");
+    try std.testing.expectEqual(@as(u32, 1), out.chunk.import_count);
+    const bind = out.meta.export_bindings[0];
+    try std.testing.expect(bind.local_slot < out.chunk.import_count);
+    for (out.chunk.reg_code) |inst| {
+        try std.testing.expect(inst.op != .r_init_cell and inst.op != .r_make_cell);
+    }
 }
