@@ -42,6 +42,7 @@ const ErrClass = enum {
     type_err, // TypeError at runtime
     not_callable, // called a non-callable (a TypeError in JS terms)
     resource, // a runtime resource bound (fuel, stack, object/shape counts)
+    resolution, // the module graph could not be linked
     too_large, // source exceeded the engine's 64 KiB cap - could not tokenize
     oom, // out of memory (front-end or runtime; rare)
     other, // anything else (e.g. pending jobs)
@@ -83,7 +84,15 @@ fn class_of(err: ?anyerror) ErrClass {
         error.AwaitOutsideAsync,
         error.CodeTooLong,
         error.TooManyAtoms,
+        error.AssignToImport,
+        error.UnknownExportLocal,
         => .compile,
+        error.NoModuleResolver,
+        error.ModuleResolution,
+        error.UnknownExport,
+        error.TooManyModules,
+        error.ModuleGraphTooDeep,
+        => .resolution,
         error.ReferenceError => .reference,
         error.TypeError => .type_err,
         error.NotCallable => .not_callable,
@@ -113,6 +122,7 @@ fn class_label(c: ErrClass) []const u8 {
         .type_err => "TypeError",
         .not_callable => "TypeError(not-callable)",
         .resource => "resource-limit",
+        .resolution => "module-resolution",
         .too_large => "source-too-large",
         .oom => "out-of-memory",
         .other => "other",
@@ -149,6 +159,51 @@ fn is_parse_phase_reject(err: ?anyerror) bool {
         error.ModuleSyntaxNested,
         error.DuplicateExport,
         error.DuplicateModuleBinding,
+        => true,
+        else => false,
+    };
+}
+
+fn is_module_parse_reject(err: ?anyerror) bool {
+    const e = err orelse return false;
+    return switch (e) {
+        error.UnexpectedChar,
+        error.UnexpectedToken,
+        error.UnexpectedEof,
+        error.TooManyTokens,
+        error.TooManyNodes,
+        error.NestingTooDeep,
+        error.CodeTooLong,
+        error.SourceTooLarge,
+        error.DynamicImportUnsupported,
+        error.ImportMetaUnsupported,
+        error.ExportStarUnsupported,
+        error.ModuleOnlySyntax,
+        error.ModuleSyntaxNested,
+        error.DuplicateExport,
+        error.DuplicateModuleBinding,
+        error.UnknownExportLocal,
+        error.AssignToImport,
+        error.AssignToConst,
+        error.UseBeforeDeclaration,
+        error.ReturnOutsideFunction,
+        error.YieldOutsideGenerator,
+        error.AwaitOutsideAsync,
+        error.AssignToNonLocal,
+        => true,
+        else => false,
+    };
+}
+
+fn is_resolution_reject(err: ?anyerror) bool {
+    const e = err orelse return false;
+    return switch (e) {
+        error.NoModuleResolver,
+        error.ModuleResolution,
+        error.UnknownExport,
+        error.TooManyModules,
+        error.ModuleGraphTooDeep,
+        error.SourceTooLarge,
         => true,
         else => false,
     };
@@ -515,15 +570,16 @@ const Stats = struct {
     total: u64 = 0,
     pass_positive: u64 = 0,
     pass_neg_parse: u64 = 0,
+    pass_neg_resolution: u64 = 0,
     pass_neg_runtime: u64 = 0,
     fail_positive: u64 = 0,
     fail_neg_parse: u64 = 0,
+    fail_neg_resolution: u64 = 0,
     fail_neg_runtime: u64 = 0,
     skip_harness: u64 = 0,
     skip_body_syntax: u64 = 0,
     skip_too_large: u64 = 0,
     skip_compile: u64 = 0,
-    skip_module: u64 = 0,
     skip_async: u64 = 0,
     skip_include: u64 = 0,
 
@@ -535,14 +591,16 @@ const Stats = struct {
     fail_features: Counter = .{},
 
     fn passed(self: *const Stats) u64 {
-        return self.pass_positive + self.pass_neg_parse + self.pass_neg_runtime;
+        return self.pass_positive + self.pass_neg_parse +
+            self.pass_neg_resolution + self.pass_neg_runtime;
     }
     fn failed(self: *const Stats) u64 {
-        return self.fail_positive + self.fail_neg_parse + self.fail_neg_runtime;
+        return self.fail_positive + self.fail_neg_parse +
+            self.fail_neg_resolution + self.fail_neg_runtime;
     }
     fn skipped(self: *const Stats) u64 {
         return self.skip_harness + self.skip_body_syntax + self.skip_too_large +
-            self.skip_compile + self.skip_module + self.skip_async + self.skip_include;
+            self.skip_compile + self.skip_async + self.skip_include;
     }
 };
 
@@ -554,6 +612,157 @@ const Stats = struct {
 // error, the byte offset in `src` the engine reported (ground truth for the
 // offending construct). `pos` is null for a non-syntax error or a clean run.
 const RunOut = struct { err: ?anyerror, pos: ?usize };
+
+const ModuleFiles = struct {
+    io: std.Io,
+    arena: std.mem.Allocator,
+    test_dir: std.Io.Dir,
+    entry_key: []const u8,
+    entry_source: []const u8,
+    serve_deps: bool,
+
+    fn resolve(
+        ctx: *anyopaque,
+        spec: []const u8,
+        referrer: []const u8,
+    ) ?talas.ModuleResolved {
+        const self: *ModuleFiles = @ptrCast(@alignCast(ctx));
+        if (referrer.len == 0) {
+            return .{ .key = self.entry_key, .source = self.entry_source };
+        }
+        if (!self.serve_deps) return null;
+        const key = normalize_key(self.arena, referrer, spec) orelse return null;
+        if (std.mem.eql(u8, key, self.entry_key)) {
+            return .{ .key = self.entry_key, .source = self.entry_source };
+        }
+        if (!std.mem.endsWith(u8, key, ".js")) return null;
+        const raw = self.test_dir.readFileAlloc(
+            self.io,
+            key,
+            self.arena,
+            .limited(file_read_max),
+        ) catch return null;
+        const src = strip_frontmatter(self.arena, raw) catch return null;
+        return .{ .key = key, .source = src };
+    }
+};
+
+fn normalize_key(arena: std.mem.Allocator, referrer: []const u8, spec: []const u8) ?[]u8 {
+    assert(referrer.len > 0);
+    if (spec.len == 0) return null;
+    if (!std.mem.startsWith(u8, spec, "./") and !std.mem.startsWith(u8, spec, "../")) {
+        return null;
+    }
+    var segments: std.ArrayList([]const u8) = .empty;
+    const slash = std.mem.lastIndexOfScalar(u8, referrer, '/');
+    if (slash) |end| {
+        var base = std.mem.splitScalar(u8, referrer[0..end], '/');
+        while (base.next()) |seg| if (seg.len != 0 and !std.mem.eql(u8, seg, ".")) {
+            if (std.mem.eql(u8, seg, "..")) return null;
+            segments.append(arena, seg) catch return null;
+        };
+    }
+    var parts = std.mem.splitScalar(u8, spec, '/');
+    while (parts.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (segments.items.len == 0) return null;
+            segments.items.len -= 1;
+            continue;
+        }
+        segments.append(arena, seg) catch return null;
+    }
+    var total: usize = if (segments.items.len == 0) 0 else segments.items.len - 1;
+    for (segments.items) |seg| total += seg.len;
+    if (total == 0 or total > std.fs.max_path_bytes) return null;
+    const out_path = arena.alloc(u8, total) catch return null;
+    var at: usize = 0;
+    for (segments.items, 0..) |seg, i| {
+        if (i != 0) {
+            out_path[at] = '/';
+            at += 1;
+        }
+        @memcpy(out_path[at .. at + seg.len], seg);
+        at += seg.len;
+    }
+    assert(at == out_path.len);
+    return out_path;
+}
+
+const ModuleRun = struct { prologue_err: ?anyerror, out: RunOut };
+
+fn run_module_probe(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    test_dir: std.Io.Dir,
+    entry_key: []const u8,
+    body: []const u8,
+) RunOut {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var files: ModuleFiles = .{
+        .io = io,
+        .arena = arena.allocator(),
+        .test_dir = test_dir,
+        .entry_key = entry_key,
+        .entry_source = body,
+        .serve_deps = false,
+    };
+    var engine = talas.Engine.init(gpa) catch return .{ .err = error.OutOfMemory, .pos = null };
+    defer engine.deinit();
+    engine.set_module_resolver(ModuleFiles.resolve, @ptrCast(&files));
+    engine.run_module(entry_key) catch |e| {
+        const pos = if (class_of(e) == .syntax)
+            (if (engine.err_message) |m| error_offset(m, body) else null)
+        else
+            null;
+        return .{ .err = e, .pos = pos };
+    };
+    return .{ .err = null, .pos = null };
+}
+
+fn run_module_full(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    test_dir: std.Io.Dir,
+    entry_key: []const u8,
+    body: []const u8,
+    prologue: []const u8,
+) ModuleRun {
+    var engine = talas.Engine.init(gpa) catch return .{
+        .prologue_err = error.OutOfMemory,
+        .out = .{ .err = error.OutOfMemory, .pos = null },
+    };
+    defer engine.deinit();
+    talas.register_std(&engine) catch return .{
+        .prologue_err = error.OutOfMemory,
+        .out = .{ .err = error.OutOfMemory, .pos = null },
+    };
+    if (prologue.len != 0) {
+        engine.run_script(prologue) catch |e| return .{
+            .prologue_err = e,
+            .out = .{ .err = e, .pos = null },
+        };
+    }
+    var files: ModuleFiles = .{
+        .io = io,
+        .arena = arena,
+        .test_dir = test_dir,
+        .entry_key = entry_key,
+        .entry_source = body,
+        .serve_deps = true,
+    };
+    engine.set_module_resolver(ModuleFiles.resolve, @ptrCast(&files));
+    engine.run_module(entry_key) catch |e| {
+        const pos = if (class_of(e) == .syntax)
+            (if (engine.err_message) |m| error_offset(m, body) else null)
+        else
+            null;
+        return .{ .prologue_err = null, .out = .{ .err = e, .pos = pos } };
+    };
+    return .{ .prologue_err = null, .out = .{ .err = null, .pos = null } };
+}
 
 // Run one source on a FRESH engine (a clean global env per test). `with_std` installs
 // the default host bundle (console, Math, the intrinsic prototypes); the body-alone
@@ -671,7 +880,9 @@ fn assemble_full(
 
 const Ctx = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     arena: std.mem.Allocator, // owns Counter keys for the whole run
+    test_dir: std.Io.Dir,
     harness: *Harness,
     stats: *Stats,
 };
@@ -699,6 +910,122 @@ fn record_fail(ctx: *Ctx, path: []const u8, err: ?anyerror, meta: *const Meta) v
     for (meta.features.items) |f| ctx.stats.fail_features.add(ctx.gpa, ctx.arena, f);
 }
 
+fn record_module_syntax_skip(ctx: *Ctx, body: []const u8, probe: RunOut, meta: *const Meta) void {
+    if (class_of(probe.err) == .syntax) {
+        record_skip_for_body(ctx, body, probe, meta);
+        return;
+    }
+    ctx.stats.skip_body_syntax += 1;
+    ctx.stats.syn[@intFromEnum(SynBucket.other)] += 1;
+    for (meta.features.items) |f| ctx.stats.skip_features.add(ctx.gpa, ctx.arena, f);
+}
+
+fn module_entry_too_large(ctx: *Ctx, body: []const u8, probe: RunOut, meta: *const Meta) bool {
+    if (class_of(probe.err) != .too_large) return false;
+    record_skip_for_body(ctx, body, probe, meta);
+    return true;
+}
+
+fn record_module_prologue_skip(ctx: *Ctx, r: ModuleRun) bool {
+    assert(r.prologue_err != null);
+    assert(r.out.err != null);
+    switch (class_of(r.out.err)) {
+        .syntax => {
+            ctx.stats.skip_harness += 1;
+            return true;
+        },
+        .compile => {
+            ctx.stats.skip_compile += 1;
+            return true;
+        },
+        .too_large => {
+            ctx.stats.skip_too_large += 1;
+            return true;
+        },
+        else => return false,
+    }
+}
+
+fn classify_module_resolution(
+    ctx: *Ctx,
+    path: []const u8,
+    body: []const u8,
+    meta: *const Meta,
+    r: RunOut,
+    probe: RunOut,
+) void {
+    assert(path.len > 0);
+    assert(meta.negative != null);
+    switch (class_of(r.err)) {
+        .syntax => {
+            record_module_syntax_skip(ctx, body, probe, meta);
+            return;
+        },
+        .too_large => if (module_entry_too_large(ctx, body, probe, meta)) return,
+        else => {},
+    }
+    if (is_resolution_reject(r.err)) {
+        ctx.stats.pass_neg_resolution += 1;
+    } else {
+        ctx.stats.fail_neg_resolution += 1;
+        record_fail(ctx, path, r.err, meta);
+    }
+}
+
+fn classify_module_runtime(
+    ctx: *Ctx,
+    path: []const u8,
+    body: []const u8,
+    meta: *const Meta,
+    r: RunOut,
+    probe: RunOut,
+    type_name: []const u8,
+) void {
+    assert(path.len > 0);
+    assert(type_name.len > 0);
+    switch (class_of(r.err)) {
+        .syntax => {
+            record_module_syntax_skip(ctx, body, probe, meta);
+            return;
+        },
+        .too_large => if (module_entry_too_large(ctx, body, probe, meta)) return,
+        else => {},
+    }
+    const got = js_type(r.err);
+    if (got != null and std.mem.eql(u8, got.?, type_name)) {
+        ctx.stats.pass_neg_runtime += 1;
+    } else {
+        ctx.stats.fail_neg_runtime += 1;
+        record_fail(ctx, path, r.err, meta);
+    }
+}
+
+fn classify_module_positive(
+    ctx: *Ctx,
+    path: []const u8,
+    body: []const u8,
+    meta: *const Meta,
+    r: RunOut,
+    probe: RunOut,
+) void {
+    assert(path.len > 0);
+    assert(meta.negative == null);
+    switch (class_of(r.err)) {
+        .ok => ctx.stats.pass_positive += 1,
+        .syntax => record_module_syntax_skip(ctx, body, probe, meta),
+        .too_large => {
+            if (!module_entry_too_large(ctx, body, probe, meta)) {
+                ctx.stats.skip_too_large += 1;
+            }
+        },
+        .compile => ctx.stats.skip_compile += 1,
+        else => {
+            ctx.stats.fail_positive += 1;
+            record_fail(ctx, path, r.err, meta);
+        },
+    }
+}
+
 // The first two path components (e.g. "built-ins/Object", "language/expressions") -
 // the area a runtime failure lives in.
 fn area_of(path: []const u8) []const u8 {
@@ -721,15 +1048,11 @@ fn process_test(ctx: *Ctx, path: []const u8, src: []const u8) !void {
     var meta: Meta = if (fm) |f| try parse_meta(ctx.gpa, f.inner) else .{};
     defer meta.deinit(ctx.gpa);
 
-    // Modes this build does not run: bucketed as their own skips, never a pass.
-    if (meta.module) {
-        ctx.stats.skip_module += 1;
-        return;
-    }
     if (meta.async_flag) {
         ctx.stats.skip_async += 1;
         return;
     }
+    if (meta.module) return process_module_test(ctx, path, src, &meta);
 
     const body = try strip_frontmatter(ctx.gpa, src);
     defer ctx.gpa.free(body);
@@ -750,6 +1073,49 @@ fn process_test(ctx: *Ctx, path: []const u8, src: []const u8) !void {
     defer ctx.gpa.free(full);
     const r = run_src(ctx.gpa, full, true);
     return classify_outcome(ctx, path, body, &meta, r, probe);
+}
+
+fn process_module_test(ctx: *Ctx, path: []const u8, src: []const u8, meta: *const Meta) !void {
+    var test_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer test_arena.deinit();
+    const arena = test_arena.allocator();
+    const entry_key = try arena.dupe(u8, path);
+    const body = try strip_frontmatter(arena, src);
+    const probe = run_module_probe(ctx.gpa, ctx.io, ctx.test_dir, entry_key, body);
+
+    if (meta.negative) |neg| {
+        if (std.mem.eql(u8, neg.phase, "parse")) {
+            if (is_module_parse_reject(probe.err)) {
+                ctx.stats.pass_neg_parse += 1;
+            } else {
+                ctx.stats.fail_neg_parse += 1;
+                record_fail(ctx, path, probe.err, meta);
+            }
+            return;
+        }
+    }
+
+    var prologue: []const u8 = "";
+    if (!meta.raw) {
+        prologue = (try assemble_full(ctx.gpa, ctx.harness, meta, "")) orelse {
+            ctx.stats.skip_include += 1;
+            return;
+        };
+    }
+    defer if (!meta.raw) ctx.gpa.free(prologue);
+
+    const r = run_module_full(ctx.gpa, arena, ctx.io, ctx.test_dir, entry_key, body, prologue);
+    if (r.prologue_err != null and record_module_prologue_skip(ctx, r)) return;
+
+    if (meta.negative) |neg| {
+        if (std.mem.eql(u8, neg.phase, "resolution")) {
+            classify_module_resolution(ctx, path, body, meta, r.out, probe);
+            return;
+        }
+        classify_module_runtime(ctx, path, body, meta, r.out, probe, neg.type_name);
+        return;
+    }
+    classify_module_positive(ctx, path, body, meta, r.out, probe);
 }
 
 // Bucket a test from its primary run (the full/raw source) and its body-alone probe.
@@ -850,17 +1216,18 @@ fn report(io: std.Io, gpa: std.mem.Allocator, st: *const Stats, harness_parses: 
     out(io, "PASSED          : {d:>7}\n", .{st.passed()});
     out(io, "  positive      : {d:>7}\n", .{st.pass_positive});
     out(io, "  negative-parse: {d:>7}   (Talas rejected the body)\n", .{st.pass_neg_parse});
+    out(io, "  negative-resol: {d:>7}\n", .{st.pass_neg_resolution});
     out(io, "  negative-rtime: {d:>7}\n", .{st.pass_neg_runtime});
     out(io, "FAILED          : {d:>7}   (parsed, but wrong runtime behavior)\n", .{st.failed()});
     out(io, "  positive      : {d:>7}\n", .{st.fail_positive});
     out(io, "  negative-parse: {d:>7}   (no early error fired)\n", .{st.fail_neg_parse});
+    out(io, "  negative-resol: {d:>7}\n", .{st.fail_neg_resolution});
     out(io, "  negative-rtime: {d:>7}\n", .{st.fail_neg_runtime});
     out(io, "SKIPPED         : {d:>7}   (not counted in the rate)\n", .{st.skipped()});
     out(io, "  harness-block : {d:>7}   (prologue does not parse)\n", .{st.skip_harness});
     out(io, "  body-syntax   : {d:>7}   (test's own syntax unsupported)\n", .{st.skip_body_syntax});
     out(io, "  compile-limit : {d:>7}\n", .{st.skip_compile});
     out(io, "  source-too-big: {d:>7}\n", .{st.skip_too_large});
-    out(io, "  module mode   : {d:>7}\n", .{st.skip_module});
     out(io, "  async mode    : {d:>7}\n", .{st.skip_async});
     out(io, "  include-missing:{d:>7}\n", .{st.skip_include});
     out(io, "\n", .{});
@@ -870,10 +1237,11 @@ fn report(io: std.Io, gpa: std.mem.Allocator, st: *const Stats, harness_parses: 
     // The nominal rate is dominated by negative-parse passes, which only require
     // Talas to reject the body's SYNTAX (which it does for any unsupported construct,
     // not necessarily the early error under test) - so it is not a credible
-    // conformance signal. The credible rate counts only positive and negative-runtime
-    // tests, where a pass means real semantics ran correctly.
-    const cred_pass = st.pass_positive + st.pass_neg_runtime;
+    // conformance signal. The credible rate counts positive, negative-resolution,
+    // and negative-runtime tests, where a pass means real semantics ran correctly.
+    const cred_pass = st.pass_positive + st.pass_neg_resolution + st.pass_neg_runtime;
     const cred_den = st.pass_positive + st.fail_positive +
+        st.pass_neg_resolution + st.fail_neg_resolution +
         st.pass_neg_runtime + st.fail_neg_runtime;
     out(io, "credible rate   : {d:.2}%  ({d} / {d}, excludes negative-parse)\n", .{
         pct(cred_pass, cred_den), cred_pass, cred_den,
@@ -980,7 +1348,14 @@ pub fn main(init: std.process.Init) !void {
     out(io, "test262: prologue self-check -> {s}\n", .{class_label(class_of(prologue_err))});
 
     var stats: Stats = .{};
-    var ctx: Ctx = .{ .gpa = gpa, .arena = ka, .harness = &harness, .stats = &stats };
+    var ctx: Ctx = .{
+        .gpa = gpa,
+        .io = io,
+        .arena = ka,
+        .test_dir = test_dir,
+        .harness = &harness,
+        .stats = &stats,
+    };
 
     var walker = try test_dir.walk(gpa);
     defer walker.deinit();
