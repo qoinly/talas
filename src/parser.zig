@@ -404,6 +404,7 @@ const Parser = struct {
         assert(self.tokens[self.pos - 1].kind == .lbrace);
         var names: std.ArrayList(ast.Stmt.ImportName) = .empty;
         while (self.peek().kind != .rbrace) {
+            if (self.peek().kind == .string) return error.Unimplemented;
             const export_tok = try self.expect_module_export_name();
             var local_name = export_tok.text;
             if (self.peek().kind == .ident and std.mem.eql(u8, self.peek().text, "as")) {
@@ -3180,6 +3181,17 @@ test "parse module: empty named import is a valid side-effect request" {
     try std.testing.expectEqual(@as(usize, 0), program[0].import_decl.named.len);
     try std.testing.expect(program[0].import_decl.default_name == null);
     try std.testing.expect(program[0].import_decl.namespace_name == null);
+}
+
+test "parse module: string literal import names are loud unsupported" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: lexer.Diagnostic = .{};
+    try std.testing.expectError(
+        error.Unimplemented,
+        parse_module_diag(a, try lexer.tokenize(a, "import { 'x' as y from 'm'"), &diag),
+    );
 }
 
 test "parse module: import duplicates reject within one statement" {
