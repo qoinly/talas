@@ -766,6 +766,8 @@ fn error_what(e: RunError) []const u8 {
         error.ModuleSyntaxNested => "import and export live at the top level of a module",
         error.DuplicateExport => "duplicate export name",
         error.DuplicateModuleBinding => "a module binding is declared twice",
+        error.AssignToImport => "cannot assign to an imported binding",
+        error.UnknownExportLocal => "export of an undeclared binding",
         error.Unimplemented => "construct is not supported yet",
         error.CodeTooLong => "function body is too long",
         error.SourceTooLarge => "source is too large",
@@ -5017,7 +5019,7 @@ test "object literals: shorthand properties and shorthand methods" {
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
 
-test "object literals: computed keys and accessors define through F2" {
+test "object literals: computed keys and accessors define correctly" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{
         .{ "var k='a'+'b'; var o={[k]:5, x:1}; String(o.ab)+String(o.x)", "51" },
