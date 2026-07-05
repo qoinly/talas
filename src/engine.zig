@@ -759,6 +759,9 @@ fn error_what(e: RunError) []const u8 {
         error.IllegalBreak => "break outside a loop or switch",
         error.IllegalContinue => "continue outside a loop",
         error.TryAcrossYield => "yield or await inside a try region is not supported",
+        error.ModuleOnlySyntax => "import and export are only available inside a module",
+        error.ModuleSyntaxNested => "import and export live at the top level of a module",
+        error.DuplicateModuleBinding => "a module binding is declared twice",
         error.Unimplemented => "construct is not supported yet",
         error.CodeTooLong => "function body is too long",
         error.SourceTooLarge => "source is too large",
@@ -5746,6 +5749,15 @@ test "logical assignment writes only when the read decides, on both backends" {
             "0:1",
         },
         .{ "var o = { a: null }; o.a ??= 'v'; var xs = [0]; xs[0] ||= 8; o.a + xs[0]", "v8" },
+    };
+    for (cases) |c| try expect_str_method(ta, c[0], c[1]);
+}
+
+test "module keywords stay member names on both backends" {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "var o = {}; o.import = 1; String(o.import)", "1" },
+        .{ "var o = { export: 2 }; String(o.export)", "2" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }

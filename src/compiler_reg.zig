@@ -694,6 +694,7 @@ const RegCompiler = struct {
                 try self.prescan_vars_in(case.body, depth + 1, in_block);
             },
             .label => |l| try self.prescan_stmt(l.body.*, depth + 1, in_block),
+            .import_decl => return error.Unimplemented,
             // An expression statement (including a nested function body, its own scope), a
             // return, a throw, a break, and a continue declare no slot in THIS scope.
             .expr, .return_, .throw_, .break_, .continue_ => {},
@@ -752,6 +753,7 @@ const RegCompiler = struct {
                 try self.collect_global_vars(case.body, depth + 1);
             },
             .label => |l| try self.collect_global_var_stmt(l.body.*, depth + 1),
+            .import_decl => return error.Unimplemented,
             .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
         }
     }
@@ -2012,7 +2014,7 @@ const RegCompiler = struct {
             },
             .switch_ => |sw| for (sw.cases) |case| try self.hoist_fn_decls(case.body, depth + 1),
             .label => |l| try self.hoist_fn_stmt(l.body.*, depth + 1),
-            .var_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
+            .var_decl, .import_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
         }
     }
 
@@ -2101,6 +2103,10 @@ const RegCompiler = struct {
         switch (stmt) {
             .var_decl => |decl| try self.compile_var_decl(decl, depth),
             .expr => |expr| try self.compile_discard(expr, depth + 1),
+            .import_decl => {
+                // module declarations compile only under module_env (T4); loud until then.
+                return error.Unimplemented;
+            },
             .block => |b| {
                 // A lowering wrapper (scoped=false) is scope-transparent: its
                 // statements belong to the ENCLOSING lexical scope.
