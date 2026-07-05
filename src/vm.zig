@@ -94,6 +94,10 @@ pub const Vm = struct {
     // makes take a ref on it. Null for a closure-free run (the fast scratch path, no
     // Program) or a job-drain Vm (it runs no entry chunk).
     program: ?*bc.Program = null,
+    // Written into the root frame between push_frame's zeroing and the
+    // first instruction; only the engine's module path passes a
+    // non-empty slice (job/coroutine entries never push the entry frame).
+    module_seeds: []const bc.CellSeed = &.{},
     host: *Host,
     heap: *gc.Heap,
     arena: std.mem.Allocator,
@@ -226,6 +230,18 @@ pub const Vm = struct {
     pub fn run(self: *Vm) Error!void {
         self.host.vm = self;
         try self.push_frame(self.entry_chunk, &.{}, null, self.program, 0, Value.undef, false);
+        // One owned ref per seeded slot (the dup); pop_frame's per-slot
+        // drop balances it on every exit path. Slots were just zeroed,
+        // so the raw assignment replaces nothing.
+        assert(self.module_seeds.len <= self.entry_chunk.local_count);
+        assert(self.frames[0].locals_base == 0); // absolute indexing below
+        for (self.module_seeds) |s| {
+            assert(s.slot < self.entry_chunk.local_count);
+            assert(self.locals[s.slot].is(.undef)); // one seed per slot
+            const v = Value.ref(s.cell);
+            gc.dup(v);
+            self.locals[s.slot] = v;
+        }
         self.run_until(0) catch |err| {
             // An uncaught throw carries its value in pending_exception; render it into the
             // arena BEFORE unwind_all drops it (the engine reports this message).
@@ -3554,5 +3570,61 @@ test "coroutine: resuming a running coroutine is a hard error" {
     coro.status = .running; // the state a generator resuming itself would reach
     try std.testing.expectError(error.CoroutineRunning, h.vm.resume_coroutine(coro, Value.undef));
     gc.drop(&h.heap, Value.ref(coro));
+    try std.testing.expectEqual(@as(u32, 0), h.heap.user_live_count());
+}
+
+test "module seeds read through load_cell in the entry frame" {
+    const ta = std.testing.allocator;
+    var h: TestVm = undefined;
+    h.init(ta);
+    defer h.deinit(ta);
+    const cell = try value.new_cell(&h.heap, Value.num(42));
+    const code = [_]bc.Inst{ .{ .op = .load_cell }, .{ .op = .halt } };
+    const chunk = bc.Chunk{
+        .code = &code,
+        .constants = &.{},
+        .protos = &.{},
+        .local_count = 1,
+        .import_count = 1,
+        .global_ic = &.{},
+        .prop_ic = &.{},
+        .string_ic = &.{},
+    };
+    h.vm.entry_chunk = &chunk;
+    h.vm.module_seeds = &.{.{ .slot = 0, .cell = cell }};
+    try h.vm.run();
+    try std.testing.expectEqual(@as(f64, 42), h.vm.completion.as_number());
+    gc.drop(&h.heap, Value.ref(cell));
+    try std.testing.expectEqual(@as(u32, 0), h.heap.user_live_count());
+}
+
+test "module seeds write through store_cell so the exporter view is live" {
+    const ta = std.testing.allocator;
+    var h: TestVm = undefined;
+    h.init(ta);
+    defer h.deinit(ta);
+    const cell = try value.new_cell(&h.heap, Value.undef);
+    const consts = [_]bc.Constant{.{ .number = 7 }};
+    const code = [_]bc.Inst{
+        .{ .op = .push_const, .operand = 0 },
+        .{ .op = .store_cell },
+        .{ .op = .push_undef },
+        .{ .op = .halt },
+    };
+    const chunk = bc.Chunk{
+        .code = &code,
+        .constants = &consts,
+        .protos = &.{},
+        .local_count = 1,
+        .import_count = 1,
+        .global_ic = &.{},
+        .prop_ic = &.{},
+        .string_ic = &.{},
+    };
+    h.vm.entry_chunk = &chunk;
+    h.vm.module_seeds = &.{.{ .slot = 0, .cell = cell }};
+    try h.vm.run();
+    try std.testing.expectEqual(@as(f64, 7), cell.value.as_number());
+    gc.drop(&h.heap, Value.ref(cell));
     try std.testing.expectEqual(@as(u32, 0), h.heap.user_live_count());
 }
