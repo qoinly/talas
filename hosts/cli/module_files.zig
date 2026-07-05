@@ -36,8 +36,6 @@ pub const ModuleFiles = struct {
     }
 
     fn normalize(self: *ModuleFiles, spec: []const u8, referrer: []const u8) ?[]u8 {
-        assert(source_max > 0);
-        assert(std.fs.max_path_bytes > 0);
         if (spec.len == 0) return null;
         const entry = referrer.len == 0;
         if (!entry and !is_path_spec(spec)) return null;
@@ -48,10 +46,13 @@ pub const ModuleFiles = struct {
         defer segments.deinit(self.gpa);
         if (!spec_abs) {
             const base = dirname(referrer);
-            try_segments(&segments, self.gpa, base, is_abs) orelse return null;
+            push_path_segments(&segments, self.gpa, base, is_abs) orelse return null;
         }
-        try_segments(&segments, self.gpa, spec, is_abs) orelse return null;
-        return join_segments(self.gpa, segments.items, is_abs);
+        push_path_segments(&segments, self.gpa, spec, is_abs) orelse return null;
+        const key = join_segments(self.gpa, segments.items, is_abs) orelse return null;
+        assert(key.len != 0);
+        if (is_abs) assert(key[0] == '/');
+        return key;
     }
 };
 
@@ -72,14 +73,13 @@ fn dirname(path: []const u8) []const u8 {
     return path[0..i];
 }
 
-fn try_segments(
+fn push_path_segments(
     segments: *std.ArrayList([]const u8),
     gpa: std.mem.Allocator,
     path: []const u8,
     is_abs: bool,
 ) ?void {
     assert(segments.items.len <= std.fs.max_path_bytes);
-    assert(std.fs.max_path_bytes > 0);
     if (path.len > std.fs.max_path_bytes) return null;
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |seg| {
@@ -102,7 +102,6 @@ fn try_segments(
 
 fn join_segments(gpa: std.mem.Allocator, segments: []const []const u8, is_abs: bool) ?[]u8 {
     assert(segments.len <= std.fs.max_path_bytes);
-    assert(std.fs.max_path_bytes > 0);
     var total: usize = if (is_abs) 1 else 0;
     if (segments.len > 1) total += segments.len - 1;
     for (segments) |seg| total += seg.len;
