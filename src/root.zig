@@ -6,6 +6,8 @@ const value = @import("value.zig");
 const limits = @import("limits.zig");
 const lexer = @import("lexer.zig");
 const inspect = @import("inspect.zig");
+const gc = @import("gc.zig");
+const host = @import("host.zig");
 
 pub const Engine = engine.Engine;
 pub const RunError = engine.RunError;
@@ -29,6 +31,41 @@ pub const register_regexp = engine.register_regexp;
 pub const NativeFn = value.NativeFn;
 pub const Value = value.Value;
 pub const Object = value.Object;
+
+// The value-marshaling facade for an embedder; each fn states OWNED or BORROWED.
+// Immediate constructors and reads (num, from_bool, as_number, is, kind, ...)
+// stay on Value; the engine-bound ones (make_string / make_object / make_array /
+// get_property / set_property / release, alongside call / module_export) are
+// Engine methods.
+
+/// A registered native casts its ctx to *Host and stages a JS error through
+/// host.throw_error - the loud-error surface an embedder's builders need.
+pub const Host = host.Host;
+
+/// Dup a Value the host keeps across ticks (a stored callback, app state); a
+/// no-op on immediates. Balance it with Engine.release.
+pub fn hold(v: Value) void {
+    gc.dup(v);
+}
+
+/// The bytes of a string Value, a zero-copy alias valid while a ref is held;
+/// null for a non-string.
+pub fn string_bytes(v: Value) ?[]const u8 {
+    return if (v.is(.string)) v.as(value.String).bytes else null;
+}
+
+/// The length of an array Value; null for a non-array.
+pub fn array_len(v: Value) ?u32 {
+    return if (v.is(.array)) @intCast(v.as(value.Array).items.len) else null;
+}
+
+/// Element i of an array Value, BORROWED; null for a non-array or i past the
+/// end. Read or hold it before the array is mutated.
+pub fn array_at(v: Value, i: u32) ?Value {
+    if (!v.is(.array)) return null;
+    const items = v.as(value.Array).items;
+    return if (i < items.len) items[i] else null;
+}
 
 // M3 register-VM spike bench (throwaway; reverted if the gate fails).
 pub const register_spike_compare = @import("regspike.zig").compare;

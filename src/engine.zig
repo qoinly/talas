@@ -1138,6 +1138,58 @@ pub const Engine = struct {
         return cell.value;
     }
 
+    /// A fresh heap String owning a copy of `bytes`, OWNED by the caller
+    /// (release it); the source may be freed after.
+    pub fn make_string(self: *Engine, bytes: []const u8) gc.Error!Value {
+        return Value.ref(try value.new_string(&self.heap, bytes));
+    }
+
+    /// A fresh empty object, OWNED by the caller.
+    pub fn make_object(self: *Engine) gc.Error!Value {
+        return Value.ref(try value.new_object(&self.heap));
+    }
+
+    /// A fresh array holding a dup of each element of `vals` (BORROWED in),
+    /// OWNED by the caller. More than array_len_max elements is a REAL error.
+    pub fn make_array(self: *Engine, vals: []const Value) RunError!Value {
+        if (vals.len > limits.array_len_max) {
+            self.err_message = error_what(error.TooManyElements);
+            return error.TooManyElements;
+        }
+        if (vals.len == 0) return Value.ref(try value.new_array(&self.heap, &.{}));
+        const items = try self.heap.gpa.alloc(Value, vals.len);
+        for (items, vals) |*slot, v| {
+            gc.dup(v);
+            slot.* = v;
+        }
+        return Value.ref(value.new_array(&self.heap, items) catch |e| {
+            for (items) |v| gc.drop(&self.heap, v);
+            self.heap.gpa.free(items);
+            return e;
+        });
+    }
+
+    /// One own property of `obj` by name, BORROWED (the slot's ref - read or
+    /// hold it before the property is overwritten). Null when `obj` is not an
+    /// object, or when the name is absent OR undefined-valued (the two are
+    /// indistinguishable). Never mints an atom.
+    pub fn get_property(self: *Engine, obj: Value, name: []const u8) ?Value {
+        if (!obj.is(.object)) return null;
+        const v = obj.as(value.Object).get_named(&self.heap.atoms, name);
+        return if (v.is(.undef)) null else v;
+    }
+
+    /// Set `obj[name] = v`. `v` is OWNED in and TRANSFERS on success; on error
+    /// the caller still owns it. A non-object is a TypeError. The name interns,
+    /// so atom_count_max (TooManyAtoms) is the real bound.
+    pub fn set_property(self: *Engine, obj: Value, name: []const u8, v: Value) RunError!void {
+        if (!obj.is(.object)) {
+            self.err_message = "cannot set a property on a non-object";
+            return error.TypeError;
+        }
+        return obj.as(value.Object).set_named(&self.heap, name, v);
+    }
+
     /// Runs the next queued microtask: calls its handler with the settled value
     /// and settles the reaction's result promise with the outcome. A pass-through
     /// reaction (no handler) just propagates the value. A no-op if the queue is
@@ -7097,4 +7149,110 @@ test "call bounds its argument count as a real check" {
     const ok = try eng.call(f, big[0..limits.call_args_max]);
     defer eng.release(ok);
     try std.testing.expectEqual(@as(f64, limits.call_args_max), ok.as_number());
+}
+
+fn native_marshal_throw(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    _ = this;
+    _ = args;
+    const h: *@import("host.zig").Host = @ptrCast(@alignCast(ctx));
+    h.throw_error(.type_error, "from a native");
+    return Value.undef;
+}
+
+test "marshaling round-trips objects, strings, and arrays" {
+    const facade = @import("root.zig");
+    const ta = std.testing.allocator;
+    var eng = try Engine.init(ta);
+    defer eng.deinit();
+    try register_std(&eng);
+    const obj = try eng.make_object();
+    defer eng.release(obj);
+    try eng.set_property(obj, "n", Value.num(42));
+    try eng.set_property(obj, "s", try eng.make_string("hi"));
+    try eng.set_property(obj, "a", try eng.make_array(&.{ Value.num(1), Value.num(2) }));
+    try std.testing.expectEqual(@as(f64, 42), eng.get_property(obj, "n").?.as_number());
+    try std.testing.expectEqualStrings("hi", facade.string_bytes(eng.get_property(obj, "s").?).?);
+    const a = eng.get_property(obj, "a").?;
+    try std.testing.expectEqual(@as(u32, 2), facade.array_len(a).?);
+    try std.testing.expectEqual(@as(f64, 2), facade.array_at(a, 1).?.as_number());
+}
+
+test "a held property outlives its slot being overwritten" {
+    const facade = @import("root.zig");
+    const ta = std.testing.allocator;
+    var eng = try Engine.init(ta);
+    defer eng.deinit();
+    try register_std(&eng);
+    const obj = try eng.make_object();
+    defer eng.release(obj);
+    try eng.set_property(obj, "k", try eng.make_string("first"));
+    const held = eng.get_property(obj, "k").?;
+    facade.hold(held);
+    try eng.set_property(obj, "k", try eng.make_string("second"));
+    try std.testing.expectEqualStrings("first", facade.string_bytes(held).?);
+    eng.release(held);
+    const after = eng.get_property(obj, "k").?;
+    try std.testing.expectEqualStrings("second", facade.string_bytes(after).?);
+}
+
+test "marshaling error paths keep the caller's ownership" {
+    const facade = @import("root.zig");
+    const ta = std.testing.allocator;
+    var eng = try Engine.init(ta);
+    defer eng.deinit();
+    try register_std(&eng);
+    const orphan = try eng.make_string("orphan");
+    try std.testing.expectError(error.TypeError, eng.set_property(Value.num(1), "k", orphan));
+    eng.release(orphan);
+    try std.testing.expect(eng.get_property(Value.undef, "k") == null);
+    const a = try eng.make_array(&.{Value.num(0)});
+    defer eng.release(a);
+    try std.testing.expect(facade.array_at(a, 5) == null);
+    try std.testing.expect(facade.array_len(Value.num(3)) == null);
+}
+
+test "an object set as a global reads back a script mutation" {
+    const ta = std.testing.allocator;
+    var eng = try Engine.init(ta);
+    defer eng.deinit();
+    try register_std(&eng);
+    const state = try eng.make_object();
+    try eng.set_property(state, "count", Value.num(0));
+    try eng.define_global("state", state); // the ref transfers to the global
+    try eng.run("state.count = state.count + 5;");
+    try std.testing.expectEqual(@as(f64, 5), eng.get_property(state, "count").?.as_number());
+}
+
+test "make_array dups its inputs and admits app-scale lengths" {
+    const facade = @import("root.zig");
+    const ta = std.testing.allocator;
+    var eng = try Engine.init(ta);
+    defer eng.deinit();
+    try register_std(&eng);
+    const s0 = try eng.make_string("a");
+    const s1 = try eng.make_string("b");
+    const a = try eng.make_array(&.{ s0, s1 });
+    defer eng.release(a);
+    eng.release(s0);
+    eng.release(s1);
+    try std.testing.expectEqualStrings("a", facade.string_bytes(facade.array_at(a, 0).?).?);
+    var many: [65]Value = undefined;
+    for (&many, 0..) |*slot, i| slot.* = Value.num(@floatFromInt(i));
+    const big = try eng.make_array(&many);
+    defer eng.release(big);
+    try std.testing.expectEqual(@as(u32, 65), facade.array_len(big).?);
+    const over = try ta.alloc(Value, limits.array_len_max + 1);
+    defer ta.free(over);
+    @memset(over, Value.num(0));
+    try std.testing.expectError(error.TooManyElements, eng.make_array(over));
+}
+
+test "a native throws a catchable error through the facade" {
+    const ta = std.testing.allocator;
+    var eng = try Engine.init(ta);
+    defer eng.deinit();
+    try register_std(&eng);
+    try eng.define_native("boom", &native_marshal_throw);
+    try eng.run("var s = 'no'; try { boom(); } catch (e) { s = e.name; } s");
+    try std.testing.expectEqualStrings("TypeError", eng.completion().as(value.String).bytes);
 }
