@@ -277,13 +277,18 @@ pub const Vm = struct {
         while (self.fp > 0) self.pop_frame();
     }
 
-    // Runs a microtask handler (a closure or native) with one argument and yields
-    // its result. There is no top-level frame; call_value drives directly. On
-    // error the state is already unwound by call_value.
+    // Runs a microtask handler (a closure or native) with one argument.
     pub fn run_job(self: *Vm, handler: Value, argument: Value) Error!Value {
+        return self.call_entry(handler, &.{argument});
+    }
+
+    // Runs a host-invoked callee with an argument slice and yields its result -
+    // run_job's N-arg generalization, shared with Engine.call. There is no
+    // top-level frame; call_value drives directly.
+    pub fn call_entry(self: *Vm, callee: Value, args: []const Value) Error!Value {
         self.host.vm = self;
-        return self.call_value(handler, &.{argument}) catch |err| {
-            // A native handler that threw via the host channel has no enclosing dispatch frame to
+        return self.call_value(callee, args) catch |err| {
+            // A native callee that threw via the host channel has no enclosing dispatch frame to
             // drain it; drop the staged Error here so the abandoned channel leaks nothing.
             self.host.drop_pending_error();
             return err;
@@ -2697,8 +2702,10 @@ pub const Vm = struct {
                 };
                 self.run_until(base_fp) catch |err| {
                     // An uncaught throw from the re-entered closure leaves pending_exception
-                    // owned; drop it so this partial unwind leaks nothing. pop_frame's trim
+                    // owned; render it for the host boundary (innermost render wins), then
+                    // drop it so this partial unwind leaks nothing. pop_frame's trim
                     // restores hp to the segment baseline as the frames drop.
+                    if (err == error.Thrown and self.err_message == null) self.set_thrown_message();
                     self.drop_pending_exception();
                     while (self.sp > base_sp) gc.drop(self.heap, self.pop());
                     while (self.fp > base_fp) self.pop_frame();

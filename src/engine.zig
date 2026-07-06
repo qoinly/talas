@@ -1049,6 +1049,95 @@ pub const Engine = struct {
         return self.jobs.has_pending();
     }
 
+    /// Invoke a stored JS function Value with `args` outside a run - the
+    /// host-side event-dispatch primitive. `args` are BORROWED (the VM dups
+    /// what it keeps); the returned Value is OWNED by the caller. A call is
+    /// a tick of its own: fresh fuel budget, fresh tick arena, fresh console
+    /// and err_message; last_completion is untouched. Safe only between runs
+    /// at a drained point (the PendingJobs check enforces the observable
+    /// half; from INSIDE a native, use the host's own re-entry instead).
+    /// Generator and async callees are NotCallable. At most call_args_max
+    /// arguments (the engine-wide call bound) - more is a REAL error, and
+    /// err_message is meaningful only when a call returns an error.
+    pub fn call(self: *Engine, callee: Value, args: []const Value) RunError!Value {
+        if (self.jobs.has_pending() or self.jobs.unhandled.items.len > 0)
+            return error.PendingJobs;
+        if (args.len > limits.call_args_max) {
+            self.err_message = error_what(error.TooManyArgs);
+            return error.TooManyArgs;
+        }
+        assert(args.len <= limits.call_args_max);
+        self.err_message = null;
+        self.reset_console();
+        self.tick_fuel = self.budget;
+        self.fba.reset();
+        defer self.scratch_used = self.fba.end_index;
+        if (callee.is(.closure)) {
+            // The register backend rejects these itself; the stack backend's
+            // call_value does not, and an unguarded generator callee would
+            // fail an unwrap at its first yield.
+            const clo = callee.as(value.Closure);
+            if (clo.proto.is_async or clo.proto.is_generator) {
+                self.err_message = "generator and async functions need a driving frame";
+                return error.NotCallable;
+            }
+        }
+        const arena = self.fba.allocator();
+        var host = self.make_host(arena);
+        defer host.drop_pending_error();
+        if (comptime build_options.register_vm) {
+            var vr = vm_reg.VmReg{
+                .heap = &self.heap,
+                .host = &host,
+                .globals = &self.globals,
+                .persist = self.base,
+                .arena = arena,
+                .entry_chunk = &empty_chunk,
+                .fuel = self.tick_fuel,
+            };
+            host.vm_reg = &vr;
+            defer self.tick_fuel = vr.fuel;
+            return vr.call_value(callee, args) catch |err| {
+                self.err_message = vr.err_message orelse error_what_reg(err);
+                if (err == error.Unimplemented) return error.NotCallable;
+                return @as(RunError, @errorCast(err));
+            };
+        }
+        var vm: Vm = .{
+            .entry_chunk = &empty_chunk,
+            .host = &host,
+            .heap = &self.heap,
+            .arena = arena,
+            .fuel = self.tick_fuel,
+            .stack = undefined,
+            .locals = undefined,
+            .frames = undefined,
+        };
+        defer self.tick_fuel = vm.fuel;
+        return vm.call_entry(callee, args) catch |err| {
+            self.err_message = vm.err_message orelse error_what(err);
+            return err;
+        };
+    }
+
+    /// Release a Value the caller OWNS - one returned by call or
+    /// module_export. A no-op for immediates.
+    pub fn release(self: *Engine, v: Value) void {
+        gc.drop(&self.heap, v);
+    }
+
+    /// One export of an EVALUATED module record, or null when the module or
+    /// the name is unknown (a half-linked record reads as unknown). The
+    /// returned Value is OWNED by the caller; each fetch re-reads the live
+    /// binding's cell.
+    pub fn module_export(self: *Engine, module_key: []const u8, name: []const u8) ?Value {
+        const rec = self.modules.get(module_key) orelse return null;
+        if (rec.status != .evaluated) return null;
+        const cell = rec.exports.get(name) orelse return null;
+        gc.dup(cell.value);
+        return cell.value;
+    }
+
     /// Runs the next queued microtask: calls its handler with the settled value
     /// and settles the reaction's result promise with the outcome. A pass-through
     /// reaction (no handler) just propagates the value. A no-op if the queue is
@@ -6854,4 +6943,158 @@ test "an uncaught error names its type and message in the diagnostic" {
     try register_std(&reg);
     try std.testing.expectError(error.Thrown, reg.run_register("throw new TypeError('bad')"));
     try std.testing.expectEqualStrings("TypeError: bad", reg.err_message.?);
+}
+
+fn call_test_engine(ta: std.mem.Allocator, tm: *TestModules) !Engine {
+    var eng = try Engine.init(ta);
+    errdefer eng.deinit();
+    try register_std(&eng);
+    eng.set_module_resolver(TestModules.resolve, @ptrCast(tm));
+    try if (build_options.register_vm) eng.run_module_register("app") else eng.run_module("app");
+    return eng;
+}
+
+test "call invokes a stored module export with arguments" {
+    const ta = std.testing.allocator;
+    var tm = TestModules{ .sources = &.{
+        .{ "app", "export function add(a, b) { return a + b; }" },
+    } };
+    var eng = try call_test_engine(ta, &tm);
+    defer eng.deinit();
+    const add = eng.module_export("app", "add").?;
+    defer eng.release(add);
+    const r = try eng.call(add, &.{ Value.num(2), Value.num(3) });
+    defer eng.release(r);
+    try std.testing.expectEqual(@as(f64, 5), r.as_number());
+    try std.testing.expect(eng.module_export("app", "ghost") == null);
+    try std.testing.expect(eng.module_export("nope", "add") == null);
+}
+
+test "call reports a thrown handler and names the failure" {
+    const ta = std.testing.allocator;
+    var tm = TestModules{ .sources = &.{
+        .{ "app", "export function boom() { throw new RangeError('boom'); }" },
+    } };
+    var eng = try call_test_engine(ta, &tm);
+    defer eng.deinit();
+    const boom = eng.module_export("app", "boom").?;
+    defer eng.release(boom);
+    try std.testing.expectError(error.Thrown, eng.call(boom, &.{}));
+    try std.testing.expect(std.mem.indexOf(u8, eng.err_message.?, "RangeError: boom") != null);
+}
+
+test "call gives every dispatch a fresh budget" {
+    const ta = std.testing.allocator;
+    var tm = TestModules{ .sources = &.{
+        .{ "app", "export function spin() { while (true) {} }" },
+    } };
+    var eng = try call_test_engine(ta, &tm);
+    defer eng.deinit();
+    eng.budget = 200_000;
+    const spin = eng.module_export("app", "spin").?;
+    defer eng.release(spin);
+    try std.testing.expectError(error.FuelExhausted, eng.call(spin, &.{}));
+    try std.testing.expectError(error.FuelExhausted, eng.call(spin, &.{}));
+}
+
+test "call preflights pending jobs" {
+    const ta = std.testing.allocator;
+    var tm = TestModules{ .sources = &.{
+        .{ "app", "export function f() { return 1; } Promise.resolve(1).then(f);" },
+    } };
+    var eng = try call_test_engine(ta, &tm);
+    defer eng.deinit();
+    const f = eng.module_export("app", "f").?;
+    defer eng.release(f);
+    try std.testing.expectError(error.PendingJobs, eng.call(f, &.{}));
+    try eng.run_pending_jobs();
+    const r = try eng.call(f, &.{});
+    defer eng.release(r);
+    try std.testing.expectEqual(@as(f64, 1), r.as_number());
+}
+
+test "module_export re-reads the live binding per fetch" {
+    const ta = std.testing.allocator;
+    var tm = TestModules{ .sources = &.{
+        .{ "app", "export let n = 1; export function bump() { n = n + 1; }" },
+    } };
+    var eng = try call_test_engine(ta, &tm);
+    defer eng.deinit();
+    const bump = eng.module_export("app", "bump").?;
+    defer eng.release(bump);
+    const before = eng.module_export("app", "n").?;
+    defer eng.release(before);
+    try std.testing.expectEqual(@as(f64, 1), before.as_number());
+    eng.release(try eng.call(bump, &.{}));
+    const after = eng.module_export("app", "n").?;
+    defer eng.release(after);
+    try std.testing.expectEqual(@as(f64, 2), after.as_number());
+}
+
+test "state persists across calls like a frame loop" {
+    const ta = std.testing.allocator;
+    var tm = TestModules{ .sources = &.{
+        .{ "app", "var count = 0;" ++
+            " export function increment() { count = count + 1; }" ++
+            " export function label() { return 'Count: ' + count; }" },
+    } };
+    var eng = try call_test_engine(ta, &tm);
+    defer eng.deinit();
+    const inc = eng.module_export("app", "increment").?;
+    defer eng.release(inc);
+    const label = eng.module_export("app", "label").?;
+    defer eng.release(label);
+    eng.release(try eng.call(inc, &.{}));
+    eng.release(try eng.call(inc, &.{}));
+    const r = try eng.call(label, &.{});
+    defer eng.release(r);
+    try std.testing.expectEqualStrings("Count: 2", r.as(value.String).bytes);
+}
+
+test "call rejects generator and async callees" {
+    const ta = std.testing.allocator;
+    var tm = TestModules{ .sources = &.{
+        .{ "app", "export function* g() { yield 1; }" ++
+            " export async function a() { return 1; }" },
+    } };
+    var eng = try call_test_engine(ta, &tm);
+    defer eng.deinit();
+    const g = eng.module_export("app", "g").?;
+    defer eng.release(g);
+    const a = eng.module_export("app", "a").?;
+    defer eng.release(a);
+    try std.testing.expectError(error.NotCallable, eng.call(g, &.{}));
+    try std.testing.expectError(error.NotCallable, eng.call(a, &.{}));
+}
+
+test "call keeps the tick arena flat across a frame loop" {
+    const ta = std.testing.allocator;
+    var tm = TestModules{ .sources = &.{
+        .{ "app", "var n = 0;" ++
+            " export function label() { n = n + 1; return 'tick ' + n; }" },
+    } };
+    var eng = try call_test_engine(ta, &tm);
+    defer eng.deinit();
+    const label = eng.module_export("app", "label").?;
+    defer eng.release(label);
+    eng.release(try eng.call(label, &.{}));
+    const first = eng.scratch_used;
+    for (0..200) |_| eng.release(try eng.call(label, &.{}));
+    try std.testing.expect(eng.scratch_used <= first + 64);
+}
+
+test "call bounds its argument count as a real check" {
+    const ta = std.testing.allocator;
+    var tm = TestModules{ .sources = &.{
+        .{ "app", "export function f() { return arguments.length; }" },
+    } };
+    var eng = try call_test_engine(ta, &tm);
+    defer eng.deinit();
+    const f = eng.module_export("app", "f").?;
+    defer eng.release(f);
+    const big = [_]Value{Value.num(1)} ** (limits.call_args_max + 1);
+    try std.testing.expectError(error.TooManyArgs, eng.call(f, &big));
+    const ok = try eng.call(f, big[0..limits.call_args_max]);
+    defer eng.release(ok);
+    try std.testing.expectEqual(@as(f64, limits.call_args_max), ok.as_number());
 }
