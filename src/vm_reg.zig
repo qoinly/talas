@@ -2337,8 +2337,10 @@ pub const VmReg = struct {
                 };
                 self.run_until(boundary) catch |err| {
                     // An uncaught throw from the re-entered closure leaves pending_exception
-                    // owned; drop it so this partial unwind leaks nothing. pop_frame's trim
+                    // owned; render it for the host boundary (innermost render wins), then
+                    // drop it so this partial unwind leaks nothing. pop_frame's trim
                     // restores hp to the segment baseline as the frames drop.
+                    if (err == error.Thrown and self.err_message == null) self.set_thrown_message();
                     self.drop_pending_exception();
                     while (self.fp > boundary) self.pop_frame();
                     self.locals_top = sb; // the scratch window was blanked by enter_closure_reg
