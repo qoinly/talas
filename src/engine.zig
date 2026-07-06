@@ -1138,6 +1138,18 @@ pub const Engine = struct {
         return cell.value;
     }
 
+    /// Drop every cached module record so the next run_module relinks the
+    /// whole graph from the resolver - the lever a reloading host pulls when
+    /// a dependency changed but the entry did not (an unchanged entry
+    /// short-circuits and would otherwise re-read nothing). Records release
+    /// only their own refs, so Values a host still holds - module_export
+    /// functions, globals set through define_global - stay live. Safe
+    /// between runs at a drained point; never from inside a run or a native
+    /// (a documented precondition - void, no error channel).
+    pub fn invalidate_modules(self: *Engine) void {
+        self.invalidate_all();
+    }
+
     /// A fresh heap String owning a copy of `bytes`, OWNED by the caller
     /// (release it); the source may be freed after.
     pub fn make_string(self: *Engine, bytes: []const u8) gc.Error!Value {
@@ -6944,6 +6956,109 @@ test "module cache: failing run clears cached records before the next run" {
     try std.testing.expectError(error.ModuleResolution, reg.run_module_register("ghost"));
     try reg.run_module_register("main");
     try expect_completion_str(&reg, "1");
+}
+
+fn run_module_backend(eng: *Engine, key: []const u8) RunError!void {
+    return if (build_options.register_vm) eng.run_module_register(key) else eng.run_module(key);
+}
+
+const ReloadModules = struct {
+    source: []const u8,
+
+    fn resolve(ctx: *anyopaque, spec: []const u8, referrer: []const u8) ?module.Resolved {
+        _ = referrer;
+        const self: *ReloadModules = @ptrCast(@alignCast(ctx));
+        if (std.mem.eql(u8, spec, "app")) return .{ .key = spec, .source = self.source };
+        return null;
+    }
+};
+
+test "module cache: invalidation forces the graph to re-evaluate" {
+    const ta = std.testing.allocator;
+    var tm = TestModules{ .sources = &.{
+        .{ "counter", "export var runs = 0; runs = runs + 1; String(runs)" },
+    } };
+    var stk = try Engine.init(ta);
+    defer stk.deinit();
+    try register_std(&stk);
+    stk.set_module_resolver(TestModules.resolve, @ptrCast(&tm));
+    try stk.run_module("counter");
+    try expect_completion_str(&stk, "1");
+    // An uninvalidated second run short-circuits to undefined; invalidation
+    // makes the module re-evaluate from scratch and read 1 again.
+    stk.invalidate_modules();
+    try stk.run_module("counter");
+    try expect_completion_str(&stk, "1");
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_std(&reg);
+    reg.set_module_resolver(TestModules.resolve, @ptrCast(&tm));
+    try reg.run_module_register("counter");
+    try expect_completion_str(&reg, "1");
+    reg.invalidate_modules();
+    try reg.run_module_register("counter");
+    try expect_completion_str(&reg, "1");
+}
+
+test "module cache: a held export survives invalidation while a fresh fetch reads new code" {
+    const ta = std.testing.allocator;
+    var rm = ReloadModules{ .source = "export function label() { return 'v1'; }" };
+    var eng = try Engine.init(ta);
+    defer eng.deinit();
+    try register_std(&eng);
+    eng.set_module_resolver(ReloadModules.resolve, @ptrCast(&rm));
+    try run_module_backend(&eng, "app");
+
+    const old = eng.module_export("app", "label").?;
+    defer eng.release(old);
+    try expect_call_str(&eng, old, "v1");
+
+    rm.source = "export function label() { return 'v2'; }";
+    eng.invalidate_modules();
+    try run_module_backend(&eng, "app");
+
+    // The held handler keeps running the code it was compiled from; only a
+    // fresh fetch reads the reloaded graph's binding.
+    try expect_call_str(&eng, old, "v1");
+    const new = eng.module_export("app", "label").?;
+    defer eng.release(new);
+    try expect_call_str(&eng, new, "v2");
+}
+
+fn expect_call_str(eng: *Engine, callee: Value, want: []const u8) !void {
+    const r = try eng.call(callee, &.{});
+    defer eng.release(r);
+    try std.testing.expectEqualStrings(want, r.as(value.String).bytes);
+}
+
+test "module cache: a global survives invalidation across reruns" {
+    const ta = std.testing.allocator;
+    var rm = ReloadModules{ .source = "state.count = state.count + 1; String(state.count)" };
+    var stk = try Engine.init(ta);
+    defer stk.deinit();
+    try register_std(&stk);
+    stk.set_module_resolver(ReloadModules.resolve, @ptrCast(&rm));
+    const stk_state = try stk.make_object();
+    try stk.set_property(stk_state, "count", Value.num(0));
+    try stk.define_global("state", stk_state);
+    try stk.run_module("app");
+    try expect_completion_str(&stk, "1");
+    stk.invalidate_modules();
+    try stk.run_module("app");
+    try expect_completion_str(&stk, "2");
+
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_std(&reg);
+    reg.set_module_resolver(ReloadModules.resolve, @ptrCast(&rm));
+    const reg_state = try reg.make_object();
+    try reg.set_property(reg_state, "count", Value.num(0));
+    try reg.define_global("state", reg_state);
+    try reg.run_module_register("app");
+    try expect_completion_str(&reg, "1");
+    reg.invalidate_modules();
+    try reg.run_module_register("app");
+    try expect_completion_str(&reg, "2");
 }
 
 test "a property flood past the cap throws a catchable RangeError" {

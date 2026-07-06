@@ -46,6 +46,13 @@ inside a native, use the host's own re-entry instead. Generator and async
 callees are `NotCallable`. At most `call_args_max` arguments - more is a
 real error in every build mode.
 
+To hot-reload a graph, call `eng.invalidate_modules()` then `run_module`
+again: an unchanged entry short-circuits and re-reads nothing, so a host
+whose dependency sources changed must drop the cache first. Values you still
+hold across the reload - a `module_export`'d function, a `define_global`'d
+object - stay live (records release only their own refs), so the old code
+keeps running until you re-fetch the new binding.
+
 ### Marshaling
 
 Immediates need no engine: `Value.num`, `Value.from_bool`, `Value.undef`,
