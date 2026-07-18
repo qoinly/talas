@@ -183,6 +183,14 @@ pub const Host = struct {
         return built;
     }
 
+    /// Mint a fresh JS string Value carrying `bytes` (copied into the heap), OWNED by the caller -
+    /// the return value of a native builder that produces text (a hash, a uuid, an encoding). Null
+    /// on OOM. The string counterpart to make_error.
+    pub fn make_string(self: *Host, bytes: []const u8) ?Value {
+        const s = value.new_string(self.heap, bytes) catch return null;
+        return Value.ref(s);
+    }
+
     /// Stage a JS Error of `kind` (`msg`) in the native throw channel, then the native returns
     /// Value.undef; the VM drains the channel and re-raises it as a catchable exception. A no-op
     /// throw (the channel stays clear) when the Error built-ins are not registered, so a sandboxed
