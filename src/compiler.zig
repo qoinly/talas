@@ -78,15 +78,25 @@ const BoxScan = struct {
     own: NameSet = .{}, // this function's own local names (params + hoisted var/fn/catch)
     captured: NameSet = .{}, // own names referenced inside a nested function
     assigned: NameSet = .{}, // own names assigned (=, ++/--) in this function or a nested one
+    // Own names referenced anywhere inside a nested function DECLARATION's subtree. A hoisted
+    // declaration's closure is built at function entry, before any same-scope binding has run
+    // its initializer (or a sibling its hoist write), so a by-value capture would freeze
+    // undefined forever - these need a cell born at entry that every later write goes through.
+    // The per-function analogue of analyze_captured's module rule.
+    hoist_shared: NameSet = .{},
     // Names shadowed by the nested functions currently on the walk path (var scoping), and
     // whether the walk is inside at least one nested function. Both are saved/restored across a
-    // nested-function descent (enter_nested).
+    // nested-function descent (enter_nested). in_decl additionally marks a descent that passed
+    // through a function DECLARATION (sticky: anything nested deeper builds at hoist time too,
+    // transitively through the declaration's own closure).
     shadow: NameSet = .{},
     in_nested: bool = false,
+    in_decl: bool = false,
 
     fn on_ref(self: *BoxScan, name: []const u8) Error!void {
         if (self.in_nested and self.own.has(name) and !self.shadow.has(name)) {
             try self.captured.add(self.arena, name);
+            if (self.in_decl) try self.hoist_shared.add(self.arena, name);
         }
     }
 
@@ -95,6 +105,7 @@ const BoxScan = struct {
         try self.assigned.add(self.arena, name);
         // A write inside a closure also captures the variable (the closure references it).
         if (self.in_nested) try self.captured.add(self.arena, name);
+        if (self.in_decl) try self.hoist_shared.add(self.arena, name);
     }
 
     fn walk_stmts(self: *BoxScan, stmts: []const ast.Stmt, d: u32) Error!void {
@@ -130,7 +141,7 @@ const BoxScan = struct {
                 if (i.else_) |e| try self.walk_stmt(e.*, d + 1);
             },
             .return_ => |v| if (v) |e| try self.walk_expr(e, d + 1),
-            .fn_decl => |func| try self.enter_nested(func.params, func.body, null, d + 1),
+            .fn_decl => |func| try self.enter_nested(func.params, func.body, null, true, d + 1),
             .throw_ => |e| try self.walk_expr(e, d + 1),
             .try_ => |t| {
                 try self.walk_stmts(t.block, d + 1);
@@ -173,8 +184,8 @@ const BoxScan = struct {
                 try self.walk_expr(p.value, d + 1);
             },
             .arrow => |a| switch (a.body) {
-                .expr => |e| try self.enter_nested(a.params, &.{}, e, d + 1),
-                .block => |stmts| try self.enter_nested(a.params, stmts, null, d + 1),
+                .expr => |e| try self.enter_nested(a.params, &.{}, e, false, d + 1),
+                .block => |stmts| try self.enter_nested(a.params, stmts, null, false, d + 1),
             },
             .assign => |a| {
                 try self.walk_expr(a.value, d + 1);
@@ -216,7 +227,7 @@ const BoxScan = struct {
                 try self.walk_expr(t.else_, d + 1);
             },
             .update => |u| try self.on_assign(u.target),
-            .func => |func| try self.enter_nested(func.params, func.body, null, d + 1),
+            .func => |func| try self.enter_nested(func.params, func.body, null, false, d + 1),
             .yield_ => |e| try self.walk_expr(e, d + 1),
             .await_ => |e| try self.walk_expr(e, d + 1),
             .sequence => |exprs| for (exprs) |e| try self.walk_expr(e, d + 1),
@@ -291,23 +302,28 @@ const BoxScan = struct {
     }
 
     // Descend into a nested function: its own names shadow this function's for its whole body
-    // (var scoping). Push them onto `shadow`, set in_nested, walk, then restore both.
+    // (var scoping). Push them onto `shadow`, set in_nested (and in_decl for a function
+    // declaration, sticky over deeper descents), walk, then restore all three.
     fn enter_nested(
         self: *BoxScan,
         params: []const []const u8,
         body: []const ast.Stmt,
         body_expr: ?*const ast.Expr,
+        is_decl: bool,
         d: u32,
     ) Error!void {
         if (d >= limits.parse_depth_max) return error.NestingTooDeep;
         const snap = self.shadow.items.items.len;
         const was_nested = self.in_nested;
+        const was_decl = self.in_decl;
         self.in_nested = true;
+        self.in_decl = was_decl or is_decl;
         for (params) |p| try self.shadow.add(self.arena, p);
         try collect_own(self.arena, body, &self.shadow, d + 1);
         try self.walk_stmts(body, d + 1);
         if (body_expr) |e| try self.walk_expr(e, d + 1);
         self.in_nested = was_nested;
+        self.in_decl = was_decl;
         self.shadow.items.shrinkRetainingCapacity(snap);
     }
 };
@@ -359,11 +375,6 @@ fn collect_own_stmt(arena: std.mem.Allocator, stmt: ast.Stmt, out: *NameSet, d: 
     try collect_own(arena, &one, out, d);
 }
 
-/// Compute which of a function's own local names need a shared heap cell: those CAPTURED by a
-/// nested function AND ASSIGNED somewhere (in the function or a nested closure). A captured-but-
-/// never-assigned name stays a by-value snapshot (the fast path). `body_expr` is the single
-/// expression of an arrow's expression body (null for a block body). Both compilers call this so
-/// the two backends box identically. The result is arena-allocated.
 /// Whether any lexical (non-var, non-synthetic) declaration sits inside a
 /// SCOPED region - the only case the root compiler needs boxing analysis
 /// for. `in_scope` carries scoped-ness THROUGH the parser's transparent
@@ -415,22 +426,42 @@ fn stmt_has_block_lets(stmt: ast.Stmt, d: u32, in_scope: bool) Error!bool {
     };
 }
 
+/// The boxing plan for one function. `boxed` is every name needing a shared heap cell;
+/// `hoist_shared` is the subset a hoisted declaration's closure reaches: its cell is born at
+/// function entry (before the hoist builds any closure) and every later write - the var's own
+/// initializer line, a sibling's hoist write, an assignment - goes THROUGH that one cell, so
+/// the capture observes them all. The rest of `boxed` keeps the declaration-line re-cell.
+pub const Boxing = struct {
+    boxed: []const []const u8,
+    hoist_shared: []const []const u8,
+};
+
+/// Compute the function's Boxing plan: a name is boxed when CAPTURED by a nested function AND
+/// ASSIGNED somewhere (its own body or a nested closure), or when hoist-shared; a captured-but-
+/// never-assigned name outside any declaration subtree stays a by-value snapshot (the fast
+/// path). `body_expr` is the single expression of an arrow's expression body (null for a block
+/// body). Both compilers call this so the two backends box identically; arena-allocated.
 pub fn analyze_boxed(
     arena: std.mem.Allocator,
     params: []const []const u8,
     body: []const ast.Stmt,
     body_expr: ?*const ast.Expr,
-) Error![]const []const u8 {
+) Error!Boxing {
     var scan = BoxScan{ .arena = arena };
     for (params) |p| try scan.own.add(arena, p);
     try collect_own(arena, body, &scan.own, 0);
     try scan.walk_stmts(body, 0);
     if (body_expr) |e| try scan.walk_expr(e, 0);
     var boxed: std.ArrayList([]const u8) = .empty;
+    var hoist: std.ArrayList([]const u8) = .empty;
     for (scan.own.items.items) |name| {
-        if (scan.captured.has(name) and scan.assigned.has(name)) try boxed.append(arena, name);
+        const shared = scan.hoist_shared.has(name);
+        if (shared or (scan.captured.has(name) and scan.assigned.has(name))) {
+            try boxed.append(arena, name);
+        }
+        if (shared) try hoist.append(arena, name);
     }
-    return boxed.items;
+    return .{ .boxed = boxed.items, .hoist_shared = hoist.items };
 }
 
 /// Every module-scope name referenced from a nested function - captured at
@@ -1009,6 +1040,19 @@ const Compiler = struct {
     // The names this function's boxing pre-pass marked for a cell (computed once at function
     // entry, before any local is declared); declare_local consults it to set local_boxed.
     boxed_names: []const []const u8 = &.{},
+    // The boxed subset a hoisted declaration's closure reads (Boxing.hoist_shared): the entry
+    // prologue births its slot and cell before hoist_fn_decls builds any closure, and the
+    // declaration line writes THROUGH that cell, so the hoist-time capture stays live across
+    // the initializer and sibling hoist writes.
+    hoist_names: []const []const u8 = &.{},
+    // Parallel to `locals`: whether the slot is VISIBLE to name resolution. Only the entry
+    // prologue's hoist-shared slots start invisible (a straight-line read before the binding's
+    // own line keeps resolving past them, the no-hoist rule); the binding's line flips it.
+    local_visible: std.ArrayList(bool) = .empty,
+    // Set while hoist_fn_decls builds this scope's declaration closures: capture resolution
+    // INTO this scope may then see a still-invisible prologue slot, which resolves the
+    // declaration's lexical names regardless of textual position.
+    in_hoist: bool = false,
     // Module compile mode: top-level bindings are cell-backed frame
     // locals and nothing resolves to Engine.globals except undeclared
     // names (builtins). False keeps every script path untouched.
@@ -1156,6 +1200,11 @@ const Compiler = struct {
         return false;
     }
 
+    fn is_hoist_name(self: *const Compiler, name: []const u8) bool {
+        for (self.hoist_names) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
+    }
+
     fn declare_local(self: *Compiler, name: []const u8, is_const: bool) Error!u32 {
         assert(name.len > 0);
         if (self.locals.items.len >= limits.local_slot_max) return error.TooManyLocals;
@@ -1166,12 +1215,43 @@ const Compiler = struct {
         try self.local_dead.append(self.arena, false);
         try self.local_tdz.append(self.arena, false);
         try self.local_import.append(self.arena, false);
+        try self.local_visible.append(self.arena, true);
         assert(self.local_const.items.len == self.locals.items.len);
         assert(self.local_boxed.items.len == self.locals.items.len);
         assert(self.local_dead.items.len == self.locals.items.len);
         assert(self.local_tdz.items.len == self.locals.items.len);
         assert(self.local_import.items.len == self.locals.items.len);
+        assert(self.local_visible.items.len == self.locals.items.len);
         return slot;
+    }
+
+    // The entry prologue for hoist-shared names: declare each one INVISIBLE with its cell
+    // born, before hoist_fn_decls builds any closure - a hoisted declaration captures this
+    // cell, and the binding's later writes go through it. A name already declared (a param,
+    // which box_params_prologue cells) is skipped.
+    fn hoist_shared_prologue(self: *Compiler) Error!void {
+        for (self.hoist_names) |name| {
+            if (self.resolve_local(name) != null) continue;
+            const slot = try self.declare_local(name, false);
+            assert(self.local_boxed.items[slot]); // hoist-shared names are always boxed
+            self.local_visible.items[slot] = false;
+            try self.emit(.push_undef, 0);
+            try self.emit(.init_cell, slot);
+        }
+    }
+
+    // The still-invisible prologue slot for `name`, claimed by its declaration line (which
+    // flips it visible) - only hoist-shared names ever have one.
+    fn find_hoist_slot(self: *const Compiler, name: []const u8) ?u32 {
+        assert(name.len > 0);
+        var i: u32 = @intCast(self.locals.items.len);
+        while (i > 0) {
+            i -= 1;
+            if (self.local_dead.items[i]) continue;
+            if (self.local_visible.items[i]) continue;
+            if (std.mem.eql(u8, self.locals.items[i], name)) return i;
+        }
+        return null;
     }
 
     // One lexical block: entering prescans the block's DIRECT let/const
@@ -1343,6 +1423,9 @@ const Compiler = struct {
         while (i > 0) {
             i -= 1;
             if (self.local_dead.items[i]) continue;
+            // An unclaimed hoist-shared prologue slot: a straight-line read before the
+            // binding's own line resolves past it (the no-hoist rule).
+            if (!self.local_visible.items[i]) continue;
             if (std.mem.eql(u8, self.locals.items[i], name)) return i;
         }
         return null;
@@ -1378,7 +1461,7 @@ const Compiler = struct {
     // a boxed (cell) binding stays a cell at every level.
     fn capture_upvalue(self: *Compiler, name: []const u8) Error!?u32 {
         const enc = self.enclosing orelse return null;
-        if (enc.resolve_local(name)) |slot| {
+        if (enc.capture_source(name)) |slot| {
             return try self.add_capture(.{
                 .src = .{ .local = slot },
                 .is_cell = enc.local_boxed.items[slot],
@@ -1392,6 +1475,18 @@ const Compiler = struct {
             return try self.add_capture(cap);
         }
         return null;
+    }
+
+    // The slot a nested closure's capture of `name` binds in THIS scope. Normally the visible
+    // set; while this scope's own hoist pre-pass runs, also the still-invisible prologue slots
+    // - a hoisted declaration's body is lexically inside the whole scope, so its names bind
+    // the scope's vars/lets/siblings regardless of textual position. Those slots carry live
+    // hoist-shared cells, so the capture observes every later write.
+    fn capture_source(self: *const Compiler, name: []const u8) ?u32 {
+        assert(name.len > 0);
+        if (self.resolve_local(name)) |slot| return slot;
+        if (!self.in_hoist) return null;
+        return self.find_hoist_slot(name);
     }
 
     fn add_capture(self: *Compiler, cap: Capture) Error!u32 {
@@ -1502,18 +1597,27 @@ const Compiler = struct {
                     if (decl.is_const) try self.const_globals.append(self.arena, decl.name);
                     try self.emit(.store_global, try self.add_constant(.{ .bytes = decl.name }));
                 } else {
-                    const existing = self.resolve_local(decl.name);
+                    // The declaration line claims a hoist-shared prologue slot (flipping it
+                    // visible) before declaring fresh, so the binding stays the one cell the
+                    // hoisted closures captured at entry.
+                    const existing = self.resolve_local(decl.name) orelse
+                        self.find_hoist_slot(decl.name);
                     if (existing) |slot| {
-                        if (self.local_const.items[slot]) return error.AssignToConst;
+                        if (self.local_const.items[slot] and self.local_visible.items[slot]) {
+                            return error.AssignToConst;
+                        }
+                        self.local_visible.items[slot] = true;
                     }
                     const slot = existing orelse
                         try self.declare_local(decl.name, decl.is_const);
                     self.local_const.items[slot] = decl.is_const;
-                    // A module root writes THROUGH its cell (init_cell
-                    // severs captures); elsewhere a boxed var re-cells so
-                    // a loop re-entry gets a fresh binding.
+                    // A module root and a hoist-shared binding write THROUGH the cell
+                    // (init_cell would sever the captures a hoisted declaration took at
+                    // entry); any other boxed var re-cells so a loop re-entry gets a
+                    // fresh binding.
                     if (self.local_boxed.items[slot]) {
-                        try self.emit(if (module_root) .store_cell else .init_cell, slot);
+                        const through = module_root or self.is_hoist_name(decl.name);
+                        try self.emit(if (through) .store_cell else .init_cell, slot);
                     } else {
                         try self.emit(.store_local, slot);
                     }
@@ -2673,18 +2777,21 @@ const Compiler = struct {
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
         // Determine which params/locals are captured-and-assigned (boxed) before declaring any.
-        switch (arrow.body) {
-            .expr => |e| sub.boxed_names =
-                try analyze_boxed(self.arena, arrow.params, &.{}, e),
-            .block => |stmts| sub.boxed_names =
-                try analyze_boxed(self.arena, arrow.params, stmts, null),
-        }
+        const boxing = switch (arrow.body) {
+            .expr => |e| try analyze_boxed(self.arena, arrow.params, &.{}, e),
+            .block => |stmts| try analyze_boxed(self.arena, arrow.params, stmts, null),
+        };
+        sub.boxed_names = boxing.boxed;
+        sub.hoist_names = boxing.hoist_shared;
         for (arrow.params) |param| _ = try sub.declare_local(param, false);
         try sub.box_params_prologue(@intCast(arrow.params.len)); // box captured params at entry
         switch (arrow.body) {
             .expr => |e| try sub.compile_expr(e, depth + 1),
             .block => |stmts| {
+                try sub.hoist_shared_prologue(); // birth hoist-shared cells before any closure
+                sub.in_hoist = true; // hoist-time captures may bind still-invisible slots
                 try sub.hoist_fn_decls(stmts, depth + 1); // bind hoisted declarations first
+                sub.in_hoist = false;
                 for (stmts) |stmt| try sub.compile_stmt(stmt, depth + 1);
                 try sub.emit(.push_undef, 0); // falling off the end returns undefined
             },
@@ -2728,7 +2835,9 @@ const Compiler = struct {
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
-        sub.boxed_names = try analyze_boxed(self.arena, func.params, func.body, null);
+        const boxing = try analyze_boxed(self.arena, func.params, func.body, null);
+        sub.boxed_names = boxing.boxed;
+        sub.hoist_names = boxing.hoist_shared;
         for (func.params) |param| _ = try sub.declare_local(param, false);
         const arguments_slot = if (!is_gen and !func.is_async and
             !names_contain_arguments(func.params) and
@@ -2737,7 +2846,10 @@ const Compiler = struct {
         else
             std.math.maxInt(u32);
         try sub.box_params_prologue(@intCast(func.params.len)); // box captured params at entry
+        try sub.hoist_shared_prologue(); // birth hoist-shared cells before any closure builds
+        sub.in_hoist = true; // hoist-time captures may bind still-invisible slots
         try sub.hoist_fn_decls(func.body, depth + 1); // bind hoisted declarations first
+        sub.in_hoist = false;
         for (func.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
         // Falling off the end returns undefined.
         try sub.emit(.push_undef, 0);
@@ -2830,11 +2942,30 @@ const Compiler = struct {
         // common path the function-bearing run takes); inside a function it is a frame local.
         if (self.enclosing == null and !self.top_level_locals) {
             try self.emit(.store_global, try self.add_constant(.{ .bytes = name }));
+        } else if (self.hoist_decl_slot(name)) |slot| {
+            // The hoist-shared slot: write the closure THROUGH its entry cell (the one every
+            // sibling captured, so forward references are late-bound - and a later same-name
+            // declaration lands in the same cell, last wins), then flip it visible (the
+            // hoisted function is callable in the body).
+            assert(self.local_boxed.items[slot]);
+            try self.emit(.store_cell, slot);
+            self.local_visible.items[slot] = true;
         } else {
             const slot = try self.declare_local(name, false);
             // A boxed function-declaration name boxes its closure into a fresh cell.
             try self.emit(if (self.local_boxed.items[slot]) .init_cell else .store_local, slot);
         }
+    }
+
+    // The one slot a hoist-shared declaration binds: its unclaimed prologue slot, or - already
+    // claimed by an earlier same-name declaration, or owned by a same-name boxed param - the
+    // visible boxed slot. Null for a non-shared name (the declare-fresh path).
+    fn hoist_decl_slot(self: *const Compiler, name: []const u8) ?u32 {
+        if (!self.is_hoist_name(name)) return null;
+        if (self.find_hoist_slot(name)) |slot| return slot;
+        const slot = self.resolve_local(name) orelse return null;
+        if (!self.local_boxed.items[slot]) return null;
+        return slot;
     }
 };
 
@@ -2867,7 +2998,9 @@ pub fn compile(
     // assigns one shares its cell). The analysis walks the whole tree, so it
     // runs only when such a binding exists at all.
     if (try has_block_lets(program, 0)) {
-        compiler.boxed_names = try analyze_boxed(arena, &.{}, program, null);
+        const boxing = try analyze_boxed(arena, &.{}, program, null);
+        compiler.boxed_names = boxing.boxed;
+        compiler.hoist_names = boxing.hoist_shared;
     }
     // All but the last statement balance the stack; the last one leaves its
     // completion value on the stack (an empty program leaves undefined) for halt.
@@ -2878,7 +3011,9 @@ pub fn compile(
         if (!top_level_locals) try compiler.collect_global_vars(program, 0);
         // Hoist top-level function declarations to globals before the body runs, so a call
         // before the declaration's line resolves (the prologue defines its helpers this way).
+        compiler.in_hoist = true;
         try compiler.hoist_fn_decls(program, 0);
+        compiler.in_hoist = false;
         for (program[0 .. program.len - 1]) |stmt| try compiler.compile_stmt(stmt, 0);
         try compiler.emit_completion(program[program.len - 1]);
     }

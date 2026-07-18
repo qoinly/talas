@@ -223,6 +223,15 @@ const RegCompiler = struct {
     // The names the boxing pre-pass marked for a cell (set once at function entry, before any
     // local is reserved); declare_local consults it to set local_boxed.
     boxed_names: []const []const u8 = &.{},
+    // The boxed subset a hoisted declaration's closure reads (box_pass.Boxing.hoist_shared):
+    // the prescan births the cell at entry and the declaration line writes THROUGH it, so the
+    // hoist-time capture stays live across the initializer and sibling hoist writes.
+    hoist_names: []const []const u8 = &.{},
+    // Set while hoist_fn_decls builds this scope's declaration closures: capture resolution
+    // INTO this scope may then see a pre-reserved slot that is still invisible (a var before
+    // its line, a not-yet-built sibling), which resolves the declaration's lexical names. The
+    // straight-line no-hoist rule for this scope's own reads is untouched.
+    in_hoist: bool = false,
     // Module compile mode: top-level bindings are cell-backed pinned
     // registers and nothing resolves to Engine.globals except undeclared
     // names (builtins). False keeps every script path untouched.
@@ -517,6 +526,11 @@ const RegCompiler = struct {
         return false;
     }
 
+    fn is_hoist_name(self: *const RegCompiler, name: []const u8) bool {
+        for (self.hoist_names) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
+    }
+
     fn declare_local(
         self: *RegCompiler,
         name: []const u8,
@@ -746,6 +760,17 @@ const RegCompiler = struct {
         const slot = try self.declare_local(decl.name, decl.is_const, visible);
         const r = try self.reserve_reg();
         assert(r == slot); // a pinned local's declare index IS its register
+        try self.init_hoist_cell(slot);
+    }
+
+    // Birth the entry cell of a hoist-shared slot, before hoist_fn_decls builds any closure:
+    // a hoisted declaration captures THIS cell, and the binding's later writes (its own
+    // initializer line, a sibling's hoist write) go through it, so the capture observes them.
+    fn init_hoist_cell(self: *RegCompiler, slot: u32) Error!void {
+        if (!self.local_boxed.items[slot]) return;
+        if (!self.is_hoist_name(self.locals.items[slot])) return;
+        try self.emit(.r_undef, slot, 0, 0);
+        try self.emit(.r_init_cell, slot, slot, 0);
     }
 
     fn collect_global_vars(self: *RegCompiler, stmts: []const ast.Stmt, depth: u32) Error!void {
@@ -801,6 +826,7 @@ const RegCompiler = struct {
         const slot = try self.declare_local(name, false, false); // reserved INVISIBLE
         const r = try self.reserve_reg();
         assert(r == slot); // a pinned local's declare index IS its register
+        try self.init_hoist_cell(slot);
     }
 
     // Pre-reserve a frame slot for a hoisted function declaration, INVISIBLE until the hoist
@@ -819,6 +845,7 @@ const RegCompiler = struct {
         const slot = try self.declare_local(name, false, false); // reserved INVISIBLE
         const r = try self.reserve_reg();
         assert(r == slot); // a pinned local's declare index IS its register
+        try self.init_hoist_cell(slot);
     }
 
     // Resolves to a frame local (its slot == its register), a capture of an enclosing-
@@ -839,7 +866,7 @@ const RegCompiler = struct {
     // declares it (a global). The is_cell flag flows down the chain. Mirrors compiler.zig.
     fn capture_upvalue(self: *RegCompiler, name: []const u8) Error!?u32 {
         const enc = self.enclosing orelse return null;
-        if (enc.resolve_local(name)) |slot| {
+        if (enc.capture_source(name)) |slot| {
             return try self.add_capture(.{
                 .src = .{ .local = slot },
                 .is_cell = enc.local_boxed.items[slot],
@@ -853,6 +880,21 @@ const RegCompiler = struct {
             return try self.add_capture(cap);
         }
         return null;
+    }
+
+    // The slot a nested closure's capture of `name` binds in THIS scope. Normally the visible
+    // set (the straight-line no-hoist rule); while this scope's own hoist pre-pass runs, also
+    // the still-invisible pre-reserved slots - a hoisted declaration's body is lexically inside
+    // the whole scope, so its names bind the scope's vars/lets/siblings regardless of textual
+    // position. Those slots are hoist-shared cells (born by the prescan), so the capture stays
+    // live across the writes that follow.
+    fn capture_source(self: *const RegCompiler, name: []const u8) ?u32 {
+        assert(name.len > 0);
+        if (self.resolve_local(name)) |slot| return slot;
+        if (!self.in_hoist) return null;
+        const slot = self.find_local_any(name) orelse return null;
+        if (self.local_dead.items[slot]) return null;
+        return slot;
     }
 
     // Whether expr `e` may store into the named-local register `slot` - the aliasing guard.
@@ -1921,12 +1963,12 @@ const RegCompiler = struct {
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
         // Determine which params/locals are captured-and-assigned (boxed) before reserving any.
-        switch (arrow.body) {
-            .expr => |e| sub.boxed_names =
-                try box_pass.analyze_boxed(self.arena, arrow.params, &.{}, e),
-            .block => |stmts| sub.boxed_names =
-                try box_pass.analyze_boxed(self.arena, arrow.params, stmts, null),
-        }
+        const boxing = switch (arrow.body) {
+            .expr => |e| try box_pass.analyze_boxed(self.arena, arrow.params, &.{}, e),
+            .block => |stmts| try box_pass.analyze_boxed(self.arena, arrow.params, stmts, null),
+        };
+        sub.boxed_names = boxing.boxed;
+        sub.hoist_names = boxing.hoist_shared;
         // Params are pinned low VISIBLE registers; free_reg == reg_count == param_count now.
         for (arrow.params) |param| {
             _ = try sub.declare_local(param, false, true);
@@ -1942,7 +1984,9 @@ const RegCompiler = struct {
             },
             .block => |stmts| {
                 try sub.prescan_vars(stmts, depth + 1); // pin every body var + fn slot above temps
+                sub.in_hoist = true; // hoist-time captures may bind still-invisible slots
                 try sub.hoist_fn_decls(stmts, depth + 1); // build hoisted closures into their slots
+                sub.in_hoist = false;
                 for (stmts) |stmt| try sub.compile_stmt(stmt, depth + 1);
                 // Falling off the end returns undefined.
                 sub.stmt_reset();
@@ -1991,7 +2035,9 @@ const RegCompiler = struct {
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
-        sub.boxed_names = try box_pass.analyze_boxed(self.arena, func.params, func.body, null);
+        const boxing = try box_pass.analyze_boxed(self.arena, func.params, func.body, null);
+        sub.boxed_names = boxing.boxed;
+        sub.hoist_names = boxing.hoist_shared;
         for (func.params) |param| {
             _ = try sub.declare_local(param, false, true);
             _ = try sub.reserve_reg();
@@ -2005,7 +2051,9 @@ const RegCompiler = struct {
         if (arguments_slot != std.math.maxInt(u32)) _ = try sub.reserve_reg();
         try sub.box_params_prologue(@intCast(func.params.len)); // box captured params at entry
         try sub.prescan_vars(func.body, depth + 1); // pin every body var + fn slot above temps
+        sub.in_hoist = true; // hoist-time captures may bind still-invisible slots
         try sub.hoist_fn_decls(func.body, depth + 1); // build hoisted closures into their slots
+        sub.in_hoist = false;
         for (func.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
         // Falling off the end returns undefined.
         sub.stmt_reset();
@@ -2029,12 +2077,12 @@ const RegCompiler = struct {
     // The hoist pre-pass: AFTER the scope's slots are pre-reserved (prescan_vars, each fn slot
     // still invisible) and BEFORE the body statements, build each function declaration's closure
     // into its binding (a global at top level, else its pinned slot) and flip the slot visible,
-    // so the function is callable before its textual line. Walks blocks / loops / if-bodies (the
-    // subset has no block scoping, so a block-nested declaration hoists to the enclosing
-    // function/script scope too), but never crosses into a nested function body. A later same-
-    // name declaration overwrites the slot, matching last-declaration resolution. A still-
-    // undefined enclosing var a hoisted function captures snapshots undefined (captures are
-    // by-value at make_closure time) - a rare divergence, identical on both backends.
+    // so the function is callable before its textual line. Walks loops / if / try / switch
+    // bodies (their declarations hoist to the enclosing function/script scope), but never
+    // crosses into a nested function body. A later same-name declaration overwrites the slot,
+    // matching last-declaration resolution. A closure built here captures the scope's bindings
+    // through their hoist-shared entry cells (in_hoist), so calling it observes each binding's
+    // later writes - initializer lines, sibling hoists, assignments - like the spec's hoisting.
     fn hoist_fn_decls(self: *RegCompiler, stmts: []const ast.Stmt, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         for (stmts) |stmt| try self.hoist_fn_stmt(stmt, depth);
@@ -2109,15 +2157,17 @@ const RegCompiler = struct {
         } else {
             const slot = self.find_local_any(name).?; // pre-reserved (invisible) by prescan
             assert(slot < self.local_count());
-            // Build the closure while the name is still INVISIBLE, so a forward reference to a
-            // not-yet-built sibling resolves to a global (the oracle's sequential hoist order),
-            // THEN flip the slot visible (the hoisted function is callable in the body). A boxed
-            // function name boxes its closure into a fresh cell.
+            // Build the closure while the name is still INVISIBLE (straight-line reads before
+            // the hoist keep the no-hoist rule), THEN flip the slot visible. A sibling's
+            // reference binds the hoist-shared entry cell, so this write lands where every
+            // already-built closure looks - forward references are late-bound through it. A
+            // boxed-but-not-shared function name still boxes into a fresh cell.
             if (self.local_boxed.items[slot]) {
                 const save = self.free_reg;
                 const t = try self.reserve_reg();
                 try self.compile_func(func, t, depth + 1);
-                try self.emit(.r_init_cell, slot, t, 0);
+                const through = self.is_hoist_name(name);
+                try self.emit(if (through) .r_store_cell else .r_init_cell, slot, t, 0);
                 self.free_to(save);
             } else {
                 try self.compile_func(func, slot, depth + 1);
@@ -2633,11 +2683,12 @@ const RegCompiler = struct {
             } else {
                 try self.emit(.r_undef, t, 0, 0);
             }
-            // A module root writes THROUGH its cell (r_init_cell severs
-            // captures); elsewhere a boxed var re-cells so a loop
-            // re-entry gets a fresh binding.
+            // A module root and a hoist-shared binding write THROUGH the cell (r_init_cell
+            // would sever the captures a hoisted declaration took at entry); any other boxed
+            // var re-cells so a loop re-entry gets a fresh binding.
             const module_root = self.module_env and self.enclosing == null;
-            try self.emit(if (module_root) .r_store_cell else .r_init_cell, slot, t, 0);
+            const through = module_root or self.is_hoist_name(decl.name);
+            try self.emit(if (through) .r_store_cell else .r_init_cell, slot, t, 0);
             self.free_to(save);
         } else if (decl.value) |expr| {
             try self.compile_expr_to(expr, slot, depth + 1);
@@ -2915,7 +2966,9 @@ pub fn compile(
     // same boxing analysis a function body gets (mirrors compiler.zig); the
     // full-tree walk runs only when such a binding exists at all.
     if (try box_pass.has_block_lets(program, 0)) {
-        compiler.boxed_names = try box_pass.analyze_boxed(arena, &.{}, program, null);
+        const boxing = try box_pass.analyze_boxed(arena, &.{}, program, null);
+        compiler.boxed_names = boxing.boxed;
+        compiler.hoist_names = boxing.hoist_shared;
     }
     // All but the last statement run for effect; the last leaves its completion value in a
     // register for r_halt (an empty program leaves undefined).
@@ -2933,7 +2986,9 @@ pub fn compile(
         // Hoist function declarations before the body runs: top-level ones become globals (a
         // function-bearing run keeps top_level_locals false), so a call before the
         // declaration's line resolves (the prologue defines its helpers this way).
+        compiler.in_hoist = true;
         try compiler.hoist_fn_decls(program, 0);
+        compiler.in_hoist = false;
         for (program[0 .. program.len - 1]) |stmt| try compiler.compile_stmt(stmt, 0);
         const completion = try compiler.emit_completion(program[program.len - 1]);
         try compiler.emit(.r_halt, 0, completion, 0);

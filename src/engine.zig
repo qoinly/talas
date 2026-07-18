@@ -4222,28 +4222,51 @@ test "register backend: new Symbol() is rejected identically on both backends" {
     try std.testing.expectError(error.NotCallable, reg.run_register("new Symbol()"));
 }
 
-test "register backend: nested forward references error identically (hoist-order limitation)" {
+test "register backend: nested forward sibling references resolve through hoist-shared cells" {
     const ta = std.testing.allocator;
-    // A nested function declaration resolves a FORWARD sibling reference to a global (the
-    // closure is built before the sibling's, so the still-invisible sibling is passed over);
-    // with no such global the call raises ReferenceError on BOTH backends - a known divergence
-    // from spec (real JS hoists both), but identical across the stack oracle and the register
-    // backend, which is the byte-identical guarantee.
-    const forward = [_][]const u8{
-        // a calls a not-yet-built sibling b (a nested local, no global b) -> ReferenceError
-        "function run(){ function a(){ return b(); } function b(){ return 7; } return a(); } run()",
-        // nested mutual recursion: ev forward-references od (a nested local, no global)
-        "function run(){ function ev(n){ return n == 0 ? 1 : od(n-1); }" ++
-            " function od(n){ return n == 0 ? 0 : ev(n-1); } return ev(4); } run()",
-    };
-    for (forward) |src| {
-        var oracle = try Engine.init(ta);
-        defer oracle.deinit();
-        try std.testing.expectError(error.ReferenceError, oracle.run_script(src));
-        var reg = try Engine.init(ta);
-        defer reg.deinit();
-        try std.testing.expectError(error.ReferenceError, reg.run_register(src));
-    }
+    // A nested function declaration's FORWARD sibling reference binds the sibling's
+    // hoist-shared entry cell, so the call is late-bound: by call time the sibling's hoist
+    // wrote its closure through that cell (the spec's hoisting), identically on both backends.
+    try expect_fn_num(ta, "function run(){ function a(){ return b(); }" ++
+        " function b(){ return 7; } return a(); } run()", 7);
+    // Nested mutual recursion: ev forward-references od before od's hoist write.
+    try expect_fn_num(ta, "function run(){ function ev(n){ return n == 0 ? 1 : od(n-1); }" ++
+        " function od(n){ return n == 0 ? 0 : ev(n-1); } return ev(4); } run()", 1);
+}
+
+test "a hoisted declaration captures the enclosing function's locals" {
+    const ta = std.testing.allocator;
+    // The ubiquitous helper shape: a declaration reading an enclosing var/let observes the
+    // initializer that runs after the hoist built its closure (a hoist-shared cell, not a
+    // by-value snapshot of the pre-initializer undefined).
+    try expect_fn_num(ta, "function run(){ var x = 5; function f(){ return x; }" ++
+        " return f(); } run()", 5);
+    try expect_fn_num(ta, "function run(){ let x = 5; function f(){ return x; }" ++
+        " return f(); } run()", 5);
+    // A later assignment is observed through the same cell.
+    try expect_fn_num(ta, "function run(){ var x = 5; function f(){ return x; } x = 6;" ++
+        " return f(); } run()", 6);
+    // Calling BEFORE the initializer line sees the spec's hoisted undefined (0 via typeof probe).
+    try expect_fn_num(ta, "function run(){ var r = f(); var x = 5; function f(){ return x; }" ++
+        " return r === undefined ? 1 : 0; } run()", 1);
+    // A loop-body var shares ONE binding with the declaration (var scoping, not per-iteration).
+    try expect_fn_num(ta, "function run(){ var i = 0; while (i < 3) { var x = i; i = i + 1; }" ++
+        " function f(){ return x; } return f(); } run()", 2);
+    // The expression path is untouched: a function expression still captures by statement order.
+    try expect_fn_num(ta, "function run(){ var x = 5; var f = function(){ return x; };" ++
+        " return f(); } run()", 5);
+    // Transitive: an expression inside a hoisted declaration reaches the outer local through
+    // the declaration's own capture chain.
+    try expect_fn_num(ta, "function run(){ var x = 1; function f(){" ++
+        " var g = function(){ return x; }; return g(); } return f(); } run()", 1);
+    // A declaration nested two functions deep captures the middle function's local.
+    try expect_fn_num(ta, "function run(){ function mk(){ var st = 9; function help(){" ++
+        " return st; } return help(); } return mk(); } run()", 9);
+    // A hoisted declaration referencing a catch-binding name binds the entry cell; the catch
+    // entry re-cells the thrown value for its own body, so the declaration keeps observing the
+    // entry cell (undefined here) - the documented subset looseness, identical on both backends.
+    try expect_fn_num(ta, "function run(){ function f(){ return typeof e; } try { throw 1; }" ++
+        " catch (e) { } return f() === 'undefined' ? 1 : 0; } run()", 1);
 }
 
 test "register backend: a named generator and an async function declaration match the oracle" {
