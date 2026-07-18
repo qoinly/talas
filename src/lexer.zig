@@ -1365,6 +1365,26 @@ pub fn tokenize_diag(
     return tokens.items;
 }
 
+/// PROBE ONLY (experiment/fused-lexer-probe, uncommitted): runs the exact same
+/// per-token lexing work as tokenize_diag but never materializes the token array.
+/// The gap between this and tokenize measures the write-side cost a fused lexer
+/// erases. doNotOptimizeAway keeps every token field live, matching what an
+/// array append forces, so the comparison stays honest.
+pub fn tokenize_scan(arena: std.mem.Allocator, source: []const u8) Error!u32 {
+    assert(source.len <= limits.source_bytes_max);
+    var lexer = Lexer{ .source = source, .len = @intCast(source.len), .arena = arena };
+    var count: u32 = 0;
+    while (true) {
+        if (count >= limits.token_count_max) return error.TooManyTokens;
+        const token = try lexer.next();
+        count += 1;
+        std.mem.doNotOptimizeAway(token);
+        if (token.kind == .eof) break;
+    }
+    assert(count > 0);
+    return count;
+}
+
 /// Best-effort token spans over the ORIGINAL source, allocation-free, into the
 /// caller's buffer; returns the count (<= out.len). An open string yields an
 /// in-progress span instead of an error, and an unexpected byte is skipped (a gap

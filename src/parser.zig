@@ -111,6 +111,11 @@ fn compound_op(kind: TokenKind) ?ast.Expr.BinaryOp {
 
 const Parser = struct {
     tokens: []const Token,
+    // SoA probe (experiment/fused-lexer-probe, uncommitted): an optional dense
+    // kind array. When set, the hot kind-only lookahead scans read from here
+    // instead of striding the 32 B token structs. null on the engine path, so
+    // that path is byte-for-byte unchanged and pays nothing.
+    kinds: ?[]const TokenKind = null,
     pos: u32 = 0,
     node_count: u32 = 0,
     block_depth: u32 = 0,
@@ -140,6 +145,13 @@ const Parser = struct {
     fn peek(self: *const Parser) Token {
         assert(self.pos < self.tokens.len);
         return self.tokens[self.pos];
+    }
+
+    // Kind at absolute index i, from the dense kind array when the SoA probe
+    // supplied one, else from the token struct. Same value either way.
+    fn kat(self: *const Parser, i: u32) TokenKind {
+        assert(i < self.tokens.len);
+        return if (self.kinds) |k| k[i] else self.tokens[i].kind;
     }
 
     fn advance(self: *Parser) Token {
@@ -2622,25 +2634,25 @@ const Parser = struct {
 
     fn peek_at_kind(self: *const Parser, ahead: u32) TokenKind {
         if (self.pos + ahead >= self.tokens.len) return .eof;
-        return self.tokens[self.pos + ahead].kind;
+        return self.kat(self.pos + ahead);
     }
 
     // Decides whether a `(` opens an arrow parameter list or a grouped
     // expression by scanning ahead, without consuming, for `(idents) =>`.
     fn arrow_ahead(self: *const Parser) bool {
         var p = self.pos;
-        if (self.tokens[p].kind == .rparen) return self.tokens[p + 1].kind == .arrow;
+        if (self.kat(p) == .rparen) return self.kat(p + 1) == .arrow;
         while (true) {
-            if (self.tokens[p].kind != .ident) return false;
+            if (self.kat(p) != .ident) return false;
             p += 1;
-            switch (self.tokens[p].kind) {
+            switch (self.kat(p)) {
                 .comma => {
                     p += 1;
-                    if (self.tokens[p].kind == .rparen) {
-                        return self.tokens[p + 1].kind == .arrow;
+                    if (self.kat(p) == .rparen) {
+                        return self.kat(p + 1) == .arrow;
                     }
                 },
-                .rparen => return self.tokens[p + 1].kind == .arrow,
+                .rparen => return self.kat(p + 1) == .arrow,
                 else => return false,
             }
         }
@@ -2986,14 +2998,14 @@ const Parser = struct {
         assert(self.pos < self.tokens.len);
         assert(self.tokens[self.tokens.len - 1].kind == .eof); // the terminator the walk stops on
         var p = self.pos;
-        if (self.tokens[p].kind == .kw_async) {
+        if (self.kat(p) == .kw_async) {
             p += 1; // safe: kw_async is non-eof, so at least the eof terminator follows
-            if (self.tokens[p].kind != .kw_function) return false;
+            if (self.kat(p) != .kw_function) return false;
         }
-        if (self.tokens[p].kind != .kw_function) return false;
+        if (self.kat(p) != .kw_function) return false;
         p += 1; // safe: kw_function is non-eof
-        if (self.tokens[p].kind == .star) p += 1; // safe: star is non-eof
-        return self.tokens[p].kind == .ident;
+        if (self.kat(p) == .star) p += 1; // safe: star is non-eof
+        return self.kat(p) == .ident;
     }
 
     fn parse_primary(self: *Parser, depth: u32) Error!*ast.Expr {
@@ -3115,6 +3127,20 @@ pub fn parse_module_diag(
 ) Error![]ast.Stmt {
     var parser = Parser{ .tokens = tokens, .arena = arena, .goal = .module };
     return parse_with(&parser, arena, tokens, diag);
+}
+
+/// SoA probe (uncommitted): script parse with a dense kind array feeding the hot
+/// lookahead scans. Same result as parse; measures the cache effect only.
+pub fn parse_kinds(
+    arena: std.mem.Allocator,
+    tokens: []const Token,
+    kinds: []const TokenKind,
+) Error![]ast.Stmt {
+    assert(tokens.len > 0);
+    assert(kinds.len == tokens.len);
+    var diag: lexer.Diagnostic = .{};
+    var parser = Parser{ .tokens = tokens, .kinds = kinds, .arena = arena };
+    return parse_with(&parser, arena, tokens, &diag);
 }
 
 fn parse_with(
