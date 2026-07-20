@@ -1,9 +1,13 @@
 # talas
 
-A pure-Zig JavaScript engine: zero dependencies, deterministic, memory-safe,
-fuel-metered, with real runtime bounds on every untrusted input. Two
-interchangeable backends (a stack VM and a register VM) compile from one
-source tree; `zig build test` gates both.
+A bounded, embeddable JavaScript engine in pure Zig.
+
+Zero dependencies, deterministic, memory-safe. Every bound is real and
+loud: source is capped at 64 KiB, execution is fuel-metered
+(`error.FuelExhausted`, a stuck script cannot hold the host), and every
+runtime structure is sized for app scripts - overflow is an error, never
+silent truncation. Two interchangeable backends (a stack VM and a register
+VM) compile from one source tree; `zig build test` gates both.
 
 ## Embedding
 
@@ -12,6 +16,10 @@ A host imports one module and touches only its facade (`src/root.zig`):
 ```zig
 const talas = @import("talas");
 ```
+
+A C host uses the flat ABI in `src/c_abi.zig` instead (`talas_create`,
+`talas_run`, `talas_run_pending`, `talas_console_line`, ...) - the same
+engine with no Zig on the host side.
 
 ### The loop: hold a function, call it, read state
 
@@ -46,6 +54,11 @@ inside a native, use the host's own re-entry instead. Generator and async
 callees are `NotCallable`. At most `call_args_max` arguments - more is a
 real error in every build mode.
 
+For a finer job cadence than `run_pending_jobs`, `has_pending_jobs` peeks
+and `run_one_job` drains exactly one microtask. A promise that rejects with
+no handler by drain time reaches the hook set with
+`set_unhandled_rejection_handler` instead of vanishing.
+
 To hot-reload a graph, call `eng.invalidate_modules()` then `run_module`
 again: an unchanged entry short-circuits and re-reads nothing, so a host
 whose dependency sources changed must drop the cache first. Values you still
@@ -64,6 +77,7 @@ Heap values go through the engine:
 | `eng.make_string(bytes)` / `make_object()` / `make_array(vals)` | returns OWNED (release it); `make_array` dups its BORROWED input |
 | `eng.call(...)` / `eng.module_export(...)` | returns OWNED |
 | `eng.get_property(obj, name)` / `talas.array_at(v, i)` | BORROWED - read or `talas.hold` it before the slot changes |
+| `talas.array_len(v)` | the element count, or null for a non-array |
 | `talas.string_bytes(v)` | a zero-copy alias, valid while a ref is held |
 | `eng.set_property(obj, name, v)` | `v` transfers on success; on error the caller still owns it |
 | `talas.hold(v)` / `eng.release(v)` | the dup/drop pair for anything kept across ticks |
@@ -82,6 +96,14 @@ A native registered with `eng.define_native(name, fn)` receives its `ctx` as
   cycle collection otherwise runs.
 - Inject the clock with `eng.set_time(ms)` - the engine takes no wall time
   of its own, so runs stay deterministic.
+
+### Budgets you can read back
+
+The walls are compile-time constants a host can name -
+`talas.info.instruction_budget` (fuel per run) and `talas.info.arena_bytes`
+(scratch per run) - and the spend is observable after each run:
+`eng.fuel_used()`, `eng.gc_heap_peak()`, `eng.gc_object_count()`. Metering a
+tenant script is a read, not a guess.
 
 The module resolver contract and cache semantics live in the doc comments on
 `talas.ModuleResolveFn` and `Engine.run_module`.
