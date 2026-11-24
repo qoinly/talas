@@ -3062,7 +3062,7 @@ pub fn compile_module(
     }
     // Boxed non-seeded slots need their cells before any hoisted closure
     // captures them; seeded slots get theirs from the engine.
-    var seeded = [_]bool{false} ** limits.local_slot_max;
+    var seeded: [limits.local_slot_max]bool = @splat(false);
     for (plan.meta.export_bindings) |b| seeded[b.local_slot] = true;
     var i: u32 = 0;
     while (i < plan.import_count) : (i += 1) seeded[i] = true;
@@ -3286,7 +3286,7 @@ test "compile_module: seeded slots never re-cell; captured locals prologue-cell 
     );
     // f is exported (seeded); helper and n are captured but not exported,
     // so each gets exactly one prologue init_cell and f gets none.
-    var seeded = [_]bool{false} ** limits.local_slot_max;
+    var seeded: [limits.local_slot_max]bool = @splat(false);
     for (r.out.meta.export_bindings) |bind| seeded[bind.local_slot] = true;
     var init_cells: usize = 0;
     for (r.out.chunk.code) |inst| {

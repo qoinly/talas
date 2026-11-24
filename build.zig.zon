@@ -2,7 +2,7 @@
     .name = .talas,
     .version = "0.0.0",
     .fingerprint = 0xbdcd695033504dcb, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     // The published package is the engine library only. hosts/, testdata/, and
     // tools/ are dev-only (the CLI/bench/test262 hosts and their fixtures) and are

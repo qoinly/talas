@@ -470,7 +470,10 @@ test "push_history skips an oversized line (hostile-file guard)" {
     var out = std.Io.Writer.fixed(&obuf);
     var ed = Editor.init(&in, &out, std.testing.allocator);
     defer ed.deinit();
-    ed.push_history("x" ** (line_max + 1)); // too long: skipped, not stored
+    {
+        const too_long: [line_max + 1]u8 = @splat('x');
+        ed.push_history(&too_long); // too long: skipped, not stored
+    }
     try std.testing.expect(ed.hist_count == 0);
     try std.testing.expectEqualStrings("", ed.read_line("> ").?);
 }

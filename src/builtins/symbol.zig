@@ -171,8 +171,7 @@ pub fn build_symbol(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(proto)); // set keeps the caller's ref on its error path
         return err;
     };
-    inline for (@typeInfo(value.WellKnown).@"enum".fields) |field| {
-        const which: value.WellKnown = @enumFromInt(field.value);
+    inline for (std.meta.tags(value.WellKnown)) |which| {
         // The heap singleton cell, shared with every intrinsic install site, so
         // Symbol.iterator here IS the key Array.prototype's methods live under.
         const sym = try value.well_known_symbol(heap, which);

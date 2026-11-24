@@ -48,7 +48,7 @@ const ErrClass = enum {
     other, // anything else (e.g. pending jobs)
 };
 
-const class_count = @typeInfo(ErrClass).@"enum".fields.len;
+const class_count = @typeInfo(ErrClass).@"enum".field_names.len;
 
 // Map an engine error to its class. The lexer/parser errors are the "did not
 // parse" set; the compiler errors are "parsed but rejected"; the VM errors split
@@ -239,7 +239,7 @@ const SynBucket = enum {
     other,
 };
 
-const syn_count = @typeInfo(SynBucket).@"enum".fields.len;
+const syn_count = @typeInfo(SynBucket).@"enum".field_names.len;
 
 fn syn_label(s: SynBucket) []const u8 {
     return switch (s) {
@@ -583,8 +583,8 @@ const Stats = struct {
     skip_async: u64 = 0,
     skip_include: u64 = 0,
 
-    syn: [syn_count]u64 = .{0} ** syn_count,
-    fail_class: [class_count]u64 = .{0} ** class_count,
+    syn: [syn_count]u64 = @splat(0),
+    fail_class: [class_count]u64 = @splat(0),
 
     skip_features: Counter = .{},
     fail_area: Counter = .{},

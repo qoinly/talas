@@ -169,8 +169,7 @@ pub const Heap = struct {
     // stay null so an unregistered proto makes `x.foo` a clean undefined / TypeError.
     // The heap owns one ref each and drops them at deinit (like root_shape); they are
     // external roots the collector never decrefs, so a held proto survives collection.
-    kind_proto: [@typeInfo(value.Kind).@"enum".fields.len]?*value.Object =
-        .{null} ** @typeInfo(value.Kind).@"enum".fields.len,
+    kind_proto: [@typeInfo(value.Kind).@"enum".field_names.len]?*value.Object = @splat(null),
     // Static metadata for native function values. Names are code-owned literals; the table
     // lets compact native Value slots answer `name`/`length` without boxing every function.
     native_meta: std.AutoHashMapUnmanaged(usize, NativeMeta) = .{},

@@ -64,11 +64,11 @@ comptime {
     // is_gc()/the gc-pointer range stays a range check while the GC kinds are the
     // last contiguous tags, and from_obj_kind stays a no-op cast while value.Kind's
     // GC block matches gc.ObjKind one-for-one (same names, same order).
-    assert(@as(usize, @intFromEnum(Kind.shape)) + 1 == std.meta.fields(Kind).len);
+    assert(@as(usize, @intFromEnum(Kind.shape)) + 1 == std.meta.fieldNames(Kind).len);
     const object_base = @intFromEnum(Kind.object);
-    for (std.meta.fields(gc.ObjKind)) |f| {
-        const kind_index = @as(usize, @intFromEnum(@field(Kind, f.name)));
-        const obj_index = @as(usize, @intFromEnum(@as(gc.ObjKind, @enumFromInt(f.value))));
+    for (std.meta.tags(gc.ObjKind)) |tag| {
+        const kind_index = @as(usize, @intFromEnum(@field(Kind, @tagName(tag))));
+        const obj_index = @as(usize, @intFromEnum(tag));
         assert(kind_index == obj_index + object_base);
     }
 }
@@ -1045,7 +1045,7 @@ pub const WellKnown = enum(u8) {
     dispose,
     async_dispose,
 
-    pub const count = @typeInfo(WellKnown).@"enum".fields.len;
+    pub const count = @typeInfo(WellKnown).@"enum".field_names.len;
 
     /// The spec description ("Symbol.iterator"), also the name the Symbol
     /// global exposes it under (minus the "Symbol." prefix).

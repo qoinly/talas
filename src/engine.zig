@@ -7282,7 +7282,7 @@ test "call bounds its argument count as a real check" {
     defer eng.deinit();
     const f = eng.module_export("app", "f").?;
     defer eng.release(f);
-    const big = [_]Value{Value.num(1)} ** (limits.call_args_max + 1);
+    const big: [limits.call_args_max + 1]Value = @splat(Value.num(1));
     try std.testing.expectError(error.TooManyArgs, eng.call(f, &big));
     const ok = try eng.call(f, big[0..limits.call_args_max]);
     defer eng.release(ok);

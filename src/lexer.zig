@@ -687,7 +687,7 @@ const Lexer = struct {
     // Comptime lookup: one array read per token on the hot lex path, instead
     // of a switch (the disambiguation runs for EVERY token).
     const regex_allowed_table = blk: {
-        var table = [_]bool{true} ** @typeInfo(TokenKind).@"enum".fields.len;
+        var table: [@typeInfo(TokenKind).@"enum".field_names.len]bool = @splat(true);
         for ([_]TokenKind{
             .ident,         .private_name,  .number,  .string,       .regex,
             .kw_true,       .kw_false,      .kw_null, .kw_undefined, .kw_this,
