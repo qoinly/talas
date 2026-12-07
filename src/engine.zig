@@ -110,6 +110,7 @@ pub const Engine = struct {
     module_resolver: ?module.ResolveFn = null,
     module_resolver_ctx: *anyopaque = undefined,
     random_prng: std.Random.DefaultPrng = .init(0),
+    random_seeded: bool = false,
 
     pub fn init(base: std.mem.Allocator) !Engine {
         const scratch = try base.alloc(u8, limits.arena_bytes);
@@ -183,6 +184,7 @@ pub const Engine = struct {
             .arena = arena,
             .time_ms = self.time_ms,
             .random_prng = &self.random_prng,
+            .random_seeded = self.random_seeded,
         };
     }
 
@@ -193,10 +195,12 @@ pub const Engine = struct {
         self.time_ms = ms;
     }
 
-    /// Seeds Math.random. The engine reads no OS entropy (sandbox), so a host that wants it
-    /// unpredictable seeds it from its own random source; unseeded, every Engine starts from 0.
+    /// Seeds Math.random. The engine reads no OS entropy (sandbox), so the host seeds it from its
+    /// own random source before a script calls Math.random (asserted), or with a fixed seed where
+    /// a run must repeat (a conformance runner).
     pub fn set_random_seed(self: *Engine, seed: u64) void {
         self.random_prng = .init(seed);
+        self.random_seeded = true;
         assert(!std.mem.allEqual(u64, &self.random_prng.s, 0));
         assert(self.random_prng.s[0] != self.random_prng.s[1]);
     }

@@ -710,6 +710,7 @@ fn run_module_probe(
     };
     var engine = talas.Engine.init(gpa) catch return .{ .err = error.OutOfMemory, .pos = null };
     defer engine.deinit();
+    engine.set_random_seed(0);
     engine.set_module_resolver(ModuleFiles.resolve, @ptrCast(&files));
     engine.run_module(entry_key) catch |e| {
         const pos = if (class_of(e) == .syntax)
@@ -735,6 +736,7 @@ fn run_module_full(
         .out = .{ .err = error.OutOfMemory, .pos = null },
     };
     defer engine.deinit();
+    engine.set_random_seed(0); // a conformance run must repeat
     talas.register_std(&engine) catch return .{
         .prologue_err = error.OutOfMemory,
         .out = .{ .err = error.OutOfMemory, .pos = null },
@@ -770,6 +772,7 @@ fn run_module_full(
 fn run_src(gpa: std.mem.Allocator, src: []const u8, with_std: bool) RunOut {
     var engine = talas.Engine.init(gpa) catch return .{ .err = error.OutOfMemory, .pos = null };
     defer engine.deinit();
+    engine.set_random_seed(0); // a conformance run must repeat
     if (with_std) talas.register_std(&engine) catch
         return .{ .err = error.OutOfMemory, .pos = null };
     engine.run_script(src) catch |e| {

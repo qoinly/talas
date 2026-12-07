@@ -62,6 +62,14 @@ const tty_capable = switch (builtin.os.tag) {
     else => false,
 };
 
+/// Seeds the engine's Math.random from the OS random source, so no two runs repeat a sequence.
+pub fn seed_random(io: std.Io, engine: *talas.Engine) void {
+    var bytes: [8]u8 = undefined;
+    io.random(&bytes);
+    engine.set_random_seed(std.mem.readInt(u64, &bytes, .little));
+    std.debug.assert(engine.random_seeded);
+}
+
 pub fn run(init: std.process.Init) u8 {
     const io = init.io;
     var engine = talas.Engine.init(init.gpa) catch {
@@ -69,6 +77,7 @@ pub fn run(init: std.process.Init) u8 {
         return 1;
     };
     defer engine.deinit();
+    seed_random(io, &engine);
     talas.register_std(&engine) catch {
         write(io, std.Io.File.stderr(), "talas: out of memory\n");
         return 1;

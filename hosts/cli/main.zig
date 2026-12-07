@@ -101,6 +101,7 @@ fn run_module_file(init: std.process.Init, path: []const u8) u8 {
         return 1;
     };
     defer engine.deinit();
+    repl.seed_random(io, &engine);
     talas.register_std(&engine) catch {
         err_line(io, "out of memory");
         return 1;
@@ -124,6 +125,7 @@ fn run_source(init: std.process.Init, src: []const u8) u8 {
         return 1;
     };
     defer engine.deinit();
+    repl.seed_random(io, &engine);
     talas.register_std(&engine) catch {
         err_line(io, "out of memory");
         return 1;

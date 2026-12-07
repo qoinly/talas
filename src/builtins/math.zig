@@ -41,6 +41,7 @@ fn coerce_number(host: *Host, v: Value) f64 {
 
 fn math_random(ctx: *anyopaque, _: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    assert(host.random_seeded); // the host must seed Math.random (Engine.set_random_seed)
     const x = host.random_prng.random().float(f64);
     assert(x >= 0);
     assert(x < 1);
