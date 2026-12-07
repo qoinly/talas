@@ -112,6 +112,7 @@ pub const Host = struct {
     // engine never calls the OS clock - that would break determinism + the sandbox wedge).
     // Default 0 (the epoch); a host that wants real time sets it via Engine.set_time.
     time_ms: i64 = 0,
+    random_prng: *std.Random.DefaultPrng = undefined,
     // The active stack VM, set when a stack-backend run drives this host; a native that
     // re-enters the VM (call_value / resume_coroutine) uses it.
     vm: *Vm = undefined,

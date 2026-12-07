@@ -108,6 +108,7 @@ pub const Engine = struct {
     modules: std.StringHashMapUnmanaged(*module.Record) = .empty,
     module_resolver: ?module.ResolveFn = null,
     module_resolver_ctx: *anyopaque = undefined,
+    random_prng: std.Random.DefaultPrng = .init(0),
 
     pub fn init(base: std.mem.Allocator) !Engine {
         const scratch = try base.alloc(u8, limits.arena_bytes);
@@ -180,6 +181,7 @@ pub const Engine = struct {
             .persist = self.base,
             .arena = arena,
             .time_ms = self.time_ms,
+            .random_prng = &self.random_prng,
         };
     }
 
@@ -188,6 +190,14 @@ pub const Engine = struct {
     /// each tick. Unset, Date.now reports the epoch (0).
     pub fn set_time(self: *Engine, ms: i64) void {
         self.time_ms = ms;
+    }
+
+    /// Seeds Math.random. The engine reads no OS entropy (sandbox), so a host that wants it
+    /// unpredictable seeds it from its own random source; unseeded, every Engine starts from 0.
+    pub fn set_random_seed(self: *Engine, seed: u64) void {
+        self.random_prng = .init(seed);
+        assert(!std.mem.allEqual(u64, &self.random_prng.s, 0));
+        assert(self.random_prng.s[0] != self.random_prng.s[1]);
     }
 
     /// Run `source` as a REPL line: top-level `var`s are globals that persist across

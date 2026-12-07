@@ -39,6 +39,14 @@ fn coerce_number(host: *Host, v: Value) f64 {
     return abstract_ops.to_number(host, v) catch std.math.nan(f64);
 }
 
+fn math_random(ctx: *anyopaque, _: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    const x = host.random_prng.random().float(f64);
+    assert(x >= 0);
+    assert(x < 1);
+    return Value.num(x);
+}
+
 fn math_floor(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(@floor(math_arg(ctx, args, 0)));
 }
@@ -306,6 +314,7 @@ fn register_math_meta(heap: *gc.Heap) gc.Error!void {
     try heap.register_native_meta(&math_fround, "fround", 1);
     try heap.register_native_meta(&math_clz32, "clz32", 1);
     try heap.register_native_meta(&math_imul, "imul", 2);
+    try heap.register_native_meta(&math_random, "random", 0);
 }
 
 /// Builds the `Math` namespace object (floor/ceil/round/abs/sqrt/pow/min/max) on the
@@ -349,6 +358,7 @@ pub fn build_math(heap: *gc.Heap) gc.Error!*Object {
     try math.set_named(heap, "fround", Value.from_native(&math_fround));
     try math.set_named(heap, "clz32", Value.from_native(&math_clz32));
     try math.set_named(heap, "imul", Value.from_native(&math_imul));
+    try math.set_named(heap, "random", Value.from_native(&math_random));
     try define_math_data(heap, math, "E", Value.num(std.math.e), 0);
     try define_math_data(heap, math, "PI", Value.num(std.math.pi), 0);
     try define_math_data(heap, math, "LN2", Value.num(std.math.ln2), 0);
@@ -357,7 +367,7 @@ pub fn build_math(heap: *gc.Heap) gc.Error!*Object {
     try define_math_data(heap, math, "LOG10E", Value.num(std.math.log10e), 0);
     try define_math_data(heap, math, "SQRT2", Value.num(std.math.sqrt2), 0);
     try define_math_data(heap, math, "SQRT1_2", Value.num(std.math.sqrt1_2), 0);
-    assert(math.shape.prop_count == 42);
+    assert(math.shape.prop_count == 43);
     return math;
 }
 
@@ -512,4 +522,30 @@ test "Math: the signed-zero, NaN, and Infinity edges render identically on both 
         .{ "String(Math.hypot(3, 4, 12))", "13" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
+}
+
+test "Math: random draws from the host-seeded generator" {
+    const engine_mod = @import("../engine.zig");
+    const ta = std.testing.allocator;
+    var draws: [2][3]f64 = undefined;
+    const seeds = [_]u64{ 7, 7 };
+    for (seeds, 0..) |seed, i| {
+        var engine = try engine_mod.Engine.init(ta);
+        defer engine.deinit();
+        try engine_mod.register_math(&engine);
+        engine.set_random_seed(seed);
+        for (&draws[i]) |*d| {
+            try engine.run("Math.random();");
+            d.* = engine.completion().as_number();
+            try std.testing.expect(d.* >= 0 and d.* < 1);
+        }
+    }
+    try std.testing.expectEqualSlices(f64, &draws[0], &draws[1]);
+    try std.testing.expect(draws[0][0] != draws[0][1]);
+    var other = try engine_mod.Engine.init(ta);
+    defer other.deinit();
+    try engine_mod.register_math(&other);
+    other.set_random_seed(8);
+    try other.run("Math.random();");
+    try std.testing.expect(other.completion().as_number() != draws[0][0]);
 }
