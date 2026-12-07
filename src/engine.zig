@@ -3122,7 +3122,8 @@ pub fn register_globals(engine: *Engine) !void {
     try globals_b.register_globals(&engine.globals, &engine.heap);
 }
 
-/// Registers the atob / btoa globals (forgiving-base64 over Latin-1 strings).
+/// Registers the atob / btoa globals (forgiving-base64 over Latin-1 strings). Their
+/// InvalidCharacterError is built with the Error constructor, so register_error comes first.
 pub fn register_base64(engine: *Engine) !void {
     try base64_b.register_base64(&engine.globals, &engine.heap);
 }

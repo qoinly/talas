@@ -107,6 +107,12 @@ fn decode(gpa: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u8)) Err
 fn transcode(ctx: *anyopaque, args: []const Value, comptime decoding: bool) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(host.pending_error.is(.undef));
+    if (args.len == 0) {
+        const name = if (decoding) "atob" else "btoa";
+        const msg = "Failed to execute '" ++ name ++ "': 1 argument required, but only 0 present.";
+        host.throw_error(.type_error, msg);
+        return Value.undef;
+    }
     const str = abstract_ops.to_string(host, arg_at(args, 0)) catch |e| {
         if (e == error.TypeError and host.pending_error.is(.undef))
             host.throw_error(.type_error, "Cannot convert object to primitive value");
@@ -161,7 +167,12 @@ fn js_btoa(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return transcode(ctx, args, false);
 }
 
+// The InvalidCharacterError is built with the Error constructor (Host.make_error), so Error must
+// be registered first; register_std's order does that.
 pub fn register_base64(globals: *Globals, heap: *gc.Heap) !void {
+    assert(globals.get("Error") != null);
+    try heap.register_native_meta(&js_atob, "atob", 1);
+    try heap.register_native_meta(&js_btoa, "btoa", 1);
     try host_iface.define_native(globals, heap, "atob", &js_atob);
     try host_iface.define_native(globals, heap, "btoa", &js_btoa);
     assert(globals.get("atob") != null);
@@ -204,6 +215,10 @@ test "base64: btoa and atob follow the HTML spec" {
         .{ throwing("atob(\"a*bc\")"), bad },
         .{ throwing("atob(\"ab\\u00a0c\")"), bad },
         .{ round_trip_loop, "ok" },
+        .{ "atob.name + btoa.name + atob.length + btoa.length", "atobbtoa11" },
+        .{ "(function () { try { atob(); } catch (e) { return e.name; } })()", "TypeError" },
+        .{ "(function () { try { btoa(); } catch (e) { return e.name; } })()", "TypeError" },
+        .{ "btoa(undefined)", "dW5kZWZpbmVk" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

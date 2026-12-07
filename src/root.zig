@@ -21,6 +21,7 @@ pub const ModuleResolveFn = engine.module.ResolveFn;
 // the intrinsic prototypes), or call the individual registrars for a smaller surface.
 pub const register_console = engine.register_console;
 pub const register_math = engine.register_math;
+pub const register_base64 = engine.register_base64;
 pub const register_object_proto = engine.register_object_proto;
 pub const register_array_proto = engine.register_array_proto;
 pub const register_string_proto = engine.register_string_proto;
