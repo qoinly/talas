@@ -196,9 +196,9 @@ pub const Engine = struct {
     }
 
     /// Seeds Math.random. Mandatory before a script can call Math.random: an unseeded call panics
-    /// in safe builds and is undefined behaviour in ReleaseFast and ReleaseSmall. The engine reads no OS entropy (sandbox), so the host seeds it from its own
-    /// random source right after init, or with a fixed seed where a run must repeat (a
-    /// conformance runner).
+    /// in safe builds and is undefined behaviour in ReleaseFast and ReleaseSmall. The engine reads
+    /// no OS entropy (sandbox), so the host seeds it from its own random source right after init,
+    /// or with a fixed seed where a run must repeat (a conformance runner).
     pub fn set_random_seed(self: *Engine, seed: u64) void {
         self.random_prng = .init(seed);
         self.random_seeded = true;
