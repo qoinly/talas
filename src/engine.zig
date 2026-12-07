@@ -195,9 +195,10 @@ pub const Engine = struct {
         self.time_ms = ms;
     }
 
-    /// Seeds Math.random. The engine reads no OS entropy (sandbox), so the host seeds it from its
-    /// own random source before a script calls Math.random (asserted), or with a fixed seed where
-    /// a run must repeat (a conformance runner).
+    /// Seeds Math.random. Mandatory before a script can call Math.random: an unseeded call panics
+    /// in safe builds. The engine reads no OS entropy (sandbox), so the host seeds it from its own
+    /// random source right after init, or with a fixed seed where a run must repeat (a
+    /// conformance runner).
     pub fn set_random_seed(self: *Engine, seed: u64) void {
         self.random_prng = .init(seed);
         self.random_seeded = true;
