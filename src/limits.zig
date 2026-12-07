@@ -101,6 +101,10 @@ pub const locals_total_max: u32 = 2048;
 /// VM. A pathologically deep try nesting hits this instead of growing the handler stack.
 pub const handler_stack_max: u32 = 256;
 
+/// Ceiling on the string atob / btoa take (bytes). Larger input throws a RangeError instead of
+/// sizing a buffer from script-controlled length.
+pub const base64_input_max: u32 = 1 << 24;
+
 /// Fail-fast ceiling on live GC objects. A bound on the heap, not a target; a
 /// runaway allocation loop hits this instead of exhausting memory.
 pub const gc_object_max: u32 = 1 << 20;

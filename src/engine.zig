@@ -39,6 +39,7 @@ const weakmap_b = @import("builtins/weakmap.zig");
 const weakset_b = @import("builtins/weakset.zig");
 const weakref_b = @import("builtins/weakref.zig");
 const globals_b = @import("builtins/globals.zig");
+const base64_b = @import("builtins/base64.zig");
 const promise_b = @import("builtins/promise.zig");
 const arraybuffer_b = @import("builtins/arraybuffer.zig");
 const bc = @import("bytecode.zig");
@@ -3117,6 +3118,11 @@ pub fn register_globals(engine: *Engine) !void {
     try globals_b.register_globals(&engine.globals, &engine.heap);
 }
 
+/// Registers the atob / btoa globals (forgiving-base64 over Latin-1 strings).
+pub fn register_base64(engine: *Engine) !void {
+    try base64_b.register_base64(&engine.globals, &engine.heap);
+}
+
 /// Registers the `Promise` global constructor + Promise.prototype (then/catch/finally) and the
 /// resolve/reject/all/allSettled/race/any statics, wired into kind_proto[.promise] so a bare
 /// promise value resolves its methods. It exposes the engine's existing Promise machinery
@@ -3157,6 +3163,7 @@ const std_registrars = .{
     register_weakset,
     register_weakref,
     register_globals,
+    register_base64,
     register_promise,
     register_arraybuffer,
 };

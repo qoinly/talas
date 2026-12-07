@@ -19,6 +19,7 @@ test {
     _ = @import("builtins/common.zig");
     _ = @import("builtins/console.zig");
     _ = @import("builtins/math.zig");
+    _ = @import("builtins/base64.zig");
     _ = @import("builtins/object.zig");
     _ = @import("builtins/array.zig");
     _ = @import("builtins/string.zig");
