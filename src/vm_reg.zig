@@ -226,7 +226,7 @@ pub const VmReg = struct {
             .reg_base = base,
             .return_reg = return_reg,
             .program = program,
-            .this_val = this_val,
+            .this_val = value.arrow_this(self.heap, closure, this_val),
             .is_construct = is_construct,
             .this_locked = if (closure) |c| c.proto.is_derived_ctor else false,
         };
@@ -1663,7 +1663,8 @@ pub const VmReg = struct {
         }
         if (!callee.is(.closure)) return error.NotCallable;
         const clo = callee.as(Closure);
-        if (clo.proto.is_async or clo.proto.is_generator) return error.NotCallable;
+        // A generator, async function or arrow is not a constructor (as on the stack backend).
+        if (clo.proto.is_async or clo.proto.is_generator or clo.proto.is_arrow) return error.NotCallable;
         const obj = try value.construct_object(self.heap, clo);
         // The instance (ref 1) transfers to the frame's `this`; on enter error drop it once.
         self.enter_closure_reg(win, argc, callee, args, ret_reg, Value.ref(obj), true) catch |err| {
@@ -1918,6 +1919,12 @@ pub const VmReg = struct {
             self.heap.gpa.free(captures);
             return err;
         };
+        if (proto.is_arrow) {
+            assert(self.fp > 0);
+            const this_val = self.frames[self.fp - 1].this_val;
+            gc.dup(this_val);
+            clo.lexical_this = this_val;
+        }
         self.write(dst, Value.ref(clo));
     }
 

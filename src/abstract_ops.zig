@@ -100,11 +100,14 @@ pub fn is_callable(host: *Host, v: Value) bool {
 }
 
 /// 7.2.4 IsConstructor(argument): a value with a [[Construct]] internal method - a plain closure
-/// (a generator/async function has none), or a host object carrying a construct handler. A bare
+/// (a generator/async function or an arrow has none), or a host object carrying a construct handler. A bare
 /// native is callable but not a constructor.
 pub fn is_constructor(host: *Host, v: Value) bool {
     return switch (v.kind()) {
-        .closure => !v.as(value.Closure).proto.is_async and !v.as(value.Closure).proto.is_generator,
+        .closure => blk: {
+            const proto = v.as(value.Closure).proto;
+            break :blk !proto.is_async and !proto.is_generator and !proto.is_arrow;
+        },
         .object => value.object_construct_handler(v.as(value.Object), &host.heap.atoms) != null,
         else => false,
     };
@@ -351,7 +354,7 @@ pub fn class_wire_heritage(host: *Host, ctor: Value, parent: Value) void {
         stash_super(host, clo, Value.nul);
         return;
     }
-    if (!parent.is(.closure)) {
+    if (!parent.is(.closure) or !is_constructor(host, parent)) {
         host.throw_error(.type_error, "Class extends value is not a constructor");
         return;
     }

@@ -169,7 +169,7 @@ pub const Vm = struct {
             .locals_base = base,
             .value_base = self.sp,
             .program = program,
-            .this_val = this_val,
+            .this_val = value.arrow_this(self.heap, closure, this_val),
             .is_construct = is_construct,
             .this_locked = if (closure) |c| c.proto.is_derived_ctor else false,
         };
@@ -2188,6 +2188,12 @@ pub const Vm = struct {
             self.heap.gpa.free(captures);
             return err;
         };
+        if (proto.is_arrow) {
+            assert(self.fp > 0);
+            const this_val = self.frames[self.fp - 1].this_val;
+            gc.dup(this_val);
+            clo.lexical_this = this_val;
+        }
         self.push(Value.ref(clo));
     }
 
@@ -2386,8 +2392,9 @@ pub const Vm = struct {
         }
         const clo = callee.as(Closure);
         // A generator/async function is not a constructor (it would have to yield an iterator
-        // or a promise, not build an instance); reject it the same on both backends.
-        if (clo.proto.is_async or clo.proto.is_generator) {
+        // or a promise, not build an instance), nor is an arrow (it has no `this` of its own);
+        // reject them the same on both backends.
+        if (clo.proto.is_async or clo.proto.is_generator or clo.proto.is_arrow) {
             self.drop_slice(args[0..argc]);
             gc.drop(self.heap, callee);
             return error.NotCallable;

@@ -7641,3 +7641,26 @@ test "a break, continue or return leaving a for-of closes its iterator, and a th
         "break:true return:true continue:true abrupt:true primitive:true outer catch:true",
     });
 }
+
+test "an arrow's this is the this of the function that made it, whatever the call passes, and an arrow is no constructor" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var o = { v: 1, m: function () { return [1, 2].map((x) => this.v + x).join(); } };
+        \\console.log(o.m());
+        \\var p = { v: 'p', m: function () { var f = () => () => this.v; return f()(); } };
+        \\console.log(p.m());
+        \\var q = { v: 'q', m: function () { var f = () => this.v; return f.call({ v: 'c' }) + f.apply({ v: 'a' }) + f.bind({ v: 'b' })() + Reflect.apply(f, { v: 'r' }, []); } };
+        \\console.log(q.m());
+        \\function C() { this.n = 5; this.get = () => this.n; }
+        \\var c = new C(); var g = c.get; console.log(g(), ({ g: c.get }).g());
+        \\class A { constructor() { this.x = 'ax'; } }
+        \\class B extends A { constructor() { var early = () => this; super(); this.f = () => this.x; this.same = early() === this; } }
+        \\var b = new B(); console.log(b.f(), b.same);
+        \\class M { constructor() { this.k = 'm'; } run() { return [0].map(() => this.k)[0]; } }
+        \\console.log(new M().run(), (() => this)() === undefined);
+        \\try { new (() => 1)(); console.log('constructed'); } catch (e) { console.log('new', e instanceof TypeError); }
+        \\try { Reflect.construct(() => 1, []); console.log('constructed'); } catch (e) { console.log('Reflect.construct', e instanceof TypeError); }
+        \\try { class X extends (() => 1) {} console.log('extended'); } catch (e) { console.log('extends', e instanceof TypeError); }
+        \\var cyc = { v: 'cyc' }; cyc.f = function () { return () => this.v; }.call(cyc); cyc = null;
+    , &.{ "2,3", "p", "qqqq", "5 5", "ax true", "m true", "new true", "Reflect.construct true", "extends true" });
+}

@@ -630,6 +630,10 @@ pub const Closure = struct {
     // they collapse onto one shape tree. An OWNING edge (the GC children-walk drops
     // it); null until the first construction.
     proto_shape: ?*Shape = null,
+    // An arrow's `this`: the `this` of the frame that made it, which each call of the arrow
+    // enters with. An OWNING edge (the GC children-walk drops it); undefined for any other
+    // function.
+    lexical_this: Value = Value.undef,
 };
 
 /// A single-slot heap box holding one Value: the shared mutable binding model for a
@@ -1179,9 +1183,20 @@ pub fn new_closure(
     clo.program = program;
     clo.props = null; // create() only inits the header, so null the lazy edges here
     clo.proto_shape = null;
+    clo.lexical_this = Value.undef;
     if (program) |p| p.retain();
     assert(clo.header.ref_count == 1);
     return clo;
+}
+
+/// The `this` a frame entering `closure` binds, OWNED: `this_val` (consumed) for any function but
+/// an arrow, which enters with the `this` it kept from the frame that made it.
+pub fn arrow_this(heap: *gc.Heap, closure: ?*const Closure, this_val: Value) Value {
+    const clo = closure orelse return this_val;
+    if (!clo.proto.is_arrow) return this_val;
+    gc.drop(heap, this_val);
+    gc.dup(clo.lexical_this);
+    return clo.lexical_this;
 }
 
 /// A fresh single-slot cell (refcount 1) owning `initial` - the caller TRANSFERS one ref on

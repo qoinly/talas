@@ -382,6 +382,9 @@ pub const FnProto = struct {
     // An async function's call builds a coroutine + a result promise; its frame
     // can await, and falling off resolves the promise.
     is_async: bool = false,
+    // An arrow function: it has no `this` of its own, so its closure keeps the `this` of the
+    // frame that made it and every call enters with that one, whatever the call passes.
+    is_arrow: bool = false,
 };
 
 /// A compiled program: the durable home of one run's bytecode. The whole chunk

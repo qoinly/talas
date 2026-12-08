@@ -2013,6 +2013,7 @@ const RegCompiler = struct {
             false,
             false,
             false,
+            true,
             dst,
         );
     }
@@ -2081,6 +2082,7 @@ const RegCompiler = struct {
             func.is_generator,
             func.is_async,
             func.is_derived_ctor,
+            false,
             dst,
         );
     }
@@ -2199,6 +2201,7 @@ const RegCompiler = struct {
         is_generator: bool,
         is_async: bool,
         is_derived_ctor: bool,
+        is_arrow: bool,
         dst: u32,
     ) Error!void {
         const proto = bc.FnProto{
@@ -2209,6 +2212,7 @@ const RegCompiler = struct {
             .is_generator = is_generator,
             .is_async = is_async,
             .is_derived_ctor = is_derived_ctor,
+            .is_arrow = is_arrow,
         };
         const proto_index = try self.add_proto(proto);
         const save = self.free_reg;

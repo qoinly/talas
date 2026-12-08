@@ -796,6 +796,7 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
         .closure => {
             const clo: *value.Closure = parent_of(value.Closure, header);
             for (clo.captures) |child| decref_child(heap, child, pending);
+            decref_child(heap, clo.lexical_this, pending);
             if (clo.props) |pr| decref_child(heap, Value.ref(pr), pending);
             if (clo.proto_shape) |s| decref_child(heap, Value.ref(s), pending);
         },
@@ -955,6 +956,7 @@ fn decref_internal(header: *GCHeader) void {
         .closure => {
             const clo: *value.Closure = parent_of(value.Closure, header);
             for (clo.captures) |child| decref_one(child);
+            decref_one(clo.lexical_this);
             if (clo.props) |pr| decref_one(Value.ref(pr));
             if (clo.proto_shape) |s| decref_one(Value.ref(s));
         },
@@ -1032,6 +1034,7 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
         .closure => {
             const clo: *value.Closure = parent_of(value.Closure, header);
             for (clo.captures) |child| restore_one(child, worklist, top, cap);
+            restore_one(clo.lexical_this, worklist, top, cap);
             if (clo.props) |pr| restore_one(Value.ref(pr), worklist, top, cap);
             if (clo.proto_shape) |s| restore_one(Value.ref(s), worklist, top, cap);
         },

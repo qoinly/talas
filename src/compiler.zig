@@ -2842,6 +2842,7 @@ const Compiler = struct {
             .chunk = try sub.finish(),
             .param_count = @intCast(arrow.params.len),
             .capture_count = @intCast(sub.captures.items.len),
+            .is_arrow = true,
         };
         const proto_index = try self.add_proto(proto);
         // The enclosing function pushes each capture source; make_closure then pops them into

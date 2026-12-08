@@ -359,7 +359,7 @@ fn is_constructor(host: *Host, v: Value) bool {
     return switch (v.kind()) {
         .closure => blk: {
             const proto = v.as(value.Closure).proto;
-            break :blk !proto.is_async and !proto.is_generator;
+            break :blk !proto.is_async and !proto.is_generator and !proto.is_arrow;
         },
         .object => value.object_construct_handler(v.as(Object), &host.heap.atoms) != null,
         else => false,
