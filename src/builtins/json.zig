@@ -74,6 +74,7 @@ pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
         .to_json = host.heap.atoms.intern(host.heap.gpa, "toJSON") catch return Value.undef,
     };
     defer s.out.deinit(s.gpa);
+    defer s.key_stack.deinit(s.gpa);
     if (value.is_callable(replacer, &host.heap.atoms)) {
         s.replacer = replacer;
     } else if (replacer.is(.array)) {
@@ -154,6 +155,10 @@ const Serializer = struct {
     to_json: u32,
     replacer: Value = Value.undef, // a function replacer, else undefined
     keys: ?[]const u32 = null, // an array replacer's keys
+    // The key lists of the objects being written, outermost first: each level appends its own
+    // and truncates back when done, so a level's frame holds no key buffer (the recursion is
+    // per nesting level, and its native stack is what bounds the depth).
+    key_stack: std.ArrayList(u32) = .empty,
     // The objects and arrays being written, outermost first: one met again is a cycle.
     stack: [limits.json_depth_max]usize = undefined,
     depth: u32 = 0,
@@ -165,29 +170,16 @@ const Serializer = struct {
     // out; false when the result has no JSON form, so the caller leaves the member out.
     fn property(s: *Serializer, holder: Value, key: Key, v_in: Value) Error!bool {
         const a = s.gpa;
+        if (!s.host.stack_ok()) {
+            gc.drop(s.host.heap, v_in);
+            return error.Thrown;
+        }
         const v = try s.transform(holder, key, v_in);
         defer gc.drop(s.host.heap, v);
         switch (v.kind()) {
             .nul => try s.out.appendSlice(a, "null"),
             .boolean => try s.out.appendSlice(a, if (v.as_bool()) "true" else "false"),
-            .number => {
-                const n = v.as_number();
-                // A number's text is a few dozen bytes, but its formatting works in a larger
-                // buffer: 256 bytes covers it (a level's frame stays well under 1 KB).
-                var buf: [256]u8 = undefined;
-                var fixed = std.heap.FixedBufferAllocator.init(&buf);
-                if (!std.math.isFinite(n)) {
-                    try s.out.appendSlice(a, "null");
-                } else if (value.number_to_string(fixed.allocator(), n)) |text| {
-                    try s.out.appendSlice(a, text);
-                } else |_| {
-                    // Should the formatter ever want more room, it gets a call-local arena on gpa
-                    // (an exponential form allocates an intermediate too).
-                    var room = std.heap.ArenaAllocator.init(a);
-                    defer room.deinit();
-                    try s.out.appendSlice(a, try value.number_to_string(room.allocator(), n));
-                }
-            },
+            .number => try s.write_number(v.as_number()),
             .string => {
                 // Bound the text before a long string goes in (it is written at least once).
                 try s.check_size(v.as(value.String).bytes.len);
@@ -202,6 +194,24 @@ const Serializer = struct {
         }
         try s.check_size(0);
         return true;
+    }
+
+    // A number's text. Out of line: its formatting buffer must not sit in every nesting
+    // level's frame. 256 bytes covers the formatter's working space.
+    noinline fn write_number(s: *Serializer, n: f64) Error!void {
+        const a = s.gpa;
+        if (!std.math.isFinite(n)) return s.out.appendSlice(a, "null");
+        var buf: [256]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&buf);
+        if (value.number_to_string(fixed.allocator(), n)) |text| {
+            try s.out.appendSlice(a, text);
+        } else |_| {
+            // Should the formatter ever want more room, it gets a call-local arena on gpa
+            // (an exponential form allocates an intermediate too).
+            var room = std.heap.ArenaAllocator.init(a);
+            defer room.deinit();
+            try s.out.appendSlice(a, try value.number_to_string(room.allocator(), n));
+        }
     }
 
     // The text written so far plus `more` bytes about to be must stay within the host's JSON
@@ -266,21 +276,24 @@ const Serializer = struct {
         defer s.depth -= 1;
         const host = s.host;
         const a = s.gpa;
-        // An ordinary record's key list fits the stack; a wider object's spills to gpa.
-        var key_buf: [64]u32 = undefined;
-        var key_fixed = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(&key_buf));
-        var spilled = false;
-        const own: ?[]u32 = if (s.keys != null) null else own: {
-            if (object_builtin.enumerable_own_keys(host, key_fixed.allocator(), v.as(Object))) |k| break :own k;
-            spilled = true;
-            break :own object_builtin.enumerable_own_keys(host, a, v.as(Object)) orelse
+        // This object's keys go on the shared key stack (an array replacer's list is used as
+        // is); they are read by index, since a member written below may grow the stack.
+        const start = s.key_stack.items.len;
+        defer s.key_stack.shrinkRetainingCapacity(start);
+        const count: usize = if (s.keys) |ks| ks.len else count: {
+            try s.key_stack.ensureUnusedCapacity(a, v.as(Object).shape.prop_count);
+            var room = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(s.key_stack.unusedCapacitySlice()));
+            const ks = object_builtin.enumerable_own_keys(host, room.allocator(), v.as(Object)) orelse
                 return error.OutOfMemory;
+            assert(ks.len == 0 or @intFromPtr(ks.ptr) == @intFromPtr(s.key_stack.unusedCapacitySlice().ptr));
+            s.key_stack.items.len += ks.len; // they sit right at the stack's top: claim them
+            break :count ks.len;
         };
-        defer if (spilled) a.free(own.?);
-        const keys = s.keys orelse own.?;
         try s.out.append(a, '{');
         var emitted: u32 = 0;
-        for (keys) |k| {
+        var j: usize = 0;
+        while (j < count) : (j += 1) {
+            const k = if (s.keys) |ks| ks[j] else s.key_stack.items[start + j];
             const mark = s.out.items.len;
             if (emitted > 0) try s.out.append(a, ',');
             try s.indent(s.depth);
@@ -426,7 +439,11 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     defer gc.drop(host.heap, str); // the owned coercion string outlives the parse below
     const text = str.as(value.String).bytes;
-    const parsed = json.parse(host.heap, text) catch |err| switch (err) {
+    const parsed = json.parse(host.heap, text, host.stack_base, host.stack_max) catch |err| switch (err) {
+        error.StackExhausted => {
+            host.throw_error(.range_error, "Maximum call stack size exceeded");
+            return Value.undef;
+        },
         error.InvalidJson => {
             throw_syntax_error(host, "Unexpected token in JSON");
             return Value.undef;

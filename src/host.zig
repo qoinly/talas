@@ -145,6 +145,25 @@ pub const Host = struct {
     scratch: ?*std.heap.FixedBufferAllocator = null,
     // The console output bounds for the run; null keeps every line whole (a bare test host).
     console_budget: ?*ConsoleBudget = null,
+    // The native stack bound: the frame address the run entered at (0 = unchecked, a bare test
+    // host) and how far below it native recursion may go.
+    stack_base: usize = 0,
+    stack_max: usize = limits.native_stack_bytes_max,
+
+    /// Whether native recursion went past the run's stack bound (the stack grows down).
+    pub inline fn stack_exceeded(self: *const Host) bool {
+        if (self.stack_base == 0) return false;
+        const here = @frameAddress();
+        return self.stack_base > here and self.stack_base - here > self.stack_max;
+    }
+
+    /// The stack check a recursive native makes before going deeper: false with the
+    /// RangeError staged once the run's native stack bound is reached.
+    pub fn stack_ok(self: *Host) bool {
+        if (!self.stack_exceeded()) return true;
+        if (!self.pending_set) self.throw_error(.range_error, "Maximum call stack size exceeded");
+        return false;
+    }
 
     /// The scratch arena's current fill: what a native call (or a VM helper) starts from.
     pub inline fn scratch_mark(self: *const Host) usize {
@@ -289,6 +308,7 @@ pub const Host = struct {
     /// becoming the suspending yield's value (the resume consumes it). A throw
     /// out of the body is staged like every re-entrant surface and propagates.
     pub fn resume_generator(self: *Host, coro: *value.Coroutine, send: Value) !ResumeOutcome {
+        if (!self.stack_ok()) return error.Thrown;
         if (self.vm_reg) |vr| {
             const r = vr.resume_coroutine(coro, send) catch |e| {
                 self.stage_thrown(e);
@@ -310,6 +330,8 @@ pub const Host = struct {
     /// error and returns has the caller's dispatch rethrow it; an engine fault (OOM, depth, fuel)
     /// propagates as the error alone.
     pub fn call_with_this(self: *Host, callee: Value, this_val: Value, args: []const Value) !Value {
+        // A native calling back into the VM goes one native level deeper each time.
+        if (!self.stack_ok()) return error.Thrown;
         const r = if (self.vm_reg) |vr|
             vr.call_with_this(callee, this_val, args)
         else
@@ -381,6 +403,7 @@ pub const Host = struct {
     /// its value, not a generic error). The returned primitive is OWNED by the caller. This is the
     /// substrate the sec.7.1 abstract operations are built on.
     pub fn to_primitive(self: *Host, v: Value, hint: value.ToPrimitiveHint) !Value {
+        if (!self.stack_ok()) return error.Thrown;
         const r = if (self.vm_reg) |vr|
             vr.to_primitive(v, hint)
         else

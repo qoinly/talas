@@ -93,6 +93,8 @@ pub const Engine = struct {
     console: std.ArrayList([]const u8) = .empty,
     // The bounds on what console.log keeps per run (reset with the console).
     console_budget: host_mod.ConsoleBudget = .{},
+    // How deep native recursion may go below a run's entry (see limits.native_stack_bytes_max).
+    native_stack_bytes_max: usize = limits.native_stack_bytes_max,
     /// What went wrong in the last failed run, call or job, or null. LIFETIME: the bytes are a
     /// static string or live in the run scratch arena, which is reset only when the next run
     /// starts (run, run_script, run_register, run_module*, call) - and that start also sets
@@ -290,6 +292,9 @@ pub const Engine = struct {
             .arena = arena,
             .scratch = &self.fba,
             .console_budget = &self.console_budget,
+            // The run enters here: native recursion is measured from this frame down.
+            .stack_base = @frameAddress(),
+            .stack_max = self.native_stack_bytes_max,
             .time_ms = self.time_ms,
             .random_prng = &self.random_prng,
             .random_seeded = self.random_seeded,
@@ -1549,6 +1554,13 @@ pub const Engine = struct {
         if (coro.result_promise) |rp| try host.resolve_promise(rp, outcome.value);
     }
 
+    /// How much native stack a run may use below its engine entry before native recursion
+    /// (JSON nesting, callbacks re-entering the VM) is a RangeError. Default
+    /// limits.native_stack_bytes_max (512 KiB); raise it only on a thread with a bigger stack.
+    pub fn set_native_stack_bytes_max(self: *Engine, n: usize) void {
+        self.native_stack_bytes_max = n;
+    }
+
     /// Console capture bounds: `run_bytes` of lines per run (then one marker line), and
     /// `line_bytes` per line (a longer one keeps its head and a truncation note). Defaults
     /// limits.console_bytes_max (4 MiB) and limits.console_line_bytes_max (64 KiB).
@@ -1794,7 +1806,7 @@ fn native_apply(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn native_parse_json(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or !args[0].is(.string)) return Value.undef;
-    return json.parse(host.heap, args[0].as(value.String).bytes) catch Value.undef;
+    return json.parse(host.heap, args[0].as(value.String).bytes, host.stack_base, host.stack_max) catch Value.undef;
 }
 
 fn native_array_len(ctx: *anyopaque, _: Value, args: []const Value) Value {
@@ -8068,7 +8080,9 @@ test "a run whose scratch arena ran out ends with an out-of-memory error, never 
 
 test "JSON nests 500 levels deep both ways, and past its 512-level bound is a RangeError, never undefined" {
     const ta = std.testing.allocator;
-    try expect_logged(ta,
+    // 500 levels take ~1 MiB of native stack in a Debug build (~0.2 MiB released), so this
+    // run raises the host's native stack bound; the bound itself is tested below.
+    const src =
         \\function deep(n) { var o = 1; for (var i = 0; i < n; i++) o = i % 2 ? [o] : { k: o }; return o; }
         \\function text(n) { var s = '1'; for (var i = 0; i < n; i++) s = '[' + s + ']'; return s; }
         \\var t = JSON.stringify(deep(500)); var back = JSON.parse(t);
@@ -8076,7 +8090,19 @@ test "JSON nests 500 levels deep both ways, and past its 512-level bound is a Ra
         \\console.log(JSON.stringify([1e21, -1.5e-7, 123.456, 2 ** 53, -0, 5e-324]));
         \\try { JSON.parse(text(600)); console.log('no throw'); } catch (e) { console.log('parse', e instanceof RangeError); }
         \\try { JSON.stringify(deep(600)); console.log('no throw'); } catch (e) { console.log('stringify', e instanceof RangeError); }
-    , &.{ "2001 true 1", "[1e+21,-1.5e-7,123.456,9007199254740992,0,5e-324]", "parse true", "stringify true" });
+    ;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            e.set_native_stack_bytes_max(4 << 20);
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            const want = [_][]const u8{ "2001 true 1", "[1e+21,-1.5e-7,123.456,9007199254740992,0,5e-324]", "parse true", "stringify true" };
+            try std.testing.expectEqual(want.len, e.console.items.len);
+            for (want, e.console.items) |w, g| try std.testing.expectEqualStrings(w, g);
+        }
+    }
 }
 
 test "discard_pending_jobs drops queued jobs and unreported rejections so the next run can start" {
@@ -8222,4 +8248,39 @@ test "console output is bounded per line and per run, with a marker where it was
     defer d.deinit();
     try std.testing.expectEqual(@as(usize, 4 << 20), d.console_budget.max);
     try std.testing.expectEqual(@as(usize, 64 << 10), d.console_budget.line_max);
+}
+
+test "native recursion past the host's stack bound is a catchable RangeError, not a stack overflow" {
+    const ta = std.testing.allocator;
+    const src =
+        \\function deep(n) { var o = 1; for (var i = 0; i < n; i++) o = i % 2 ? [o] : { k: o }; return o; }
+        \\function text(n) { var s = '1'; for (var i = 0; i < n; i++) s = '[' + s + ']'; return s; }
+        \\function rec(n) { return n ? [n].map(function (x) { return rec(x - 1); })[0] : 'bottom'; }
+        \\var r = [];
+        \\function t(name, f) { try { f(); r.push(name + ':no'); } catch (e) { r.push(name + ':' + (e instanceof RangeError && e.message === 'Maximum call stack size exceeded')); } }
+        \\t('stringify', function () { JSON.stringify(deep(400)); });
+        \\t('parse', function () { JSON.parse(text(400)); });
+        \\t('reviver', function () { JSON.parse(text(300), function (k, v) { return v; }); });
+        \\t('callbacks', function () { rec(200); });
+        \\console.log(r.join(' '), rec(3), JSON.stringify(deep(4)).length);
+    ;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            // Big enough for the VM's own frames and a few re-entries, small enough that 400 JSON
+            // levels pass it: a Debug build's frames are ~5x a release build's.
+            e.set_native_stack_bytes_max(if (@import("builtin").mode == .debug) 300 << 10 else 128 << 10);
+            const ran = if (reg) e.run_register(src) else e.run_script(src);
+            ran catch |err| {
+                std.debug.print("stack-bound run failed: {s}\n", .{e.err_message orelse @errorName(err)});
+                return err;
+            };
+            try std.testing.expectEqualStrings("stringify:true parse:true reviver:true callbacks:true bottom 17", e.console.items[0]);
+        }
+    }
+    var d = try Engine.init(ta);
+    defer d.deinit();
+    try std.testing.expectEqual(@as(usize, 512 << 10), d.native_stack_bytes_max);
 }

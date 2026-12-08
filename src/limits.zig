@@ -33,6 +33,14 @@ pub const json_text_bytes_max: usize = 16 << 20;
 /// head and a truncation note. A host may change both (Engine.set_console_limits).
 pub const console_bytes_max: usize = 4 << 20;
 pub const console_line_bytes_max: usize = 64 << 10;
+
+/// How much native stack a run may use below its engine entry (bytes), by default. Native
+/// recursion - JSON nesting, a native calling back into the VM (a callback that calls a native
+/// that calls back...) - past it is a catchable RangeError ("Maximum call stack size
+/// exceeded") instead of a stack overflow. Sized for a 512 KiB-1 MiB thread stack; a host on a
+/// bigger stack may raise it (Engine.set_native_stack_bytes_max). A release build's JSON level
+/// takes ~0.4 KiB, so json_depth_max fits well inside it.
+pub const native_stack_bytes_max: usize = 512 << 10;
 /// Literals are pooled per occurrence (no dedup), so this must cover a dense
 /// legal source's every literal. Bounded above by the register backend's u16
 /// constant operand.
