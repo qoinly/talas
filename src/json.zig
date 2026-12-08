@@ -297,15 +297,41 @@ pub fn parse(heap: *gc.Heap, source: []const u8, stack_base: usize, stack_max: u
 // lives in the caller's arena. Recursion is bounded by json_depth_max.
 // Emit a JSON string literal: wrap in quotes and escape the control set the parser reads
 // back (", \, the named C0 escapes, and \u00XX for any other control byte).
+// Whether s[i] is written as is: not a quote, a backslash, a control byte, nor the lead byte of
+// a lone surrogate's WTF-8 form (ED A0..BF xx), which write_string escapes.
+inline fn needs_no_escape(s: []const u8, i: usize) bool {
+    const c = s[i];
+    if (plain_byte[c]) return true;
+    if (c == 0xED) return !(i + 2 < s.len and s[i + 1] >= 0xA0 and s[i + 1] <= 0xBF);
+    return false;
+}
+
+// The bytes written as they are, but for 0xED (plain unless it leads a lone surrogate).
+const plain_byte: [256]bool = table: {
+    var t: [256]bool = undefined;
+    for (&t, 0..) |*b, c| b.* = !(c == '"' or c == '\\' or c < 0x20 or c == 0xED);
+    break :table t;
+};
+
 pub fn write_string(
     arena: std.mem.Allocator,
     buf: *std.ArrayList(u8),
     s: []const u8,
 ) error{OutOfMemory}!void {
     const hex = "0123456789abcdef";
+    // Room for the common case (nothing to escape) up front: the plain runs then copy in place.
+    try buf.ensureUnusedCapacity(arena, s.len + 2);
     try buf.append(arena, '"');
     var i: usize = 0;
     while (i < s.len) : (i += 1) {
+        // A run of bytes that need no escape goes in with one copy.
+        var end = i;
+        while (end < s.len and needs_no_escape(s, end)) end += 1;
+        if (end > i) {
+            try buf.appendSlice(arena, s[i..end]);
+            i = end;
+            if (i == s.len) break;
+        }
         const c = s[i];
         // A lone surrogate (its WTF-8 form ED A0..BF xx, which UTF-8 never holds) is written
         // as the \udXXX escape: the text stays valid UTF-8 and parses back to the same unit.

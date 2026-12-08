@@ -72,9 +72,15 @@ pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
         .gpa = host.heap.gpa,
         .gap = space_gap(host.arena, common_arg(args, 2)),
         .to_json = host.heap.atoms.intern(host.heap.gpa, "toJSON") catch return Value.undef,
+        .number_data = host.heap.atoms.lookup("\x00number_data"),
+        .string_data = host.heap.atoms.lookup("\x00string_data"),
+        .boolean_data = host.heap.atoms.lookup("\x00boolean_data"),
     };
     defer s.out.deinit(s.gpa);
     defer s.key_stack.deinit(s.gpa);
+    defer s.slot_stack.deinit(s.gpa);
+    defer s.cached_keys.deinit(s.gpa);
+    defer s.cached_slots.deinit(s.gpa);
     if (value.is_callable(replacer, &host.heap.atoms)) {
         s.replacer = replacer;
     } else if (replacer.is(.array)) {
@@ -88,7 +94,12 @@ pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     };
     if (!wrote) return Value.undef;
-    const str = value.new_string(host.heap, s.out.items) catch {
+    // The text becomes the String as is (no second copy of a large text).
+    const owned = s.out.toOwnedSlice(s.gpa) catch {
+        throw_out_of_memory(host, "JSON.stringify");
+        return Value.undef;
+    };
+    const str = value.new_string_adopt(host.heap, owned) catch {
         if (host.heap.string_refused) {
             host.heap.string_refused = false;
             host.throw_error(.range_error, "Invalid string length");
@@ -131,7 +142,8 @@ const Key = union(enum) {
     }
 
     // Get(holder, key), OWNED: an array's element (a hole reads undefined), else the property.
-    fn get(k: Key, host: *Host, holder: Value) error{Thrown}!Value {
+    // `ran_user_code` (when given) is set when the read took the full Get, which may run a getter.
+    fn get(k: Key, host: *Host, holder: Value, ran_user_code: ?*bool) error{Thrown}!Value {
         switch (k) {
             .root => unreachable, // the top value is passed, never read
             .index => |i| {
@@ -140,10 +152,26 @@ const Key = union(enum) {
                 gc.dup(items[i]);
                 return items[i];
             },
-            .atom => |a| return host.get_property(holder, a) catch error.Thrown,
+            .atom => |a| {
+                // An own data property (what an own key list almost always names) is its slot;
+                // an accessor, or anything else, takes the full Get (a getter runs there).
+                if (holder.is(.object)) {
+                    const obj = holder.as(Object);
+                    if (obj.shape.find_slot_flags(a)) |sf| if (sf.flags & value.attr_accessor == 0) {
+                        const v = obj.slots[sf.slot];
+                        gc.dup(v);
+                        return v;
+                    };
+                }
+                if (ran_user_code) |flag| flag.* = true;
+                return host.get_property(holder, a) catch error.Thrown;
+            },
         }
     }
 };
+
+// A slot-stack entry for a key that is not a plain own data slot (an accessor): read by Get.
+const no_slot = std.math.maxInt(u32);
 
 const Serializer = struct {
     host: *Host,
@@ -159,6 +187,24 @@ const Serializer = struct {
     // and truncates back when done, so a level's frame holds no key buffer (the recursion is
     // per nesting level, and its native stack is what bounds the depth).
     key_stack: std.ArrayList(u32) = .empty,
+    // Beside each key on the stack: its own data slot, or no_slot for an accessor (read by Get).
+    slot_stack: std.ArrayList(u32) = .empty,
+    // The last object shape's key list and slots: records of one shape (almost every row of an
+    // API payload) reuse it instead of listing and looking up their keys again. Any user code
+    // that runs clears it (with the quiet prototypes).
+    cached_shape: ?*const value.Shape = null,
+    cached_keys: std.ArrayList(u32) = .empty,
+    cached_slots: std.ArrayList(u32) = .empty,
+    // Prototypes whose whole chain was seen to hold no toJSON (the Object.prototype and
+    // Array.prototype chains of almost every value): their walk is skipped. Any user code that
+    // runs (a getter, toJSON, the replacer, a valueOf) could add one, so it clears them.
+    quiet_protos: [2]?*const Object = .{ null, null },
+    user_code_ran: bool = false,
+    // The wrapper objects' internal-slot atoms, or null when none was ever made (then no value
+    // can be a Number, String or Boolean object).
+    number_data: ?u32 = null,
+    string_data: ?u32 = null,
+    boolean_data: ?u32 = null,
     // The objects and arrays being written, outermost first: one met again is a cycle.
     stack: [limits.json_depth_max]usize = undefined,
     depth: u32 = 0,
@@ -196,6 +242,52 @@ const Serializer = struct {
         return true;
     }
 
+    // Whether `v` might have a toJSON to call: false only when no shape on its prototype chain
+    // holds the key - a pure walk with no getter run, which is what saves the full Get for the
+    // plain records that are almost every value written. An accessor sits in a shape too, so a
+    // toJSON getter is still found. Anything else (another kind, an array with own properties,
+    // an overlong chain) answers true and takes the full Get.
+    // After user code may have run, forget what it could have changed: the quiet prototypes and
+    // the cached shape (a shape it freed could even come back at the same address).
+    fn settle_user_code(s: *Serializer) void {
+        if (!s.user_code_ran) return;
+        s.quiet_protos = .{ null, null };
+        s.cached_shape = null;
+        s.user_code_ran = false;
+    }
+
+    fn may_have_to_json(s: *Serializer, v: Value) bool {
+        const heap = s.host.heap;
+        s.settle_user_code();
+        const proto: ?*const Object = switch (v.kind()) {
+            .object => proto: {
+                const obj = v.as(Object);
+                if (obj.shape.find_slot(s.to_json) != null) return true;
+                break :proto obj.shape.proto;
+            },
+            .array => if (v.as(value.Array).props != null) return true else heap.kind_proto[@intFromEnum(value.Kind.array)],
+            else => return true,
+        };
+        // The chain as the VMs walk it: the proto links, then Object.prototype once at the end.
+        const intrinsic: ?*const Object = heap.kind_proto[@intFromEnum(value.Kind.object)];
+        const start = proto orelse intrinsic orelse return false;
+        if (s.quiet_protos[0] == start or s.quiet_protos[1] == start) return false;
+        var holder: *const Object = start;
+        var depth: u32 = 0;
+        while (true) : (depth += 1) {
+            if (depth >= limits.proto_chain_max) return true;
+            if (holder.shape.find_slot(s.to_json) != null) return true;
+            if (holder.shape.proto) |next| {
+                holder = next;
+            } else if (intrinsic) |i| {
+                if (holder == i) break;
+                holder = i;
+            } else break;
+        }
+        s.quiet_protos = .{ start, s.quiet_protos[0] };
+        return false;
+    }
+
     // A number's text. Out of line: its formatting buffer must not sit in every nesting
     // level's frame. 256 bytes covers the formatter's working space.
     noinline fn write_number(s: *Serializer, n: f64) Error!void {
@@ -214,6 +306,36 @@ const Serializer = struct {
         }
     }
 
+    // Push `obj`'s enumerable own keys (spec order) and their data slots onto the key and slot
+    // stacks; the count pushed. A record of the last shape seen reuses its lists.
+    fn push_own_keys(s: *Serializer, obj: *const Object) Error!usize {
+        const a = s.gpa;
+        s.settle_user_code();
+        if (s.cached_shape != obj.shape) {
+            const n = obj.shape.prop_count;
+            s.cached_keys.clearRetainingCapacity();
+            s.cached_slots.clearRetainingCapacity();
+            try s.cached_keys.ensureTotalCapacity(a, n);
+            var room = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(s.cached_keys.allocatedSlice()));
+            const ks = object_builtin.enumerable_own_keys(s.host, room.allocator(), obj) orelse
+                return error.OutOfMemory;
+            assert(ks.len == 0 or @intFromPtr(ks.ptr) == @intFromPtr(s.cached_keys.allocatedSlice().ptr));
+            s.cached_keys.items.len = ks.len;
+            try s.cached_slots.ensureTotalCapacity(a, ks.len);
+            for (ks) |k| {
+                const sf = obj.shape.find_slot_flags(k);
+                s.cached_slots.appendAssumeCapacity(if (sf) |f|
+                    (if (f.flags & value.attr_accessor == 0) f.slot else no_slot)
+                else
+                    no_slot);
+            }
+            s.cached_shape = obj.shape;
+        }
+        try s.key_stack.appendSlice(a, s.cached_keys.items);
+        try s.slot_stack.appendSlice(a, s.cached_slots.items);
+        return s.cached_keys.items.len;
+    }
+
     // The text written so far plus `more` bytes about to be must stay within the host's JSON
     // text bound (heap.json_text_bytes_max): past it the call is a RangeError, so a value that
     // nests copies of itself cannot grow the text without limit.
@@ -228,7 +350,8 @@ const Serializer = struct {
         const host = s.host;
         var v = v_in;
         errdefer gc.drop(host.heap, v);
-        if (value.is_object_like(v.kind())) {
+        if (value.is_object_like(v.kind()) and s.may_have_to_json(v)) {
+            s.user_code_ran = true; // the Get may run a getter, and a toJSON call runs code
             const f = host.get_property(v, s.to_json) catch return error.Thrown;
             defer gc.drop(host.heap, f);
             if (value.is_callable(f, &host.heap.atoms)) {
@@ -240,6 +363,7 @@ const Serializer = struct {
             }
         }
         if (!s.replacer.is(.undef)) {
+            s.user_code_ran = true;
             const k = try key.string(host);
             defer gc.drop(host.heap, k);
             const r = host.call_with_this(s.replacer, holder, &.{ k, v }) catch return error.Thrown;
@@ -247,7 +371,7 @@ const Serializer = struct {
             v = r;
         }
         if (v.is(.object)) {
-            const r = try unbox(host, v.as(Object)) orelse return v;
+            const r = try unbox(s, v.as(Object)) orelse return v;
             gc.drop(host.heap, v);
             v = r;
         }
@@ -264,7 +388,7 @@ const Serializer = struct {
         while (i < len) : (i += 1) {
             if (i > 0) try s.out.append(a, ',');
             try s.indent(s.depth);
-            const elem = Key.get(.{ .index = i }, s.host, v) catch unreachable;
+            const elem = Key.get(.{ .index = i }, s.host, v, null) catch unreachable;
             if (!try s.property(v, .{ .index = i }, elem)) try s.out.appendSlice(a, "null");
         }
         if (len > 0) try s.indent(s.depth - 1);
@@ -280,15 +404,11 @@ const Serializer = struct {
         // is); they are read by index, since a member written below may grow the stack.
         const start = s.key_stack.items.len;
         defer s.key_stack.shrinkRetainingCapacity(start);
-        const count: usize = if (s.keys) |ks| ks.len else count: {
-            try s.key_stack.ensureUnusedCapacity(a, v.as(Object).shape.prop_count);
-            var room = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(s.key_stack.unusedCapacitySlice()));
-            const ks = object_builtin.enumerable_own_keys(host, room.allocator(), v.as(Object)) orelse
-                return error.OutOfMemory;
-            assert(ks.len == 0 or @intFromPtr(ks.ptr) == @intFromPtr(s.key_stack.unusedCapacitySlice().ptr));
-            s.key_stack.items.len += ks.len; // they sit right at the stack's top: claim them
-            break :count ks.len;
-        };
+        defer s.slot_stack.shrinkRetainingCapacity(start);
+        const count: usize = if (s.keys) |ks| ks.len else try s.push_own_keys(v.as(Object));
+        // The slots are this shape's: a member's getter that adds or deletes a property gives the
+        // object a new shape, and the rest are then read by Get.
+        const listed_shape = v.as(Object).shape;
         try s.out.append(a, '{');
         var emitted: u32 = 0;
         var j: usize = 0;
@@ -299,7 +419,12 @@ const Serializer = struct {
             try s.indent(s.depth);
             try json.write_string(a, &s.out, host.heap.atoms.name(k));
             try s.out.appendSlice(a, if (s.gap.len > 0) ": " else ":");
-            const pv = try Key.get(.{ .atom = k }, host, v);
+            const slot = if (s.keys == null and v.as(Object).shape == listed_shape) s.slot_stack.items[start + j] else no_slot;
+            const pv = if (slot != no_slot) own_slot: {
+                const sv = v.as(Object).slots[slot];
+                gc.dup(sv);
+                break :own_slot sv;
+            } else try Key.get(.{ .atom = k }, host, v, &s.user_code_ran);
             if (try s.property(v, .{ .atom = k }, pv)) emitted += 1 else s.out.shrinkRetainingCapacity(mark);
         }
         if (emitted > 0) try s.indent(s.depth - 1);
@@ -365,17 +490,21 @@ fn is_configurable(obj: *const Object, key: u32) bool {
 // A Number, String or Boolean object as the primitive JSON writes for it (OWNED): ToNumber,
 // ToString (a user valueOf/toString runs, and may throw), or the [[BooleanData]]; null for any
 // other object.
-fn unbox(host: *Host, obj: *Object) error{Thrown}!?Value {
-    const atoms = &host.heap.atoms;
-    if (!obj.get_named(atoms, "\x00number_data").is(.undef)) {
+fn unbox(s: *Serializer, obj: *Object) error{Thrown}!?Value {
+    const host = s.host;
+    if (s.number_data) |a| if (obj.shape.find_slot(a) != null) {
+        s.user_code_ran = true; // ToNumber may run a user valueOf
         const n = abstract_ops.to_number(host, Value.ref(obj)) catch return error.Thrown;
         return Value.num(n);
-    }
-    if (!obj.get_named(atoms, "\x00string_data").is(.undef)) {
+    };
+    if (s.string_data) |a| if (obj.shape.find_slot(a) != null) {
+        s.user_code_ran = true; // ToString may run a user toString
         return abstract_ops.to_string(host, Value.ref(obj)) catch error.Thrown;
-    }
-    const b = obj.get_named(atoms, "\x00boolean_data");
-    if (b.is(.boolean)) return b;
+    };
+    if (s.boolean_data) |a| if (obj.shape.find_slot(a)) |slot| {
+        const b = obj.slots[slot];
+        if (b.is(.boolean)) return b;
+    };
     return null;
 }
 
@@ -506,7 +635,7 @@ fn internalize(host: *Host, reviver: Value, holder: Value, key: Key, v: Value, d
         const len = v.as(value.Array).items.len;
         var i: usize = 0;
         while (i < len) : (i += 1) {
-            const elem = try Key.get(.{ .index = i }, host, v);
+            const elem = try Key.get(.{ .index = i }, host, v, null);
             const nv = try internalize(host, reviver, v, .{ .index = i }, elem, depth + 1);
             const items = v.as(value.Array).items; // the reviver may have resized it
             if (i < items.len) {
@@ -520,7 +649,7 @@ fn internalize(host: *Host, reviver: Value, holder: Value, key: Key, v: Value, d
             return error.OutOfMemory;
         defer host.heap.gpa.free(keys);
         for (keys) |k| {
-            const member = try Key.get(.{ .atom = k }, host, v);
+            const member = try Key.get(.{ .atom = k }, host, v, null);
             const nv = try internalize(host, reviver, v, .{ .atom = k }, member, depth + 1);
             if (nv.is(.undef)) {
                 _ = value.delete_key(host.heap, obj, k) catch return error.OutOfMemory;

@@ -8404,3 +8404,26 @@ test "a join or replaceAll past the string bound stops growing there instead of 
         }
     }
 }
+
+test "JSON.stringify's skipped toJSON lookups and reused key lists follow what user code changes mid-way" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var addsProto = { toJSON: function () { Object.prototype.toJSON = function () { return 'P'; }; return 1; } };
+        \\console.log(JSON.stringify([{ a: 1 }, addsProto, { b: 2 }]));
+        \\delete Object.prototype.toJSON;
+        \\var rows = [{ x: 1, y: 2 }, { x: 3, y: 4 }, { x: 5, y: 6 }];
+        \\Object.defineProperty(rows[1], 'y', { get: function () { rows[2].x = 'changed'; return 'g'; }, enumerable: true });
+        \\console.log(JSON.stringify(rows));
+        \\var same = [{ p: 1, q: 2 }, { p: 3, q: 4 }]; Object.defineProperty(same[1], 'q', { value: 4, enumerable: false });
+        \\console.log(JSON.stringify(same), JSON.stringify([new Date(0), { d: new Date(0) }, [new Date(0)]]));
+        \\function del() { return { get a() { delete this.b; this.c = 3; return 1; }, b: 2, d: 4 }; }
+        \\console.log(JSON.stringify(del()), JSON.stringify(del(), function (k, v) { return k === 'b' ? '<' + v + '>' : v; }));
+        \\var a = [1, 2]; Array.prototype.toJSON = function () { return 'A'; }; console.log(JSON.stringify([a, { k: [3] }])); delete Array.prototype.toJSON;
+    , &.{
+        "[{\"a\":1},1,\"P\"]",
+        "[{\"x\":1,\"y\":2},{\"x\":3,\"y\":\"g\"},{\"x\":\"changed\",\"y\":6}]",
+        "[{\"p\":1,\"q\":2},{\"p\":3}] [\"1970-01-01T00:00:00.000Z\",{\"d\":\"1970-01-01T00:00:00.000Z\"},[\"1970-01-01T00:00:00.000Z\"]]",
+        "{\"a\":1,\"d\":4} {\"a\":1,\"b\":\"<undefined>\",\"d\":4}",
+        "\"A\"",
+    });
+}
