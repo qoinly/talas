@@ -14,7 +14,10 @@ pub const token_count_max: u32 = 1 << 17;
 /// a real check.
 pub const ast_node_max: u32 = 1 << 15;
 pub const parse_depth_max: u32 = 128;
-pub const json_depth_max: u32 = 64;
+/// JSON nesting: JSON.parse, JSON.stringify and a parse reviver each recurse once per level
+/// (a few hundred bytes of native stack a level), and a deeper text or value is a RangeError.
+/// Real API payloads nest a few dozen levels; 512 leaves wide room within an 8 MB stack.
+pub const json_depth_max: u32 = 512;
 /// Literals are pooled per occurrence (no dedup), so this must cover a dense
 /// legal source's every literal. Bounded above by the register backend's u16
 /// constant operand.

@@ -7878,7 +7878,7 @@ test "JSON.stringify shows enumerable own keys only, never an internal slot, and
     try expect_logged(ta,
         \\var d = new Date(0); Object.defineProperty(d, 'toJSON', { value: null, enumerable: false }); d.x = 1; console.log(JSON.stringify(d));
         \\var o = Object.create({ inherited: 1 }); o.own = 2; Object.defineProperty(o, 'hidden', { value: 3, enumerable: false }); console.log(JSON.stringify(o));
-        \\var a = []; for (var i = 0; i < 100; i++) a = [a]; try { JSON.stringify(a); console.log('no throw'); } catch (e) { console.log(e instanceof RangeError); }
+        \\var a = []; for (var i = 0; i < 600; i++) a = [a]; try { JSON.stringify(a); console.log('no throw'); } catch (e) { console.log(e instanceof RangeError); }
         \\var b = []; for (var j = 0; j < 10; j++) b = [b]; console.log(JSON.stringify(b).length);
     , &.{ "{\"x\":1}", "{\"own\":2}", "true", "22" });
 }
@@ -7982,4 +7982,17 @@ test "a run whose scratch arena ran out ends with an out-of-memory error, never 
             try std.testing.expectEqualStrings("clean", e.console.items[0]);
         }
     }
+}
+
+test "JSON nests 500 levels deep both ways, and past its 512-level bound is a RangeError, never undefined" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function deep(n) { var o = 1; for (var i = 0; i < n; i++) o = i % 2 ? [o] : { k: o }; return o; }
+        \\function text(n) { var s = '1'; for (var i = 0; i < n; i++) s = '[' + s + ']'; return s; }
+        \\var t = JSON.stringify(deep(500)); var back = JSON.parse(t);
+        \\console.log(t.length, JSON.stringify(back) === t, JSON.parse(text(500), function (k, v) { return v; }).length);
+        \\console.log(JSON.stringify([1e21, -1.5e-7, 123.456, 2 ** 53, -0, 5e-324]));
+        \\try { JSON.parse(text(600)); console.log('no throw'); } catch (e) { console.log('parse', e instanceof RangeError); }
+        \\try { JSON.stringify(deep(600)); console.log('no throw'); } catch (e) { console.log('stringify', e instanceof RangeError); }
+    , &.{ "2001 true 1", "[1e+21,-1.5e-7,123.456,9007199254740992,0,5e-324]", "parse true", "stringify true" });
 }

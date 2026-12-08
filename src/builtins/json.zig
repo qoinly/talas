@@ -169,11 +169,21 @@ const Serializer = struct {
             .boolean => try s.out.appendSlice(a, if (v.as_bool()) "true" else "false"),
             .number => {
                 const n = v.as_number();
-                // A number's text fits a small stack buffer (it is at most a few dozen bytes).
+                // A number's text is a few dozen bytes, but its formatting works in a larger
+                // buffer: 256 bytes covers it (a level's frame stays well under 1 KB).
                 var buf: [256]u8 = undefined;
                 var fixed = std.heap.FixedBufferAllocator.init(&buf);
-                const text = if (std.math.isFinite(n)) try value.number_to_string(fixed.allocator(), n) else "null";
-                try s.out.appendSlice(a, text);
+                if (!std.math.isFinite(n)) {
+                    try s.out.appendSlice(a, "null");
+                } else if (value.number_to_string(fixed.allocator(), n)) |text| {
+                    try s.out.appendSlice(a, text);
+                } else |_| {
+                    // Should the formatter ever want more room, it gets a call-local arena on gpa
+                    // (an exponential form allocates an intermediate too).
+                    var room = std.heap.ArenaAllocator.init(a);
+                    defer room.deinit();
+                    try s.out.appendSlice(a, try value.number_to_string(room.allocator(), n));
+                }
             },
             .string => try json.write_string(a, &s.out, v.as(value.String).bytes),
             .array => try s.array(v),
@@ -443,7 +453,7 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
 // InternalizeJSONProperty: the reviver's value for `v` (OWNED, consumed), `key` of `holder`, after
 // each of its own members was revived in turn (a member it answers undefined for is removed).
 fn internalize(host: *Host, reviver: Value, holder: Value, key: Key, v: Value, depth: u32) error{ Thrown, OutOfMemory }!Value {
-    if (depth > limits.parse_depth_max) {
+    if (depth > limits.json_depth_max) {
         host.throw_error(.range_error, "JSON nesting too deep");
         return error.Thrown;
     }
