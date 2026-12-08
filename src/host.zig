@@ -9,6 +9,7 @@ const assert = std.debug.assert;
 const value = @import("value.zig");
 const gc = @import("gc.zig");
 const job = @import("job.zig");
+const limits = @import("limits.zig");
 const Vm = @import("vm.zig").Vm;
 const VmReg = @import("vm_reg.zig").VmReg;
 
@@ -101,6 +102,15 @@ pub const Globals = struct {
     }
 };
 
+/// The console's output budget for one run: what has been kept and the bounds (see
+/// limits.console_bytes_max). `full` is set once a line was dropped for want of room.
+pub const ConsoleBudget = struct {
+    used: usize = 0,
+    max: usize = limits.console_bytes_max,
+    line_max: usize = limits.console_line_bytes_max,
+    full: bool = false,
+};
+
 pub const Host = struct {
     globals: *Globals,
     console: *std.ArrayList([]const u8),
@@ -133,6 +143,8 @@ pub const Host = struct {
     // The run scratch arena behind `arena`, for call-scoped reclaiming (scratch_mark /
     // scratch_trim); null when the host has no such arena (then both are no-ops).
     scratch: ?*std.heap.FixedBufferAllocator = null,
+    // The console output bounds for the run; null keeps every line whole (a bare test host).
+    console_budget: ?*ConsoleBudget = null,
 
     /// The scratch arena's current fill: what a native call (or a VM helper) starts from.
     pub inline fn scratch_mark(self: *const Host) usize {

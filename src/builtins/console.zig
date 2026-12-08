@@ -29,9 +29,34 @@ pub fn console_log(ctx: *anyopaque, _: Value, args: []const Value) Value {
         const text = value.to_string(a, arg) catch return Value.undef;
         line.appendSlice(a, text) catch return Value.undef;
     }
-    const owned = host.persist.dupe(u8, line.items) catch return Value.undef;
-    host.console.append(host.persist, owned) catch return Value.undef;
+    const kept = bounded_line(host, a, line.items) orelse return Value.undef;
+    const owned = host.persist.dupe(u8, kept) catch return Value.undef;
+    host.console.append(host.persist, owned) catch {
+        host.persist.free(owned);
+        return Value.undef;
+    };
     return Value.undef;
+}
+
+// The line as the run's console budget lets it be kept: a line over the per-line bound keeps
+// its head and a note of what was cut; once the run's bound is reached, one marker line is
+// kept and nothing after it (null). `temp` holds a cut line's text for the call.
+fn bounded_line(host: *Host, temp: std.mem.Allocator, line: []const u8) ?[]const u8 {
+    const budget = host.console_budget orelse return line;
+    if (budget.full) return null;
+    var kept = line;
+    if (kept.len > budget.line_max) {
+        kept = std.fmt.allocPrint(temp, "{s}... [truncated {d} bytes]", .{
+            line[0..budget.line_max],
+            line.len - budget.line_max,
+        }) catch return null;
+    }
+    if (budget.used + kept.len > budget.max) {
+        budget.full = true;
+        return "... [console output truncated: this run logged more than its limit]";
+    }
+    budget.used += kept.len;
+    return kept;
 }
 
 /// Builds the persistent console object (`console.log`) on the GC heap. The

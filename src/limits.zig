@@ -27,6 +27,12 @@ pub const string_bytes_max: usize = 64 << 20;
 /// The longest text JSON.stringify writes (bytes), by default: past it the call throws a
 /// RangeError. A host may change it (Engine.set_json_text_bytes_max).
 pub const json_text_bytes_max: usize = 16 << 20;
+
+/// Captured console output, by default: a run keeps at most console_bytes_max bytes of lines
+/// (then one marker line and nothing more), and a line over console_line_bytes_max keeps its
+/// head and a truncation note. A host may change both (Engine.set_console_limits).
+pub const console_bytes_max: usize = 4 << 20;
+pub const console_line_bytes_max: usize = 64 << 10;
 /// Literals are pooled per occurrence (no dedup), so this must cover a dense
 /// legal source's every literal. Bounded above by the register backend's u16
 /// constant operand.

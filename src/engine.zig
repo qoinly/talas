@@ -15,6 +15,7 @@ const vm_reg = @import("vm_reg.zig");
 const Vm = @import("vm.zig").Vm;
 const empty_chunk = @import("vm.zig").empty_chunk;
 const Host = @import("host.zig").Host;
+const host_mod = @import("host.zig");
 const Globals = @import("host.zig").Globals;
 // The standard built-ins. Each module owns one built-in's natives + builders + narrow
 // registrar; engine.zig is the aggregator (register_std) and the *Engine-facing wrappers.
@@ -90,6 +91,8 @@ pub const Engine = struct {
     // The capture buffer console.log writes to; the console GLOBAL is opt-in (see
     // register_console), but the buffer lives here so the host can read the output.
     console: std.ArrayList([]const u8) = .empty,
+    // The bounds on what console.log keeps per run (reset with the console).
+    console_budget: host_mod.ConsoleBudget = .{},
     /// What went wrong in the last failed run, call or job, or null. LIFETIME: the bytes are a
     /// static string or live in the run scratch arena, which is reset only when the next run
     /// starts (run, run_script, run_register, run_module*, call) - and that start also sets
@@ -286,6 +289,7 @@ pub const Engine = struct {
             .persist = self.base,
             .arena = arena,
             .scratch = &self.fba,
+            .console_budget = &self.console_budget,
             .time_ms = self.time_ms,
             .random_prng = &self.random_prng,
             .random_seeded = self.random_seeded,
@@ -1545,6 +1549,14 @@ pub const Engine = struct {
         if (coro.result_promise) |rp| try host.resolve_promise(rp, outcome.value);
     }
 
+    /// Console capture bounds: `run_bytes` of lines per run (then one marker line), and
+    /// `line_bytes` per line (a longer one keeps its head and a truncation note). Defaults
+    /// limits.console_bytes_max (4 MiB) and limits.console_line_bytes_max (64 KiB).
+    pub fn set_console_limits(self: *Engine, run_bytes: usize, line_bytes: usize) void {
+        self.console_budget.max = run_bytes;
+        self.console_budget.line_max = line_bytes;
+    }
+
     /// The longest string the engine makes (bytes); a longer one is a catchable RangeError
     /// ("Invalid string length"). Default limits.string_bytes_max (64 MiB).
     pub fn set_string_bytes_max(self: *Engine, n: usize) void {
@@ -1640,6 +1652,8 @@ pub const Engine = struct {
     fn reset_console(self: *Engine) void {
         for (self.console.items) |line| self.base.free(line);
         self.console.clearRetainingCapacity();
+        self.console_budget.used = 0;
+        self.console_budget.full = false;
     }
 };
 
@@ -8174,4 +8188,38 @@ test "a string past the host's length bound and a JSON text past its bound are c
     defer d.deinit();
     try std.testing.expectEqual(@as(usize, 64 << 20), d.heap.string_bytes_max);
     try std.testing.expectEqual(@as(usize, 16 << 20), d.heap.json_text_bytes_max);
+}
+
+test "console output is bounded per line and per run, with a marker where it was cut" {
+    const ta = std.testing.allocator;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            e.set_console_limits(1000, 100);
+            const src =
+                \\console.log('x'.repeat(300));
+                \\console.log('y'.repeat(100));
+                \\for (var i = 0; i < 200; i++) console.log('line ' + i);
+            ;
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            const lines = e.console.items;
+            try std.testing.expect(std.mem.allEqual(u8, lines[0][0..100], 'x'));
+            try std.testing.expectEqualStrings("... [truncated 200 bytes]", lines[0][100..]);
+            try std.testing.expectEqual(@as(usize, 100), lines[1].len); // at the bound: whole
+            try std.testing.expectEqualStrings("... [console output truncated: this run logged more than its limit]", lines[lines.len - 1]);
+            var kept: usize = 0;
+            for (lines[0 .. lines.len - 1]) |l| kept += l.len;
+            try std.testing.expect(kept <= 1000);
+            try std.testing.expect(lines.len < 202);
+            // The next run starts with a fresh budget.
+            if (reg) try e.run_register("console.log('again');") else try e.run_script("console.log('again');");
+            try std.testing.expectEqualStrings("again", e.console.items[0]);
+        }
+    }
+    var d = try Engine.init(ta);
+    defer d.deinit();
+    try std.testing.expectEqual(@as(usize, 4 << 20), d.console_budget.max);
+    try std.testing.expectEqual(@as(usize, 64 << 10), d.console_budget.line_max);
 }
