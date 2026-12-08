@@ -88,7 +88,10 @@ pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     if (!wrote) return Value.undef;
     const str = value.new_string(host.heap, s.out.items) catch {
-        throw_out_of_memory(host, "JSON.stringify");
+        if (host.heap.string_refused) {
+            host.heap.string_refused = false;
+            host.throw_error(.range_error, "Invalid string length");
+        } else throw_out_of_memory(host, "JSON.stringify");
         return Value.undef;
     };
     return Value.ref(str);
@@ -185,7 +188,11 @@ const Serializer = struct {
                     try s.out.appendSlice(a, try value.number_to_string(room.allocator(), n));
                 }
             },
-            .string => try json.write_string(a, &s.out, v.as(value.String).bytes),
+            .string => {
+                // Bound the text before a long string goes in (it is written at least once).
+                try s.check_size(v.as(value.String).bytes.len);
+                try json.write_string(a, &s.out, v.as(value.String).bytes);
+            },
             .array => try s.array(v),
             .object => try s.object(v),
             else => {
@@ -193,7 +200,17 @@ const Serializer = struct {
                 try s.out.appendSlice(a, "{}"); // an exotic object with no own data to show
             },
         }
+        try s.check_size(0);
         return true;
+    }
+
+    // The text written so far plus `more` bytes about to be must stay within the host's JSON
+    // text bound (heap.json_text_bytes_max): past it the call is a RangeError, so a value that
+    // nests copies of itself cannot grow the text without limit.
+    fn check_size(s: *Serializer, more: usize) Error!void {
+        if (s.out.items.len + more <= s.host.heap.json_text_bytes_max) return;
+        s.host.throw_error(.range_error, "JSON.stringify: the text is longer than the engine allows");
+        return error.Thrown;
     }
 
     // The value after its own toJSON, then the function replacer. Consumes `v_in`; OWNED result.

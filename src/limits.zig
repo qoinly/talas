@@ -18,6 +18,15 @@ pub const parse_depth_max: u32 = 128;
 /// (a few hundred bytes of native stack a level), and a deeper text or value is a RangeError.
 /// Real API payloads nest a few dozen levels; 512 leaves wide room within an 8 MB stack.
 pub const json_depth_max: u32 = 512;
+
+/// The longest string the engine makes (bytes), by default: a longer one is a catchable
+/// RangeError ("Invalid string length"), so a doubling loop stops long before memory does. A
+/// host may lower or raise it (Engine.set_string_bytes_max).
+pub const string_bytes_max: usize = 64 << 20;
+
+/// The longest text JSON.stringify writes (bytes), by default: past it the call throws a
+/// RangeError. A host may change it (Engine.set_json_text_bytes_max).
+pub const json_text_bytes_max: usize = 16 << 20;
 /// Literals are pooled per occurrence (no dedup), so this must cover a dense
 /// legal source's every literal. Bounded above by the register backend's u16
 /// constant operand.

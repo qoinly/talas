@@ -136,6 +136,13 @@ fn native_key(fn_ptr: value.NativeFn) usize {
 
 pub const Heap = struct {
     gpa: std.mem.Allocator,
+    // The string-length bound (value.new_string refuses longer, as error.OutOfMemory) and the
+    // mark it left: set on a refusal, so the out-of-memory is known to be a length refusal and is
+    // turned into the script's catchable RangeError (cleared by whoever does).
+    string_bytes_max: usize = limits.string_bytes_max,
+    string_refused: bool = false,
+    // The JSON.stringify text bound (builtins/json.zig).
+    json_text_bytes_max: usize = limits.json_text_bytes_max,
     // The interned property-key table (engine-durable, NOT GC-managed). Hung off the
     // heap because the heap is already threaded to every object-creating site; freed
     // wholesale at deinit, after the leak asserts (its bytes are not GC-charged).

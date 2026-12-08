@@ -933,6 +933,7 @@ pub fn clone_enumerable(heap: *gc.Heap, src: *const Object) gc.Error!*Object {
 /// A fresh heap String owning a copy of `bytes` (refcount 1). The source may be
 /// freed afterwards; the String keeps its own gpa-owned copy.
 pub fn new_string(heap: *gc.Heap, bytes: []const u8) gc.Error!*String {
+    if (bytes.len > heap.string_bytes_max) return refuse_string(heap);
     const owned = try heap.gpa.dupe(u8, bytes);
     errdefer heap.gpa.free(owned);
     const s = try heap.create(String, .string);
@@ -942,6 +943,26 @@ pub fn new_string(heap: *gc.Heap, bytes: []const u8) gc.Error!*String {
     heap.account_alloc(owned.len);
     assert(s.header.ref_count == 1);
     return s;
+}
+
+/// A fresh heap String of `a` then `b`, built in place (a concatenation needs no scratch copy
+/// of the joined text). A result longer than heap.string_bytes_max is refused like new_string.
+pub fn new_string_concat(heap: *gc.Heap, a: []const u8, b: []const u8) gc.Error!*String {
+    if (a.len + b.len > heap.string_bytes_max) return refuse_string(heap);
+    const owned = try heap.gpa.alloc(u8, a.len + b.len);
+    errdefer heap.gpa.free(owned);
+    @memcpy(owned[0..a.len], a);
+    @memcpy(owned[a.len..], b);
+    const s = try heap.create(String, .string);
+    s.bytes = owned;
+    heap.account_alloc(owned.len);
+    assert(s.header.ref_count == 1);
+    return s;
+}
+
+fn refuse_string(heap: *gc.Heap) gc.Error {
+    heap.string_refused = true;
+    return error.OutOfMemory;
 }
 
 /// A fresh unique heap Symbol (refcount 1). `desc` null is an undefined description; any

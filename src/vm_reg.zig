@@ -210,6 +210,12 @@ pub const VmReg = struct {
         const mark = self.host.scratch_mark();
         const r = f(ctx, this, args);
         self.host.scratch_trim(mark, self.err_message);
+        if (self.heap.string_refused) {
+            // A string past the engine's length bound was refused inside the native: whatever it
+            // answered, the script sees the RangeError (unless the native threw its own).
+            self.heap.string_refused = false;
+            if (!self.host.pending_set) self.host.throw_error(.range_error, "Invalid string length");
+        }
         return r;
     }
 
@@ -2790,8 +2796,14 @@ pub const VmReg = struct {
         defer self.host.scratch_trim(scratch_mark, self.err_message);
         const as = value.to_string(self.arena, a) catch return error.OutOfMemory;
         const bs = value.to_string(self.arena, b) catch return error.OutOfMemory;
-        const joined = std.mem.concat(self.arena, u8, &.{ as, bs }) catch return error.OutOfMemory;
-        return Value.ref(value.new_string(self.heap, joined) catch return error.OutOfMemory);
+        // A string operand's bytes are borrowed; the joined text is built once, on the heap.
+        const s = value.new_string_concat(self.heap, as, bs) catch {
+            if (!self.heap.string_refused) return error.OutOfMemory;
+            self.heap.string_refused = false;
+            self.host.throw_error(.range_error, "Invalid string length");
+            return self.raise_pending();
+        };
+        return Value.ref(s);
     }
 
     fn is_length(self: *const VmReg, atom: u32) bool {

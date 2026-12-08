@@ -231,6 +231,7 @@ pub const Engine = struct {
     fn reset_scratch(self: *Engine) void {
         self.fba.reset();
         self.scratch_exhausted = false;
+        self.heap.string_refused = false;
     }
 
     // After a run (or a job drain) that otherwise succeeded: an exhausted scratch arena means
@@ -1542,6 +1543,18 @@ pub const Engine = struct {
         defer gc.drop(host.heap, outcome.value);
         if (!outcome.done) return;
         if (coro.result_promise) |rp| try host.resolve_promise(rp, outcome.value);
+    }
+
+    /// The longest string the engine makes (bytes); a longer one is a catchable RangeError
+    /// ("Invalid string length"). Default limits.string_bytes_max (64 MiB).
+    pub fn set_string_bytes_max(self: *Engine, n: usize) void {
+        self.heap.string_bytes_max = n;
+    }
+
+    /// The longest text JSON.stringify writes (bytes); past it the call throws a RangeError.
+    /// Default limits.json_text_bytes_max (16 MiB).
+    pub fn set_json_text_bytes_max(self: *Engine, n: usize) void {
+        self.heap.json_text_bytes_max = n;
     }
 
     /// Drop every queued job and every unreported rejected promise without running or reporting
@@ -8129,4 +8142,36 @@ test "trim_scratch gives a job's scratch back but keeps an error message the job
     e.err_message = "static";
     e.trim_scratch(mark);
     try std.testing.expectEqual(mark, e.fba.end_index);
+}
+
+test "a string past the host's length bound and a JSON text past its bound are catchable RangeErrors" {
+    const ta = std.testing.allocator;
+    const src =
+        \\var s = 'x'.repeat(1000), i, r = [];
+        \\try { for (i = 0; i < 20; i++) s = JSON.stringify([s, s]); r.push('json no throw'); } catch (e) { r.push('json ' + (e instanceof RangeError) + ' ' + (s.length <= 300000)); }
+        \\var t = 'y'.repeat(1000);
+        \\try { for (i = 0; i < 20; i++) t = t + t; r.push('concat no throw'); } catch (e) { r.push('concat ' + (e instanceof RangeError) + ' ' + e.message + ' ' + (t.length <= 1000000)); }
+        \\var big = 'w'.repeat(50000); for (i = 0; i < 4; i++) big = big + big; // 800000 bytes
+        \\try { [big, big].join(''); r.push('native no throw'); } catch (e) { r.push('native ' + (e instanceof RangeError) + ' ' + e.message); }
+        \\console.log(r.join(' | '), [big, 'z'].join('').length);
+    ;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            e.set_string_bytes_max(1_000_000);
+            e.set_json_text_bytes_max(300_000);
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            try std.testing.expectEqualStrings(
+                "json true true | concat true Invalid string length true | native true Invalid string length 800001",
+                e.console.items[0],
+            );
+        }
+    }
+    // The defaults: 64 MiB strings, 16 MiB JSON text.
+    var d = try Engine.init(ta);
+    defer d.deinit();
+    try std.testing.expectEqual(@as(usize, 64 << 20), d.heap.string_bytes_max);
+    try std.testing.expectEqual(@as(usize, 16 << 20), d.heap.json_text_bytes_max);
 }
