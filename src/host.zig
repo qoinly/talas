@@ -284,6 +284,62 @@ pub const Host = struct {
         }
     }
 
+    /// The promise resolve function's steps (27.2.1.3.2) for `p` and `val` (BORROWED): a promise
+    /// resolved with itself rejects with a TypeError, another promise is adopted, an object whose
+    /// `then` is callable is adopted through a PromiseResolveThenableJob, and anything else
+    /// fulfills. A throwing `then` getter rejects with its value. A no-op once `p` settled. An
+    /// engine fault in the getter (nothing staged) leaves `p` pending: the run is ending.
+    pub fn resolve_promise(self: *Host, p: *value.Promise, val: Value) job.Error!void {
+        if (p.state != .pending) return;
+        if (val.is(.promise) and val.as(value.Promise) == p) {
+            const err = self.make_error(.type_error, "Chaining cycle detected for promise") orelse
+                return error.OutOfMemory;
+            defer gc.drop(self.heap, err);
+            return job.reject(self.heap, self.jobs, p, err);
+        }
+        if (val.is(.promise) or !value.is_object_like(val.kind())) {
+            return job.resolve(self.heap, self.jobs, p, val);
+        }
+        // No object can have a `then` before the atom exists.
+        const then_atom = self.heap.atoms.lookup("then") orelse
+            return job.fulfill(self.heap, self.jobs, p, val);
+        const then_fn = self.get_property(val, then_atom) catch {
+            if (!self.pending_set) return;
+            const reason = self.take_error();
+            defer gc.drop(self.heap, reason);
+            return job.reject(self.heap, self.jobs, p, reason);
+        };
+        defer gc.drop(self.heap, then_fn);
+        if (!value.is_callable(then_fn, &self.heap.atoms)) return job.fulfill(self.heap, self.jobs, p, val);
+        gc.dup(then_fn);
+        gc.dup(val);
+        gc.dup(Value.ref(p));
+        self.jobs.enqueue(self.heap.gpa, .{
+            .handler = then_fn,
+            .argument = val,
+            .result = p,
+            .thenable = true,
+            .is_rejection = false,
+        }) catch |err| {
+            gc.drop(self.heap, then_fn);
+            gc.drop(self.heap, val);
+            gc.drop(self.heap, Value.ref(p));
+            return err;
+        };
+    }
+
+    /// await `awaited` (BORROWED) in `coro`: a promise is awaited as it is; any other object goes
+    /// through a fresh promise resolved with it, so a thenable is adopted (Await's PromiseResolve).
+    pub fn await_value(self: *Host, awaited: Value, coro: *value.Coroutine) job.Error!void {
+        if (awaited.is(.promise) or !value.is_object_like(awaited.kind())) {
+            return job.await_on(self.heap, self.jobs, awaited, coro);
+        }
+        const p = try value.new_promise(self.heap);
+        defer gc.drop(self.heap, Value.ref(p));
+        try self.resolve_promise(p, awaited);
+        return job.await_on(self.heap, self.jobs, Value.ref(p), coro);
+    }
+
     /// ToPrimitive(v, hint) routed to the active backend's re-entrant coercion: it runs a user
     /// valueOf/toString in spec order and PRESERVES a thrown value (a throwing valueOf propagates
     /// its value, not a generic error). The returned primitive is OWNED by the caller. This is the

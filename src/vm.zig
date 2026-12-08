@@ -2989,7 +2989,7 @@ pub const Vm = struct {
         assert(coro.result_promise != null); // await only runs in an async frame
         const awaited = self.pop();
         defer gc.drop(self.heap, awaited);
-        try job.await_on(self.heap, self.host.jobs, awaited, coro);
+        try self.host.await_value(awaited, coro);
         self.push(Value.undef);
         try self.exec_yield(frame);
     }
@@ -3033,7 +3033,7 @@ pub const Vm = struct {
         };
         defer gc.drop(self.heap, outcome.value);
         if (outcome.done) {
-            try job.resolve(self.heap, self.host.jobs, coro.result_promise.?, outcome.value);
+            try self.host.resolve_promise(coro.result_promise.?, outcome.value);
         }
     }
 

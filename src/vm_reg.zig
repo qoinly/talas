@@ -2104,7 +2104,7 @@ pub const VmReg = struct {
         assert(a >= coro.closure.proto.param_count); // the awaited reg is a temp above the params
         const base = frame.reg_base;
         const awaited = self.reg[base + a];
-        try job.await_on(self.heap, self.host.jobs, awaited, coro);
+        try self.host.await_value(awaited, coro);
         gc.drop(self.heap, awaited);
         self.reg[base + a] = Value.undef; // the placeholder the resume replaces
         try self.exec_yield_reg(frame, a, seg_len);
@@ -2277,7 +2277,7 @@ pub const VmReg = struct {
         };
         defer gc.drop(self.heap, outcome.value);
         if (outcome.done) {
-            try job.resolve(self.heap, self.host.jobs, coro.result_promise.?, outcome.value);
+            try self.host.resolve_promise(coro.result_promise.?, outcome.value);
         }
     }
 

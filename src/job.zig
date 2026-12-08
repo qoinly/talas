@@ -41,6 +41,9 @@ pub const Job = struct {
     coro: ?*Coroutine = null,
     combinator: ?*CombinatorState = null,
     combinator_index: u32 = 0,
+    // A PromiseResolveThenableJob: `handler` is a thenable's `then`, `argument` the thenable, and
+    // `result` the promise it resolves; the drain calls then.call(thenable, resolve, reject).
+    thenable: bool = false,
     is_rejection: bool,
 };
 
@@ -138,9 +141,10 @@ pub fn reject(heap: *gc.Heap, queue: *Queue, p: *Promise, reason: Value) Error!v
     assert(queue.unhandled.items.len <= limits.unhandled_max);
 }
 
-/// The promise resolution procedure: resolving with a promise adopts its state;
-/// resolving with anything else fulfills. (Assimilating arbitrary thenables is
-/// out of scope here.)
+/// The heap-only part of the promise resolution procedure: resolving with a promise adopts its
+/// state; resolving with anything else fulfills. Host.resolve_promise is the whole procedure (a
+/// thenable is adopted through a job, and a promise resolved with itself rejects); this is its
+/// tail once `val` is known to be no thenable but a promise.
 pub fn resolve(heap: *gc.Heap, queue: *Queue, p: *Promise, val: Value) Error!void {
     if (p.state != .pending) return;
     if (val.is(.promise)) {

@@ -1246,6 +1246,18 @@ pub const Engine = struct {
             return;
         }
 
+        // A PromiseResolveThenableJob calls then.call(thenable, resolve, reject) with a fresh pair
+        // for its promise; any other job calls handler(argument).
+        const pair: ?promise_b.Resolvers = if (j.thenable)
+            promise_b.make_resolving_functions(&self.heap, j.result.?) catch return error.OutOfMemory
+        else
+            null;
+        defer if (pair) |r| r.deinit(&self.heap);
+        const call_this = if (j.thenable) j.argument else Value.undef;
+        const call_args: []const Value = if (pair) |r|
+            &.{ Value.ref(r.resolve), Value.ref(r.reject) }
+        else
+            &.{j.argument};
         const arena = self.fba.allocator();
         var host = self.make_host(arena);
         // A native job handler that threw via the host channel has no enclosing dispatch frame to
@@ -1256,7 +1268,9 @@ pub const Engine = struct {
         // The reaction handler (a closure or native) runs on the build's backend through the
         // host's callback re-entry. A handler that throws rejects the promise its `then` made;
         // only an engine fault ends the run. A COMPTIME branch, so only the selected VM links.
-        const outcome = if (build_options.register_vm) outcome: {
+        // The outcome settles the job's promise INSIDE each arm: resolving with a thenable reads
+        // its `then`, which may re-enter the VM, so the VM must still be live.
+        if (build_options.register_vm) {
             var vr = vm_reg.VmReg{
                 .heap = &self.heap,
                 .host = &host,
@@ -1268,12 +1282,13 @@ pub const Engine = struct {
             };
             host.vm_reg = &vr;
             defer self.tick_fuel = vr.fuel;
-            break :outcome host.call_value(j.handler, &.{j.argument}) catch |err| {
-                if (host.pending_set) return self.handler_threw(&host, j);
+            const outcome = host.call_with_this(j.handler, call_this, call_args) catch |err| {
+                if (host.pending_set) return self.handler_threw(&host, j, pair);
                 self.err_message = vr.err_message orelse error_what_reg(err);
                 return @as(RunError, @errorCast(err));
             };
-        } else outcome: {
+            return settle_job(&host, j, outcome);
+        } else {
             var vm: Vm = .{
                 .entry_chunk = &empty_chunk,
                 .host = &host,
@@ -1286,23 +1301,31 @@ pub const Engine = struct {
             };
             defer self.tick_fuel = vm.fuel;
             host.vm = &vm;
-            break :outcome host.call_value(j.handler, &.{j.argument}) catch |err| {
-                if (host.pending_set) return self.handler_threw(&host, j);
+            const outcome = host.call_with_this(j.handler, call_this, call_args) catch |err| {
+                if (host.pending_set) return self.handler_threw(&host, j, pair);
                 self.err_message = vm.err_message orelse error_what(err);
                 return @as(RunError, @errorCast(err));
             };
-        };
-        defer gc.drop(&self.heap, outcome);
-        // A finalizer job has no chained promise (result == null): run the
-        // callback for its effect and discard the outcome.
-        if (j.result) |rp| try job.resolve(&self.heap, &self.jobs, rp, outcome);
+            return settle_job(&host, j, outcome);
+        }
+    }
+
+    // A job's handler answered `outcome` (OWNED, consumed): resolve the promise its `then` made
+    // with it. A thenable's `then` settles its promise through the pair, so its answer is
+    // ignored, as is a finalizer's (result == null). The host's VM must still be live.
+    fn settle_job(host: *Host, j: job.Job, outcome: Value) RunError!void {
+        defer gc.drop(host.heap, outcome);
+        if (j.thenable) return;
+        if (j.result) |rp| try host.resolve_promise(rp, outcome);
     }
 
     // A reaction handler threw: its value, staged on the host channel, rejects the promise the
-    // `then` made (a finalizer job has none, and the value is dropped).
-    fn handler_threw(self: *Engine, host: *Host, j: job.Job) RunError!void {
+    // `then` made (a finalizer job has none, and the value is dropped). A thenable's `then` that
+    // threw rejects through its pair, unless it already resolved or rejected it.
+    fn handler_threw(self: *Engine, host: *Host, j: job.Job, pair: ?promise_b.Resolvers) RunError!void {
         const reason = host.take_error();
         defer gc.drop(&self.heap, reason);
+        if (pair) |r| return promise_b.reject_through(host, r.reject, reason);
         if (j.result) |rp| try job.reject(&self.heap, &self.jobs, rp, reason);
     }
 
@@ -1328,7 +1351,7 @@ pub const Engine = struct {
         // otherwise. The promise/job machinery driving the resume is backend-agnostic; only the
         // frame save/restore differs. A COMPTIME if/else, so only the selected VM's resume code
         // links - the unused backend dead-strips out of the drain loop.
-        const outcome = if (build_options.register_vm) outcome: {
+        if (build_options.register_vm) {
             var vr = vm_reg.VmReg{
                 .heap = &self.heap,
                 .host = &host,
@@ -1341,7 +1364,7 @@ pub const Engine = struct {
             host.vm_reg = &vr;
             defer self.tick_fuel = vr.fuel;
             gc.dup(arg); // resume_coroutine consumes the sent value
-            break :outcome vr.resume_coroutine(coro, arg) catch |err| {
+            const outcome = vr.resume_coroutine(coro, arg) catch |err| {
                 if (err == error.Thrown) {
                     // The awaited body threw: its result promise rejects with the
                     // carried value; the drain itself continues normally.
@@ -1360,7 +1383,8 @@ pub const Engine = struct {
                 if (err == error.Unimplemented) return error.NotCallable;
                 return @as(RunError, @errorCast(err));
             };
-        } else outcome: {
+            return settle_await(&host, coro, outcome);
+        } else {
             var vm: Vm = .{
                 .entry_chunk = &empty_chunk,
                 .host = &host,
@@ -1373,7 +1397,7 @@ pub const Engine = struct {
             };
             defer self.tick_fuel = vm.fuel;
             gc.dup(arg); // resume_coroutine consumes the sent value
-            break :outcome vm.resume_coroutine(coro, arg) catch |err| {
+            const outcome = vm.resume_coroutine(coro, arg) catch |err| {
                 if (err == error.Thrown) {
                     const reason = vm.pending_exception;
                     vm.pending_exception = Value.undef;
@@ -1386,13 +1410,17 @@ pub const Engine = struct {
                 self.err_message = vm.err_message orelse error_what(err);
                 return err;
             };
-        };
-        defer gc.drop(&self.heap, outcome.value);
-        if (outcome.done) {
-            if (coro.result_promise) |rp| {
-                try job.resolve(&self.heap, &self.jobs, rp, outcome.value);
-            }
+            return settle_await(&host, coro, outcome);
         }
+    }
+
+    // A resumed async body stopped with `outcome` (its value OWNED, consumed): when it completed,
+    // resolve its result promise with the value. The host's VM must still be live (a thenable's
+    // `then` is read through it).
+    fn settle_await(host: *Host, coro: *value.Coroutine, outcome: anytype) RunError!void {
+        defer gc.drop(host.heap, outcome.value);
+        if (!outcome.done) return;
+        if (coro.result_promise) |rp| try host.resolve_promise(rp, outcome.value);
     }
 
     /// Drains the microtask queue to completion - ECMAScript runs microtasks to
@@ -1637,7 +1665,7 @@ fn native_promise_resolve(ctx: *anyopaque, _: Value, args: []const Value) Value 
     const host: *Host = @ptrCast(@alignCast(ctx));
     const p = value.new_promise(host.heap) catch return Value.undef;
     const val: Value = if (args.len > 0) args[0] else Value.undef;
-    job.resolve(host.heap, host.jobs, p, val) catch {
+    host.resolve_promise(p, val) catch {
         gc.drop(host.heap, Value.ref(p));
         return Value.undef;
     };

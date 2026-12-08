@@ -43,6 +43,10 @@ const arg_at = common.arg_at;
 // or reject function object boxes the promise it settles. js_resolve / js_reject unbox it from
 // their `this` (the callable object the VM passes as the receiver).
 const promise_slot_key = "\x00promise_slot";
+// The reserved key under which a resolve/reject pair shares its [[AlreadyResolved]] record: a
+// plain object whose done_key turns true once either function of the pair has been called.
+const record_key = "\x00resolve_record";
+const done_key = "\x00done";
 
 // A built-in's `length` / `name`: { writable: false, enumerable: false, configurable: true }. The
 // function properties (statics + prototype methods) go through set_named, which already gives a
@@ -67,21 +71,56 @@ fn callable_or_undef(host: *Host, v: Value) Value {
 
 // ---- the resolve / reject functions handed to an executor ----
 
-// resolve(value): settle the boxed promise fulfilled (adopting `value` if it is itself a promise),
-// a no-op once the promise has settled. Returns undefined per spec.
+// resolve(value): resolve the boxed promise with `value` (Host.resolve_promise: a thenable is
+// adopted), a no-op once this pair was used. Returns undefined per spec.
 fn js_resolve(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const p = boxed_promise(host, this) orelse return Value.undef;
-    job.resolve(host.heap, host.jobs, p, arg_at(args, 0)) catch return Value.undef;
+    if (!claim_pair(host, this)) return Value.undef;
+    host.resolve_promise(p, arg_at(args, 0)) catch return Value.undef;
     return Value.undef;
 }
 
-// reject(reason): settle the boxed promise rejected, a no-op once it has settled.
+// reject(reason): settle the boxed promise rejected, a no-op once this pair was used.
 fn js_reject(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const p = boxed_promise(host, this) orelse return Value.undef;
+    if (!claim_pair(host, this)) return Value.undef;
     job.reject(host.heap, host.jobs, p, arg_at(args, 0)) catch return Value.undef;
     return Value.undef;
+}
+
+// The [[AlreadyResolved]] check: true the first time either function of a pair is called (and
+// marks the shared record), false after. A pair resolved with a thenable stays used while its
+// promise is still pending, so a later reject from the same pair is ignored.
+fn claim_pair(host: *Host, fn_obj: Value) bool {
+    const atoms = &host.heap.atoms;
+    const rec = fn_obj.as(Object).get_named(atoms, record_key);
+    if (!rec.is(.object)) return true; // no record: settle once, as the promise's state allows
+    if (rec.as(Object).get_named(atoms, done_key).is(.boolean)) return false;
+    rec.as(Object).set_named(host.heap, done_key, Value.from_bool(true)) catch {};
+    return true;
+}
+
+/// A fresh resolve/reject pair for `p` sharing one [[AlreadyResolved]] record, each OWNED by the
+/// caller (ref 1); `p` keeps its caller ref. The executor's pair and a thenable job's pair.
+pub const Resolvers = struct {
+    resolve: *Object,
+    reject: *Object,
+
+    pub fn deinit(self: Resolvers, heap: *gc.Heap) void {
+        gc.drop(heap, Value.ref(self.resolve));
+        gc.drop(heap, Value.ref(self.reject));
+    }
+};
+
+pub fn make_resolving_functions(heap: *gc.Heap, p: *Promise) gc.Error!Resolvers {
+    const rec = try value.new_object(heap);
+    defer gc.drop(heap, Value.ref(rec)); // each function keeps its own ref
+    const resolve = try make_resolver(heap, p, &js_resolve, rec);
+    errdefer gc.drop(heap, Value.ref(resolve));
+    const reject = try make_resolver(heap, p, &js_reject, rec);
+    return .{ .resolve = resolve, .reject = reject };
 }
 
 // The promise a resolve/reject function object boxes in its reserved slot (borrowed - the object
@@ -96,9 +135,14 @@ fn boxed_promise(host: *Host, this: Value) ?*Promise {
 // Build one resolve/reject function: a callable host object whose reserved call handler is
 // `fn_ptr`, whose `length` is 1, and which boxes `p` (a fresh dup) under the reserved slot. The
 // returned object is OWNED by the caller (ref 1). `p` keeps its caller ref on every path.
-fn make_resolver(heap: *gc.Heap, p: *Promise, fn_ptr: value.NativeFn) gc.Error!*Object {
+fn make_resolver(heap: *gc.Heap, p: *Promise, fn_ptr: value.NativeFn, rec: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
+    gc.dup(Value.ref(rec));
+    o.set_named(heap, record_key, Value.ref(rec)) catch |err| {
+        gc.drop(heap, Value.ref(rec));
+        return err;
+    };
     try o.set_named(heap, value.call_handler_key, Value.from_native(fn_ptr));
     const len_key = try heap.atoms.intern(heap.gpa, "length");
     try value.define(heap, o, len_key, Value.num(1), data_attrs);
@@ -124,28 +168,29 @@ fn promise_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     }
     const p = value.new_promise(heap) catch return Value.undef; // ref 1, returned to the VM
-    const resolve = make_resolver(heap, p, &js_resolve) catch {
+    const pair = make_resolving_functions(heap, p) catch {
         gc.drop(heap, Value.ref(p));
         return Value.undef;
     };
-    const reject = make_resolver(heap, p, &js_reject) catch {
-        gc.drop(heap, Value.ref(resolve));
-        gc.drop(heap, Value.ref(p));
-        return Value.undef;
-    };
-    const exec_args = [_]Value{ Value.ref(resolve), Value.ref(reject) };
+    defer pair.deinit(heap);
+    const exec_args = [_]Value{ Value.ref(pair.resolve), Value.ref(pair.reject) };
     if (host.call_value(executor, &exec_args)) |r| {
         gc.drop(heap, r); // the executor's return value is ignored
     } else |_| {
-        // The executor threw: its value is staged in the host channel; reject with it. The channel
-        // is clear only on an engine fault, and then the reason is undefined.
+        // The executor threw: its value is staged in the host channel; reject through the pair
+        // (a no-op if it already resolved). The channel is clear only on an engine fault, and then
+        // the reason is undefined.
         const reason = take_pending_error(host);
-        job.reject(heap, host.jobs, p, reason) catch {};
+        reject_through(host, pair.reject, reason);
         gc.drop(heap, reason);
     }
-    gc.drop(heap, Value.ref(resolve));
-    gc.drop(heap, Value.ref(reject));
     return Value.ref(p);
+}
+
+/// Call a pair's reject function with `reason` (BORROWED) without re-entering the VM: a throw out
+/// of an executor or a thenable's `then` rejects unless the pair was already used.
+pub fn reject_through(host: *Host, reject: *Object, reason: Value) void {
+    _ = js_reject(host, Value.ref(reject), &.{reason});
 }
 
 // Take ownership of any value staged in the host's native-throw channel, clearing it; undefined
@@ -193,8 +238,8 @@ fn promise_finally(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // ---- Promise statics: resolve / reject ----
 
 // Promise.resolve(x): x unchanged when it is already a promise (the spec's same-constructor
-// pass-through, single-Promise here), else a fresh promise resolved with x (adopting a promise x,
-// fulfilling for any other value - assimilating a non-promise thenable is out of subset).
+// pass-through, single-Promise here), else a fresh promise resolved with x (Host.resolve_promise:
+// a thenable is adopted through a job, any other value fulfills).
 fn promise_resolve(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const x = arg_at(args, 0);
@@ -203,7 +248,7 @@ fn promise_resolve(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return x;
     }
     const p = value.new_promise(host.heap) catch return Value.undef;
-    job.resolve(host.heap, host.jobs, p, x) catch {
+    host.resolve_promise(p, x) catch {
         gc.drop(host.heap, Value.ref(p));
         return Value.undef;
     };
@@ -270,7 +315,7 @@ fn combinator(host: *Host, args: []const Value, kind: value.CombinatorKind) Valu
                 return Value.undef;
             };
             owned = true;
-            job.resolve(heap, host.jobs, ip, elem) catch {
+            host.resolve_promise(ip, elem) catch {
                 gc.drop(heap, Value.ref(ip));
                 gc.drop(heap, Value.ref(result));
                 gc.drop(heap, Value.ref(state));
@@ -583,6 +628,40 @@ test "Promise: a throw escaping the executor rejects instead of propagating at n
         "new Promise(function(){ throw 9; }).catch(function(e){ console.log(typeof e, e); });",
         &.{"number 9"},
     );
+}
+
+test "Promise: a thenable is adopted through a job wherever a promise is resolved with it" {
+    const ta = std.testing.allocator;
+    try expect_drain(ta,
+        \\var E = new Error('e'), th = { then: function (res) { res(5); } }, r = [], calledSync = 'unset';
+        \\var bad = {}; Object.defineProperty(bad, 'then', { get: function () { throw E; } });
+        \\var late = { then: function () { calledSync = calledSync === 'unset' ? 'sync' : 'async'; } };
+        \\Promise.resolve(late); if (calledSync === 'unset') calledSync = 'pending';
+        \\var q = Promise.resolve(1).then(function () { return q; });
+        \\function t(name, p) { return Promise.resolve(p).then(function (v) { r.push(name + ':' + (typeof v === 'object' ? 'obj' : v)); }, function (e) { r.push(name + '!' + (e === E ? 'E' : e instanceof TypeError ? 'TypeError' : e)); }); }
+        \\(async function () {
+        \\  await t('then', Promise.resolve(1).then(function () { return th; }));
+        \\  await t('catch', Promise.reject(1).catch(function () { return th; }));
+        \\  await t('executor', new Promise(function (res) { res(th); }));
+        \\  await t('Promise.resolve', Promise.resolve(th));
+        \\  await t('await', (async function () { var v = await th; return typeof v + v; })());
+        \\  await t('async return', (async function () { return th; })());
+        \\  await t('return after await', (async function () { await 0; return th; })());
+        \\  await t('getter', Promise.resolve(bad));
+        \\  await t('throw after', Promise.resolve({ then: function (res) { res(1); throw E; } }));
+        \\  await t('throw', Promise.resolve({ then: function () { throw E; } }));
+        \\  await t('first wins', Promise.resolve({ then: function (res, rej) { res(1); res(2); rej(3); } }));
+        \\  await t('this', Promise.resolve({ v: 9, then: function (res) { res(this.v); } }));
+        \\  await t('nested', Promise.resolve({ then: function (res) { res(th); } }));
+        \\  await t('pair used', new Promise(function (res, rej) { res(th); rej(E); }));
+        \\  await t('executor throw after', new Promise(function (res) { res(th); throw E; }));
+        \\  await t('then throw after', Promise.resolve({ then: function (res) { res(th); throw E; } }));
+        \\  await t('not callable', Promise.resolve({ then: 1 }));
+        \\  await t('all', Promise.all([th, 2]).then(function (a) { return a.join(); }));
+        \\  await t('self', q);
+        \\  console.log(r.join(' '), calledSync);
+        \\})();
+    , &.{"then:5 catch:5 executor:5 Promise.resolve:5 await:number5 async return:5 return after await:5 getter!E throw after:1 throw!E first wins:1 this:9 nested:5 pair used:5 executor throw after:5 then throw after:5 not callable:obj all:5,2 self!TypeError async"});
 }
 
 test "build_promise frees every partial allocation and leaks nothing under OOM" {
