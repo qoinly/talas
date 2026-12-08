@@ -708,6 +708,9 @@ pub const Coroutine = struct {
     // coroutine completes and rejected if an awaited promise rejects. Null for a
     // plain generator. The coroutine owns this reference.
     result_promise: ?*Promise = null,
+    // Set by generator.return() before it resumes a generator suspended at a yield: the code after
+    // that yield then closes the for-of iterators open there and returns the sent value.
+    return_requested: bool = false,
 };
 
 pub const CombinatorKind = enum { all, race, all_settled, any };

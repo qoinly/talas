@@ -147,7 +147,7 @@ fn dst_is_reg(op: ROp) bool {
         .r_store_global => false,
         .r_jump, .r_jump_if_false, .r_jump_if_true => false,
         .r_jump_if_not_nullish, .r_jump_if_nullish => false,
-        .r_halt, .r_return => false,
+        .r_halt, .r_return, .r_gen_return_check => false,
         // r_pop_handler/r_throw carry no dst; r_push_handler's dst IS the catch-binding register.
         .r_pop_handler, .r_throw, .r_iter_close => false,
         // The array-append ops mutate reg[a] in place and carry no dst.
@@ -161,7 +161,7 @@ fn dst_is_reg(op: ROp) bool {
 fn a_is_reg(op: ROp) bool {
     return switch (op) {
         .r_const, .r_make_string, .r_load_global, .r_load_global_or_undef => false,
-        .r_make_object, .r_jump => false,
+        .r_make_object, .r_jump, .r_gen_return_check => false,
         .r_make_closure, .r_load_capture => false,
         // The cell-capture ops carry the capture index in `a`, not a register.
         .r_load_capture_cell, .r_store_capture_cell => false,
@@ -1304,6 +1304,13 @@ const RegCompiler = struct {
                 if (!self.in_generator) return error.YieldOutsideGenerator;
                 if (self.try_depth > 0) return error.TryAcrossYield;
                 try self.compile_suspend(.r_yield, operand, dst, depth);
+                // generator.return(v) resumes here asking to finish: close the for-of loops open
+                // at this yield (no try can be, so there is no finalizer) and return v.
+                const resumed: u32 = @intCast(self.code.items.len);
+                try self.emit(.r_gen_return_check, 0, 0, 0);
+                try self.unwind(0, 0);
+                try self.emit(.r_return, 0, dst, 0);
+                self.patch_jump_uncond(resumed);
             },
             .await_ => |operand| {
                 if (!self.in_async) return error.AwaitOutsideAsync;

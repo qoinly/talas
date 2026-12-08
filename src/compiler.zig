@@ -2625,6 +2625,12 @@ const Compiler = struct {
                 // the sent value back, so the yield expression's result is it.
                 try self.compile_expr(operand, depth + 1);
                 try self.emit(.yield, 0);
+                // generator.return(v) resumes here asking to finish: close the for-of loops open
+                // at this yield (no try can be, so there is no finalizer) and return v.
+                const resumed = try self.emit_jump(.gen_return_check);
+                try self.unwind(0, 0);
+                try self.emit(.return_, 0);
+                self.patch_jump(resumed);
             },
             .await_ => |operand| {
                 if (!self.in_async) return error.AwaitOutsideAsync;

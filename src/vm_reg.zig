@@ -1437,6 +1437,15 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_gen_return_check => {
+                // generator.return() asked this resumed frame to finish: fall into the cleanup.
+                const coro = frame.coro.?;
+                if (coro.return_requested) {
+                    coro.return_requested = false;
+                    ip += 1;
+                } else ip = code[ip].a;
+                continue :dispatch code[ip].op;
+            },
             .r_jump => {
                 self.fuel -|= 1;
                 if (self.fuel == 0) return error.FuelExhausted;

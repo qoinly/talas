@@ -51,8 +51,20 @@ fn generator_return(ctx: *anyopaque, this: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Generator is already running");
         return Value.undef;
     }
-    coro.status = .completed; // the suspended frame's refs free with the coroutine
     const v = common.arg_at(args, 0);
+    if (coro.status == .suspended and !coro.closure.proto.is_async) {
+        // Suspended at a yield: resume it asking to finish, so the code after that yield closes
+        // the for-of iterators open there (a throw from one propagates) and returns v.
+        coro.return_requested = true;
+        gc.dup(v); // the resume consumes the sent value
+        const out = host.resume_generator(coro, v) catch {
+            coro.return_requested = false;
+            return Value.undef; // the throw is staged
+        };
+        coro.return_requested = false;
+        return common.iter_result(host.heap, out.value, true);
+    }
+    coro.status = .completed; // the suspended frame's refs free with the coroutine
     gc.dup(v);
     return common.iter_result(host.heap, v, true);
 }

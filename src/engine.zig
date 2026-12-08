@@ -8513,3 +8513,21 @@ test "super outside a method, or super() outside a derived constructor, is an ea
         \\var a = new A(); console.log(a.m(), a.g, a.b, a.c);
     , &.{"hi! hi 1 2"});
 }
+
+test "generator.return() while suspended inside for-of loops closes their iterators, innermost first" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var log = [];
+        \\function mk(name, ret) { var i = 0; var it = { next: function () { i = i + 1; return { value: i, done: i > 5 }; }, return: ret || function () { log.push('close ' + name); return {}; } }; var o = {}; o[Symbol.iterator] = function () { return it; }; return o; }
+        \\function* g() { for (var x of mk('outer')) { for (var y of mk('inner')) { yield x * 10 + y; } } log.push('never'); }
+        \\var it = g(); log.push(it.next().value); log.push(it.next().value);
+        \\var r = it.return(42); log.push(r.value + ':' + r.done); log.push(JSON.stringify(it.next()));
+        \\function* h() { yield 1; yield 2; } var hi = h(); hi.next(); var hr = hi.return(7); log.push(hr.value + ':' + hr.done + ':' + JSON.stringify(hi.next()));
+        \\var fresh = g(); log.push(JSON.stringify(fresh.return(9)));
+        \\var E = new Error('ret');
+        \\function* k() { for (var x of mk('k', function () { throw E; })) { yield x; } }
+        \\var ki = k(); ki.next(); try { ki.return(1); log.push('no throw'); } catch (e) { log.push('return throws ' + (e === E)); }
+        \\for (var v of g()) { if (v === 12) break; }
+        \\console.log(log.join(' | '));
+    , &.{"11 | 12 | close inner | close outer | 42:true | {\"done\":true} | 7:true:{\"done\":true} | {\"value\":9,\"done\":true} | return throws true | close inner | close outer"});
+}

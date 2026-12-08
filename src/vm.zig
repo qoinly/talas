@@ -1033,6 +1033,18 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .gen_return_check => {
+                // generator.return() asked this resumed frame to finish: fall into the cleanup.
+                const coro = frame.coro.?;
+                if (coro.return_requested) {
+                    coro.return_requested = false;
+                } else {
+                    assert(inst.operand < frame.chunk.code.len);
+                    frame.ip = inst.operand;
+                }
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .jump => {
                 try self.check_fuel(); // a loop's back-edge compiles to .jump - bound it here
                 assert(inst.operand < frame.chunk.code.len);
