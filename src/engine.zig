@@ -90,6 +90,12 @@ pub const Engine = struct {
     // The capture buffer console.log writes to; the console GLOBAL is opt-in (see
     // register_console), but the buffer lives here so the host can read the output.
     console: std.ArrayList([]const u8) = .empty,
+    /// What went wrong in the last failed run, call or job, or null. LIFETIME: the bytes are a
+    /// static string or live in the run scratch arena, which is reset only when the next run
+    /// starts (run, run_script, run_register, run_module*, call) - and that start also sets
+    /// this field to null first, so the field itself never dangles. A slice a host copied out
+    /// of it is valid until that next start: copy the bytes to keep them longer. A job drain
+    /// (run_pending_jobs, run_one_job) resets nothing, so it keeps an earlier slice valid.
     err_message: ?[]const u8 = null,
     // Exact scratch bytes the last run consumed. Free telemetry: the bump arena's
     // end offset is the precise per-run footprint.
@@ -1509,6 +1515,16 @@ pub const Engine = struct {
         defer gc.drop(host.heap, outcome.value);
         if (!outcome.done) return;
         if (coro.result_promise) |rp| try host.resolve_promise(rp, outcome.value);
+    }
+
+    /// Drop every queued job and every unreported rejected promise without running or reporting
+    /// them, releasing what they hold, so the next run can start (a run refuses to start while
+    /// work is pending: error.PendingJobs). For a host abandoning a script part-way, e.g. after a
+    /// failed run whose promises it no longer wants.
+    pub fn discard_pending_jobs(self: *Engine) void {
+        self.jobs.deinit(self.base, &self.heap);
+        self.jobs = .{};
+        assert(!self.jobs.has_pending() and self.jobs.unhandled.items.len == 0);
     }
 
     /// Drains the microtask queue to completion - ECMAScript runs microtasks to
@@ -7995,4 +8011,38 @@ test "JSON nests 500 levels deep both ways, and past its 512-level bound is a Ra
         \\try { JSON.parse(text(600)); console.log('no throw'); } catch (e) { console.log('parse', e instanceof RangeError); }
         \\try { JSON.stringify(deep(600)); console.log('no throw'); } catch (e) { console.log('stringify', e instanceof RangeError); }
     , &.{ "2001 true 1", "[1e+21,-1.5e-7,123.456,9007199254740992,0,5e-324]", "parse true", "stringify true" });
+}
+
+test "discard_pending_jobs drops queued jobs and unreported rejections so the next run can start" {
+    const ta = std.testing.allocator;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            const queue_some =
+                \\var kept = { big: [1, 2, 3] };
+                \\Promise.resolve(kept).then(function (v) { console.log('ran', v.big.length); });
+                \\Promise.reject(new Error('nobody handles this'));
+                \\new Promise(function () {}).then(function () { console.log('never'); });
+            ;
+            if (reg) try e.run_register(queue_some) else try e.run_script(queue_some);
+            try std.testing.expect(e.has_pending_jobs());
+            const blocked = if (reg) e.run_register("1;") else e.run_script("1;");
+            try std.testing.expectError(error.PendingJobs, blocked);
+            e.discard_pending_jobs();
+            try std.testing.expect(!e.has_pending_jobs());
+            // Nothing ran, nothing leaks (the testing allocator checks at deinit), and the
+            // engine takes the next run.
+            if (reg) try e.run_register("console.log('next');") else try e.run_script("console.log('next');");
+            try e.run_pending_jobs();
+            try std.testing.expectEqual(@as(usize, 1), e.console.items.len);
+            try std.testing.expectEqualStrings("next", e.console.items[0]);
+            // Discarding an empty queue is a no-op, and the engine keeps working.
+            e.discard_pending_jobs();
+            if (reg) try e.run_register("Promise.resolve(2).then(function (v) { console.log('job', v); });") else try e.run_script("Promise.resolve(2).then(function (v) { console.log('job', v); });");
+            try e.run_pending_jobs();
+            try std.testing.expectEqualStrings("job 2", e.console.items[0]);
+        }
+    }
 }
