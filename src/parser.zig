@@ -25,6 +25,8 @@ pub const Error = error{
     NestingTooDeep,
     DynamicImportUnsupported,
     ImportMetaUnsupported,
+    // `arguments` in a class field initializer (outside a nested function): an early error.
+    ArgumentsInClassField,
     ExportStarUnsupported,
     Unimplemented,
     ModuleOnlySyntax,
@@ -130,6 +132,9 @@ const Parser = struct {
     // private_serial is the enclosing class body's serial (0 = outside any).
     class_count: u32 = 0,
     private_serial: u32 = 0,
+    // Class field initializers being parsed, not counting those a nested function or method
+    // hides: while non-zero, the identifier `arguments` is an early error.
+    field_init_depth: u32 = 0,
     // Parse goal: module declarations are legal only in parse_module_diag.
     goal: enum { script, module } = .script,
     // The `||`/`&&`/`??` nodes that were explicitly parenthesized. The spec forbids
@@ -1116,10 +1121,13 @@ const Parser = struct {
             return .{ .key = key, .computed = computed, .kind = .method, .value = m };
         }
         if (is_async or is_generator) return error.UnexpectedToken;
-        // A field: `key [= init]` with ASI-ish termination.
+        // A field: `key [= init]` with ASI-ish termination. Its initializer may not name
+        // `arguments` (an arrow in it may not either; a nested function has its own).
         var init_expr: *ast.Expr = undefined;
         if (self.peek().kind == .assign) {
             _ = self.advance();
+            self.field_init_depth += 1;
+            defer self.field_init_depth -= 1;
             init_expr = try self.parse_assign(depth + 1);
         } else {
             init_expr = try self.new_expr(.undefined_);
@@ -2621,6 +2629,10 @@ const Parser = struct {
     // the modifiers already consumed; anonymous (a method binds no self-name).
     fn parse_method_value(self: *Parser, is_async: bool, is_generator: bool) Error!*ast.Expr {
         _ = try self.expect(.lparen);
+        // A method has its own `arguments`, even inside a field initializer.
+        const field_init_save = self.field_init_depth;
+        self.field_init_depth = 0;
+        defer self.field_init_depth = field_init_save;
         var prologue: std.ArrayList(ast.Stmt) = .empty;
         const params = try self.parse_params(&prologue, true);
         const block = try self.parse_block();
@@ -2915,6 +2927,10 @@ const Parser = struct {
         var name: ?[]const u8 = null;
         if (self.peek().kind == .ident) name = self.advance().text;
         _ = try self.expect(.lparen);
+        // A function has its own `arguments`, even inside a field initializer.
+        const field_init_save = self.field_init_depth;
+        self.field_init_depth = 0;
+        defer self.field_init_depth = field_init_save;
         var prologue: std.ArrayList(ast.Stmt) = .empty;
         const params = try self.parse_params(&prologue, true);
         const block = try self.parse_block();
@@ -3043,10 +3059,16 @@ const Parser = struct {
                     .{ .private_has = .{ .object = obj, .name = key } },
                 );
             },
-            .ident => if (self.peek().kind == .arrow)
-                try self.parse_parenless_arrow(token.text, depth)
-            else
-                self.new_expr(.{ .ident = token.text }),
+            .ident => blk: {
+                if (self.field_init_depth > 0 and std.mem.eql(u8, token.text, "arguments")) {
+                    self.err_pos = token.pos;
+                    break :blk error.ArgumentsInClassField;
+                }
+                break :blk if (self.peek().kind == .arrow)
+                    try self.parse_parenless_arrow(token.text, depth)
+                else
+                    self.new_expr(.{ .ident = token.text });
+            },
             .kw_import => blk: {
                 assert(token.text.len == "import".len);
                 assert(self.pos < self.tokens.len);

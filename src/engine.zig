@@ -1528,6 +1528,7 @@ fn error_what(e: RunError) []const u8 {
         error.TryAcrossYield => "yield or await inside a try region is not supported",
         error.DynamicImportUnsupported => "dynamic import is not supported yet",
         error.ImportMetaUnsupported => "import.meta is not supported yet",
+        error.ArgumentsInClassField => "'arguments' is not allowed in a class field initializer",
         error.ExportStarUnsupported => "export star is not supported yet",
         error.ModuleOnlySyntax => "import and export are only available inside a module",
         error.ModuleSyntaxNested => "import and export live at the top level of a module",
@@ -7672,4 +7673,33 @@ test "a static field's initializer runs with the class as this, and an arrow in 
         \\console.log(C.f() === C, C.self === C, C.m, C.f.call(1) === C);
         \\var K = class { static g = () => this; }; console.log(K.g() === K);
     , &.{ "true true 3 true", "true" });
+}
+
+test "arguments in a class field initializer is a SyntaxError, but a function or method inside one has its own" {
+    const ta = std.testing.allocator;
+    const bad = [_][]const u8{
+        "class A { static x = arguments; }",
+        "class A { y = arguments; }",
+        "class A { static x = () => arguments; }",
+        "class A { static x = [1, () => (0, arguments)]; }",
+    };
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            for (bad) |src| {
+                var e = try Engine.init(ta);
+                defer e.deinit();
+                try register_std(&e);
+                const r = if (reg) e.run_register(src) else e.run_script(src);
+                std.testing.expectError(error.ArgumentsInClassField, r) catch |err| {
+                    std.debug.print("accepted: {s}\n", .{src});
+                    return err;
+                };
+            }
+        }
+    }
+    try expect_logged(ta,
+        \\class A { static x = function () { return arguments.length; }; y = { m() { return arguments.length; } }; static z = (function () { return () => arguments.length; })(1, 2); }
+        \\function f() { return arguments.length; }
+        \\console.log(A.x(1, 2, 3), new A().y.m(1), A.z(), f(1, 2));
+    , &.{"3 1 2 2"});
 }
