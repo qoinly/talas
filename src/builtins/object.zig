@@ -62,7 +62,7 @@ fn to_property_key(host: *Host, key: Value, mint: bool) !?CoercedKey {
     if (key.is(.symbol)) return try symbol_coerced_key(host, key.as(value.Symbol), mint);
     if (value.is_primitive(key)) return .{ .name = try value.to_string(host.arena, key) };
     const prop = abstract_ops.to_property_key(host, key) catch |e| {
-        if (e == error.TypeError and host.pending_error.is(.undef))
+        if (e == error.TypeError and !host.pending_set)
             host.throw_error(.type_error, "Cannot convert object to primitive value");
         return e;
     };
@@ -1515,7 +1515,7 @@ fn define_on_native(
     ck: CoercedKey,
     dd: common.DataDescriptor,
 ) bool {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     const prop = switch (ck) {
         .id => null,
         .name => |name| gc.Heap.native_prop_from_name(name),

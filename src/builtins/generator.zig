@@ -20,7 +20,7 @@ const Object = value.Object;
 const Host = host_iface.Host;
 
 fn this_coroutine(host: *Host, this: Value) ?*value.Coroutine {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     if (!this.is(.coroutine)) {
         host.throw_error(.type_error, "Generator method called on an incompatible receiver");
         return null;
@@ -35,7 +35,7 @@ fn generator_next(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const send = common.arg_at(args, 0);
     gc.dup(send); // the resume consumes one ref
     const out = host.resume_generator(coro, send) catch |e| {
-        if (e == error.CoroutineRunning and host.pending_error.is(.undef)) {
+        if (e == error.CoroutineRunning and !host.pending_set) {
             host.throw_error(.type_error, "Generator is already running");
         }
         return Value.undef;
@@ -68,8 +68,7 @@ fn generator_throw(ctx: *anyopaque, this: Value, args: []const Value) Value {
     coro.status = .completed;
     const v = common.arg_at(args, 0);
     gc.dup(v); // the throw channel owns the staged value
-    assert(host.pending_error.is(.undef));
-    host.pending_error = v;
+    host.stage_error(v);
     return Value.undef;
 }
 

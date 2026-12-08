@@ -128,6 +128,8 @@ pub const Host = struct {
     // and re-raises it as a catchable exception. Drained into the VM's pending_exception at the
     // dispatch loop (where the handler stack unwinds), or dropped at a teardown boundary.
     pending_error: Value = Value.undef,
+    // Whether a throw is staged: the thrown value may itself be undefined.
+    pending_set: bool = false,
 
     pub fn global(self: *const Host, name: []const u8) ?Value {
         return self.globals.get(name);
@@ -198,8 +200,24 @@ pub const Host = struct {
     /// throw (the channel stays clear) when the Error built-ins are not registered, so a sandboxed
     /// host degrades to an undefined result rather than a fabricated object.
     pub fn throw_error(self: *Host, kind: ErrorKind, msg: []const u8) void {
-        assert(self.pending_error.is(.undef)); // one staged native throw at a time
-        self.pending_error = self.make_error(kind, msg) orelse Value.undef;
+        assert(!self.pending_set); // one staged native throw at a time
+        self.stage_error(self.make_error(kind, msg) orelse return);
+    }
+
+    /// Stage `v` (OWNED, any value, undefined included) as the native throw.
+    pub fn stage_error(self: *Host, v: Value) void {
+        assert(!self.pending_set); // one staged native throw at a time
+        self.pending_error = v;
+        self.pending_set = true;
+    }
+
+    /// Take the staged throw's value (OWNED), clearing the channel.
+    pub fn take_error(self: *Host) Value {
+        assert(self.pending_set);
+        const v = self.pending_error;
+        self.pending_error = Value.undef;
+        self.pending_set = false;
+        return v;
     }
 
     /// Drop and clear a staged native throw abandoned at a teardown boundary (a job handler
@@ -208,6 +226,7 @@ pub const Host = struct {
     pub fn drop_pending_error(self: *Host) void {
         gc.drop(self.heap, self.pending_error);
         self.pending_error = Value.undef;
+        self.pending_set = false;
     }
 
     /// Stores `v` under a global name (a top-level `var` or assignment, off the
@@ -317,13 +336,13 @@ pub const Host = struct {
     /// swallows the Zig error while coercing an argument still re-raises the real value when it
     /// returns. Only a catchable throw is bridged; a determinism or OOM error stays fatal.
     fn stage_thrown(self: *Host, e: anyerror) void {
-        if (!self.pending_error.is(.undef)) return; // a native throw is already staged; keep it
+        if (self.pending_set) return; // a native throw is already staged; keep it
         const msg = if (self.vm_reg) |vr| &vr.err_message else &self.vm.err_message;
         const kind: ErrorKind = switch (e) {
             error.Thrown => {
+                // error.Thrown is the mark that pending_exception holds the value (maybe undefined).
                 const pending = if (self.vm_reg) |vr| &vr.pending_exception else &self.vm.pending_exception;
-                assert(!pending.is(.undef));
-                self.pending_error = pending.*;
+                self.stage_error(pending.*);
                 pending.* = Value.undef;
                 return;
             },
@@ -332,7 +351,7 @@ pub const Host = struct {
             else => return,
         };
         // A semantic fault in the callee is the TypeError/ReferenceError a script would catch.
-        self.pending_error = self.make_error(kind, msg.* orelse kind.default_message()) orelse return;
+        self.stage_error(self.make_error(kind, msg.* orelse kind.default_message()) orelse return);
         msg.* = null;
     }
 };

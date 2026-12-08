@@ -239,7 +239,7 @@ pub fn iterator_next_value(host: *Host, iter: *const IteratorRecord) !?Value {
 /// nothing returned - the assignment's result value is `v`, which the caller
 /// already holds.
 pub fn set_computed(host: *Host, target: Value, key: Value, v: Value) void {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     if (target.is(.array)) {
         if (array_index_of(key)) |idx| {
             store_array_index(host, target.as(value.Array), idx, v);
@@ -266,7 +266,7 @@ pub fn set_computed(host: *Host, target: Value, key: Value, v: Value) void {
 /// attributes (never a setter dispatch - CreateDataPropertyOrThrow). The target
 /// is always the literal under construction (an ordinary object).
 pub fn define_computed(host: *Host, target: Value, key: Value, v: Value) void {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     if (!target.is(.object)) {
         host.throw_error(.type_error, "literal define target is not an object");
         return;
@@ -285,7 +285,7 @@ pub fn define_computed(host: *Host, target: Value, key: Value, v: Value) void {
 /// silently no-oping (other failures keep each site's standing degrade).
 pub fn throw_if_property_flood(host: *Host, err: anyerror) void {
     if (err != error.PropertyCountExceeded) return;
-    if (!host.pending_error.is(.undef)) return;
+    if (host.pending_set) return;
     host.throw_error(.range_error, "too many properties on one object");
 }
 
@@ -294,7 +294,7 @@ pub fn throw_if_property_flood(host: *Host, err: anyerror) void {
 /// constructor for super() dispatch. A non-constructor parent is the spec
 /// TypeError. The proto re-rooting walks bounded shape chains only.
 pub fn class_wire_heritage(host: *Host, ctor: Value, parent: Value) void {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     if (!ctor.is(.closure)) {
         host.throw_error(.type_error, "class constructor is not a function");
         return;
@@ -367,7 +367,7 @@ pub fn private_lookup(host: *Host, obj: Value, key: Value) ?u32 {
 /// The brand test `#name in obj`: never a throw.
 pub fn private_has(host: *Host, obj: Value, key: Value) bool {
     assert(key.is(.string));
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     return private_lookup(host, obj, key) != null;
 }
 
@@ -375,7 +375,7 @@ pub fn private_has(host: *Host, obj: Value, key: Value) bool {
 /// TypeError and returns null.
 pub fn private_brand(host: *Host, obj: Value, key: Value) ?u32 {
     assert(key.is(.string));
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     return private_lookup(host, obj, key) orelse {
         host.throw_error(
             .type_error,
@@ -433,7 +433,7 @@ pub fn define_class_member(
     member: Value,
     kind: ClassMemberKind,
 ) void {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     const obj: *value.Object = switch (target.kind()) {
         .object => target.as(value.Object),
         .closure => value.closure_props(host.heap, target.as(value.Closure)) catch return,
@@ -515,7 +515,7 @@ fn native_prop_name(prop: gc.NativeProp) []const u8 {
 }
 
 pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     if (!target.is(.object)) {
         host.throw_error(.type_error, "literal spread target is not an object");
         return;
@@ -632,7 +632,7 @@ pub fn define_literal_accessor(
     accessor_fn: Value,
     is_setter: bool,
 ) void {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     if (!target.is(.object)) {
         host.throw_error(.type_error, "literal define target is not an object");
         return;
@@ -831,12 +831,12 @@ pub fn destructure_open(host: *Host, v: Value) Value {
         if (arguments_to_array(host, v.as(value.Object))) |out| return out;
     }
     var iter = (get_iterator(host, v) catch {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "value is not iterable");
         }
         return Value.undef;
     }) orelse {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "value is not iterable");
         }
         return Value.undef;
@@ -901,7 +901,7 @@ pub fn destructure_element(host: *Host, state: Value, idx: u32) Value {
         return Value.ref(s);
     }
     const obj = dstr_state_of(host, state) orelse {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "value is not iterable");
         }
         return Value.undef;
@@ -929,7 +929,7 @@ pub fn destructure_rest(host: *Host, state: Value, idx: u32) Value {
     }
     if (state.is(.string)) return string_rest(host, state.as(value.String).bytes, idx);
     const obj = dstr_state_of(host, state) orelse {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "value is not iterable");
         }
         return Value.undef;
@@ -947,7 +947,7 @@ pub fn destructure_rest(host: *Host, state: Value, idx: u32) Value {
         if (obj.get_named(&host.heap.atoms, dstr_done_key).is_truthy()) break;
         if (count == limits.array_len_max) {
             unwind_values(host.heap, &items);
-            if (host.pending_error.is(.undef)) {
+            if (!host.pending_set) {
                 host.throw_error(.range_error, "iterable exceeds the array length limit");
             }
             return Value.undef;
@@ -1003,7 +1003,7 @@ pub fn iterate_step(host: *Host, state: Value, index_v: Value) Value {
         return step_result(host, Value.ref(s), false);
     }
     const obj = dstr_state_of(host, state) orelse {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "value is not iterable");
         }
         return Value.undef;
@@ -1209,7 +1209,7 @@ fn for_in_array(host: *Host, keys: []const u32) gc.Error!Value {
 }
 
 pub fn for_in_keys(host: *Host, source: Value) gc.Error!Value {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     if (source.is(.undef) or source.is(.nul)) return try for_in_array(host, &.{});
     // The key lists are TRANSIENT: they live on the gpa and free here, never
     // on the run arena - a for-in inside a loop must not consume arena per
@@ -1247,7 +1247,7 @@ pub fn for_in_keys(host: *Host, source: Value) gc.Error!Value {
 /// appended so far (the literal build then unwinds it whole).
 pub fn array_extend(host: *Host, arr_v: Value, iterable: Value) void {
     if (!arr_v.is(.array)) {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "spread target is not an array");
         }
         return;
@@ -1255,7 +1255,7 @@ pub fn array_extend(host: *Host, arr_v: Value, iterable: Value) void {
     const arr = arr_v.as(value.Array);
     const opened = destructure_open(host, iterable);
     defer gc.drop(host.heap, opened);
-    if (!host.pending_error.is(.undef)) return;
+    if (host.pending_set) return;
     if (opened.is(.array)) {
         const src = opened.as(value.Array);
         if (!extend_capacity(host, arr, src.items.len)) return;
@@ -1277,7 +1277,7 @@ pub fn array_extend(host: *Host, arr_v: Value, iterable: Value) void {
         return;
     }
     const obj = dstr_state_of(host, opened) orelse {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "value is not iterable");
         }
         return;
@@ -1308,7 +1308,7 @@ pub fn array_extend(host: *Host, arr_v: Value, iterable: Value) void {
 // RangeError staged past it.
 fn extend_capacity(host: *Host, arr: *value.Array, extra: usize) bool {
     if (arr.items.len + extra > limits.array_len_max) {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.range_error, "iterable exceeds the array length limit");
         }
         return false;
@@ -1349,12 +1349,12 @@ pub fn delegate_open(host: *Host, v: Value) Value {
         }
     }
     var iter = (get_iterator(host, subject) catch {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "value is not iterable");
         }
         return Value.undef;
     }) orelse {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "value is not iterable");
         }
         return Value.undef;
@@ -1366,7 +1366,7 @@ pub fn delegate_open(host: *Host, v: Value) Value {
 /// delegate's return value (unlike destructuring, which discards it).
 pub fn delegate_step(host: *Host, state: Value) Value {
     const obj = dstr_state_of(host, state) orelse {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "value is not iterable");
         }
         return Value.undef;
@@ -1378,14 +1378,14 @@ pub fn delegate_step(host: *Host, state: Value) Value {
     const it = obj.get_named(atoms, dstr_it_key);
     const next = obj.get_named(atoms, dstr_next_key);
     const result = host.call_with_this(next, it, &.{}) catch {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "iterator next is not callable");
         }
         return Value.undef;
     };
     defer gc.drop(host.heap, result);
     if (value.is_primitive(result)) {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "iterator next returned a non-object");
         }
         return Value.undef;
@@ -1409,21 +1409,21 @@ fn dstr_step(host: *Host, obj: *value.Object) ?Value {
     const it = obj.get_named(atoms, dstr_it_key);
     const next = obj.get_named(atoms, dstr_next_key);
     const result = host.call_with_this(next, it, &.{}) catch {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "iterator next is not callable");
         }
         return null;
     };
     defer gc.drop(host.heap, result);
     if (value.is_primitive(result)) {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "iterator next returned a non-object");
         }
         return null;
     }
     const done_atom = host.heap.atoms.intern(host.heap.gpa, "done") catch return null;
     const done_v = host.get_property(result, done_atom) catch {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "iterator result is unreadable");
         }
         return null;
@@ -1436,7 +1436,7 @@ fn dstr_step(host: *Host, obj: *value.Object) ?Value {
     }
     const value_atom = host.heap.atoms.intern(host.heap.gpa, "value") catch return null;
     return host.get_property(result, value_atom) catch {
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "iterator result is unreadable");
         }
         return null;
@@ -1535,11 +1535,10 @@ pub fn iterator_close(host: *Host, iter: *const IteratorRecord) !void {
 /// IteratorClose for a throw completion: the iterator's return() runs with the native channel
 /// clear, and whatever it throws is dropped, so the throw already staged is what propagates.
 pub fn iterator_close_abrupt(host: *Host, iter: *const IteratorRecord) void {
-    const staged = host.pending_error;
-    host.pending_error = Value.undef;
+    const staged = host.take_error();
     defer {
         host.drop_pending_error();
-        host.pending_error = staged;
+        host.stage_error(staged);
     }
     const return_atom = host.heap.atoms.intern(host.heap.gpa, "return") catch return;
     const ret = host.get_property(iter.iterator, return_atom) catch return;

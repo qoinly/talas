@@ -82,7 +82,7 @@ pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
 // sandboxed host with no SyntaxError global degrades to a cleared channel (an undefined result),
 // exactly as Host.throw_error does when its Error built-ins are absent.
 fn throw_syntax_error(host: *Host, msg: []const u8) void {
-    assert(host.pending_error.is(.undef)); // one staged native throw at a time
+    assert(!host.pending_set); // one staged native throw at a time
     const ctor = host.global("SyntaxError") orelse return;
     if (!ctor.is(.object)) return;
     const handler = value.object_call_handler(ctor.as(Object), &host.heap.atoms) orelse return;
@@ -92,7 +92,7 @@ fn throw_syntax_error(host: *Host, msg: []const u8) void {
     const ctx: *anyopaque = @ptrCast(host);
     const built = handler(ctx, Value.undef, &args);
     if (built.is(.undef)) return; // the build failed (OOM): leave the channel clear
-    host.pending_error = built; // OWNED ref transfers to the channel
+    host.stage_error(built); // OWNED ref transfers to the channel
 }
 
 /// JSON.parse(text): the value tree of the JSON text, via the audited json.parse. The argument
@@ -116,7 +116,7 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
         // A non-coercible object is the spec's ToPrimitive TypeError; the VM's error.TypeError is
         // not bridged by the host (it bridges only a user error.Thrown), so stage it here. A user
         // throw is already staged; an OOM / resource bound degrades to undefined.
-        if (e == error.TypeError and host.pending_error.is(.undef))
+        if (e == error.TypeError and !host.pending_set)
             host.throw_error(.type_error, "Cannot convert object to primitive value");
         return Value.undef;
     };

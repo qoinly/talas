@@ -55,7 +55,7 @@ fn this_number_or_throw(host: *Host, this: Value) ?f64 {
 // so stage that spec TypeError natively when nothing is pending yet. A genuine OOM /
 // determinism error stays unstaged for the VM's fatal path.
 fn stage_coercion_abort(host: *Host, e: anyerror) void {
-    if (e == error.TypeError and host.pending_error.is(.undef)) {
+    if (e == error.TypeError and !host.pending_set) {
         host.throw_error(.type_error, "Cannot convert object to primitive value");
     }
 }

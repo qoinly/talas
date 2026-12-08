@@ -1269,7 +1269,7 @@ pub const Engine = struct {
             host.vm_reg = &vr;
             defer self.tick_fuel = vr.fuel;
             break :outcome host.call_value(j.handler, &.{j.argument}) catch |err| {
-                if (!host.pending_error.is(.undef)) return self.handler_threw(&host, j);
+                if (host.pending_set) return self.handler_threw(&host, j);
                 self.err_message = vr.err_message orelse error_what_reg(err);
                 return @as(RunError, @errorCast(err));
             };
@@ -1287,7 +1287,7 @@ pub const Engine = struct {
             defer self.tick_fuel = vm.fuel;
             host.vm = &vm;
             break :outcome host.call_value(j.handler, &.{j.argument}) catch |err| {
-                if (!host.pending_error.is(.undef)) return self.handler_threw(&host, j);
+                if (host.pending_set) return self.handler_threw(&host, j);
                 self.err_message = vm.err_message orelse error_what(err);
                 return @as(RunError, @errorCast(err));
             };
@@ -1301,9 +1301,7 @@ pub const Engine = struct {
     // A reaction handler threw: its value, staged on the host channel, rejects the promise the
     // `then` made (a finalizer job has none, and the value is dropped).
     fn handler_threw(self: *Engine, host: *Host, j: job.Job) RunError!void {
-        const reason = host.pending_error;
-        assert(!reason.is(.undef));
-        host.pending_error = Value.undef;
+        const reason = host.take_error();
         defer gc.drop(&self.heap, reason);
         if (j.result) |rp| try job.reject(&self.heap, &self.jobs, rp, reason);
     }
@@ -7541,4 +7539,26 @@ test "an iterator closed by a throw keeps the first throw, and its return() runs
         \\try { Array.from(it(function () { closed++; throw new Error('second'); }), function () { throw new Error('first'); }); } catch (e) { console.log(e.message, closed); }
         \\try { Array.from(it(function () { closed++; try { [1].map(function (x) { return x; }); } catch (e) { console.log('leaked', e.message); } return {}; }), function () { throw new Error('again'); }); } catch (e) { console.log(e.message, closed); }
     , &.{ "first 1", "again 2" });
+}
+
+test "a thrown undefined is a throw like any other, through every native boundary" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function f() { throw undefined; }
+        \\var r = [];
+        \\function t(n, fn) { try { fn(); r.push(n + ':no'); } catch (e) { r.push(n + ':' + (e === undefined)); } }
+        \\t('plain', function () { throw undefined; });
+        \\t('fn', function () { f(); });
+        \\t('valueOf', function () { ({ valueOf: f }) + 1; });
+        \\t('getter', function () { Object.defineProperty({}, 'x', { get: f }).x; });
+        \\t('forEach', function () { [1].forEach(f); });
+        \\t('call', function () { f.call(null); });
+        \\t('apply', function () { f.apply(null, []); });
+        \\t('Reflect.apply', function () { Reflect.apply(f, null, []); });
+        \\t('bind', function () { f.bind(null)(); });
+        \\t('gen.throw', function () { var g = (function* () { yield 1; })(); g.next(); g.throw(undefined); });
+        \\console.log(r.join(' '));
+        \\new Promise(f).then(null, function (e) { console.log('executor', e === undefined); });
+        \\Promise.resolve().then(f).then(null, function (e) { console.log('then', e === undefined); });
+    , &.{ "plain:true fn:true valueOf:true getter:true forEach:true call:true apply:true Reflect.apply:true bind:true gen.throw:true", "executor true", "then true" });
 }

@@ -26,7 +26,7 @@ pub const regexp_intrinsic_key = "\x00RegExp";
 const lower_hex = "0123456789abcdef";
 
 fn throw_syntax_error(host: *Host, msg: []const u8) void {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     assert(msg.len > 0);
     assert(msg.len <= limits.source_bytes_max);
     const ctor = host.global("SyntaxError") orelse return;
@@ -37,17 +37,17 @@ fn throw_syntax_error(host: *Host, msg: []const u8) void {
     const args = [_]Value{Value.ref(msg_str)};
     const built = handler(@ptrCast(host), Value.undef, &args);
     if (built.is(.undef)) return;
-    host.pending_error = built;
+    host.stage_error(built);
 }
 
 fn to_string_arg(host: *Host, v: Value) ?[]const u8 {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     if (v.is(.symbol)) {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
         return null;
     }
     const s = abstract_ops.to_string(host, v) catch |e| {
-        if (e == error.TypeError and host.pending_error.is(.undef))
+        if (e == error.TypeError and !host.pending_set)
             host.throw_error(.type_error, "Cannot convert object to primitive value");
         return null;
     };
@@ -522,7 +522,7 @@ fn get_named_property(host: *Host, this: Value, name: []const u8) ?Value {
 
 fn regexp_flags_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     if (!this.is(.object)) {
         host.throw_error(.type_error, "RegExp.prototype.flags called on non-object");
         return Value.undef;
@@ -558,7 +558,7 @@ fn regexp_flags_get(ctx: *anyopaque, this: Value, _: []const Value) Value {
 
 fn regexp_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     const source = get_named_property(host, this, "source") orelse return Value.undef;
     defer gc.drop(host.heap, source);
     const flags = get_named_property(host, this, "flags") orelse return Value.undef;
@@ -600,7 +600,7 @@ pub fn is_regexp(host: *Host, v: Value) bool {
 }
 
 fn throw_incompatible(host: *Host) RunStatus {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     host.throw_error(.type_error, "RegExp method called on incompatible receiver");
     return .fail;
 }
@@ -634,7 +634,7 @@ fn run_search(
 /// hit, zero on a miss. `scratch` (sized by regexp.scratch_words) lets a global
 /// loop reuse one slab across its runs.
 pub fn run_compiled(host: *Host, re: *Object, input: []const u8, scratch: ?[]u32) RunStatus {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     const c = compiled_of(host, re) orelse return throw_incompatible(host);
     const track = c.flags.global or c.flags.sticky;
     var start: u32 = 0;
@@ -767,7 +767,7 @@ fn match_array_props(host: *Host, arr: *value.Array, input: []const u8, index: u
 /// The object receiver for a RegExp.prototype method, or null with the
 /// TypeError staged.
 fn this_regexp(host: *Host, this: Value) ?*Object {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     if (!this.is(.object)) {
         host.throw_error(.type_error, "RegExp method called on non-object");
         return null;
@@ -803,7 +803,7 @@ fn regexp_exec(ctx: *anyopaque, this: Value, args: []const Value) Value {
 /// "new RegExp(arg)" fallback when the argument is not already one). The
 /// returned Value is OWNED; null means an error is staged (or OOM).
 pub fn construct_for(host: *Host, pattern_arg: Value) ?Value {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     const args = [_]Value{pattern_arg};
     const built = regexp_construct(@ptrCast(host), Value.undef, &args);
     if (built.is(.undef)) return null;
@@ -896,7 +896,7 @@ fn unwind_list(heap: *gc.Heap, items: *std.ArrayList(Value)) void {
 /// String.prototype.search: match from 0 with lastIndex untouched; the match
 /// index or -1.
 pub fn search_impl(host: *Host, re: *Object, input: []const u8) Value {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     return switch (run_at(host, re, input, 0)) {
         .fail => Value.undef,
         .none => Value.num(-1),
@@ -1286,7 +1286,7 @@ fn regexp_iter_next(ctx: *anyopaque, this: Value, _: []const Value) Value {
 /// The @@matchAll algorithm: iterate a CLONE of `re` (same pattern and flags,
 /// lastIndex carried over) so stepping the iterator never mutates the original.
 pub fn match_all_impl(host: *Host, re: *Object, input: []const u8) Value {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     const heap = host.heap;
     const clone_v = construct_for(host, Value.ref(re)) orelse return Value.undef;
     assert(clone_v.is(.object));
@@ -1336,7 +1336,7 @@ fn regexp_symbol_match_all(ctx: *anyopaque, this: Value, args: []const Value) Va
 /// Construct RegExp(pattern_arg, flags) for the String.prototype.matchAll
 /// fallback, which forces the g flag onto a non-regexp pattern.
 pub fn construct_with_flags(host: *Host, pattern_arg: Value, flags: []const u8) ?Value {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     assert(flags.len <= 8);
     const flags_str = value.new_string(host.heap, flags) catch return null;
     defer gc.drop(host.heap, Value.ref(flags_str));

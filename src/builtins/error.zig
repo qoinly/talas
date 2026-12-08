@@ -68,7 +68,7 @@ fn coerce_to_string(host: *Host, v: Value) ?[]const u8 {
         // TypeError; the VM returns error.TypeError, which the host's stage_thrown (it bridges only
         // a user error.Thrown) does NOT put on the native channel, so stage it here. A user throw
         // is already staged; an OOM / resource bound degrades to undefined (no fabricated throw).
-        if (e == error.TypeError and host.pending_error.is(.undef))
+        if (e == error.TypeError and !host.pending_set)
             host.throw_error(.type_error, "Cannot convert object to primitive value");
         return null;
     };

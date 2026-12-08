@@ -28,7 +28,7 @@ fn read_key(host: *Host, key_val: Value) ?u32 {
         // A non-coercible key object is the spec's ToPrimitive TypeError; the VM's error.TypeError
         // is not bridged by the host (it bridges only a user error.Thrown), so stage it here. A
         // user throw is already staged; an OOM / resource bound degrades to undefined.
-        if (e == error.TypeError and host.pending_error.is(.undef))
+        if (e == error.TypeError and !host.pending_set)
             host.throw_error(.type_error, "Cannot convert object to primitive value");
         return null;
     };
@@ -45,7 +45,7 @@ fn write_key(host: *Host, key_val: Value) ?u32 {
     const key = abstract_ops.to_property_key(host, key_val) catch |e| {
         // A non-coercible key object is the spec's ToPrimitive TypeError; stage it (the host
         // bridges only a user error.Thrown). An OOM / resource bound degrades to undefined.
-        if (e == error.TypeError and host.pending_error.is(.undef))
+        if (e == error.TypeError and !host.pending_set)
             host.throw_error(.type_error, "Cannot convert object to primitive value");
         return null;
     };
@@ -154,7 +154,7 @@ fn reflect_delete_property(ctx: *anyopaque, _: Value, args: []const Value) Value
     }
     if (args.len < 2) return Value.from_bool(true);
     const key = read_key(host, args[1]) orelse {
-        if (!host.pending_error.is(.undef)) return Value.undef;
+        if (host.pending_set) return Value.undef;
         return Value.from_bool(true);
     };
     return Value.from_bool(value.delete_key(host.heap, args[0].as(Object), key) catch false);

@@ -388,9 +388,9 @@ pub const VmReg = struct {
     fn catch_value(self: *VmReg, err: Error) ?Value {
         return switch (err) {
             error.Thrown => blk: {
+                // error.Thrown marks the value as set: it may be undefined itself.
                 const v = self.pending_exception;
                 self.pending_exception = Value.undef;
-                assert(!v.is(.undef));
                 break :blk v;
             },
             error.TypeError, error.NotCallable => self.mint_error(.type_error),
@@ -411,10 +411,8 @@ pub const VmReg = struct {
     // error.Thrown, entering the handler-stack unwind. The native returned Value.undef, so the
     // dispatch arm dropped that result before calling this.
     fn raise_pending(self: *VmReg) Error {
-        assert(!self.host.pending_error.is(.undef));
-        assert(self.pending_exception.is(.undef));
-        self.pending_exception = self.host.pending_error;
-        self.host.pending_error = Value.undef;
+        assert(self.host.pending_set);
+        self.pending_exception = self.host.take_error();
         return error.Thrown;
     }
 
@@ -776,14 +774,14 @@ pub const VmReg = struct {
                 const i = code[ip];
                 self.fuel -|= 1;
                 const src = self.reg[base + i.a];
-                assert(self.host.pending_error.is(.undef));
+                assert(!self.host.pending_set);
                 const out = switch (op) {
                     .r_dstr_open => abstract_ops.destructure_open(self.host, src),
                     .r_dstr_elem => abstract_ops.destructure_element(self.host, src, i.b),
                     .r_dstr_rest => abstract_ops.destructure_rest(self.host, src, i.b),
                     else => unreachable,
                 };
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, out);
                     return self.raise_pending();
                 }
@@ -798,9 +796,9 @@ pub const VmReg = struct {
                 // staged throw re-raises as an exception.
                 const state = self.reg[base + i.a];
                 const index = self.reg[base + i.b];
-                assert(self.host.pending_error.is(.undef));
+                assert(!self.host.pending_set);
                 const out = abstract_ops.iterate_step(self.host, state, index);
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, out);
                     return self.raise_pending();
                 }
@@ -812,9 +810,9 @@ pub const VmReg = struct {
                 const i = code[ip];
                 self.fuel -|= 1;
                 const src = self.reg[base + i.a];
-                assert(self.host.pending_error.is(.undef));
+                assert(!self.host.pending_set);
                 const out = try abstract_ops.for_in_keys(self.host, src);
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, out);
                     return self.raise_pending();
                 }
@@ -843,9 +841,9 @@ pub const VmReg = struct {
             .r_arr_extend => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                assert(self.host.pending_error.is(.undef));
+                assert(!self.host.pending_set);
                 abstract_ops.array_extend(self.host, self.reg[base + i.a], self.reg[base + i.b]);
-                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                if (self.host.pending_set) return self.raise_pending();
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -853,12 +851,12 @@ pub const VmReg = struct {
                 const i = code[ip];
                 self.fuel -|= 1;
                 const src = self.reg[base + i.a];
-                assert(self.host.pending_error.is(.undef));
+                assert(!self.host.pending_set);
                 const out = if (op == .r_delegate_open)
                     abstract_ops.delegate_open(self.host, src)
                 else
                     abstract_ops.delegate_step(self.host, src);
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, out);
                     return self.raise_pending();
                 }
@@ -871,7 +869,7 @@ pub const VmReg = struct {
             .r_set_index => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                assert(self.host.pending_error.is(.undef));
+                assert(!self.host.pending_set);
                 const key = try self.key_to_primitive(self.reg[base + i.a]);
                 defer gc.drop(self.heap, key);
                 abstract_ops.set_computed(
@@ -880,7 +878,7 @@ pub const VmReg = struct {
                     key,
                     self.reg[base + i.b],
                 );
-                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                if (self.host.pending_set) return self.raise_pending();
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -945,7 +943,7 @@ pub const VmReg = struct {
             .r_class_method, .r_class_getter, .r_class_setter => |op| {
                 const i = code[ip];
                 self.fuel -|= 1;
-                assert(self.host.pending_error.is(.undef));
+                assert(!self.host.pending_set);
                 const kind: abstract_ops.ClassMemberKind = switch (op) {
                     .r_class_method => .method,
                     .r_class_getter => .getter,
@@ -960,20 +958,20 @@ pub const VmReg = struct {
                     self.reg[base + i.b],
                     kind,
                 );
-                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                if (self.host.pending_set) return self.raise_pending();
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
             .r_obj_extend => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                assert(self.host.pending_error.is(.undef));
+                assert(!self.host.pending_set);
                 abstract_ops.copy_data_properties(
                     self.host,
                     self.reg[base + i.dst],
                     self.reg[base + i.a],
                 );
-                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                if (self.host.pending_set) return self.raise_pending();
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -982,7 +980,7 @@ pub const VmReg = struct {
             .r_define_index, .r_init_getter, .r_init_setter => |op| {
                 const i = code[ip];
                 self.fuel -|= 1;
-                assert(self.host.pending_error.is(.undef));
+                assert(!self.host.pending_set);
                 const target = self.reg[base + i.dst];
                 const key = try self.key_to_primitive(self.reg[base + i.a]);
                 defer gc.drop(self.heap, key);
@@ -1005,7 +1003,7 @@ pub const VmReg = struct {
                     ),
                     else => unreachable,
                 }
-                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                if (self.host.pending_set) return self.raise_pending();
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
@@ -1524,7 +1522,7 @@ pub const VmReg = struct {
                 const ctx: *anyopaque = @ptrCast(self.host);
                 const result = fn_ptr(ctx, Value.undef, args);
                 self.reclaim_window(win, 1 + @as(u32, argc)); // callee + args -> dropped, nulled
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, result); // the throwing native returned undefined
                     return self.raise_pending();
                 }
@@ -1559,7 +1557,7 @@ pub const VmReg = struct {
                 // ignore it.
                 const result = handler(ctx, callee, args);
                 self.reclaim_window(win, 1 + @as(u32, argc));
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, result);
                     return self.raise_pending();
                 }
@@ -1584,7 +1582,7 @@ pub const VmReg = struct {
                 const ctx: *anyopaque = @ptrCast(self.host);
                 const result = fn_ptr(ctx, recv, args); // recv as `this` (borrowed)
                 self.reclaim_window(win, 2 + @as(u32, argc)); // recv + method + args
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, result);
                     return self.raise_pending();
                 }
@@ -1644,7 +1642,7 @@ pub const VmReg = struct {
                 const ctx: *anyopaque = @ptrCast(self.host);
                 const result = handler(ctx, Value.undef, args);
                 self.reclaim_window(win, 1 + @as(u32, argc));
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, result);
                     return self.raise_pending();
                 }
@@ -1807,7 +1805,7 @@ pub const VmReg = struct {
     // key's own valueOf/toString here at the VM boundary (user code may run;
     // abstract_ops can never make that call). Returns an OWNED primitive.
     fn key_to_primitive(self: *VmReg, key: Value) Error!Value {
-        assert(self.host.pending_error.is(.undef));
+        assert(!self.host.pending_set);
         if (!key.is(.object)) {
             gc.dup(key);
             return key;
@@ -2176,16 +2174,16 @@ pub const VmReg = struct {
     }
 
     fn exec_class_heritage_reg(self: *VmReg, ctor_reg: u32, parent_reg: u32) Error!void {
-        assert(self.host.pending_error.is(.undef));
+        assert(!self.host.pending_set);
         assert(ctor_reg != parent_reg);
         abstract_ops.class_wire_heritage(self.host, self.reg[ctor_reg], self.reg[parent_reg]);
-        if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+        if (self.host.pending_set) return self.raise_pending();
     }
 
     // The brand-checked private read reg[dst] = reg[obj].#(reg[key]): a missing
     // key on the receiver is a REAL TypeError, never undefined.
     fn exec_private_get_reg(self: *VmReg, dst: u32, obj_reg: u32, key_reg: u32) Error!void {
-        assert(self.host.pending_error.is(.undef));
+        assert(!self.host.pending_set);
         const obj = self.reg[obj_reg];
         const atom_id = abstract_ops.private_brand(self.host, obj, self.reg[key_reg]) orelse
             return self.raise_pending();
@@ -2197,13 +2195,13 @@ pub const VmReg = struct {
     // must already be branded on the receiver (never created here); the value
     // stays in its register as the result.
     fn exec_private_set_reg(self: *VmReg, obj_reg: u32, key_reg: u32, v_reg: u32) Error!void {
-        assert(self.host.pending_error.is(.undef));
+        assert(!self.host.pending_set);
         const obj = self.reg[obj_reg];
         const key = self.reg[key_reg];
         _ = abstract_ops.private_brand(self.host, obj, key) orelse
             return self.raise_pending();
         abstract_ops.set_computed(self.host, obj, key, self.reg[v_reg]);
-        if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+        if (self.host.pending_set) return self.raise_pending();
     }
 
     // super.name: read the property one level above the frame's home object
@@ -2297,7 +2295,7 @@ pub const VmReg = struct {
                 const r = callee.as_native()(ctx, Value.undef, args);
                 // Leave a staged native throw in the host channel for the enclosing dispatch arm
                 // to drain; surface error.Thrown so this re-entry's caller stops at once.
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return error.Thrown;
                 }
@@ -2360,7 +2358,7 @@ pub const VmReg = struct {
                 // The callable object is its own `this` (borrowed) so a bound function reads its
                 // slots; the caller still owns callee on return.
                 const r = handler(ctx, callee, args);
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return error.Thrown;
                 }
@@ -2391,7 +2389,7 @@ pub const VmReg = struct {
             .native => {
                 const ctx: *anyopaque = @ptrCast(self.host);
                 const r = callee.as_native()(ctx, this_val, args);
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return self.raise_pending();
                 }
@@ -2443,7 +2441,7 @@ pub const VmReg = struct {
                     return error.NotCallable;
                 const ctx: *anyopaque = @ptrCast(self.host);
                 const r = handler(ctx, callee, args); // the object is its own this (reads slots)
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return self.raise_pending();
                 }

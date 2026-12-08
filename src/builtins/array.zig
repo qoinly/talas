@@ -254,7 +254,7 @@ fn object_delete_index_if_present(host: *Host, obj: *Object, idx: u64) bool {
 // CLEAR; mirror the VM's catch_value mapping and stage the matching Error here. A resource /
 // determinism / OOM fault leaves the channel clear and degrades to the native's default.
 fn stage_coercion_throw(host: *Host, e: anyerror) void {
-    if (!host.pending_error.is(.undef)) return; // a user throw (error.Thrown) is already staged
+    if (host.pending_set) return; // a user throw (error.Thrown) is already staged
     switch (e) {
         error.TypeError, error.NotCallable => host.throw_error(
             .type_error,

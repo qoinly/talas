@@ -27,7 +27,7 @@ fn arg_to_index(host: *Host, v: Value) ?usize {
         return null;
     }
     const n = abstract_ops.to_index(host, v) catch |e| {
-        if (e == error.TypeError and host.pending_error.is(.undef)) {
+        if (e == error.TypeError and !host.pending_set) {
             host.throw_error(.type_error, "Cannot convert value to index");
         }
         return null;
@@ -45,7 +45,7 @@ fn arg_to_number(host: *Host, v: Value) ?f64 {
         return null;
     }
     return abstract_ops.to_number(host, v) catch |e| {
-        if (e == error.TypeError and host.pending_error.is(.undef))
+        if (e == error.TypeError and !host.pending_set)
             host.throw_error(.type_error, "Cannot convert object to number");
         return null;
     };

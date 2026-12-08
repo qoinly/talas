@@ -150,7 +150,7 @@ fn arg_number(host: *Host, v: Value) ?f64 {
 // did. OOM degrades silently (channel clear), matching the prior contract.
 fn coercion_failed(host: *Host, e: anyerror) void {
     if (e == error.OutOfMemory) return;
-    if (host.pending_error.is(.undef))
+    if (!host.pending_set)
         host.throw_error(.type_error, "Cannot convert object to primitive value");
 }
 
@@ -360,7 +360,7 @@ fn pattern_hook(host: *Host, arg: Value, which: value.WellKnown) error{Thrown}!?
     }
     if (!value.is_callable(v, &host.heap.atoms)) {
         gc.drop(host.heap, v);
-        if (host.pending_error.is(.undef)) {
+        if (!host.pending_set) {
             host.throw_error(.type_error, "pattern method is not callable");
         }
         return error.Thrown;

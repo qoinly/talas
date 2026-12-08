@@ -96,7 +96,7 @@ fn do_encode(ctx: *anyopaque, args: []const Value, full_uri: bool) Value {
     const str = abstract_ops.to_string(host, arg_at(args, 0)) catch |e| {
         // A non-coercible object is the spec's ToPrimitive TypeError; stage it (the host bridges
         // only a user error.Thrown). OOM / a resource bound degrades to undefined.
-        if (e == error.TypeError and host.pending_error.is(.undef))
+        if (e == error.TypeError and !host.pending_set)
             host.throw_error(.type_error, "Cannot convert object to primitive value");
         return Value.undef;
     };
@@ -151,7 +151,7 @@ fn do_decode(ctx: *anyopaque, args: []const Value, keep_reserved: bool) Value {
     const str = abstract_ops.to_string(host, arg_at(args, 0)) catch |e| {
         // A non-coercible object is the spec's ToPrimitive TypeError; stage it (the host bridges
         // only a user error.Thrown). OOM / a resource bound degrades to undefined.
-        if (e == error.TypeError and host.pending_error.is(.undef))
+        if (e == error.TypeError and !host.pending_set)
             host.throw_error(.type_error, "Cannot convert object to primitive value");
         return Value.undef;
     };

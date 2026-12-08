@@ -82,7 +82,7 @@ fn fi(n: i64) f64 {
 // abstract op's OWN no-primitive abort surfaces as a bare error.TypeError, so stage that spec
 // TypeError natively when nothing is pending yet. A genuine OOM / determinism error stays fatal.
 fn stage_coercion_abort(host: *Host, e: anyerror) void {
-    if (e == error.TypeError and host.pending_error.is(.undef)) {
+    if (e == error.TypeError and !host.pending_set) {
         host.throw_error(.type_error, "Cannot convert object to primitive value");
     }
 }

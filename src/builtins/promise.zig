@@ -151,9 +151,8 @@ fn promise_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
 // Take ownership of any value staged in the host's native-throw channel, clearing it; undefined
 // when the channel is clear.
 fn take_pending_error(host: *Host) Value {
-    const v = host.pending_error;
-    host.pending_error = Value.undef;
-    return v;
+    if (!host.pending_set) return Value.undef;
+    return host.take_error();
 }
 
 // ---- Promise.prototype methods ----

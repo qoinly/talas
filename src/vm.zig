@@ -354,9 +354,9 @@ pub const Vm = struct {
     fn catch_value(self: *Vm, err: Error) ?Value {
         return switch (err) {
             error.Thrown => blk: {
+                // error.Thrown marks the value as set: it may be undefined itself.
                 const v = self.pending_exception;
                 self.pending_exception = Value.undef;
-                assert(!v.is(.undef));
                 break :blk v;
             },
             error.TypeError, error.NotCallable => self.mint_error(.type_error),
@@ -377,10 +377,8 @@ pub const Vm = struct {
     // error.Thrown, entering the handler-stack unwind. The native returned Value.undef, so the
     // dispatch arm dropped that result before calling this.
     fn raise_pending(self: *Vm) Error {
-        assert(!self.host.pending_error.is(.undef));
-        assert(self.pending_exception.is(.undef));
-        self.pending_exception = self.host.pending_error;
-        self.host.pending_error = Value.undef;
+        assert(self.host.pending_set);
+        self.pending_exception = self.host.take_error();
         return error.Thrown;
     }
 
@@ -655,7 +653,7 @@ pub const Vm = struct {
                 defer gc.drop(self.heap, target);
                 defer gc.drop(self.heap, raw);
                 defer gc.drop(self.heap, member);
-                assert(self.host.pending_error.is(.undef));
+                assert(!self.host.pending_set);
                 const key = try self.key_to_primitive(raw);
                 defer gc.drop(self.heap, key);
                 const kind: abstract_ops.ClassMemberKind = switch (inst.operand) {
@@ -664,7 +662,7 @@ pub const Vm = struct {
                     else => .setter,
                 };
                 abstract_ops.define_class_member(self.host, target, key, member, kind);
-                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                if (self.host.pending_set) return self.raise_pending();
                 self.push(Value.undef);
                 inst = self.step(frame);
                 continue :dispatch inst.op;
@@ -673,9 +671,9 @@ pub const Vm = struct {
                 const src = self.pop();
                 defer gc.drop(self.heap, src);
                 const target = self.stack[self.sp - 1];
-                assert(self.host.pending_error.is(.undef));
+                assert(!self.host.pending_set);
                 abstract_ops.copy_data_properties(self.host, target, src);
-                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                if (self.host.pending_set) return self.raise_pending();
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -688,7 +686,7 @@ pub const Vm = struct {
                 const target = self.stack[self.sp - 1];
                 defer gc.drop(self.heap, raw);
                 defer gc.drop(self.heap, v);
-                assert(self.host.pending_error.is(.undef));
+                assert(!self.host.pending_set);
                 const key = try self.key_to_primitive(raw);
                 defer gc.drop(self.heap, key);
                 if (op == .define_index) {
@@ -697,7 +695,7 @@ pub const Vm = struct {
                     const is_setter = inst.operand == 1;
                     abstract_ops.define_literal_accessor(self.host, target, key, v, is_setter);
                 }
-                if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+                if (self.host.pending_set) return self.raise_pending();
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
@@ -771,12 +769,12 @@ pub const Vm = struct {
             .delegate_open, .delegate_step => |op| {
                 const src = self.pop();
                 defer gc.drop(self.heap, src);
-                assert(self.host.pending_error.is(.undef));
+                assert(!self.host.pending_set);
                 const out = if (op == .delegate_open)
                     abstract_ops.delegate_open(self.host, src)
                 else
                     abstract_ops.delegate_step(self.host, src);
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, out);
                     return self.raise_pending();
                 }
@@ -1569,9 +1567,9 @@ pub const Vm = struct {
         const ctor = self.pop();
         defer gc.drop(self.heap, parent);
         defer gc.drop(self.heap, ctor);
-        assert(self.host.pending_error.is(.undef));
+        assert(!self.host.pending_set);
         abstract_ops.class_wire_heritage(self.host, ctor, parent);
-        if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+        if (self.host.pending_set) return self.raise_pending();
         self.push(Value.undef);
     }
 
@@ -1582,7 +1580,7 @@ pub const Vm = struct {
         const obj = self.pop();
         defer gc.drop(self.heap, obj);
         defer gc.drop(self.heap, key);
-        assert(self.host.pending_error.is(.undef));
+        assert(!self.host.pending_set);
         const atom_id = abstract_ops.private_brand(self.host, obj, key) orelse
             return self.raise_pending();
         self.push(try self.get_property(obj, atom_id));
@@ -1639,13 +1637,13 @@ pub const Vm = struct {
         const obj = self.pop();
         defer gc.drop(self.heap, obj);
         defer gc.drop(self.heap, key);
-        assert(self.host.pending_error.is(.undef));
+        assert(!self.host.pending_set);
         _ = abstract_ops.private_brand(self.host, obj, key) orelse {
             gc.drop(self.heap, v);
             return self.raise_pending();
         };
         abstract_ops.set_computed(self.host, obj, key, v);
-        if (!self.host.pending_error.is(.undef)) {
+        if (self.host.pending_set) {
             gc.drop(self.heap, v);
             return self.raise_pending();
         }
@@ -1661,14 +1659,14 @@ pub const Vm = struct {
         const target = self.pop();
         defer gc.drop(self.heap, target);
         defer gc.drop(self.heap, raw);
-        assert(self.host.pending_error.is(.undef));
+        assert(!self.host.pending_set);
         const key = self.key_to_primitive(raw) catch |e| {
             gc.drop(self.heap, v);
             return e;
         };
         defer gc.drop(self.heap, key);
         abstract_ops.set_computed(self.host, target, key, v);
-        if (!self.host.pending_error.is(.undef)) {
+        if (self.host.pending_set) {
             gc.drop(self.heap, v);
             return self.raise_pending();
         }
@@ -2095,9 +2093,9 @@ pub const Vm = struct {
         const iterable = self.pop();
         defer gc.drop(self.heap, iterable);
         const arr = self.stack[self.sp - 1];
-        assert(self.host.pending_error.is(.undef));
+        assert(!self.host.pending_set);
         abstract_ops.array_extend(self.host, arr, iterable);
-        if (!self.host.pending_error.is(.undef)) return self.raise_pending();
+        if (self.host.pending_set) return self.raise_pending();
     }
 
     // One for-of step: pop the counter and the opened source, push the
@@ -2107,9 +2105,9 @@ pub const Vm = struct {
         const state = self.pop();
         defer gc.drop(self.heap, state);
         defer gc.drop(self.heap, index);
-        assert(self.host.pending_error.is(.undef));
+        assert(!self.host.pending_set);
         const out = abstract_ops.iterate_step(self.host, state, index);
-        if (!self.host.pending_error.is(.undef)) {
+        if (self.host.pending_set) {
             gc.drop(self.heap, out);
             return self.raise_pending();
         }
@@ -2119,9 +2117,9 @@ pub const Vm = struct {
     fn exec_for_in_keys(self: *Vm) Error!void {
         const src = self.pop();
         defer gc.drop(self.heap, src);
-        assert(self.host.pending_error.is(.undef));
+        assert(!self.host.pending_set);
         const out = try abstract_ops.for_in_keys(self.host, src);
-        if (!self.host.pending_error.is(.undef)) {
+        if (self.host.pending_set) {
             gc.drop(self.heap, out);
             return self.raise_pending();
         }
@@ -2136,14 +2134,14 @@ pub const Vm = struct {
     fn exec_dstr(self: *Vm, kind: DstrKind, idx: u32) Error!void {
         const src = self.pop();
         defer gc.drop(self.heap, src);
-        assert(self.host.pending_error.is(.undef));
+        assert(!self.host.pending_set);
         assert(idx < limits.array_len_max);
         const out = switch (kind) {
             .open => abstract_ops.destructure_open(self.host, src),
             .elem => abstract_ops.destructure_element(self.host, src, idx),
             .rest => abstract_ops.destructure_rest(self.host, src, idx),
         };
-        if (!self.host.pending_error.is(.undef)) {
+        if (self.host.pending_set) {
             gc.drop(self.heap, out);
             return self.raise_pending();
         }
@@ -2224,7 +2222,7 @@ pub const Vm = struct {
                 const result = fn_ptr(ctx, Value.undef, args[0..argc]);
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, callee);
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, result); // the throwing native returned undefined
                     return self.raise_pending();
                 }
@@ -2264,7 +2262,7 @@ pub const Vm = struct {
                 const result = handler(ctx, callee, args[0..argc]);
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, callee);
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, result);
                     return self.raise_pending();
                 }
@@ -2298,7 +2296,7 @@ pub const Vm = struct {
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, method);
                 gc.drop(self.heap, receiver);
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, result);
                     return self.raise_pending();
                 }
@@ -2364,7 +2362,7 @@ pub const Vm = struct {
                 const result = handler(ctx, Value.undef, args[0..argc]);
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, callee);
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, result);
                     return self.raise_pending();
                 }
@@ -2537,7 +2535,7 @@ pub const Vm = struct {
     // key's own valueOf/toString here at the VM boundary (user code may run;
     // abstract_ops can never make that call). Returns an OWNED primitive.
     fn key_to_primitive(self: *Vm, key: Value) Error!Value {
-        assert(self.host.pending_error.is(.undef));
+        assert(!self.host.pending_set);
         if (!key.is(.object)) {
             gc.dup(key);
             return key;
@@ -2675,7 +2673,7 @@ pub const Vm = struct {
                 const r = callee.as_native()(ctx, Value.undef, args);
                 // Leave a staged native throw in the host channel for the enclosing dispatch arm
                 // to drain; surface error.Thrown so this re-entry's caller stops at once.
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return error.Thrown;
                 }
@@ -2722,7 +2720,7 @@ pub const Vm = struct {
                 // The callable object is its own `this` (borrowed) so a bound function reads its
                 // slots; the caller still owns callee on return.
                 const r = handler(ctx, callee, args);
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return error.Thrown;
                 }
@@ -2753,7 +2751,7 @@ pub const Vm = struct {
             .native => {
                 const ctx: *anyopaque = @ptrCast(self.host);
                 const r = callee.as_native()(ctx, this_val, args);
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return self.raise_pending();
                 }
@@ -2794,7 +2792,7 @@ pub const Vm = struct {
                     return error.NotCallable;
                 const ctx: *anyopaque = @ptrCast(self.host);
                 const r = handler(ctx, callee, args); // the object is its own this (reads slots)
-                if (!self.host.pending_error.is(.undef)) {
+                if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return self.raise_pending();
                 }

@@ -106,7 +106,7 @@ fn decode(gpa: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u8)) Err
 
 fn transcode(ctx: *anyopaque, args: []const Value, comptime decoding: bool) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     if (args.len == 0) {
         const name = if (decoding) "atob" else "btoa";
         const msg = "Failed to execute '" ++ name ++ "': 1 argument required, but only 0 present.";
@@ -114,7 +114,7 @@ fn transcode(ctx: *anyopaque, args: []const Value, comptime decoding: bool) Valu
         return Value.undef;
     }
     const str = abstract_ops.to_string(host, arg_at(args, 0)) catch |e| {
-        if (e == error.TypeError and host.pending_error.is(.undef))
+        if (e == error.TypeError and !host.pending_set)
             host.throw_error(.type_error, "Cannot convert object to primitive value");
         return Value.undef;
     };
@@ -140,7 +140,7 @@ fn transcode(ctx: *anyopaque, args: []const Value, comptime decoding: bool) Valu
 // The spec's DOMException "InvalidCharacterError"; the engine has no DOMException, so this is
 // an Error with that name, which a script reads back as e.name.
 fn throw_invalid_character(host: *Host, decoding: bool) void {
-    assert(host.pending_error.is(.undef));
+    assert(!host.pending_set);
     const msg = if (decoding)
         "The string to be decoded is not correctly encoded."
     else
@@ -154,7 +154,7 @@ fn throw_invalid_character(host: *Host, decoding: bool) void {
     err.as(value.Object).set_named(host.heap, "name", Value.ref(name)) catch {
         gc.drop(host.heap, Value.ref(name));
     };
-    host.pending_error = err;
+    host.stage_error(err);
 }
 
 fn js_atob(ctx: *anyopaque, _: Value, args: []const Value) Value {
