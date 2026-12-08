@@ -135,6 +135,15 @@ const Parser = struct {
     // Class field initializers being parsed, not counting those a nested function or method
     // hides: while non-zero, the identifier `arguments` is an early error.
     field_init_depth: u32 = 0,
+    // Where `super` may appear: super.x / super[x] in a method (class or object literal, its
+    // getters, setters and constructor) or a class field initializer; super() only in a derived
+    // class's constructor. A function resets both; an arrow keeps its maker's.
+    super_prop_ok: bool = false,
+    super_call_ok: bool = false,
+    // The class body being parsed: whether it extends something, and whether the member being
+    // parsed is static (its constructor test needs both).
+    class_derived: bool = false,
+    member_static: bool = false,
     // Every yield / yield* / await node built so far: a statement whose parse leaves it
     // unchanged suspends nowhere (a nested function's counts too, which only errs safe).
     suspend_count: u32 = 0,
@@ -1036,8 +1045,12 @@ const Parser = struct {
         if (self.peek().kind == .kw_extends) {
             _ = self.advance();
             heritage = try self.parse_unary(depth + 1);
+            // (The heritage expression is outside the class body: its own super rules apply.)
         }
         _ = try self.expect(.lbrace);
+        const derived_save = self.class_derived;
+        self.class_derived = heritage != null;
+        defer self.class_derived = derived_save;
         var members: std.ArrayList(ast.Expr.Class.Element) = .empty;
         while (self.peek().kind != .rbrace) {
             if (members.items.len >= limits.property_count_max) return error.TooManyProperties;
@@ -1053,6 +1066,7 @@ const Parser = struct {
                 _ = self.advance();
                 is_static = true;
             }
+            self.member_static = is_static;
             var member = try self.parse_class_element(depth + 1);
             member.is_static = is_static;
             try members.append(self.arena, member);
@@ -1124,7 +1138,9 @@ const Parser = struct {
             }
         }
         if (self.peek().kind == .lparen) {
-            const m = try self.parse_method_value(is_async, is_generator);
+            // A derived class's own (non-static) constructor may call super().
+            const ctor = !self.member_static and computed == null and std.mem.eql(u8, key, "constructor");
+            const m = try self.parse_method_value_super(is_async, is_generator, ctor and self.class_derived);
             return .{ .key = key, .computed = computed, .kind = .method, .value = m };
         }
         if (is_async or is_generator) return error.UnexpectedToken;
@@ -1135,6 +1151,15 @@ const Parser = struct {
             _ = self.advance();
             self.field_init_depth += 1;
             defer self.field_init_depth -= 1;
+            // A field initializer may read super.x (its home is the class), never call super().
+            const prop_save = self.super_prop_ok;
+            const call_save = self.super_call_ok;
+            self.super_prop_ok = true;
+            self.super_call_ok = false;
+            defer {
+                self.super_prop_ok = prop_save;
+                self.super_call_ok = call_save;
+            }
             init_expr = try self.parse_assign(depth + 1);
         } else {
             init_expr = try self.new_expr(.undefined_);
@@ -2659,6 +2684,20 @@ const Parser = struct {
     // The function value of a method-shorthand entry: `(params) { body }` with
     // the modifiers already consumed; anonymous (a method binds no self-name).
     fn parse_method_value(self: *Parser, is_async: bool, is_generator: bool) Error!*ast.Expr {
+        return self.parse_method_value_super(is_async, is_generator, false);
+    }
+
+    // A method's body may read super.x; `may_call_super` (a derived class's constructor) lets it
+    // call super() too.
+    fn parse_method_value_super(self: *Parser, is_async: bool, is_generator: bool, may_call_super: bool) Error!*ast.Expr {
+        const prop_save = self.super_prop_ok;
+        const call_save = self.super_call_ok;
+        self.super_prop_ok = true;
+        self.super_call_ok = may_call_super;
+        defer {
+            self.super_prop_ok = prop_save;
+            self.super_call_ok = call_save;
+        }
         _ = try self.expect(.lparen);
         // A method has its own `arguments`, even inside a field initializer.
         const field_init_save = self.field_init_depth;
@@ -2958,10 +2997,18 @@ const Parser = struct {
         var name: ?[]const u8 = null;
         if (self.peek().kind == .ident) name = self.advance().text;
         _ = try self.expect(.lparen);
-        // A function has its own `arguments`, even inside a field initializer.
+        // A function has its own `arguments`, even inside a field initializer, and no super.
         const field_init_save = self.field_init_depth;
         self.field_init_depth = 0;
         defer self.field_init_depth = field_init_save;
+        const prop_save = self.super_prop_ok;
+        const call_save = self.super_call_ok;
+        self.super_prop_ok = false;
+        self.super_call_ok = false;
+        defer {
+            self.super_prop_ok = prop_save;
+            self.super_call_ok = call_save;
+        }
         var prologue: std.ArrayList(ast.Stmt) = .empty;
         const params = try self.parse_params(&prologue, true);
         const block = try self.parse_block();
@@ -2997,6 +3044,12 @@ const Parser = struct {
     fn parse_super_expr(self: *Parser) Error!*ast.Expr {
         assert(self.pos > 0);
         assert(self.tokens[self.pos - 1].kind == .kw_super);
+        // `super` outside a method (or super() outside a derived constructor) is an early error.
+        const allowed = if (self.peek().kind == .lparen) self.super_call_ok else self.super_prop_ok;
+        if (!allowed) {
+            self.err_pos = self.tokens[self.pos - 1].pos;
+            return error.UnexpectedToken;
+        }
         if (self.peek().kind == .dot) {
             _ = self.advance();
             const name = try self.expect_member_name();

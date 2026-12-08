@@ -8479,3 +8479,37 @@ test "on a big stack, callback recursion meets the call depth bound as the same 
         }
     }.run);
 }
+
+test "super outside a method, or super() outside a derived constructor, is an early SyntaxError" {
+    const ta = std.testing.allocator;
+    const bad = [_][]const u8{
+        "super.x",
+        "function f() { super.x }",
+        "function f() { super() }",
+        "class A { m() { super() } }",
+        "class A { constructor() { super() } }",
+        "var o = { f: function () { return super.x; } }",
+        "class B extends A { static constructor() { super() } }",
+        "class B extends A { m() { function g() { super.x } } }",
+        "() => super.x",
+    };
+    for (bad) |src| {
+        var e = try Engine.init(ta);
+        defer e.deinit();
+        try register_std(&e);
+        e.run_script(src) catch |err| {
+            std.testing.expectEqual(error.UnexpectedToken, err) catch |x| {
+                std.debug.print("wrong error for: {s}\n", .{src});
+                return x;
+            };
+            continue;
+        };
+        std.debug.print("accepted: {s}\n", .{src});
+        return error.TestUnexpectedResult;
+    }
+    try expect_logged(ta,
+        \\class Base { constructor() { this.b = 1; } hi() { return 'hi'; } }
+        \\class A extends Base { constructor() { super(); this.c = 2; } m() { return super.hi() + '!'; } get g() { return super.hi(); } }
+        \\var a = new A(); console.log(a.m(), a.g, a.b, a.c);
+    , &.{"hi! hi 1 2"});
+}
