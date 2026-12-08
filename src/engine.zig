@@ -8571,3 +8571,27 @@ test "an async arrow is an async function with the arrow's this, in both parenth
         \\Promise.resolve().then(function () {}).then(function () {}).then(function () {}).then(function () {}).then(function () { console.log(log.sort().join(' ')); });
     , &.{ "function true", "caught boom ctor ax f1 g8 h3 loop1 loop2 nested n this ov/ov" });
 }
+
+test "var x without an initializer assigns nothing: a parameter or an earlier value stays" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function g(x) { var x; return x; }
+        \\function k() { var x = 1; var x; return x; }
+        \\var a = (x) => { var x; return x; };
+        \\function cap(x) { var x; return function () { return x; }; }
+        \\function boxed(x) { var x; var f = function () { x = x + 1; }; f(); return x; }
+        \\console.log(g(7), k(), a(2), cap(3)(), boxed(4));
+    , &.{"7 1 2 3 5"});
+    // Redeclaring a const with an initializer-less var stays an early error.
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            for ([_][]const u8{ "function x() { { const f = 0; var f; } }", "function y() { const f = 0; var f; }" }) |src| {
+                var e = try Engine.init(ta);
+                defer e.deinit();
+                try register_std(&e);
+                const r = if (reg) e.run_register(src) else e.run_script(src);
+                try std.testing.expectError(error.AssignToConst, r);
+            }
+        }
+    }
+}

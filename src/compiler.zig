@@ -1138,6 +1138,9 @@ const Compiler = struct {
     hoisted_globals: std.StringHashMapUnmanaged(void) = .{},
     labeled_break_sites: std.ArrayList(LabeledJump) = .empty,
     labeled_continue_sites: std.ArrayList(LabeledJump) = .empty,
+    // The parameter slots [0, param_slots) of the function being compiled (a boxed one's cell
+    // is made at entry by box_params_prologue).
+    param_slots: u32 = 0,
     // The for-of loops of this function being compiled, outermost first.
     closers: std.ArrayList(Closer) = .empty,
     // Closers below this index belong to code around a finalizer being compiled, which no jump
@@ -1630,6 +1633,18 @@ const Compiler = struct {
                     const slot = existing orelse
                         try self.declare_local(decl.name, decl.is_const);
                     self.local_const.items[slot] = decl.is_const;
+                    // `var x;` assigns nothing: a parameter, an earlier value, or a loop's last
+                    // value stays (a fresh slot already starts undefined). A boxed var keeps
+                    // its store, which makes the cell its captures share - unless it is a
+                    // parameter, whose cell the entry prologue already made.
+                    if (decl.value == null and decl.is_var and
+                        (!self.local_boxed.items[slot] or slot < self.param_slots))
+                    {
+                        // Take back the undefined pushed above: it was the last op emitted.
+                        const last = self.code.pop().?;
+                        assert(last.op == .push_undef);
+                        return;
+                    }
                     // A module root and a hoist-shared binding write THROUGH the cell
                     // (init_cell would sever the captures a hoisted declaration took at
                     // entry); any other boxed var re-cells so a loop re-entry gets a
@@ -2801,6 +2816,7 @@ const Compiler = struct {
     // frame entry (params arrive as plain values), BEFORE the body or any closure that captures
     // them. A non-param boxed local is boxed at its declaration (init_cell) instead.
     fn box_params_prologue(self: *Compiler, param_count: u32) Error!void {
+        self.param_slots = param_count;
         var i: u32 = 0;
         while (i < param_count) : (i += 1) {
             if (self.local_boxed.items[i]) try self.emit(.make_cell, i);

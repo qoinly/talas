@@ -2725,6 +2725,20 @@ const RegCompiler = struct {
             self.local_visible.items[slot] = true;
             return;
         }
+        // `var x;` assigns nothing: a parameter, an earlier value, or a loop's last value stays
+        // (the slot starts undefined). A boxed var keeps its store, which makes its shared cell -
+        // unless it is a parameter, whose cell the entry prologue already made.
+        if (decl.value == null and decl.is_var and
+            (!self.local_boxed.items[slot] or slot < self.param_count))
+        {
+            // Redeclaring a const binding stays the early error it is with an initializer.
+            if (self.local_const.items[slot] and self.local_visible.items[slot]) {
+                return error.AssignToConst;
+            }
+            self.local_const.items[slot] = false;
+            self.local_visible.items[slot] = true;
+            return;
+        }
         if (self.local_boxed.items[slot]) {
             // A boxed (captured-and-assigned) local: compute the value into a temp while the
             // name is still invisible, then box it into a fresh cell (dropping any prior cell, a
