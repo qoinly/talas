@@ -66,6 +66,36 @@ const script_regexp =
     \\console.log(hits);
 ;
 
+// Hot calls in a function: a plain call, a method call (this = the receiver) and an arrow call
+// (this kept from its maker), 500k each. The per-call frame entry is what they measure.
+const script_call_plain =
+    \\var run = function () {
+    \\  function f(x) { return x + 1; }
+    \\  var s = 0;
+    \\  for (var i = 0; i < 500000; i = i + 1) s = f(s);
+    \\  console.log(s);
+    \\};
+    \\run();
+;
+const script_call_method =
+    \\var run = function () {
+    \\  var o = { v: 1, m: function (x) { return x + this.v; } };
+    \\  var s = 0;
+    \\  for (var i = 0; i < 500000; i = i + 1) s = o.m(s);
+    \\  console.log(s);
+    \\};
+    \\run();
+;
+const script_call_arrow =
+    \\var o = { v: 1, run: function () {
+    \\  var f = (x) => x + this.v;
+    \\  var s = 0;
+    \\  for (var i = 0; i < 500000; i = i + 1) s = f(s);
+    \\  console.log(s);
+    \\} };
+    \\o.run();
+;
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = std.heap.smp_allocator;
@@ -90,6 +120,9 @@ pub fn main(init: std.process.Init) !void {
     try bench_hot(io, gpa, "hot-loop (in-fn)", script_loop_local, 500_000);
     try bench_hot(io, gpa, "hot-loop (global)", @embedFile("xbench_loop.js"), 500_000);
     try bench_regexp(io, gpa, "regexp (3 execs)", script_regexp, 60_000);
+    try bench_hot(io, gpa, "call (plain)", script_call_plain, 500_000);
+    try bench_hot(io, gpa, "call (method)", script_call_method, 500_000);
+    try bench_hot(io, gpa, "call (arrow)", script_call_arrow, 500_000);
     try @import("talas").register_spike_compare(gpa, io);
 }
 

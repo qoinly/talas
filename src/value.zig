@@ -1191,9 +1191,17 @@ pub fn new_closure(
 
 /// The `this` a frame entering `closure` binds, OWNED: `this_val` (consumed) for any function but
 /// an arrow, which enters with the `this` it kept from the frame that made it.
-pub fn arrow_this(heap: *gc.Heap, closure: ?*const Closure, this_val: Value) Value {
+pub inline fn arrow_this(heap: *gc.Heap, closure: ?*const Closure, this_val: Value) Value {
     const clo = closure orelse return this_val;
-    if (!clo.proto.is_arrow) return this_val;
+    if (clo.proto.is_arrow) {
+        @branchHint(.unlikely); // every call enters here: keep the non-arrow path straight
+        return arrow_this_kept(heap, clo, this_val);
+    }
+    return this_val;
+}
+
+// The arrow arm of arrow_this, out of line so the call path stays small.
+noinline fn arrow_this_kept(heap: *gc.Heap, clo: *const Closure, this_val: Value) Value {
     gc.drop(heap, this_val);
     gc.dup(clo.lexical_this);
     return clo.lexical_this;
