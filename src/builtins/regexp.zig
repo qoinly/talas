@@ -41,6 +41,9 @@ fn throw_syntax_error(host: *Host, msg: []const u8) void {
 }
 
 fn to_string_arg(host: *Host, v: Value) ?[]const u8 {
+    // A string borrows its own bytes (every caller holds `v` while it uses them): a
+    // multi-megabyte input needs no scratch copy.
+    if (v.is(.string)) return v.as(value.String).bytes;
     assert(!host.pending_set);
     if (v.is(.symbol)) {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
@@ -1019,26 +1022,26 @@ fn append_substitution(
     while (i < repl.len) {
         const c = repl[i];
         if (c != '$' or i + 1 >= repl.len) {
-            try buf.append(host.arena, c);
+            try buf.append(host.heap.gpa, c);
             i += 1;
             continue;
         }
         const next = repl[i + 1];
         switch (next) {
             '$' => {
-                try buf.append(host.arena, '$');
+                try buf.append(host.heap.gpa, '$');
                 i += 2;
             },
             '&' => {
-                try buf.appendSlice(host.arena, input[caps[0]..caps[1]]);
+                try buf.appendSlice(host.heap.gpa, input[caps[0]..caps[1]]);
                 i += 2;
             },
             '`' => {
-                try buf.appendSlice(host.arena, input[0..caps[0]]);
+                try buf.appendSlice(host.heap.gpa, input[0..caps[0]]);
                 i += 2;
             },
             '\'' => {
-                try buf.appendSlice(host.arena, input[caps[1]..]);
+                try buf.appendSlice(host.heap.gpa, input[caps[1]..]);
                 i += 2;
             },
             '0'...'9' => {
@@ -1055,15 +1058,15 @@ fn append_substitution(
                     const s = caps[2 * n];
                     const e = caps[2 * n + 1];
                     if (s != regexp.cap_none and e != regexp.cap_none) {
-                        try buf.appendSlice(host.arena, input[s..e]);
+                        try buf.appendSlice(host.heap.gpa, input[s..e]);
                     }
                 } else {
-                    try buf.appendSlice(host.arena, repl[i .. i + used]);
+                    try buf.appendSlice(host.heap.gpa, repl[i .. i + used]);
                 }
                 i += used;
             },
             else => {
-                try buf.append(host.arena, '$');
+                try buf.append(host.heap.gpa, '$');
                 i += 1;
             },
         }
@@ -1122,7 +1125,7 @@ fn append_replacer_call(
     const result = out orelse return false;
     defer gc.drop(heap, result);
     const bytes = to_string_arg(host, result) orelse return false;
-    buf.appendSlice(host.arena, bytes) catch return false;
+    buf.appendSlice(host.heap.gpa, bytes) catch return false;
     return true;
 }
 
@@ -1143,10 +1146,16 @@ pub fn replace_impl(
     if (c.flags.global) set_last_index(host, re, 0);
     const scratch = loop_scratch(host, &c) orelse return Value.undef;
     defer host.heap.gpa.free(scratch);
+    // The text is built on gpa (a large input must not need the run's scratch arena) and
+    // bounded by the engine's string length as it grows.
     var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(host.heap.gpa);
     var copied: u32 = 0;
     var rounds: u32 = 0;
     while (rounds <= input.len) : (rounds += 1) {
+        // A match's captures are scratch only until the next match: give them back each round.
+        const round_mark = host.scratch_mark();
+        defer host.scratch_trim(round_mark, null);
         const caps = switch (run_compiled(host, re, input, scratch)) {
             .fail => return Value.undef,
             .none => break,
@@ -1156,13 +1165,14 @@ pub fn replace_impl(
         // A replacer can rewind lastIndex mid-loop; the spec skips a match that
         // starts before the copied front (nextSourcePosition).
         if (caps[0] >= copied) {
-            buf.appendSlice(host.arena, input[copied..caps[0]]) catch return Value.undef;
+            buf.appendSlice(host.heap.gpa, input[copied..caps[0]]) catch return Value.undef;
             if (template) |t| {
                 append_substitution(host, &buf, input, caps, t) catch return Value.undef;
             } else {
                 if (!append_replacer_call(host, &buf, input, caps, replacer)) return Value.undef;
             }
             copied = caps[1];
+            if (common.string_too_long(host, buf.items.len)) return Value.undef;
         }
         if (!c.flags.global) break;
         if (caps[1] == caps[0]) {
@@ -1172,9 +1182,9 @@ pub fn replace_impl(
     }
     assert(rounds <= input.len + 1);
     assert(copied <= input.len);
-    buf.appendSlice(host.arena, input[copied..]) catch return Value.undef;
-    const s = value.new_string(host.heap, buf.items) catch return Value.undef;
-    return Value.ref(s);
+    if (common.string_too_long(host, buf.items.len + (input.len - copied))) return Value.undef;
+    buf.appendSlice(host.heap.gpa, input[copied..]) catch return Value.undef;
+    return common.finish_text(host, &buf);
 }
 
 /// Whether `re`'s flags include g (String.prototype.replaceAll's precondition).

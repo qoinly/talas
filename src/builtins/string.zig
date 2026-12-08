@@ -157,9 +157,9 @@ fn coercion_failed(host: *Host, e: anyerror) void {
 fn string_to_upper(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const src = this_string(host, this) orelse return Value.undef;
-    const buf = host.arena.alloc(u8, src.len) catch return Value.undef; // scratch
+    const buf = host.heap.gpa.alloc(u8, src.len) catch return Value.undef; // adopted below
     for (src, 0..) |c, i| buf[i] = std.ascii.toUpper(c);
-    const s = value.new_string(host.heap, buf) catch return Value.undef; // copies to the heap
+    const s = value.new_string_adopt(host.heap, buf) catch return Value.undef;
     return Value.ref(s);
 }
 
@@ -170,9 +170,9 @@ fn string_to_locale_upper(ctx: *anyopaque, this: Value, args: []const Value) Val
 fn string_to_lower(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const src = this_string(host, this) orelse return Value.undef;
-    const buf = host.arena.alloc(u8, src.len) catch return Value.undef; // scratch
+    const buf = host.heap.gpa.alloc(u8, src.len) catch return Value.undef; // adopted below
     for (src, 0..) |c, i| buf[i] = std.ascii.toLower(c);
-    const s = value.new_string(host.heap, buf) catch return Value.undef; // copies to the heap
+    const s = value.new_string_adopt(host.heap, buf) catch return Value.undef;
     return Value.ref(s);
 }
 
@@ -519,21 +519,23 @@ fn string_repeat(ctx: *anyopaque, this: Value, args: []const Value) Value {
         const empty = value.new_string(host.heap, "") catch return Value.undef;
         return Value.ref(empty);
     }
-    // Bound the count into range BEFORE the cast, then bound the product, so neither the
-    // cast nor the allocation can blow up on adversarial input.
-    if (count_f > @as(f64, @floatFromInt(limits.source_bytes_max))) return Value.undef;
+    // Bound the result against the engine's string length BEFORE the cast or any allocation:
+    // past it is the RangeError a script can catch (an adversarial count cannot blow up).
+    if (count_f * @as(f64, @floatFromInt(bytes.len)) > @as(f64, @floatFromInt(host.heap.string_bytes_max))) {
+        _ = common.string_too_long(host, std.math.maxInt(usize));
+        return Value.undef;
+    }
     const count: usize = @intFromFloat(count_f);
     if (count == 0) {
         const empty = value.new_string(host.heap, "") catch return Value.undef;
         return Value.ref(empty);
     }
-    if (bytes.len > limits.source_bytes_max / count) return Value.undef;
     const total = bytes.len * count;
-    assert(total <= limits.source_bytes_max);
-    const buf = host.arena.alloc(u8, total) catch return Value.undef;
+    assert(total <= host.heap.string_bytes_max);
+    const buf = host.heap.gpa.alloc(u8, total) catch return Value.undef;
     var i: usize = 0;
     while (i < count) : (i += 1) @memcpy(buf[i * bytes.len ..][0..bytes.len], bytes);
-    const s = value.new_string(host.heap, buf) catch return Value.undef;
+    const s = value.new_string_adopt(host.heap, buf) catch return Value.undef;
     return Value.ref(s);
 }
 
@@ -542,13 +544,13 @@ fn string_concat(ctx: *anyopaque, this: Value, args: []const Value) Value {
     assert(args.len <= limits.call_args_max);
     const bytes = this_string(host, this) orelse return Value.undef;
     var buf: std.ArrayList(u8) = .empty;
-    buf.appendSlice(host.arena, bytes) catch return Value.undef;
+    defer buf.deinit(host.heap.gpa); // the text is built on gpa: a large one needs no scratch arena
+    buf.appendSlice(host.heap.gpa, bytes) catch return Value.undef;
     for (args) |a| {
         const text = arg_string(host, a) orelse return Value.undef;
-        buf.appendSlice(host.arena, text) catch return Value.undef;
+        buf.appendSlice(host.heap.gpa, text) catch return Value.undef;
     }
-    const s = value.new_string(host.heap, buf.items) catch return Value.undef;
-    return Value.ref(s);
+    return common.finish_text(host, &buf);
 }
 
 // The shared padStart/padEnd body: pad `bytes` with a cycled filler up to a target length,
@@ -556,8 +558,7 @@ fn string_concat(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // copy unchanged.
 fn string_pad(host: *Host, bytes: []const u8, args: []const Value, at_start: bool) Value {
     const target_f = arg_integer(host, arg_at(args, 0)) orelse return Value.undef;
-    if (target_f <= @as(f64, @floatFromInt(bytes.len)) or target_f > limits.source_bytes_max) {
-        if (target_f > limits.source_bytes_max) return Value.undef;
+    if (target_f <= @as(f64, @floatFromInt(bytes.len))) {
         const s = value.new_string(host.heap, bytes) catch return Value.undef;
         return Value.ref(s);
     }
@@ -570,17 +571,21 @@ fn string_pad(host: *Host, bytes: []const u8, args: []const Value, at_start: boo
         const s = value.new_string(host.heap, bytes) catch return Value.undef;
         return Value.ref(s);
     }
+    // A target past the engine's string length is the RangeError, checked before the cast.
+    if (target_f > @as(f64, @floatFromInt(host.heap.string_bytes_max))) {
+        _ = common.string_too_long(host, std.math.maxInt(usize));
+        return Value.undef;
+    }
     const target: usize = @intFromFloat(target_f);
     assert(target > bytes.len);
-    assert(target <= limits.source_bytes_max);
     const pad_len = target - bytes.len;
-    const buf = host.arena.alloc(u8, target) catch return Value.undef;
+    const buf = host.heap.gpa.alloc(u8, target) catch return Value.undef;
     const pad_off: usize = if (at_start) 0 else bytes.len;
     const body_off: usize = if (at_start) pad_len else 0;
     var i: usize = 0;
     while (i < pad_len) : (i += 1) buf[pad_off + i] = filler[i % filler.len];
     @memcpy(buf[body_off..][0..bytes.len], bytes);
-    const s = value.new_string(host.heap, buf) catch return Value.undef;
+    const s = value.new_string_adopt(host.heap, buf) catch return Value.undef;
     return Value.ref(s);
 }
 
@@ -886,7 +891,7 @@ const Replacement = union(enum) {
         assert(start <= end and end <= src.len);
         const f = switch (r) {
             .text => |t| {
-                append_replacement(buf, host.arena, src, start, end, t) catch return false;
+                append_replacement(buf, host.heap.gpa, src, start, end, t) catch return false;
                 return true;
             },
             .call => |f| f,
@@ -900,7 +905,7 @@ const Replacement = union(enum) {
         defer gc.drop(host.heap, out);
         const text = abstract_ops.to_string(host, out) catch return false;
         defer gc.drop(host.heap, text);
-        buf.appendSlice(host.arena, text.as(value.String).bytes) catch return false;
+        buf.appendSlice(host.heap.gpa, text.as(value.String).bytes) catch return false;
         return true;
     }
 };
@@ -924,12 +929,15 @@ fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
         return Value.ref(s);
     };
     assert(pos + search.len <= src.len);
+    // The text is built on gpa (a large receiver must not need the run's scratch arena) and
+    // bounded by the engine's string length as it grows.
     var buf: std.ArrayList(u8) = .empty;
-    buf.appendSlice(host.arena, src[0..pos]) catch return Value.undef;
+    defer buf.deinit(host.heap.gpa);
+    buf.appendSlice(host.heap.gpa, src[0..pos]) catch return Value.undef;
     if (!repl.append(host, &buf, src, pos, pos + search.len)) return Value.undef;
-    buf.appendSlice(host.arena, src[pos + search.len ..]) catch return Value.undef;
-    const s = value.new_string(host.heap, buf.items) catch return Value.undef;
-    return Value.ref(s);
+    if (common.string_too_long(host, buf.items.len + (src.len - pos - search.len))) return Value.undef;
+    buf.appendSlice(host.heap.gpa, src[pos + search.len ..]) catch return Value.undef;
+    return common.finish_text(host, &buf);
 }
 
 // String.prototype.replaceAll: a global-RegExp pattern delegates to @@replace (a
@@ -954,30 +962,34 @@ fn string_replace_all(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const src = this_string(host, this) orelse return Value.undef;
     const search = arg_string(host, arg_at(args, 0)) orelse return Value.undef;
     const repl = Replacement.of(host, arg_at(args, 1)) orelse return Value.undef;
+    // Built on gpa and bounded as it grows: a replacement repeated per match stops at the
+    // engine's string length with the RangeError, within one replacement of it.
     var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(host.heap.gpa);
     if (search.len == 0) {
         var k: usize = 0;
         while (k <= src.len) : (k += 1) {
             if (!repl.append(host, &buf, src, k, k)) return Value.undef;
-            if (k < src.len) buf.append(host.arena, src[k]) catch return Value.undef;
+            if (common.string_too_long(host, buf.items.len)) return Value.undef;
+            if (k < src.len) buf.append(host.heap.gpa, src[k]) catch return Value.undef;
         }
     } else {
         var i: usize = 0;
         while (i <= src.len) {
             const rel = std.mem.indexOfPos(u8, src, i, search);
             const p = rel orelse {
-                buf.appendSlice(host.arena, src[i..]) catch return Value.undef;
+                buf.appendSlice(host.heap.gpa, src[i..]) catch return Value.undef;
                 break;
             };
             assert(i <= p);
             assert(p + search.len <= src.len);
-            buf.appendSlice(host.arena, src[i..p]) catch return Value.undef;
+            buf.appendSlice(host.heap.gpa, src[i..p]) catch return Value.undef;
             if (!repl.append(host, &buf, src, p, p + search.len)) return Value.undef;
+            if (common.string_too_long(host, buf.items.len)) return Value.undef;
             i = p + search.len;
         }
     }
-    const s = value.new_string(host.heap, buf.items) catch return Value.undef;
-    return Value.ref(s);
+    return common.finish_text(host, &buf);
 }
 
 // Materialize a list of byte slices as a fresh heap array of strings (each a new owned String).
@@ -1104,21 +1116,21 @@ fn string_raw(ctx: *anyopaque, _: Value, args: []const Value) Value {
     assert(count <= limits.array_len_max);
     const num_subs = if (args.len > 0) args.len - 1 else 0;
     var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(host.heap.gpa); // the text is built on gpa: a large one needs no scratch arena
     var i: usize = 0;
     while (i < count) : (i += 1) {
         const seg = value.to_string(
             host.arena,
             raw_segment(atoms, raw, i),
         ) catch return Value.undef;
-        buf.appendSlice(host.arena, seg) catch return Value.undef;
+        buf.appendSlice(host.heap.gpa, seg) catch return Value.undef;
         if (i + 1 == count) break;
         if (i < num_subs) {
             const sub = arg_string(host, args[i + 1]) orelse return Value.undef;
-            buf.appendSlice(host.arena, sub) catch return Value.undef;
+            buf.appendSlice(host.heap.gpa, sub) catch return Value.undef;
         }
     }
-    const s = value.new_string(host.heap, buf.items) catch return Value.undef;
-    return Value.ref(s);
+    return common.finish_text(host, &buf);
 }
 
 // new String(x): a String wrapper object whose prototype is the intrinsic String.prototype and
@@ -1186,32 +1198,32 @@ fn string_create_html(
 ) Value {
     const s = this_string(host, this) orelse return Value.undef;
     var buf: std.ArrayList(u8) = .empty;
-    buf.append(host.arena, '<') catch return Value.undef;
-    buf.appendSlice(host.arena, tag) catch return Value.undef;
+    defer buf.deinit(host.heap.gpa); // the text is built on gpa: a large one needs no scratch arena
+    buf.append(host.heap.gpa, '<') catch return Value.undef;
+    buf.appendSlice(host.heap.gpa, tag) catch return Value.undef;
     if (attribute.len != 0) {
         // ToString(value) via the shared sec.7.1.17 op (an object re-enters its user toString/
         // valueOf, a throwing one propagates); a symbol still renders "Symbol(desc)" here, as the
         // ad-hoc value.to_string did. coerce_to_bytes copies the result into arena scratch.
         const v = coerce_to_bytes(host, value_arg) orelse return Value.undef;
-        buf.append(host.arena, ' ') catch return Value.undef;
-        buf.appendSlice(host.arena, attribute) catch return Value.undef;
-        buf.appendSlice(host.arena, "=\"") catch return Value.undef;
+        buf.append(host.heap.gpa, ' ') catch return Value.undef;
+        buf.appendSlice(host.heap.gpa, attribute) catch return Value.undef;
+        buf.appendSlice(host.heap.gpa, "=\"") catch return Value.undef;
         // Escape the attribute value's double quotes so the rendered attribute stays well-formed.
         for (v) |c| {
             if (c == '"')
-                buf.appendSlice(host.arena, "&quot;") catch return Value.undef
+                buf.appendSlice(host.heap.gpa, "&quot;") catch return Value.undef
             else
-                buf.append(host.arena, c) catch return Value.undef;
+                buf.append(host.heap.gpa, c) catch return Value.undef;
         }
-        buf.append(host.arena, '"') catch return Value.undef;
+        buf.append(host.heap.gpa, '"') catch return Value.undef;
     }
-    buf.append(host.arena, '>') catch return Value.undef;
-    buf.appendSlice(host.arena, s) catch return Value.undef;
-    buf.appendSlice(host.arena, "</") catch return Value.undef;
-    buf.appendSlice(host.arena, tag) catch return Value.undef;
-    buf.append(host.arena, '>') catch return Value.undef;
-    const out = value.new_string(host.heap, buf.items) catch return Value.undef;
-    return Value.ref(out);
+    buf.append(host.heap.gpa, '>') catch return Value.undef;
+    buf.appendSlice(host.heap.gpa, s) catch return Value.undef;
+    buf.appendSlice(host.heap.gpa, "</") catch return Value.undef;
+    buf.appendSlice(host.heap.gpa, tag) catch return Value.undef;
+    buf.append(host.heap.gpa, '>') catch return Value.undef;
+    return common.finish_text(host, &buf);
 }
 
 fn string_anchor(ctx: *anyopaque, this: Value, args: []const Value) Value {
@@ -1645,9 +1657,9 @@ test "String.prototype: the expanded method battery matches the oracle on both b
         // overflows the source cap) degrade to undefined, never a crash - an engine limitation,
         // not the spec RangeError (covered as a throw in the dedicated throws battery below). The
         // huge-count case is the @intFromFloat-out-of-range regression.
-        .{ "String(\"ab\".repeat(1000000000000000000000))", "undefined" },
+        .{ "var r='no'; try { \"ab\".repeat(1000000000000000000000) } catch(e){ r=e.name } r", "RangeError" }, // past the string bound
         .{ "String(\"\".repeat(1000000000000000000000))", "" },
-        .{ "String(\"abcd\".repeat(20000))", "undefined" },
+        .{ "String(\"abcd\".repeat(20000).length)", "80000" }, // no 64 KiB cap: only the string bound
         .{ "\"ab\".concat(\"cd\", \"ef\")", "abcdef" },
         .{ "\"5\".padStart(3, \"0\")", "005" },
         .{ "\"5\".padEnd(3, \"x\")", "5xx" },

@@ -419,6 +419,24 @@ pub fn validate_and_apply_descriptor(
 // non-ASCII space code points are out of subset). Shared by trim/parseInt/parseFloat.
 pub const js_ws = " \t\n\r" ++ [_]u8{ 0x0b, 0x0c };
 
+/// A string a native is about to build would be `len` bytes: past the engine's string bound it
+/// is the script's RangeError ("Invalid string length"), staged here before anything is
+/// allocated (true). Builders check as they grow, so a runaway result stops within one piece.
+pub fn string_too_long(host: *Host, len: usize) bool {
+    if (len <= host.heap.string_bytes_max) return false;
+    if (!host.pending_set) host.throw_error(.range_error, "Invalid string length");
+    return true;
+}
+
+/// A native's finished text (a heap.gpa ArrayList) as a fresh String that adopts its buffer;
+/// the list is left empty. Undefined past the string bound (new_string_adopt refuses it, and the
+/// VM turns that into the RangeError after the native returns) or on OOM.
+pub fn finish_text(host: *Host, buf: *std.ArrayList(u8)) Value {
+    const owned = buf.toOwnedSlice(host.heap.gpa) catch return Value.undef;
+    const s = value.new_string_adopt(host.heap, owned) catch return Value.undef;
+    return Value.ref(s);
+}
+
 pub fn arg_at(args: []const Value, i: usize) Value {
     return if (i < args.len) args[i] else Value.undef;
 }

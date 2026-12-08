@@ -8301,3 +8301,106 @@ test "JSON.parse follows the number and escape grammar, joins surrogate pairs, a
         \\var o = {a: 1}; o[''] = 2; o['b'] = 3; console.log(Object.keys(o).join('|'), '' in o, JSON.stringify(o), delete o[''], JSON.stringify(o)); var m = new Map([['', 1]]); console.log(m.get(''));
     , &.{ "xxxxxxxxxxxx", "4 true true", "0,-0.5,1000,0.02,-150,10", "5 \"a\\ud83db\" true", "\"\\ud83dA\"", "{\"\":5} 1", "{\"\":[1]}", "a||b true {\"a\":1,\"\":2,\"b\":3} true {\"a\":1,\"b\":3}", "1" });
 }
+
+test "string builders handle results past the scratch arena and throw a RangeError past the string bound" {
+    const ta = std.testing.allocator;
+    // Past the 4 MB run arena, under the default 64 MiB string bound: these used to exhaust it.
+    try expect_logged(ta,
+        \\var big = 'abcdefghij'.repeat(500000); // 5 MB
+        \\console.log(big.length, [big, big].join('').length, big.padEnd(7000000, '-').length, big.toUpperCase().length,
+        \\  big.concat(big).length, big.replace('abc', 'X').length, big.replaceAll('a', 'ZZ').length, (big + big).length,
+        \\  [big, 1, big].join('|').length, big.toLowerCase().indexOf('jab'));
+        \\try { big.replace(/a/g, 'b'); console.log('no throw'); } catch (e) { console.log(e instanceof RangeError, e.message); }
+    , &.{ "5000000 10000000 7000000 5000000 10000000 4999998 5500000 10000000 10000003 9", "true RegExp input exceeds implementation limit" });
+    // Past a host's lowered 1 MB string bound: each builder throws the RangeError before building.
+    const src =
+        \\var r = [], small = 'abcdefghij'.repeat(60000); // 600 KB
+        \\function t(name, f) { try { f(); r.push(name + ':no'); } catch (e) { r.push(name + ':' + (e instanceof RangeError && e.message === 'Invalid string length')); } }
+        \\t('repeat', function () { 'x'.repeat(2000000); });
+        \\t('repeat count', function () { 'xy'.repeat(1e15); });
+        \\t('padStart', function () { 'x'.padStart(2000000); });
+        \\t('padEnd', function () { 'x'.padEnd(1e12, 'ab'); });
+        \\t('join', function () { [small, small].join(''); });
+        \\t('replace', function () { small.replace('abc', small); });
+        \\t('replaceAll', function () { small.replaceAll('a', 'ZZZZZZZZZZZZZZZZZZZZ'); });
+        \\t('regexp replace', function () { small.replace(/a/g, 'ZZZZZZZZZZZZZZZZZZZZ'); });
+        \\t('concat', function () { small.concat(small); });
+        \\console.log(r.join(' '), small.padEnd(900000).length);
+    ;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            e.set_string_bytes_max(1_000_000);
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            try std.testing.expectEqualStrings(
+                "repeat:true repeat count:true padStart:true padEnd:true join:true replace:true replaceAll:true regexp replace:true concat:true 900000",
+                e.console.items[0],
+            );
+        }
+    }
+}
+
+// An allocator that tracks the peak of live bytes, to show a builder stops at the string bound
+// instead of building the whole text first.
+const PeakAllocator = struct {
+    child: std.mem.Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *PeakAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn note(self: *PeakAllocator, grow: usize, shrink: usize) void {
+        self.live = self.live + grow - shrink;
+        self.peak = @max(self.peak, self.live);
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(len, a, ra) orelse return null;
+        self.note(len, 0);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(m, a, n, ra)) return false;
+        self.note(n, m.len);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(m, a, n, ra) orelse return null;
+        self.note(n, m.len);
+        return p;
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(m, a, ra);
+        self.note(0, m.len);
+    }
+};
+
+test "a join or replaceAll past the string bound stops growing there instead of building it all" {
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var peak: PeakAllocator = .{ .child = std.testing.allocator };
+            var e = try Engine.init(peak.allocator());
+            defer e.deinit();
+            try register_std(&e);
+            e.set_string_bytes_max(1_000_000);
+            // Each would be ~20 MB built in full; the bound stops it near 1 MB.
+            const src =
+                \\var s = 'abcdefghij'.repeat(90000), a = []; for (var i = 0; i < 20; i++) a.push(s);
+                \\var r = [];
+                \\try { a.join(''); } catch (e) { r.push(e instanceof RangeError); }
+                \\try { s.replaceAll('a', 'Z'.repeat(200)); } catch (e) { r.push(e instanceof RangeError); }
+                \\console.log(r.join());
+            ;
+            const before = peak.peak;
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            try std.testing.expectEqualStrings("true,true", e.console.items[0]);
+            try std.testing.expect(peak.peak - before < 8_000_000);
+        }
+    }
+}

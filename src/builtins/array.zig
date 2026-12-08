@@ -851,11 +851,20 @@ fn array_join(ctx: *anyopaque, this: Value, args: []const Value) Value {
         if (i > 0) buf.appendSlice(host.heap.gpa, sep) catch return Value.undef;
         const elem = elem_at(arr, i);
         if (elem.is(.undef) or elem.is(.nul)) continue; // null/undefined join as ""
-        const s = arg_to_string(host, elem) orelse return Value.undef;
-        buf.appendSlice(host.heap.gpa, s) catch return Value.undef;
+        if (!append_element_text(host, &buf, elem)) return Value.undef;
     }
-    const out = value.new_string(host.heap, buf.items) catch return Value.undef;
-    return Value.ref(out);
+    return common.finish_text(host, &buf);
+}
+
+// Append an element's string form to a join buffer (gpa), bounded by the engine's string
+// length (the RangeError past it). A string element's bytes are copied straight from it - no
+// scratch copy, so a multi-megabyte element joins as easily as a short one; any other element
+// coerces (a re-entrant toString may run). False with the throw staged, or on OOM.
+fn append_element_text(host: *Host, buf: *std.ArrayList(u8), elem: Value) bool {
+    const text = if (elem.is(.string)) elem.as(value.String).bytes else arg_to_string(host, elem) orelse return false;
+    if (common.string_too_long(host, buf.items.len + text.len)) return false;
+    buf.appendSlice(host.heap.gpa, text) catch return false;
+    return true;
 }
 
 // toString(): the elements joined with "," (the spec delegates to join, falling back to
@@ -884,11 +893,9 @@ fn array_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value 
         if (i > 0) buf.appendSlice(host.heap.gpa, ",") catch return Value.undef;
         const elem = elem_at(arr, i);
         if (elem.is(.undef) or elem.is(.nul)) continue;
-        const s = arg_to_string(host, elem) orelse return Value.undef;
-        buf.appendSlice(host.heap.gpa, s) catch return Value.undef;
+        if (!append_element_text(host, &buf, elem)) return Value.undef;
     }
-    const out = value.new_string(host.heap, buf.items) catch return Value.undef;
-    return Value.ref(out);
+    return common.finish_text(host, &buf);
 }
 
 // slice(start?, end?): a fresh array of the elements in [start, end) with negative-index

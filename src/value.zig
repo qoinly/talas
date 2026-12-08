@@ -960,6 +960,24 @@ pub fn new_string_concat(heap: *gc.Heap, a: []const u8, b: []const u8) gc.Error!
     return s;
 }
 
+/// A fresh heap String that takes ownership of `owned`, a heap.gpa allocation of exactly its
+/// length (a native's finished text buffer), with no second copy. Refused like new_string when
+/// longer than heap.string_bytes_max (the buffer is then freed). On any error `owned` is freed.
+pub fn new_string_adopt(heap: *gc.Heap, owned: []u8) gc.Error!*String {
+    if (owned.len > heap.string_bytes_max) {
+        heap.gpa.free(owned);
+        return refuse_string(heap);
+    }
+    const s = heap.create(String, .string) catch |err| {
+        heap.gpa.free(owned);
+        return err;
+    };
+    s.bytes = owned;
+    heap.account_alloc(owned.len);
+    assert(s.header.ref_count == 1);
+    return s;
+}
+
 fn refuse_string(heap: *gc.Heap) gc.Error {
     heap.string_refused = true;
     return error.OutOfMemory;
