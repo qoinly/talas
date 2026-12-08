@@ -253,13 +253,20 @@ const Serializer = struct {
     }
 };
 
-// An array replacer's keys: its strings and numbers, as atoms, each once and in order.
+// An array replacer's keys: its strings, numbers and String or Number objects, as atoms, each once
+// and in order. Null on OOM or with the throw staged when a wrapper's ToString threw.
 fn property_list(host: *Host, items: []const Value) ?[]const u32 {
     var keys: std.ArrayList(u32) = .empty;
     for (items) |it| {
         const name = switch (it.kind()) {
             .string => it.as(value.String).bytes,
             .number => value.number_to_string(host.arena, it.as_number()) catch return null,
+            .object => wrapped: {
+                if (!is_string_or_number_object(host, it.as(Object))) continue;
+                const s = abstract_ops.to_string(host, it) catch return null;
+                defer gc.drop(host.heap, s);
+                break :wrapped host.arena.dupe(u8, s.as(value.String).bytes) catch return null;
+            },
             else => continue,
         };
         const k = host.heap.atoms.intern(host.heap.gpa, name) catch return null;
@@ -267,6 +274,19 @@ fn property_list(host: *Host, items: []const Value) ?[]const u32 {
         keys.append(host.arena, k) catch return null;
     }
     return keys.items;
+}
+
+// Whether `obj`'s own `key` may be redefined: absent or configurable.
+fn is_configurable(obj: *const Object, key: u32) bool {
+    const sf = obj.shape.find_slot_flags(key) orelse return true;
+    return sf.flags & value.attr_configurable != 0;
+}
+
+// Whether `obj` has a [[StringData]] or [[NumberData]] slot (a String or Number object).
+fn is_string_or_number_object(host: *Host, obj: *const Object) bool {
+    const atoms = &host.heap.atoms;
+    return !obj.get_named(atoms, "\x00string_data").is(.undef) or
+        !obj.get_named(atoms, "\x00number_data").is(.undef);
 }
 
 // The holder a replacer or reviver is first called on: the spec's {"": value}, empty here since
@@ -374,6 +394,8 @@ fn internalize(host: *Host, reviver: Value, holder: Value, key: Key, v: Value, d
             const nv = try internalize(host, reviver, v, .{ .atom = k }, member, depth + 1);
             if (nv.is(.undef)) {
                 _ = value.delete_key(host.heap, obj, k) catch return error.OutOfMemory;
+            } else if (!is_configurable(obj, k)) {
+                gc.drop(host.heap, nv); // CreateDataProperty fails on a non-configurable key: it stays
             } else value.define(host.heap, obj, k, nv, value.attr_default) catch {
                 gc.drop(host.heap, nv);
                 return error.OutOfMemory;

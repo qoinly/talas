@@ -7758,6 +7758,7 @@ test "JSON.stringify runs toJSON, a function or array replacer and getters, and 
         \\console.log(JSON.stringify({ t: { toJSON: function (k) { return 'k=' + k; } } }), JSON.stringify([{ toJSON: function (k) { return k; } }]));
         \\var seen = []; console.log(JSON.stringify({ a: 1, b: { c: 2 } }, function (k, v) { seen.push(k); return k === 'c' ? undefined : v; }), seen.join('|'));
         \\console.log(JSON.stringify({ a: 1, b: 2, 3: 3 }, ['b', 3, 'b']), JSON.stringify(1, function () { return undefined; }));
+        \\console.log(JSON.stringify({ 1: 1, b: 2 }, [new Number(1), new String('b'), new String('1'), {}]));
         \\console.log(JSON.stringify({ a: [1, { b: 2 }], e: {}, l: [] }, null, 2));
         \\var c = {}; c.c = c; try { JSON.stringify(c); } catch (e) { console.log(e instanceof TypeError); }
         \\var E = new Error('x'); try { JSON.stringify({ toJSON: function () { throw E; } }); } catch (e) { console.log(e === E); }
@@ -7769,6 +7770,7 @@ test "JSON.stringify runs toJSON, a function or array replacer and getters, and 
         "{\"t\":\"k=t\"} [\"0\"]",
         "{\"a\":1,\"b\":{}} |a|b|c",
         "{\"b\":2,\"3\":3} undefined", // an array replacer's order
+        "{\"1\":1,\"b\":2}", // a String or Number object in it is its string, once; another object is skipped
         "{\n  \"a\": [\n    1,\n    {\n      \"b\": 2\n    }\n  ],\n  \"e\": {},\n  \"l\": []\n}",
         "true",
         "true",
@@ -7809,7 +7811,9 @@ test "JSON.parse calls a reviver bottom-up with the holder as this, removing wha
         \\var holders = []; JSON.parse('{"x":{"y":1}}', function (k, v) { if (k === 'y') holders.push(this.y); return v; }); console.log(holders[0]);
         \\var E = new Error('rv'); try { JSON.parse('[1]', function () { throw E; }); } catch (e) { console.log(e === E); }
         \\console.log(JSON.parse('5', function (k, v) { return k === '' ? v + 1 : v; }), JSON.parse('[1]', 5)[0]);
-    , &.{ "{\"b\":[20,30],\"c\":{\"d\":40}} a|0|1|b|d|c| false b,c", "1", "true", "6 1" });
+        \\var fixed = JSON.parse('{"a":1,"b":2,"c":3}', function (k, v) { if (k === 'a') { Object.defineProperty(this, 'b', { configurable: false }); Object.defineProperty(this, 'c', { configurable: false }); } if (k === 'b') return 22; if (k === 'c') return undefined; return v; });
+        \\console.log(fixed.b, fixed.c);
+    , &.{ "{\"b\":[20,30],\"c\":{\"d\":40}} a|0|1|b|d|c| false b,c", "1", "true", "6 1", "2 3" });
 }
 
 test "replace and replaceAll with a string pattern call a replacement function per match" {
