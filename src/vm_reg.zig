@@ -232,6 +232,10 @@ pub const VmReg = struct {
     ) Error!void {
         assert(prefill <= chunk.reg_count);
         assert(chunk.reg_count <= reg_window_max);
+        // Fuel is checked on every frame entry as well as at jumps: recursion has no loop
+        // back-edge, and a script that catches the depth RangeError and recurses again must
+        // still meet the budget.
+        if (self.fuel == 0) return error.FuelExhausted;
         if (self.fp >= limits.call_depth_max) return error.CallDepthExceeded;
         if (self.locals_top + chunk.reg_count > limits.locals_total_max) {
             return error.LocalsOverflow;
@@ -426,6 +430,12 @@ pub const VmReg = struct {
             },
             error.TypeError, error.NotCallable => self.mint_error(.type_error),
             error.ReferenceError => self.mint_error(.reference_error),
+            // Recursion past a frame, locals, value-stack or handler bound is the RangeError a
+            // script can catch (as in V8), not the end of the run.
+            error.CallDepthExceeded, error.LocalsOverflow, error.HandlerOverflow => blk: {
+                self.err_message = "Maximum call stack size exceeded";
+                break :blk self.mint_error(.range_error);
+            },
             else => null,
         };
     }
@@ -2048,6 +2058,10 @@ pub const VmReg = struct {
         const reg_count = chunk.reg_count;
         assert(coro.saved_locals.len == pc);
         assert(reg_count <= reg_window_max);
+        // Fuel is checked on every frame entry as well as at jumps: recursion has no loop
+        // back-edge, and a script that catches the depth RangeError and recurses again must
+        // still meet the budget.
+        if (self.fuel == 0) return error.FuelExhausted;
         if (self.fp >= limits.call_depth_max) return error.CallDepthExceeded;
         if (self.locals_top + reg_count > limits.locals_total_max) return error.LocalsOverflow;
         const seg: u32 = @intCast(coro.saved_stack.len);

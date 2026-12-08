@@ -5660,14 +5660,15 @@ test "exceptions: engine semantic faults and native throws are catchable JS Erro
 
 test "exceptions: determinism faults stay fatal past a catch even with the Error built-ins" {
     const ta = std.testing.allocator;
-    // The LAW: a resource/determinism fault must NOT be catchable, even with the Error
-    // constructors registered. Fuel exhaustion and call-stack overflow inside a try propagate
-    // FATALLY past the catch - a swallow would defeat the budget/depth bounds. Identical on both
-    // backends; a try/catch around them never runs the handler.
-    const deep = "function rec(){ return rec() } try { rec() } catch (e) { 0 }";
+    // The LAW: a determinism fault must NOT be catchable, even with the Error constructors
+    // registered. Fuel exhaustion inside a try propagates FATALLY past the catch - a swallow would
+    // defeat the budget. (A call-stack overflow is the catchable RangeError, as in V8: the unwind
+    // pops the frames, so the depth bound holds; a script that catches and recurses again still
+    // meets the fuel budget, below.) Identical on both backends.
+    const retry_forever = "function f(){ try { f() } catch (e) { f() } } f()";
     inline for (.{
         .{ "try { while (1) {} } catch (e) { 0 }", error.FuelExhausted },
-        .{ deep, error.CallDepthExceeded },
+        .{ retry_forever, error.FuelExhausted },
     }) |pair| {
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
@@ -8426,4 +8427,55 @@ test "JSON.stringify's skipped toJSON lookups and reused key lists follow what u
         "{\"a\":1,\"d\":4} {\"a\":1,\"b\":\"<undefined>\",\"d\":4}",
         "\"A\"",
     });
+}
+
+test "recursion past the call depth or stack bounds is a catchable RangeError and the run goes on" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function r(n) { return r(n + 1) + 1; }
+        \\try { r(0); console.log('no'); } catch (e) { console.log('direct', e instanceof RangeError, e.message); }
+        \\function rec(n) { return n ? [n].map(function (x) { return rec(x - 1); })[0] + 1 : 0; }
+        \\try { rec(10000); console.log('no'); } catch (e) { console.log('callback', e instanceof RangeError, e.message); }
+        \\function t(n) { try { return t(n + 1); } catch (e) { throw e; } }
+        \\try { t(0); console.log('no'); } catch (e) { console.log('handlers', e instanceof RangeError); }
+        \\function t2(n) { try { try { return t2(n + 1); } catch (e) { throw e; } } catch (e) { throw e; } }
+        \\try { t2(0); console.log('no'); } catch (e) { console.log('two handlers a frame', e instanceof RangeError); }
+        \\var depth = 0; function probe() { depth++; probe(); } try { probe(); } catch (e) { console.log('depth', depth > 100); }
+        \\console.log('alive', rec(5));
+    , &.{ "direct true Maximum call stack size exceeded", "callback true Maximum call stack size exceeded", "handlers true", "two handlers a frame true", "depth true", "alive 5" });
+}
+
+// Run `f` on a thread with a big native stack (a host's worker thread), so a test can raise the
+// engine's native stack bound past what the test runner's own stack would allow.
+fn on_big_stack(comptime f: fn () anyerror!void) !void {
+    var result: anyerror!void = {};
+    const T = struct {
+        fn run(out: *anyerror!void) void {
+            out.* = f();
+        }
+    };
+    const t = try std.Thread.spawn(.{ .stack_size = 64 << 20 }, T.run, .{&result});
+    t.join();
+    return result;
+}
+
+test "on a big stack, callback recursion meets the call depth bound as the same catchable RangeError" {
+    try on_big_stack(struct {
+        fn run() anyerror!void {
+            inline for (.{ false, true }) |reg| {
+                if (!reg or build_options.register_vm) {
+                    var e = try Engine.init(std.testing.allocator);
+                    defer e.deinit();
+                    try register_std(&e);
+                    e.set_native_stack_bytes_max(48 << 20); // the depth bound comes first now
+                    const src =
+                        \\function rec(n) { return n ? [n].map(function (x) { return rec(x - 1); })[0] + 1 : 0; }
+                        \\try { rec(100000); console.log('no'); } catch (e) { console.log(e instanceof RangeError, e.message); }
+                    ;
+                    if (reg) try e.run_register(src) else try e.run_script(src);
+                    try std.testing.expectEqualStrings("true Maximum call stack size exceeded", e.console.items[0]);
+                }
+            }
+        }
+    }.run);
 }

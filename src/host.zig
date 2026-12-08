@@ -463,6 +463,10 @@ pub const Host = struct {
             },
             error.TypeError, error.NotCallable => .type_error,
             error.ReferenceError => .reference_error,
+            error.CallDepthExceeded, error.LocalsOverflow, error.StackOverflow, error.HandlerOverflow => {
+                if (!self.pending_set) self.throw_error(.range_error, "Maximum call stack size exceeded");
+                return;
+            },
             else => return,
         };
         // A semantic fault in the callee is the TypeError/ReferenceError a script would catch.
