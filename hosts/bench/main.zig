@@ -96,6 +96,21 @@ const script_call_arrow =
     \\o.run();
 ;
 
+// A for-of over an array and over an iterator object in a function, 100k steps each: the
+// per-iteration cost of the loop's machinery (stepping, binding, and the throw guard).
+const script_forof =
+    \\var run = function () {
+    \\  var a = []; for (var i = 0; i < 1000; i = i + 1) a.push(i);
+    \\  var s = 0;
+    \\  for (var r = 0; r < 100; r = r + 1) { for (var x of a) s = s + x; }
+    \\  var n = 0; var it = { next: function () { n = n + 1; return { value: n, done: n > 50000 }; } };
+    \\  var o = {}; o[Symbol.iterator] = function () { return it; };
+    \\  for (var y of o) s = s + y;
+    \\  console.log(s);
+    \\};
+    \\run();
+;
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = std.heap.smp_allocator;
@@ -120,6 +135,7 @@ pub fn main(init: std.process.Init) !void {
     try bench_hot(io, gpa, "hot-loop (in-fn)", script_loop_local, 500_000);
     try bench_hot(io, gpa, "hot-loop (global)", @embedFile("xbench_loop.js"), 500_000);
     try bench_regexp(io, gpa, "regexp (3 execs)", script_regexp, 60_000);
+    try bench_forof(io, gpa, "for-of (150k steps)", script_forof, 150_000);
     try bench_hot(io, gpa, "call (plain)", script_call_plain, 500_000);
     try bench_hot(io, gpa, "call (method)", script_call_method, 500_000);
     try bench_hot(io, gpa, "call (arrow)", script_call_arrow, 500_000);
@@ -185,6 +201,24 @@ fn bench_regexp(
         "{s:<18} iters={d:>7}  min={d:>6} ns/exec  gc-heap={d} B\n",
         .{ name, exec_n, min_ns / exec_n, engine.gc_heap_peak() },
     );
+}
+
+// Like bench_hot with the std bundle (Symbol.iterator, Array.prototype.push).
+fn bench_forof(io: std.Io, gpa: std.mem.Allocator, name: []const u8, source: []const u8, steps: u64) !void {
+    var engine = try Engine.init(gpa);
+    defer engine.deinit();
+    try register_std(&engine);
+    var w: u64 = 0;
+    while (w < 3) : (w += 1) try engine.run(source);
+    var min_ns: u64 = std.math.maxInt(u64);
+    var t: u64 = 0;
+    while (t < trials) : (t += 1) {
+        const start = std.Io.Clock.now(.awake, io);
+        try engine.run(source);
+        const elapsed: u64 = @intCast(start.untilNow(io, .awake).nanoseconds);
+        min_ns = @min(min_ns, elapsed);
+    }
+    std.debug.print("{s:<18} iters={d:>7}  min={d:>6} ns/step\n", .{ name, steps, min_ns / steps });
 }
 
 fn build_big(gpa: std.mem.Allocator, count: u32) ![]u8 {

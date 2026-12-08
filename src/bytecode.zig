@@ -52,6 +52,7 @@ pub const Op = enum(u8) {
     dstr_rest, // pop an opened source, push the rest from element[operand]
     iter_step, // pop an index then an opened source, push a {value, done} step object
     iter_close, // pop an opened for-of source and close its iterator (IteratorClose, normal)
+    iter_close_abrupt, // pop an opened for-of source, close its iterator dropping any throw; push undefined
     for_in_keys, // pop source, push a fresh array of enumerable string keys for `for-in`
     arr_push, // pop a value, append it to the array at the top of the stack
     arr_extend, // pop an iterable, splice its elements onto the array at the top
@@ -178,6 +179,7 @@ pub const ROp = enum(u8) {
     r_dstr_rest, // reg[dst] = the rest from element[b] of the opened source reg[a]
     r_iter_step, // reg[dst] = a {value, done} step of opened source reg[a] at index reg[b]
     r_iter_close, // close the iterator of opened for-of source reg[a] (IteratorClose, normal)
+    r_iter_close_abrupt, // close the iterator of opened source reg[a] dropping any throw; reg[dst] = undefined
     r_for_in_keys, // reg[dst] = a fresh array of enumerable string keys for reg[a]
     r_arr_push, // append reg[b] to the array reg[a]
     r_arr_extend, // splice iterable reg[b]'s elements onto the array reg[a]

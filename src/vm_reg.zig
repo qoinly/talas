@@ -812,6 +812,15 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_iter_close_abrupt => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // A for-of body threw: close its iterator, dropping whatever return() throws.
+                abstract_ops.for_of_close_abrupt(self.host, self.reg[base + i.a]);
+                self.write(base + i.dst, Value.undef);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_iter_close => {
                 const i = code[ip];
                 self.fuel -|= 1;

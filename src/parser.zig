@@ -135,6 +135,9 @@ const Parser = struct {
     // Class field initializers being parsed, not counting those a nested function or method
     // hides: while non-zero, the identifier `arguments` is an early error.
     field_init_depth: u32 = 0,
+    // Every yield / yield* / await node built so far: a statement whose parse leaves it
+    // unchanged suspends nowhere (a nested function's counts too, which only errs safe).
+    suspend_count: u32 = 0,
     // Parse goal: module declarations are legal only in parse_module_diag.
     goal: enum { script, module } = .script,
     // The `||`/`&&`/`??` nodes that were explicitly parenthesized. The spec forbids
@@ -200,6 +203,10 @@ const Parser = struct {
         assert(self.node_count <= limits.ast_node_max);
         const node = try self.arena.create(ast.Expr);
         node.* = e;
+        switch (e) {
+            .yield_, .yield_star, .await_ => self.suspend_count += 1,
+            else => {},
+        }
         return node;
     }
 
@@ -1891,6 +1898,9 @@ const Parser = struct {
 
     fn parse_for_of(self: *Parser) Error!?ast.Stmt {
         const save = self.pos;
+        // The binding pattern (a default may yield) and the body are what the throw guard
+        // would wrap; counting from the head on also takes in the iterable, which errs safe.
+        const suspends_before = self.suspend_count;
         const head = head_decl_kind(self.peek().kind);
         if (head != null) _ = self.advance();
         var ident_name: ?[]const u8 = null;
@@ -1916,7 +1926,8 @@ const Parser = struct {
         const iterable = try self.parse_expr(0);
         _ = try self.expect(.rparen);
         const body = try self.parse_stmt_ptr();
-        return try self.desugar_for_of(head, ident_name, pattern, iterable, body);
+        const body_suspends = self.suspend_count != suspends_before;
+        return try self.desugar_for_of(head, ident_name, pattern, iterable, body, body_suspends);
     }
 
     fn desugar_for_of(
@@ -1926,6 +1937,7 @@ const Parser = struct {
         pattern: ?*const ast.Pattern,
         iterable: *ast.Expr,
         body: *ast.Stmt,
+        body_suspends: bool,
     ) Error!ast.Stmt {
         var out: std.ArrayList(ast.Stmt) = .empty;
         const state = try self.synth_name();
@@ -1998,6 +2010,25 @@ const Parser = struct {
         try loop.append(self.arena, body.*);
         const loop_body = try self.arena.create(ast.Stmt);
         loop_body.* = .{ .block = .{ .stmts = loop.items, .scoped = true } };
+        // A throw out of the binding or the body closes the iterator, keeping that throw:
+        //   counter += 1; try { binding; body } catch (e') { iter_close_abrupt(state); throw e'; }
+        // A body that yields or awaits keeps the bare form: a try region cannot span a
+        // suspension yet (TryAcrossYield), so such a loop still skips the close on a throw.
+        if (!body_suspends) {
+            assert(loop.items.len >= 2); // the counter bump, then the binding and the body
+            const caught = try self.synth_name();
+            const guarded = try self.arena.alloc(ast.Stmt, 1);
+            guarded[0] = .{ .block = .{ .stmts = loop.items[1..], .scoped = true } };
+            const handler = try self.arena.alloc(ast.Stmt, 2);
+            handler[0] = .{ .expr = try self.new_expr(.{ .iter_close_abrupt = try self.mk_ident(state) }) };
+            handler[1] = .{ .throw_ = try self.mk_ident(caught) };
+            const t = try self.arena.create(ast.Stmt.Try);
+            t.* = .{ .block = guarded, .catch_binding = caught, .catch_block = handler };
+            const wrapped = try self.arena.alloc(ast.Stmt, 2);
+            wrapped[0] = loop.items[0];
+            wrapped[1] = .{ .try_ = t };
+            loop_body.* = .{ .block = .{ .stmts = wrapped, .scoped = true } };
+        }
         try out.append(self.arena, .{ .while_ = .{
             .cond = not_done,
             .body = loop_body,

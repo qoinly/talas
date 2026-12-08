@@ -1594,6 +1594,23 @@ pub fn for_of_close(host: *Host, state: Value) void {
     iterator_close(host, &iter) catch return;
 }
 
+/// IteratorClose with a throw completion for a for-of loop whose body threw: `state` is the
+/// loop's opened source. return() runs if there is one, and whatever its lookup or call throws
+/// (or a non-object answer) is dropped, so the body's throw is what propagates. Never stages.
+pub fn for_of_close_abrupt(host: *Host, state: Value) void {
+    assert(!host.pending_set);
+    defer host.drop_pending_error();
+    if (!state.is(.object)) return;
+    const obj = dstr_state_of(host, state) orelse return;
+    const iterator = obj.get_named(&host.heap.atoms, dstr_it_key);
+    const return_atom = host.heap.atoms.intern(host.heap.gpa, "return") catch return;
+    const ret = host.get_property(iterator, return_atom) catch return;
+    defer gc.drop(host.heap, ret);
+    if (!value.is_callable(ret, &host.heap.atoms)) return;
+    const result = host.call_with_this(ret, iterator, &.{}) catch return;
+    gc.drop(host.heap, result);
+}
+
 /// IteratorClose for a throw completion: the iterator's return() runs with the native channel
 /// clear, and whatever it throws is dropped, so the throw already staged is what propagates.
 pub fn iterator_close_abrupt(host: *Host, iter: *const IteratorRecord) void {

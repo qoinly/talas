@@ -745,6 +745,14 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .iter_close_abrupt => {
+                const state = self.pop();
+                defer gc.drop(self.heap, state);
+                abstract_ops.for_of_close_abrupt(self.host, state);
+                self.push(Value.undef);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .iter_close => {
                 const state = self.pop();
                 defer gc.drop(self.heap, state);

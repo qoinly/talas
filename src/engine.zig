@@ -7721,3 +7721,21 @@ test "an arrow called before super() in a derived constructor is the this TDZ Re
         \\console.log('Q', new Q().h());
     , &.{ "D tdz true", "D after true ax", "N tdz true", "N after ax ax", "K ax true", "R true", "Q p" });
 }
+
+test "a throw out of a for-of body or binding closes the iterator and keeps the body's throw" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var log = [], E = new Error('body'), R = new Error('ret');
+        \\function mk(name, ret) { var i = 0; var it = { next: function () { i = i + 1; return { value: i, done: i > 3 }; }, return: ret || function () { log.push('close ' + name); return {}; } }; var o = {}; o[Symbol.iterator] = function () { return it; }; return o; }
+        \\try { for (var x of mk('a')) { throw E; } } catch (e) { log.push('caught ' + (e === E)); }
+        \\try { for (var x of mk('b', function () { log.push('close b throws'); throw R; })) { throw E; } } catch (e) { log.push('kept body error ' + (e === E)); }
+        \\try { for (var x of mk('c', function () { return 1; })) { throw E; } } catch (e) { log.push('non-object ignored ' + (e === E)); }
+        \\try { for (var [p, q] of mk('d')) { } } catch (e) { log.push('destructure ' + (e instanceof TypeError)); }
+        \\for (var x of mk('e')) { try { throw E; } catch (e) { } } log.push('inner catch no close');
+        \\var cleaned = 0; function* g() { var i = 0; while (true) { i = i + 1; yield i; } }
+        \\var gi = g(); try { for (var v of gi) { if (v === 2) throw E; } } catch (e) { } log.push('gen done ' + gi.next().done);
+        \\try { for (var x of mk('f')) { for (var y of mk('g')) { throw E; } } } catch (e) { log.push('nested ' + (e === E)); }
+        \\console.log(log.join(' | '));
+        \\function* yields() { for (var x of [1, 2]) { yield x; } for (var [d = yield 'd'] of [[]]) {} } var ys = []; for (var y of yields()) ys.push(y); console.log(ys.join());
+    , &.{ "close a | caught true | close b throws | kept body error true | non-object ignored true | close d | destructure true | inner catch no close | gen done true | close g | close f | nested true", "1,2,d" });
+}

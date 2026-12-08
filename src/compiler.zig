@@ -253,6 +253,7 @@ const BoxScan = struct {
                 try self.walk_expr(at.index, d + 1);
             },
             .for_in_keys => |src| try self.walk_expr(src, d + 1),
+            .iter_close_abrupt => |src| try self.walk_expr(src, d + 1),
             .spread => |src| try self.walk_expr(src, d + 1),
             .super_call => |args| for (args) |a| try self.walk_expr(a, d + 1),
             .super_forward => |a| try self.walk_expr(a, d + 1),
@@ -936,6 +937,7 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         .iter_step => |at| (try references_arguments_expr(at.state, d + 1)) or
             (try references_arguments_expr(at.index, d + 1)),
         .for_in_keys => |src| references_arguments_expr(src, d + 1),
+        .iter_close_abrupt => |src| references_arguments_expr(src, d + 1),
         .spread => |src| references_arguments_expr(src, d + 1),
         .class_expr => false, // a class body is its own function scope
         .super_call => |args| blk: {
@@ -2510,6 +2512,10 @@ const Compiler = struct {
             .for_in_keys => |source| {
                 try self.compile_expr(source, depth + 1);
                 try self.emit(.for_in_keys, 0);
+            },
+            .iter_close_abrupt => |source| {
+                try self.compile_expr(source, depth + 1);
+                try self.emit(.iter_close_abrupt, 0);
             },
             // A destructuring assignment is lowered to a block at statement position; a residual
             // one (used as a nested sub-expression value) has no codegen.

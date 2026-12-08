@@ -75,6 +75,9 @@ pub const Expr = union(enum) {
     iter_step: *const StepAt,
     // Snapshot the enumerable string keys for a `for-in` source into a fresh array.
     for_in_keys: *Expr,
+    // A for-of body threw: close the opened source's iterator (IteratorClose with a throw
+    // completion - return() runs and whatever it throws is dropped). Yields undefined.
+    iter_close_abrupt: *Expr,
     // `...expr` inside an array literal: the element list splices the iterable
     // in place. Only the array-literal compiler consumes this node.
     spread: *Expr,

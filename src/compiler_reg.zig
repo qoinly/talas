@@ -1252,6 +1252,12 @@ const RegCompiler = struct {
                 try self.emit(.r_for_in_keys, dst, s, 0);
                 self.free_to(save);
             },
+            .iter_close_abrupt => |source| {
+                const save = self.free_reg;
+                const s = try self.operand_reg(source, null, depth + 1);
+                try self.emit(.r_iter_close_abrupt, dst, s, 0);
+                self.free_to(save);
+            },
             // A destructuring assignment is lowered to a block at statement position; a residual
             // one (a nested sub-expression value) has no codegen.
             .destructure_assign => return error.Unimplemented,
