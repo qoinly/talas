@@ -448,7 +448,7 @@ fn make_result_set(host: *Host) ?struct { obj: *Object, arr: *Array } {
 // Call the record's keys() and wrap the returned iterator for stepping. The
 // record fields stay owned by the caller.
 fn open_keys_iterator(host: *Host, other: Value, rec: *const SetLike) ?abstract_ops.IteratorRecord {
-    const it = host.call_with_this_preserve_throw(rec.keys, other, &.{}) catch return null;
+    const it = host.call_with_this(rec.keys, other, &.{}) catch return null;
     if (value.is_primitive(it)) {
         gc.drop(host.heap, it);
         host.throw_error(.type_error, "set-like keys did not return an iterator");
@@ -467,7 +467,7 @@ fn open_keys_iterator(host: *Host, other: Value, rec: *const SetLike) ?abstract_
 
 // True when other.has(element) is truthy; null when the call threw.
 fn setlike_has(host: *Host, other: Value, rec: *const SetLike, element: Value) ?bool {
-    const r = host.call_with_this_preserve_throw(rec.has, other, &.{element}) catch return null;
+    const r = host.call_with_this(rec.has, other, &.{element}) catch return null;
     defer gc.drop(host.heap, r);
     return r.is_truthy();
 }

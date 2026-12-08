@@ -1113,7 +1113,7 @@ fn append_replacer_call(
         } else ok = false;
     }
     const out: ?Value = if (ok)
-        host.call_with_this_preserve_throw(replacer, Value.undef, call_args[0..arg_count]) catch
+        host.call_with_this(replacer, Value.undef, call_args[0..arg_count]) catch
             null
     else
         null;

@@ -384,7 +384,7 @@ fn dispatch_pattern_method(
     const hook = pattern_hook(host, arg, which) catch return Value.undef;
     if (hook) |h| {
         defer gc.drop(host.heap, h);
-        const out = host.call_with_this_preserve_throw(h, arg, &.{this}) catch return Value.undef;
+        const out = host.call_with_this(h, arg, &.{this}) catch return Value.undef;
         return out;
     }
     const src = this_string(host, this) orelse return Value.undef;
@@ -863,7 +863,7 @@ fn delegate_to_hook(
     const h = hook orelse return null;
     defer gc.drop(host.heap, h);
     const call_args = [_]Value{ this, arg_at(args, 1) };
-    const out = host.call_with_this_preserve_throw(h, arg, &call_args) catch
+    const out = host.call_with_this(h, arg, &call_args) catch
         return error.Thrown;
     return out;
 }

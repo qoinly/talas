@@ -223,8 +223,7 @@ pub const Host = struct {
     /// is OWNED by the caller. An error (a thrown callback, OOM, a non-callable callee)
     /// propagates; the thrown value was already released at the call_value boundary.
     pub fn call_value(self: *Host, callee: Value, args: []const Value) !Value {
-        if (self.vm_reg) |vr| return vr.call_value(callee, args);
-        return self.vm.call_value(callee, args);
+        return self.call_with_this(callee, Value.undef, args);
     }
 
     /// The outcome of one generator resume, backend-neutral (both VMs declare the
@@ -251,25 +250,15 @@ pub const Host = struct {
 
     /// Like call_value, but binds an EXPLICIT `this` into the callee's frame (the
     /// Function.prototype.call/apply/bind re-entry) instead of undefined. `this_val` and `args`
-    /// are BORROWED (call_with_this dups what it keeps, exactly as call_value does); the returned
-    /// Value is OWNED by the caller. A thrown callee / OOM / non-callable callee propagates.
+    /// are BORROWED; the returned Value is OWNED by the caller. A throw out of the callee is staged
+    /// on the native channel with its value (see stage_thrown), so a native that stops at the
+    /// error and returns has the caller's dispatch rethrow it; an engine fault (OOM, depth, fuel)
+    /// propagates as the error alone.
     pub fn call_with_this(self: *Host, callee: Value, this_val: Value, args: []const Value) !Value {
-        if (self.vm_reg) |vr| return vr.call_with_this(callee, this_val, args);
-        return self.vm.call_with_this(callee, this_val, args);
-    }
-
-    /// Like call_with_this, but preserves a user-thrown value for native surfaces whose spec
-    /// operation must rethrow it (for example Reflect.construct running a script constructor).
-    pub fn call_with_this_preserve_throw(
-        self: *Host,
-        callee: Value,
-        this_val: Value,
-        args: []const Value,
-    ) !Value {
         const r = if (self.vm_reg) |vr|
-            vr.call_with_this_preserve_throw(callee, this_val, args)
+            vr.call_with_this(callee, this_val, args)
         else
-            self.vm.call_with_this_preserve_throw(callee, this_val, args);
+            self.vm.call_with_this(callee, this_val, args);
         if (r) |val| return val else |e| {
             self.stage_thrown(e);
             return e;
@@ -328,15 +317,23 @@ pub const Host = struct {
     /// swallows the Zig error while coercing an argument still re-raises the real value when it
     /// returns. Only a catchable throw is bridged; a determinism or OOM error stays fatal.
     fn stage_thrown(self: *Host, e: anyerror) void {
-        if (e != error.Thrown) return;
         if (!self.pending_error.is(.undef)) return; // a native throw is already staged; keep it
-        if (self.vm_reg) |vr| {
-            self.pending_error = vr.pending_exception;
-            vr.pending_exception = Value.undef;
-        } else {
-            self.pending_error = self.vm.pending_exception;
-            self.vm.pending_exception = Value.undef;
-        }
+        const msg = if (self.vm_reg) |vr| &vr.err_message else &self.vm.err_message;
+        const kind: ErrorKind = switch (e) {
+            error.Thrown => {
+                const pending = if (self.vm_reg) |vr| &vr.pending_exception else &self.vm.pending_exception;
+                assert(!pending.is(.undef));
+                self.pending_error = pending.*;
+                pending.* = Value.undef;
+                return;
+            },
+            error.TypeError, error.NotCallable => .type_error,
+            error.ReferenceError => .reference_error,
+            else => return,
+        };
+        // A semantic fault in the callee is the TypeError/ReferenceError a script would catch.
+        self.pending_error = self.make_error(kind, msg.* orelse kind.default_message()) orelse return;
+        msg.* = null;
     }
 };
 

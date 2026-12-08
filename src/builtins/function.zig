@@ -10,9 +10,8 @@
 //! {target, boundThis, boundArgs} in reserved own slots. Its slots are ordinary property
 //! values, so the GC object-children walk reclaims them with no new collector arm.
 //!
-//! A callback that THROWS surfaces as a call_with_this error; a Value-returning native cannot
-//! re-raise it in this subset (the thrown value was already released at the re-entry boundary),
-//! so call/apply/the bound dispatch return undefined - identical on both backends.
+//! A callee that THROWS leaves its value staged on the host's native-throw channel, so call/apply
+//! and the bound dispatch return and the caller's dispatch rethrows the real value.
 //!
 //! A bound function is callable but not constructable (`new boundF()` does not route to the
 //! target's construct path). It DOES carry the two derived own slots the spec mandates: a
@@ -360,8 +359,8 @@ test "Function.prototype call/apply/bind match the oracle on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
     // The explicit-this re-entry (call/apply), partial application (bind), the no-thisArg
-    // (this=undefined) and primitive-thisArg paths, a throwing bound target (swallowed to
-    // undefined, identical on both backends), and nested bind. Every case reduces to a number so
+    // (this=undefined) and primitive-thisArg paths, a throwing bound target (its value reaches
+    // the caller's catch), and nested bind. Every case reduces to a number so
     // the completion compares format-independently; each runs on BOTH backends byte-identically,
     // and the deinit leak oracle proves the re-entry + bound slots free cleanly.
     const f = "function f(a){return this.v+a} var o={v:10}; ";
@@ -377,10 +376,9 @@ test "Function.prototype call/apply/bind match the oracle on both backends" {
         .{ .src = "function h(){return this===undefined?1:0} h.call()", .want = 1 }, // no thisArg
         .{ .src = "function h(){return this===undefined?1:0} h.apply()", .want = 1 }, // apply none
         .{ .src = "function p(){return this} p.call(5)", .want = 5 }, // primitive thisArg
-        // A throwing bound target: the re-entry error is swallowed (a Value-returning native
-        // cannot re-raise it in this subset), so the call yields undefined on both backends.
-        .{ .src = "function bad(){throw 1} var b=bad.bind({});" ++
-            " typeof b()===\"undefined\"?1:0", .want = 1 },
+        // A throwing bound target: the thrown value reaches the caller's catch.
+        .{ .src = "function bad(){throw 7} var b=bad.bind({});" ++
+            " var r=0; try { b() } catch (e) { r=e } r", .want = 7 },
         // Nested bind: b1 fixes this=o and arg 1; b2 binds b1 (its thisArg ignored) adding arg 2,
         // so the call reaches f as f.call(o, 1) (f takes one param) -> 11.
         .{ .src = "function f(a){return this.v+a} var o={v:10};" ++

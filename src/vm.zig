@@ -1381,9 +1381,8 @@ pub const Vm = struct {
     // re-entry, the same contract to_primitive relies on, so no extra dup is needed here.
     fn accessor_get(self: *Vm, acc: *value.Accessor, receiver: Value) Error!Value {
         if (!value.is_callable(acc.get, &self.heap.atoms)) return Value.undef;
-        // preserve_throw: a getter that throws must propagate its value to the enclosing
-        // try/catch (the property read behaves as if IT threw), not be swallowed like a callback.
-        return self.call_with_this_impl(acc.get, receiver, &.{}, true);
+        // A getter that throws propagates its value: the property read behaves as if IT threw.
+        return self.call_with_this(acc.get, receiver, &.{});
     }
 
     // An accessor property WRITE: invoke `acc`'s setter with `receiver` as `this` and `v` as the
@@ -1391,8 +1390,7 @@ pub const Vm = struct {
     // the setter's return value is discarded. A re-entry that throws propagates.
     fn accessor_set(self: *Vm, acc: *value.Accessor, receiver: Value, v: Value) Error!void {
         if (!value.is_callable(acc.set, &self.heap.atoms)) return; // no setter: silent no-op
-        // preserve_throw: a setter that throws propagates its value to the enclosing try/catch.
-        const r = try self.call_with_this_impl(acc.set, receiver, &.{v}, true);
+        const r = try self.call_with_this(acc.set, receiver, &.{v});
         gc.drop(self.heap, r);
     }
 
@@ -2735,40 +2733,18 @@ pub const Vm = struct {
     }
 
     /// Like call_value, but enters the callee with an EXPLICIT `this` (this_val) bound into the
-    /// frame's this slot - the Function.prototype.call/apply/bind re-entry. It borrows callee +
-    /// this_val + args and dups what it keeps, exactly as call_value does; the result is OWNED.
-    /// A callable object (a bound function) is invoked with the OBJECT as `this` (so it reads its
-    /// own slots), this_val ignored; a native receives this_val as its `this`.
+    /// frame's this slot - the Function.prototype.call/apply/bind and callback re-entry. It borrows
+    /// callee + this_val + args and dups what it keeps, exactly as call_value does; the result is
+    /// OWNED. A callable object (a bound function) is invoked with the OBJECT as `this` (so it
+    /// reads its own slots), this_val ignored; a native receives this_val as its `this`. An
+    /// uncaught throw keeps its value: a closure's rides up in pending_exception, a native's is
+    /// drained from the host channel into it, so the caller (a dispatch loop, or the host bridging
+    /// it back onto the native channel) rethrows the real value.
     pub fn call_with_this(
         self: *Vm,
         callee: Value,
         this_val: Value,
         args: []const Value,
-    ) Error!Value {
-        return self.call_with_this_impl(callee, this_val, args, false);
-    }
-
-    pub fn call_with_this_preserve_throw(
-        self: *Vm,
-        callee: Value,
-        this_val: Value,
-        args: []const Value,
-    ) Error!Value {
-        return self.call_with_this_impl(callee, this_val, args, true);
-    }
-
-    // The re-entry shared by call_with_this and the ToPrimitive coercion. `preserve_throw`
-    // (comptime) selects how an uncaught throw surfaces: a callback re-entry (false) SWALLOWS it
-    // - a native callback that threw cannot re-raise in this subset, so the staged value is
-    // dropped and the boundary returns error.Thrown clean; a coercion re-entry (true) PRESERVES
-    // it - the thrown value rides up in pending_exception (a closure throw) or is drained from
-    // the host channel (a native throw), so the operator's dispatch loop catches the real value.
-    fn call_with_this_impl(
-        self: *Vm,
-        callee: Value,
-        this_val: Value,
-        args: []const Value,
-        comptime preserve_throw: bool,
     ) Error!Value {
         if (self.native_depth >= limits.call_depth_max) return error.CallDepthExceeded;
         self.native_depth += 1;
@@ -2779,15 +2755,12 @@ pub const Vm = struct {
                 const r = callee.as_native()(ctx, this_val, args);
                 if (!self.host.pending_error.is(.undef)) {
                     gc.drop(self.heap, r);
-                    return if (preserve_throw) self.raise_pending() else error.Thrown;
+                    return self.raise_pending();
                 }
                 return r;
             },
             .closure => {
                 const clo = callee.as(Closure);
-                // A generator/async callee cannot bind an explicit this through a direct frame
-                // entry (it would have to return an iterator/promise); reject it cleanly.
-                if (clo.proto.is_async or clo.proto.is_generator) return error.NotCallable;
                 assert(args.len <= limits.call_args_max);
                 const base_fp = self.fp;
                 const base_sp = self.sp;
@@ -2797,8 +2770,9 @@ pub const Vm = struct {
                     owned[i] = a;
                 }
                 gc.dup(Value.ref(clo));
-                gc.dup(this_val); // the frame's this slot owns its own ref
                 const cv = owned[0..args.len];
+                if (clo.proto.is_async or clo.proto.is_generator) return self.call_suspendable(clo, cv);
+                gc.dup(this_val); // the frame's this slot owns its own ref
                 self.enter_closure(Value.ref(clo), cv, this_val, false) catch |err| {
                     self.drop_slice(cv);
                     gc.drop(self.heap, Value.ref(clo));
@@ -2806,9 +2780,6 @@ pub const Vm = struct {
                     return err;
                 };
                 self.run_until(base_fp) catch |err| {
-                    // A coercion re-entry KEEPS pending_exception so the operator's handler stack
-                    // catches the user's thrown value; a callback re-entry drops it (swallowed).
-                    if (!preserve_throw) self.drop_pending_exception();
                     while (self.sp > base_sp) gc.drop(self.heap, self.pop());
                     while (self.fp > base_fp) self.pop_frame();
                     return err;
@@ -2825,12 +2796,31 @@ pub const Vm = struct {
                 const r = handler(ctx, callee, args); // the object is its own this (reads slots)
                 if (!self.host.pending_error.is(.undef)) {
                     gc.drop(self.heap, r);
-                    return if (preserve_throw) self.raise_pending() else error.Thrown;
+                    return self.raise_pending();
                 }
                 return r;
             },
             else => return error.NotCallable,
         }
+    }
+
+    // A generator or async callee re-entered from a native (a callback, call/apply): started
+    // exactly as a script call starts it, its iterator or promise the result. As with a method
+    // call, `this` doesn't ride into the suspendable frame. CONSUMES the clo ref and `args`.
+    fn call_suspendable(self: *Vm, clo: *Closure, args: []const Value) Error!Value {
+        assert(clo.proto.is_async or clo.proto.is_generator);
+        assert(args.len <= limits.call_args_max);
+        if (clo.proto.is_async) {
+            const base_sp = self.sp;
+            try self.call_async(clo, args);
+            assert(self.sp == base_sp + 1);
+            return self.pop();
+        }
+        const coro = self.create_coroutine(clo, args) catch |err| {
+            gc.drop(self.heap, Value.ref(clo));
+            return err;
+        };
+        return Value.ref(coro);
     }
 
     // ECMAScript OrdinaryToPrimitive: coerce `v` to a primitive, invoking the object's user
@@ -2852,7 +2842,7 @@ pub const Vm = struct {
             const method = try self.get_property(v, key);
             defer gc.drop(self.heap, method);
             if (!value.is_callable(method, &self.heap.atoms)) continue;
-            const r = try self.call_with_this_impl(method, v, &.{}, true);
+            const r = try self.call_with_this(method, v, &.{});
             if (value.is_primitive(r)) return r; // owned
             gc.drop(self.heap, r); // an object result: try the next method
         }

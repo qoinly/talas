@@ -1253,9 +1253,9 @@ pub const Engine = struct {
         // abandoned channel leaks nothing. A no-op on success and on the stack path (run_job
         // already drains it).
         defer host.drop_pending_error();
-        // The reaction handler (a closure or native) runs on the build's backend: the register
-        // VM drives it through call_value (a 1-arg re-entry, the register analog of run_job),
-        // the stack VM through run_job. A COMPTIME branch, so only the selected VM links.
+        // The reaction handler (a closure or native) runs on the build's backend through the
+        // host's callback re-entry. A handler that throws rejects the promise its `then` made;
+        // only an engine fault ends the run. A COMPTIME branch, so only the selected VM links.
         const outcome = if (build_options.register_vm) outcome: {
             var vr = vm_reg.VmReg{
                 .heap = &self.heap,
@@ -1268,9 +1268,9 @@ pub const Engine = struct {
             };
             host.vm_reg = &vr;
             defer self.tick_fuel = vr.fuel;
-            break :outcome vr.call_value(j.handler, &.{j.argument}) catch |err| {
+            break :outcome host.call_value(j.handler, &.{j.argument}) catch |err| {
+                if (!host.pending_error.is(.undef)) return self.handler_threw(&host, j);
                 self.err_message = vr.err_message orelse error_what_reg(err);
-                if (err == error.Unimplemented) return error.NotCallable;
                 return @as(RunError, @errorCast(err));
             };
         } else outcome: {
@@ -1285,15 +1285,27 @@ pub const Engine = struct {
                 .frames = undefined,
             };
             defer self.tick_fuel = vm.fuel;
-            break :outcome vm.run_job(j.handler, j.argument) catch |err| {
+            host.vm = &vm;
+            break :outcome host.call_value(j.handler, &.{j.argument}) catch |err| {
+                if (!host.pending_error.is(.undef)) return self.handler_threw(&host, j);
                 self.err_message = vm.err_message orelse error_what(err);
-                return err;
+                return @as(RunError, @errorCast(err));
             };
         };
         defer gc.drop(&self.heap, outcome);
         // A finalizer job has no chained promise (result == null): run the
         // callback for its effect and discard the outcome.
         if (j.result) |rp| try job.resolve(&self.heap, &self.jobs, rp, outcome);
+    }
+
+    // A reaction handler threw: its value, staged on the host channel, rejects the promise the
+    // `then` made (a finalizer job has none, and the value is dropped).
+    fn handler_threw(self: *Engine, host: *Host, j: job.Job) RunError!void {
+        const reason = host.pending_error;
+        assert(!reason.is(.undef));
+        host.pending_error = Value.undef;
+        defer gc.drop(&self.heap, reason);
+        if (j.result) |rp| try job.reject(&self.heap, &self.jobs, rp, reason);
     }
 
     // Resumes an async coroutine when an awaited promise fulfills, settling its
@@ -4138,9 +4150,9 @@ test "register backend: the Array builtin matches the stack oracle and leaks not
         "[1,2,3].every((x)=>x>0)", // -> true
         "[1,2,3].find((x)=>x>1)", // -> 2
         "[1,2,3].findIndex((x)=>x>1)", // -> 1
-        // A callback that THROWS: map catches the call_value error, releases the partial
-        // result array, and completes with undefined - identical on both backends, leak-clean.
-        "[1,2,3].map((x)=>{throw 7;})", // -> undefined
+        // A callback that THROWS: map releases the partial result array and the thrown value
+        // reaches the script's catch - identical on both backends, leak-clean.
+        "var r=0; try { [1,2,3].map((x)=>{throw 7;}); } catch (e) { r=e; } r", // -> 7
         // A callback that FREES the found/kept element's last array slot mid-iteration:
         // find/filter own a ref across the callback, so the returned element survives the
         // drop instead of dangling (the use-after-free guard).
@@ -7416,4 +7428,117 @@ test "a native throws a catchable error through the facade" {
     try eng.define_native("boom", &native_marshal_throw);
     try eng.run("var s = 'no'; try { boom(); } catch (e) { s = e.name; } s");
     try std.testing.expectEqualStrings("TypeError", eng.completion().as(value.String).bytes);
+}
+
+// Runs `src` (then its jobs) on both backends and checks the console lines.
+fn expect_logged(ta: std.mem.Allocator, src: []const u8, want: []const []const u8) !void {
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            try e.run_pending_jobs();
+            std.testing.expectEqual(want.len, e.console.items.len) catch |err| {
+                std.debug.print("console length on ({s}): {s}\n", .{ if (reg) "register" else "stack", src });
+                return err;
+            };
+            for (want, e.console.items) |w, g| std.testing.expectEqualStrings(w, g) catch |err| {
+                std.debug.print("console on ({s}): {s}\n", .{ if (reg) "register" else "stack", src });
+                return err;
+            };
+        }
+    }
+}
+
+// The shared prologue of the callback cases: `t(name, fn)` logs "name ok" only when fn throws the
+// very object `boom` throws, and `f` is the throwing callback.
+const callback_prologue =
+    \\var E = new Error('boom');
+    \\function f() { throw E; }
+    \\function t(name, fn) { try { fn(); console.log(name + ' no throw'); } catch (e) { console.log(name + (e === E ? ' ok' : ' other')); } }
+    \\
+;
+
+test "a throw out of a callback reaches the script's catch with its value, from every built-in that calls back" {
+    const ta = std.testing.allocator;
+    const cases = [_]struct { name: []const u8, call: []const u8 }{
+        .{ .name = "apply", .call = "f.apply(null, [])" },
+        .{ .name = "call", .call = "f.call(null)" },
+        .{ .name = "apply.call", .call = "Function.prototype.apply.call(f, null, [])" },
+        .{ .name = "bind", .call = "f.bind(null)()" },
+        .{ .name = "Reflect.apply", .call = "Reflect.apply(f, null, [])" },
+        .{ .name = "forEach", .call = "[1].forEach(f)" },
+        .{ .name = "map", .call = "[1].map(f)" },
+        .{ .name = "filter", .call = "[1].filter(f)" },
+        .{ .name = "reduce", .call = "[1, 2].reduce(f)" },
+        .{ .name = "reduceRight", .call = "[1, 2].reduceRight(f)" },
+        .{ .name = "some", .call = "[1].some(f)" },
+        .{ .name = "every", .call = "[1].every(f)" },
+        .{ .name = "find", .call = "[1].find(f)" },
+        .{ .name = "findIndex", .call = "[1].findIndex(f)" },
+        .{ .name = "findLast", .call = "[1].findLast(f)" },
+        .{ .name = "findLastIndex", .call = "[1].findLastIndex(f)" },
+        .{ .name = "flatMap", .call = "[1].flatMap(f)" },
+        .{ .name = "sort", .call = "[2, 1].sort(f)" },
+        .{ .name = "Array.from", .call = "Array.from([1], f)" },
+        .{ .name = "Map.forEach", .call = "new Map([[1, 1]]).forEach(f)" },
+        .{ .name = "Set.forEach", .call = "new Set([1]).forEach(f)" },
+        .{ .name = "replace", .call = "'a'.replace(/a/, f)" },
+        .{ .name = "getter", .call = "Object.defineProperty({}, 'x', { get: f }).x" },
+        .{ .name = "valueOf", .call = "({ valueOf: f }) + 1" },
+        .{ .name = "nested", .call = "[1].forEach(function () { [2].map(f); })" },
+    };
+    inline for (cases) |c| {
+        const src = callback_prologue ++ "t('" ++ c.name ++ "', function () { " ++ c.call ++ "; });";
+        try expect_logged(ta, src, &.{c.name ++ " ok"});
+    }
+}
+
+test "a callback's runtime fault is the TypeError a script catches, and a callback's own catch keeps it" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var r = [];
+        \\try { [1].forEach(function () { null.x; }); } catch (e) { r.push(e instanceof TypeError); }
+        \\try { (function () { undefined(); }).apply(null, []); } catch (e) { r.push(e instanceof TypeError); }
+        \\r.push([1, 2].map(function (x) { try { throw x; } catch (e) { return e * 10; } }).join(','));
+        \\var after = 0; try { [1].forEach(function () { throw 1; }); } catch (e) {} [1, 2].forEach(function (x) { after += x; });
+        \\r.push(after);
+        \\console.log(r.join(' '));
+    , &.{"true true 10,20 3"});
+}
+
+test "a throw in a promise reaction or executor rejects its promise with the value" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var E = new Error('boom');
+        \\Promise.resolve(1).then(function () { throw E; }).then(function () { console.log('no'); }, function (e) { console.log('then', e === E); });
+        \\new Promise(function () { throw E; }).catch(function (e) { console.log('executor', e === E); });
+        \\Promise.reject(1).catch(function () { null.x; }).catch(function (e) { console.log('catch', e instanceof TypeError); });
+    , &.{ "executor true", "then true", "catch true" }); // the spec's microtask order
+}
+
+test "an async or generator callback starts as a script call would start it" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var ran = [];
+        \\[1, 2].forEach(async function (x) { ran.push(x); });
+        \\var ps = [3].map(async function (x) { return x * 2; });
+        \\ps[0].then(function (v) { console.log('async map', v); });
+        \\[1].forEach(async function () { throw new Error('later'); });
+        \\var gens = [1].map(function* (x) { yield x + 1; });
+        \\console.log('gen', gens[0].next().value);
+        \\(async function () { return 5; }).call(null).then(function (v) { console.log('call', v); });
+        \\console.log('ran', ran.join(','));
+    , &.{ "gen 2", "ran 1,2", "async map 6", "call 5" });
+}
+
+test "an iterator closed by a throw keeps the first throw, and its return() runs clean" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var closed = 0;
+        \\function it(ret) { var o = {}; o[Symbol.iterator] = function () { return { next: function () { return { value: 1, done: false }; }, return: ret }; }; return o; }
+        \\try { Array.from(it(function () { closed++; throw new Error('second'); }), function () { throw new Error('first'); }); } catch (e) { console.log(e.message, closed); }
+        \\try { Array.from(it(function () { closed++; try { [1].map(function (x) { return x; }); } catch (e) { console.log('leaked', e.message); } return {}; }), function () { throw new Error('again'); }); } catch (e) { console.log(e.message, closed); }
+    , &.{ "first 1", "again 2" });
 }

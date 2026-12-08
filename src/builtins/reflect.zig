@@ -396,7 +396,7 @@ fn construct_closure(host: *Host, target: Value, new_target: Value, argv: []cons
         };
     }
     const this_val = Value.ref(obj);
-    const result = host.call_with_this_preserve_throw(target, this_val, argv) catch {
+    const result = host.call_with_this(target, this_val, argv) catch {
         gc.drop(host.heap, this_val);
         return Value.undef;
     };

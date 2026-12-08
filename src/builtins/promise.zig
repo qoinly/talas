@@ -137,9 +137,8 @@ fn promise_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     if (host.call_value(executor, &exec_args)) |r| {
         gc.drop(heap, r); // the executor's return value is ignored
     } else |_| {
-        // The executor threw. A native throw left its (owned) Error in the host channel; recover
-        // it and reject with it. A closure throw was swallowed at the call_value boundary (the
-        // host channel is clear), so reject with undefined - the documented value divergence.
+        // The executor threw: its value is staged in the host channel; reject with it. The channel
+        // is clear only on an engine fault, and then the reason is undefined.
         const reason = take_pending_error(host);
         job.reject(heap, host.jobs, p, reason) catch {};
         gc.drop(heap, reason);
@@ -149,8 +148,8 @@ fn promise_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(p);
 }
 
-// Take ownership of any Error staged in the host's native-throw channel, clearing it; undefined
-// when the channel is clear (a swallowed closure throw, or no throw at all).
+// Take ownership of any value staged in the host's native-throw channel, clearing it; undefined
+// when the channel is clear.
 fn take_pending_error(host: *Host) Value {
     const v = host.pending_error;
     host.pending_error = Value.undef;
@@ -578,14 +577,12 @@ test "Promise: settlement, chaining, and combinators drain to the right values o
 
 test "Promise: a throw escaping the executor rejects instead of propagating at new" {
     const ta = std.testing.allocator;
-    // The `new` must NOT throw - it returns a rejected promise the catch observes. The thrown
-    // value of a CLOSURE throw is swallowed by the call_value boundary (the documented value
-    // divergence), so the rejection reason is undefined; the BEHAVIOR (rejected, not propagated)
-    // is what this pins, on both backends.
+    // The `new` must NOT throw - it returns a rejected promise the catch observes, its reason
+    // the thrown value, on both backends.
     try expect_drain(
         ta,
-        "new Promise(function(){ throw 9; }).catch(function(e){ console.log(typeof e); });",
-        &.{"undefined"},
+        "new Promise(function(){ throw 9; }).catch(function(e){ console.log(typeof e, e); });",
+        &.{"number 9"},
     );
 }
 

@@ -608,7 +608,7 @@ fn copy_enumerable_slots(
             if (getter.is(.undef)) {
                 v = Value.undef;
             } else {
-                v = host.call_with_this_preserve_throw(getter, receiver, &.{}) catch return;
+                v = host.call_with_this(getter, receiver, &.{}) catch return;
             }
         } else {
             v = src.slots[sf.slot];
@@ -805,7 +805,7 @@ fn dispatch_setter(host: *Host, slot: Value, receiver: Value, v: Value) void {
     assert(slot.is(.accessor));
     const setter = slot.as(value.Accessor).set;
     if (setter.is(.undef)) return;
-    const r = host.call_with_this_preserve_throw(setter, receiver, &.{v}) catch return;
+    const r = host.call_with_this(setter, receiver, &.{v}) catch return;
     gc.drop(host.heap, r);
 }
 
@@ -1377,7 +1377,7 @@ pub fn delegate_step(host: *Host, state: Value) Value {
     }
     const it = obj.get_named(atoms, dstr_it_key);
     const next = obj.get_named(atoms, dstr_next_key);
-    const result = host.call_with_this_preserve_throw(next, it, &.{}) catch {
+    const result = host.call_with_this(next, it, &.{}) catch {
         if (host.pending_error.is(.undef)) {
             host.throw_error(.type_error, "iterator next is not callable");
         }
@@ -1408,7 +1408,7 @@ fn dstr_step(host: *Host, obj: *value.Object) ?Value {
     if (obj.get_named(atoms, dstr_done_key).is_truthy()) return Value.undef;
     const it = obj.get_named(atoms, dstr_it_key);
     const next = obj.get_named(atoms, dstr_next_key);
-    const result = host.call_with_this_preserve_throw(next, it, &.{}) catch {
+    const result = host.call_with_this(next, it, &.{}) catch {
         if (host.pending_error.is(.undef)) {
             host.throw_error(.type_error, "iterator next is not callable");
         }
@@ -1532,7 +1532,15 @@ pub fn iterator_close(host: *Host, iter: *const IteratorRecord) !void {
     }
 }
 
+/// IteratorClose for a throw completion: the iterator's return() runs with the native channel
+/// clear, and whatever it throws is dropped, so the throw already staged is what propagates.
 pub fn iterator_close_abrupt(host: *Host, iter: *const IteratorRecord) void {
+    const staged = host.pending_error;
+    host.pending_error = Value.undef;
+    defer {
+        host.drop_pending_error();
+        host.pending_error = staged;
+    }
     const return_atom = host.heap.atoms.intern(host.heap.gpa, "return") catch return;
     const ret = host.get_property(iter.iterator, return_atom) catch return;
     defer gc.drop(host.heap, ret);
