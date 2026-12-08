@@ -283,6 +283,14 @@ const RegCompiler = struct {
     // params ride saved_locals, every other live register (body vars and temps) saved_stack -
     // so a yield/await emits b = (free_reg - param_count). Set when params are declared.
     param_count: u32 = 0,
+    // Params (and a captured arguments binding) celled at function entry by box_params_prologue.
+    entry_cells: u32 = 0,
+    // A default, pattern or rest parameter: the body's vars live apart from the parameters, so
+    // they stay invisible until their line (a default's closure must not see them) and a `var`
+    // naming a parameter makes a binding of its own.
+    param_exprs: bool = false,
+    // The body vars hidden while the parameter prologue compiles (see prereserve_var).
+    hidden_vars: std.ArrayList(u32) = .empty,
     // Nesting depth of try BLOCKS currently being compiled (not catch/finally bodies). A
     // yield/await inside an open try region is rejected: the coroutine save/restore does not
     // carry the handler stack, so an fp-keyed handler cannot span a suspension.
@@ -768,9 +776,12 @@ const RegCompiler = struct {
         // Dedup: a name already reserved (an earlier var, or a param) keeps its one slot.
         if (self.find_local_any(decl.name) != null) return;
         // A var is the function's binding from its start (a closure made before its line
-        // captures it); a let/const stays invisible until its line.
-        const visible = decl.is_var and (self.enclosing != null or self.top_level_locals);
+        // captures it) - behind a parameter prologue, from the prologue's end (show_hidden_vars);
+        // a let/const stays invisible until its line.
+        const in_fn_var = decl.is_var and self.enclosing != null and !decl.is_synthetic;
+        const visible = decl.is_var and if (self.enclosing != null) !self.param_exprs else self.top_level_locals;
         const slot = try self.declare_local(decl.name, decl.is_const, visible);
+        if (in_fn_var and self.param_exprs) try self.hidden_vars.append(self.arena, slot);
         const r = try self.reserve_reg();
         assert(r == slot); // a pinned local's declare index IS its register
         try self.init_hoist_cell(slot);
@@ -781,9 +792,17 @@ const RegCompiler = struct {
         }
     }
 
-    // A boxed `var` of a function: celled at entry, written through at its line.
+    // A boxed body `var` of a function (not a param or arguments slot, which box_params_prologue
+    // cells): celled at entry, written through at its line.
     fn is_entry_celled_var(self: *const RegCompiler, slot: u32, decl: ast.Stmt.VarDecl) bool {
-        return self.enclosing != null and decl.is_var and !decl.is_synthetic and self.local_boxed.items[slot];
+        return self.enclosing != null and slot >= self.entry_cells and decl.is_var and !decl.is_synthetic and
+            self.local_boxed.items[slot];
+    }
+
+    // The parameter prologue has compiled: the body vars it must not see become visible.
+    fn show_hidden_vars(self: *RegCompiler) void {
+        for (self.hidden_vars.items) |slot| self.local_visible.items[slot] = true;
+        self.hidden_vars.clearRetainingCapacity();
     }
 
     // Birth the entry cell of a hoist-shared slot, before hoist_fn_decls builds any closure:
@@ -2006,6 +2025,7 @@ const RegCompiler = struct {
             .expr => |e| try box_pass.analyze_boxed(self.arena, arrow.params, &.{}, e),
             .block => |stmts| try box_pass.analyze_boxed(self.arena, arrow.params, stmts, null),
         };
+        sub.param_exprs = arrow.param_exprs;
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
         // Params are pinned low VISIBLE registers; free_reg == reg_count == param_count now.
@@ -2026,7 +2046,10 @@ const RegCompiler = struct {
                 sub.in_hoist = true; // hoist-time captures may bind still-invisible slots
                 try sub.hoist_fn_decls(stmts, depth + 1); // build hoisted closures into their slots
                 sub.in_hoist = false;
-                for (stmts) |stmt| try sub.compile_stmt(stmt, depth + 1);
+                for (stmts, 0..) |stmt, i| {
+                    if (i == arrow.prologue_len) sub.show_hidden_vars();
+                    try sub.compile_stmt(stmt, depth + 1);
+                }
                 // Falling off the end returns undefined.
                 sub.stmt_reset();
                 const t = try sub.reserve_reg();
@@ -2076,6 +2099,7 @@ const RegCompiler = struct {
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
         const boxing = try box_pass.analyze_boxed(self.arena, func.params, func.body, null);
+        sub.param_exprs = func.param_exprs;
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
         for (func.params) |param| {
@@ -2089,12 +2113,18 @@ const RegCompiler = struct {
         else
             std.math.maxInt(u32);
         if (arguments_slot != std.math.maxInt(u32)) _ = try sub.reserve_reg();
-        try sub.box_params_prologue(@intCast(func.params.len)); // box captured params at entry
+        // Box captured params - and a captured arguments binding, the slot right after them - at
+        // entry; a `var` line naming one then writes through that cell.
+        const entry_slots = func.params.len + @intFromBool(arguments_slot != std.math.maxInt(u32));
+        try sub.box_params_prologue(@intCast(entry_slots));
         try sub.prescan_vars(func.body, depth + 1); // pin every body var + fn slot above temps
         sub.in_hoist = true; // hoist-time captures may bind still-invisible slots
         try sub.hoist_fn_decls(func.body, depth + 1); // build hoisted closures into their slots
         sub.in_hoist = false;
-        for (func.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
+        for (func.body, 0..) |stmt, i| {
+            if (i == func.prologue_len) sub.show_hidden_vars();
+            try sub.compile_stmt(stmt, depth + 1);
+        }
         // Falling off the end returns undefined.
         sub.stmt_reset();
         const t = try sub.reserve_reg();
@@ -2263,6 +2293,7 @@ const RegCompiler = struct {
     // at frame entry (params arrive as plain values), BEFORE the body or any closure that
     // captures them. A non-param boxed local is boxed at its declaration (r_init_cell) instead.
     fn box_params_prologue(self: *RegCompiler, param_count: u32) Error!void {
+        self.entry_cells = param_count;
         var i: u32 = 0;
         while (i < param_count) : (i += 1) {
             if (self.local_boxed.items[i]) try self.emit(.r_make_cell, i, 0, 0);
@@ -2741,7 +2772,7 @@ const RegCompiler = struct {
         // (the slot starts undefined). A boxed var keeps its store, which makes its shared cell -
         // unless it is a parameter, whose cell the entry prologue already made.
         if (decl.value == null and decl.is_var and
-            (!self.local_boxed.items[slot] or slot < self.param_count or self.is_entry_celled_var(slot, decl)))
+            (!self.local_boxed.items[slot] or slot < self.entry_cells or self.is_entry_celled_var(slot, decl)))
         {
             // Redeclaring a const binding stays the early error it is with an initializer.
             if (self.local_const.items[slot] and self.local_visible.items[slot]) {
@@ -2766,7 +2797,8 @@ const RegCompiler = struct {
             // would sever the captures a hoisted declaration took at entry); any other boxed
             // var re-cells so a loop re-entry gets a fresh binding.
             const module_root = self.module_env and self.enclosing == null;
-            const through = module_root or self.is_hoist_name(decl.name) or self.is_entry_celled_var(slot, decl);
+            const through = module_root or self.is_hoist_name(decl.name) or
+                self.is_entry_celled_var(slot, decl) or (slot < self.entry_cells and !self.param_exprs);
             try self.emit(if (through) .r_store_cell else .r_init_cell, slot, t, 0);
             self.free_to(save);
         } else if (decl.value) |expr| {

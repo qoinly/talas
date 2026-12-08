@@ -8692,5 +8692,14 @@ test "a var declared in a nested block is the function's binding on both backend
         \\console.log(c(), b(), d(), e(), arrow(), cap(), boxed());
         \\function early() { var get = function () { return n; }; { var n = 1; } n = n + 1; return get(); }
         \\console.log(early());
-    , &.{ "5 3:3 yz undefined q 1 2", "2" });
+        \\var x = 'outside', probe;
+        \\function split(_ = probe = function () { return x; }) { { var x = 'inside'; } return probe() + ':' + x; }
+        \\function capArgs(h = () => arguments) { var arguments; var same = h() === arguments; arguments = 0; return same + ':' + typeof h(); }
+        \\function plain() { var arguments; return typeof arguments + arguments.length; }
+        \\console.log(split(), capArgs(), plain(1, 2));
+        \\function before(a = 1) { var get = function () { return y; }; { var y; y = a + 2; } return get(); }
+        \\var z = 'out';
+        \\class C { f = 1; constructor(a = () => z) { { var z = 'in'; } this.r = a() + ':' + z; } }
+        \\console.log(before(), new C().r);
+    , &.{ "5 3:3 yz undefined q 1 2", "2", "outside:inside true:number object2", "3 out:in" });
 }

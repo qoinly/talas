@@ -212,7 +212,16 @@ pub const Expr = union(enum) {
     // An arrow returns its expression body (`(x) => e`), or - for a block body
     // (`(x) => { ... }`) - via an explicit `return` or undefined off the end.
     // is_async: an `async` arrow, a coroutine like an async function (with the arrow's this).
-    pub const Arrow = struct { params: []const []const u8, body: Body, is_async: bool = false };
+    // param_exprs: a default, pattern or rest parameter lowered into a body prologue - the body's
+    // vars then live apart from the parameters (closures in a default don't see them).
+    // prologue_len counts the body's leading statements that prologue is.
+    pub const Arrow = struct {
+        params: []const []const u8,
+        body: Body,
+        is_async: bool = false,
+        param_exprs: bool = false,
+        prologue_len: u32 = 0,
+    };
     pub const Body = union(enum) { expr: *Expr, block: []const Stmt };
     // Any `function` form. A PLAIN function (neither flag) is a named or anonymous
     // block-body arrow: same closure/capture machinery, plus an optional self-name and
@@ -229,6 +238,9 @@ pub const Expr = union(enum) {
         // A derived-class constructor: `this` starts locked (TDZ) until its
         // super() call returns.
         is_derived_ctor: bool = false,
+        // A default, pattern or rest parameter was lowered into a body prologue (see Arrow).
+        param_exprs: bool = false,
+        prologue_len: u32 = 0,
     };
     pub const Assign = struct { name: []const u8, value: *Expr };
     pub const Unary = struct { op: UnaryOp, operand: *Expr };

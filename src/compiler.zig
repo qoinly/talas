@@ -1141,6 +1141,10 @@ const Compiler = struct {
     // The parameter slots [0, param_slots) of the function being compiled (a boxed one's cell
     // is made at entry by box_params_prologue).
     param_slots: u32 = 0,
+    // A default, pattern or rest parameter: the body's vars live apart from the parameters, so
+    // they are not hoisted to the top (a default's closure must not see them) and a `var` naming
+    // a parameter makes a binding of its own.
+    param_exprs: bool = false,
     // The boxed vars predeclare_vars hoisted to the function's top: celled at entry.
     predeclared_boxed: std.ArrayList(u32) = .empty,
     // The for-of loops of this function being compiled, outermost first.
@@ -1382,6 +1386,23 @@ const Compiler = struct {
             .import_decl, .export_decl => return error.Unimplemented,
             .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
         }
+    }
+
+    // Hoist a function body's vars (predeclare_vars) and return their slot range. Behind a
+    // parameter prologue (its first prologue_len statements) they stay invisible while it compiles
+    // - a closure in a default must not see them - until show_locals at the prologue's end.
+    fn predeclare_body_vars(self: *Compiler, body: []const ast.Stmt, prologue_len: u32, depth: u32) Error![2]u32 {
+        const start: u32 = @intCast(self.locals.items.len);
+        try self.predeclare_vars(body, depth);
+        const end: u32 = @intCast(self.locals.items.len);
+        if (prologue_len > 0) for (self.local_visible.items[start..end]) |*v| {
+            v.* = false;
+        };
+        return .{ start, end };
+    }
+
+    fn show_locals(self: *Compiler, range: [2]u32) void {
+        for (self.local_visible.items[range[0]..range[1]]) |*v| v.* = true;
     }
 
     // Make the entry cell of each boxed var predeclare_vars hoisted (as a boxed param's is).
@@ -1668,7 +1689,8 @@ const Compiler = struct {
                     // entry); any other boxed var re-cells so a loop re-entry gets a
                     // fresh binding.
                     if (self.local_boxed.items[slot]) {
-                        const through = module_root or self.is_hoist_name(decl.name) or self.is_predeclared_boxed(slot);
+                        const through = module_root or self.is_hoist_name(decl.name) or
+                            self.is_predeclared_boxed(slot) or (slot < self.param_slots and !self.param_exprs);
                         try self.emit(if (through) .store_cell else .init_cell, slot);
                     } else {
                         try self.emit(.store_local, slot);
@@ -2871,18 +2893,22 @@ const Compiler = struct {
         };
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
+        sub.param_exprs = arrow.param_exprs;
         for (arrow.params) |param| _ = try sub.declare_local(param, false);
         try sub.box_params_prologue(@intCast(arrow.params.len)); // box captured params at entry
         switch (arrow.body) {
             .expr => |e| try sub.compile_expr(e, depth + 1),
             .block => |stmts| {
                 try sub.hoist_shared_prologue(); // birth hoist-shared cells before any closure
-                try sub.predeclare_vars(stmts, depth + 1); // a block's var is the function's binding
+                const body_vars = try sub.predeclare_body_vars(stmts, arrow.prologue_len, depth + 1);
                 try sub.box_predeclared();
                 sub.in_hoist = true; // hoist-time captures may bind still-invisible slots
                 try sub.hoist_fn_decls(stmts, depth + 1); // bind hoisted declarations first
                 sub.in_hoist = false;
-                for (stmts) |stmt| try sub.compile_stmt(stmt, depth + 1);
+                for (stmts, 0..) |stmt, i| {
+                    if (i == arrow.prologue_len) sub.show_locals(body_vars);
+                    try sub.compile_stmt(stmt, depth + 1);
+                }
                 try sub.emit(.push_undef, 0); // falling off the end returns undefined
             },
         }
@@ -2928,6 +2954,7 @@ const Compiler = struct {
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
         const boxing = try analyze_boxed(self.arena, func.params, func.body, null);
+        sub.param_exprs = func.param_exprs;
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
         for (func.params) |param| _ = try sub.declare_local(param, false);
@@ -2937,14 +2964,20 @@ const Compiler = struct {
             try sub.declare_local("arguments", false)
         else
             std.math.maxInt(u32);
-        try sub.box_params_prologue(@intCast(func.params.len)); // box captured params at entry
+        // Box captured params - and a captured arguments binding, the slot right after them - at
+        // entry; a `var` line naming one then writes through that cell.
+        const entry_slots = func.params.len + @intFromBool(arguments_slot != std.math.maxInt(u32));
+        try sub.box_params_prologue(@intCast(entry_slots));
         try sub.hoist_shared_prologue(); // birth hoist-shared cells before any closure builds
-        try sub.predeclare_vars(func.body, depth + 1); // a block's var is the function's binding
+        const body_vars = try sub.predeclare_body_vars(func.body, func.prologue_len, depth + 1);
         try sub.box_predeclared();
         sub.in_hoist = true; // hoist-time captures may bind still-invisible slots
         try sub.hoist_fn_decls(func.body, depth + 1); // bind hoisted declarations first
         sub.in_hoist = false;
-        for (func.body) |stmt| try sub.compile_stmt(stmt, depth + 1);
+        for (func.body, 0..) |stmt, i| {
+            if (i == func.prologue_len) sub.show_locals(body_vars);
+            try sub.compile_stmt(stmt, depth + 1);
+        }
         // Falling off the end returns undefined.
         try sub.emit(.push_undef, 0);
         try sub.emit(.return_, 0);

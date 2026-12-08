@@ -1497,6 +1497,9 @@ const Parser = struct {
             .is_generator = base.is_generator,
             .is_async = base.is_async,
             .is_derived_ctor = derived,
+            .param_exprs = base.param_exprs,
+            // Base-class field initializers run ahead of the parameter prologue.
+            .prologue_len = base.prologue_len + if (derived) 0 else @as(u32, @intCast(field_inits.items.len)),
         };
         return self.new_expr(.{ .func = wrapped });
     }
@@ -2744,6 +2747,8 @@ const Parser = struct {
             .name = null,
             .is_generator = is_generator,
             .is_async = is_async,
+            .param_exprs = prologue.items.len > 0,
+            .prologue_len = @intCast(prologue.items.len),
         };
         return self.new_expr(.{ .func = func });
     }
@@ -2880,7 +2885,7 @@ const Parser = struct {
             const blk = try self.parse_block();
             try self.check_arrow_params(params, blk.block.stmts, is_async);
             const body = try self.prepend_prologue(prologue, blk.block.stmts);
-            arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async };
+            arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async, .param_exprs = prologue.items.len > 0, .prologue_len = @intCast(prologue.items.len) };
         } else {
             // arrow_ahead admits only identifier parameters, so the prologue is empty here.
             try self.check_arrow_params(params, &.{}, is_async);
@@ -3087,6 +3092,8 @@ const Parser = struct {
             .name = name,
             .is_generator = is_generator,
             .is_async = is_async,
+            .param_exprs = prologue.items.len > 0,
+            .prologue_len = @intCast(prologue.items.len),
         };
         return func;
     }
