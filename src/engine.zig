@@ -7512,6 +7512,11 @@ test "a throw out of a callback reaches the script's catch with its value, from 
         .{ .name = "Map.forEach", .call = "new Map([[1, 1]]).forEach(f)" },
         .{ .name = "Set.forEach", .call = "new Set([1]).forEach(f)" },
         .{ .name = "replace", .call = "'a'.replace(/a/, f)" },
+        .{ .name = "replace(str, fn)", .call = "'a'.replace('a', f)" },
+        .{ .name = "replaceAll(str, fn)", .call = "'aa'.replaceAll('a', f)" },
+        .{ .name = "JSON.parse reviver", .call = "JSON.parse('[1]', f)" },
+        .{ .name = "JSON.stringify replacer", .call = "JSON.stringify([1], f)" },
+        .{ .name = "toJSON", .call = "JSON.stringify([{ toJSON: f }])" },
         .{ .name = "getter", .call = "Object.defineProperty({}, 'x', { get: f }).x" },
         .{ .name = "valueOf", .call = "({ valueOf: f }) + 1" },
         .{ .name = "nested", .call = "[1].forEach(function () { [2].map(f); })" },
@@ -7586,10 +7591,15 @@ test "a thrown undefined is a throw like any other, through every native boundar
         \\t('Reflect.apply', function () { Reflect.apply(f, null, []); });
         \\t('bind', function () { f.bind(null)(); });
         \\t('gen.throw', function () { var g = (function* () { yield 1; })(); g.next(); g.throw(undefined); });
+        \\t('replace', function () { 'a'.replace('a', f); });
+        \\t('replaceAll', function () { 'aa'.replaceAll('a', f); });
+        \\t('reviver', function () { JSON.parse('[1]', f); });
+        \\t('replacer', function () { JSON.stringify([1], f); });
+        \\t('toJSON', function () { JSON.stringify([{ toJSON: f }]); });
         \\console.log(r.join(' '));
         \\new Promise(f).then(null, function (e) { console.log('executor', e === undefined); });
         \\Promise.resolve().then(f).then(null, function (e) { console.log('then', e === undefined); });
-    , &.{ "plain:true fn:true valueOf:true getter:true forEach:true call:true apply:true Reflect.apply:true bind:true gen.throw:true", "executor true", "then true" });
+    , &.{ "plain:true fn:true valueOf:true getter:true forEach:true call:true apply:true Reflect.apply:true bind:true gen.throw:true replace:true replaceAll:true reviver:true replacer:true toJSON:true", "executor true", "then true" });
 }
 
 test "apply and Reflect.apply spread an arguments object or any array-like, as CreateListFromArrayLike" {
@@ -7738,4 +7748,76 @@ test "a throw out of a for-of body or binding closes the iterator and keeps the 
         \\console.log(log.join(' | '));
         \\function* yields() { for (var x of [1, 2]) { yield x; } for (var [d = yield 'd'] of [[]]) {} } var ys = []; for (var y of yields()) ys.push(y); console.log(ys.join());
     , &.{ "close a | caught true | close b throws | kept body error true | non-object ignored true | close d | destructure true | inner catch no close | gen done true | close g | close f | nested true", "1,2,d" });
+}
+
+test "JSON.stringify runs toJSON, a function or array replacer and getters, and a cycle is a TypeError" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\console.log(JSON.stringify(new Date(0)), JSON.stringify({ d: new Date(0), m: new Map(), u: undefined, f: function () {}, a: [undefined, function () {}, NaN] }));
+        \\var o = {}; Object.defineProperty(o, 'g', { get: function () { return 7; }, enumerable: true }); console.log(JSON.stringify(o));
+        \\console.log(JSON.stringify({ t: { toJSON: function (k) { return 'k=' + k; } } }), JSON.stringify([{ toJSON: function (k) { return k; } }]));
+        \\var seen = []; console.log(JSON.stringify({ a: 1, b: { c: 2 } }, function (k, v) { seen.push(k); return k === 'c' ? undefined : v; }), seen.join('|'));
+        \\console.log(JSON.stringify({ a: 1, b: 2, 3: 3 }, ['b', 3, 'b']), JSON.stringify(1, function () { return undefined; }));
+        \\console.log(JSON.stringify({ a: [1, { b: 2 }], e: {}, l: [] }, null, 2));
+        \\var c = {}; c.c = c; try { JSON.stringify(c); } catch (e) { console.log(e instanceof TypeError); }
+        \\var E = new Error('x'); try { JSON.stringify({ toJSON: function () { throw E; } }); } catch (e) { console.log(e === E); }
+        \\console.log(JSON.stringify([c.d, 'q"\n']), JSON.stringify(undefined), JSON.stringify(function () {}));
+        \\var src = '{"id":1,"tags":["x","y"],"ok":true,"n":null,"f":-1.5}'; console.log(JSON.stringify(JSON.parse(src)) === src, JSON.stringify({ k: 1 }, null, '\t') === '{\n\t"k": 1\n}', JSON.stringify({ k: 1 }, null, 0));
+    , &.{
+        "\"1970-01-01T00:00:00.000Z\" {\"d\":\"1970-01-01T00:00:00.000Z\",\"m\":{},\"a\":[null,null,null]}",
+        "{\"g\":7}",
+        "{\"t\":\"k=t\"} [\"0\"]",
+        "{\"a\":1,\"b\":{}} |a|b|c",
+        "{\"b\":2,\"3\":3} undefined", // an array replacer's order
+        "{\n  \"a\": [\n    1,\n    {\n      \"b\": 2\n    }\n  ],\n  \"e\": {},\n  \"l\": []\n}",
+        "true",
+        "true",
+        "[null,\"q\\\"\\n\"] undefined undefined",
+        "true true {\"k\":1}",
+    });
+}
+
+test "JSON.stringify shows enumerable own keys only, never an internal slot, and nesting past its cap is a RangeError" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var d = new Date(0); Object.defineProperty(d, 'toJSON', { value: null, enumerable: false }); d.x = 1; console.log(JSON.stringify(d));
+        \\var o = Object.create({ inherited: 1 }); o.own = 2; Object.defineProperty(o, 'hidden', { value: 3, enumerable: false }); console.log(JSON.stringify(o));
+        \\var a = []; for (var i = 0; i < 100; i++) a = [a]; try { JSON.stringify(a); console.log('no throw'); } catch (e) { console.log(e instanceof RangeError); }
+        \\var b = []; for (var j = 0; j < 10; j++) b = [b]; console.log(JSON.stringify(b).length);
+    , &.{ "{\"x\":1}", "{\"own\":2}", "true", "22" });
+}
+
+test "a throw from toJSON, a replacer or a reviver stops the walk: no later callback runs" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var E = new Error('stop'), n = 0, r = [];
+        \\function t(name, fn) { n = 0; try { fn(); r.push(name + ':no'); } catch (e) { r.push(name + ':' + (e === E) + n); } }
+        \\t('toJSON', function () { JSON.stringify([{ toJSON: function () { n++; throw E; } }, { toJSON: function () { n++; return 1; } }]); });
+        \\t('replacer', function () { JSON.stringify({ a: 1, b: 2 }, function (k, v) { n++; if (k === 'a') throw E; return v; }); });
+        \\t('reviver', function () { JSON.parse('{"a":1,"b":2}', function (k, v) { n++; if (k === 'a') throw E; return v; }); });
+        \\t('replaceAll', function () { 'aaa'.replaceAll('a', function () { n++; throw E; }); });
+        \\console.log(r.join(' '));
+    , &.{"toJSON:true1 replacer:true2 reviver:true1 replaceAll:true1"});
+}
+
+test "JSON.parse calls a reviver bottom-up with the holder as this, removing what it answers undefined for" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var order = [];
+        \\var r = JSON.parse('{"a":1,"b":[2,3],"c":{"d":4}}', function (k, v) { order.push(k); if (k === 'a') return undefined; return typeof v === 'number' ? v * 10 : v; });
+        \\console.log(JSON.stringify(r), order.join('|'), 'a' in r, Object.keys(r).join());
+        \\var holders = []; JSON.parse('{"x":{"y":1}}', function (k, v) { if (k === 'y') holders.push(this.y); return v; }); console.log(holders[0]);
+        \\var E = new Error('rv'); try { JSON.parse('[1]', function () { throw E; }); } catch (e) { console.log(e === E); }
+        \\console.log(JSON.parse('5', function (k, v) { return k === '' ? v + 1 : v; }), JSON.parse('[1]', 5)[0]);
+    , &.{ "{\"b\":[20,30],\"c\":{\"d\":40}} a|0|1|b|d|c| false b,c", "1", "true", "6 1" });
+}
+
+test "replace and replaceAll with a string pattern call a replacement function per match" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\console.log('a-b-a'.replace('a', function (m, p, s) { return '[' + m + p + s.length + ']'; }));
+        \\console.log('a-b-a'.replaceAll('a', function (m, p) { return p; }), 'xy'.replaceAll('', function () { return '.'; }), 'a$b'.replace('a', '$&$&'));
+        \\var E = new Error('r'); try { 'a'.replace('a', function () { throw E; }); } catch (e) { console.log(e === E); }
+        \\console.log('ab'.replace('a', function () { return { toString: function () { return 'T'; } }; }), 'ab'.replace('z', function () { return 'no'; }));
+    , &.{ "[a05]-b-a", "0-b-4 .x.y. aa$b", "true", "Tb ab" });
 }

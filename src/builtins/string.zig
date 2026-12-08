@@ -868,9 +868,46 @@ fn delegate_to_hook(
     return out;
 }
 
+// A string pattern's replacement: a function called for each match, or a pattern whose $ forms
+// expand ($&, $`, $', $$).
+const Replacement = union(enum) {
+    call: Value,
+    text: []const u8,
+
+    // Null with the throw staged when a non-function replacement can't be made a string.
+    fn of(host: *Host, v: Value) ?Replacement {
+        if (value.is_callable(v, &host.heap.atoms)) return .{ .call = v };
+        return .{ .text = arg_string(host, v) orelse return null };
+    }
+
+    // Append the replacement for src[start..end]. A function gets (matched, position, string) and
+    // its answer is made a string; false when it, or that, threw (staged) or on OOM.
+    fn append(r: Replacement, host: *Host, buf: *std.ArrayList(u8), src: []const u8, start: usize, end: usize) bool {
+        assert(start <= end and end <= src.len);
+        const f = switch (r) {
+            .text => |t| {
+                append_replacement(buf, host.arena, src, start, end, t) catch return false;
+                return true;
+            },
+            .call => |f| f,
+        };
+        const matched = value.new_string(host.heap, src[start..end]) catch return false;
+        defer gc.drop(host.heap, Value.ref(matched));
+        const whole = value.new_string(host.heap, src) catch return false;
+        defer gc.drop(host.heap, Value.ref(whole));
+        const call_args = [_]Value{ Value.ref(matched), Value.num(@floatFromInt(start)), Value.ref(whole) };
+        const out = host.call_with_this(f, Value.undef, &call_args) catch return false;
+        defer gc.drop(host.heap, out);
+        const text = abstract_ops.to_string(host, out) catch return false;
+        defer gc.drop(host.heap, text);
+        buf.appendSlice(host.arena, text.as(value.String).bytes) catch return false;
+        return true;
+    }
+};
+
 // String.prototype.replace: a pattern with an @@replace hook (a RegExp)
 // delegates to it; a string pattern replaces the FIRST literal occurrence with
-// $-pattern expansion (a function replacement on the literal path is ToString'd).
+// $-pattern expansion, or with what a replacement function answers.
 fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const pattern = arg_at(args, 0);
@@ -881,7 +918,7 @@ fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
     }
     const src = this_string(host, this) orelse return Value.undef;
     const search = arg_string(host, arg_at(args, 0)) orelse return Value.undef;
-    const repl = arg_string(host, arg_at(args, 1)) orelse return Value.undef;
+    const repl = Replacement.of(host, arg_at(args, 1)) orelse return Value.undef;
     const pos = std.mem.indexOf(u8, src, search) orelse {
         const s = value.new_string(host.heap, src) catch return Value.undef;
         return Value.ref(s);
@@ -889,7 +926,7 @@ fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
     assert(pos + search.len <= src.len);
     var buf: std.ArrayList(u8) = .empty;
     buf.appendSlice(host.arena, src[0..pos]) catch return Value.undef;
-    append_replacement(&buf, host.arena, src, pos, pos + search.len, repl) catch return Value.undef;
+    if (!repl.append(host, &buf, src, pos, pos + search.len)) return Value.undef;
     buf.appendSlice(host.arena, src[pos + search.len ..]) catch return Value.undef;
     const s = value.new_string(host.heap, buf.items) catch return Value.undef;
     return Value.ref(s);
@@ -916,12 +953,12 @@ fn string_replace_all(ctx: *anyopaque, this: Value, args: []const Value) Value {
     }
     const src = this_string(host, this) orelse return Value.undef;
     const search = arg_string(host, arg_at(args, 0)) orelse return Value.undef;
-    const repl = arg_string(host, arg_at(args, 1)) orelse return Value.undef;
+    const repl = Replacement.of(host, arg_at(args, 1)) orelse return Value.undef;
     var buf: std.ArrayList(u8) = .empty;
     if (search.len == 0) {
         var k: usize = 0;
         while (k <= src.len) : (k += 1) {
-            append_replacement(&buf, host.arena, src, k, k, repl) catch return Value.undef;
+            if (!repl.append(host, &buf, src, k, k)) return Value.undef;
             if (k < src.len) buf.append(host.arena, src[k]) catch return Value.undef;
         }
     } else {
@@ -935,8 +972,7 @@ fn string_replace_all(ctx: *anyopaque, this: Value, args: []const Value) Value {
             assert(i <= p);
             assert(p + search.len <= src.len);
             buf.appendSlice(host.arena, src[i..p]) catch return Value.undef;
-            append_replacement(&buf, host.arena, src, p, p + search.len, repl) catch
-                return Value.undef;
+            if (!repl.append(host, &buf, src, p, p + search.len)) return Value.undef;
             i = p + search.len;
         }
     }

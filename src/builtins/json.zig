@@ -1,5 +1,6 @@
 //! The `JSON` namespace global (JSON.stringify / JSON.parse). A native namespace object
-//! like Math, delegating to the audited json.zig serializer/parser. Opt-in.
+//! like Math. JSON.parse delegates to the audited json.zig parser; JSON.stringify writes here, since
+//! it calls back into the script (toJSON, a replacer, getters). Opt-in.
 //!
 //! MISSING CORE HOOK: Host.ErrorKind has no `syntax_error` variant, so Host.throw_error cannot
 //! mint a SyntaxError. JSON.parse therefore mints one locally through the registered `SyntaxError`
@@ -14,6 +15,7 @@ const limits = @import("../limits.zig");
 const json = @import("../json.zig");
 const host_iface = @import("../host.zig");
 const abstract_ops = @import("../abstract_ops.zig");
+const object_builtin = @import("object.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -55,24 +57,223 @@ fn space_gap(arena: std.mem.Allocator, space: Value) []const u8 {
     return "";
 }
 
-/// JSON.stringify(x, replacer, space): the JSON text of x as a fresh heap string. A top-level
-/// undefined or function has no JSON form and yields undefined (NOT a string), matching the
-/// spec; every other value serializes via json.stringify_with_gap (arena bytes, no retained
-/// reference). The third argument (`space`) selects indentation. The second argument (a
-/// replacer function or allow-list array) is NOT honored: a function replacer needs a native
-/// call-back the subset cannot make, so it is ignored (a divergence, noted in the module).
+/// JSON.stringify(x, replacer, space): the JSON text of x as a fresh heap string, or undefined
+/// when x has no JSON form (undefined, a function, a symbol). It follows the spec's
+/// SerializeJSONProperty: a value's toJSON runs first (a Date's gives its ISO text), then a
+/// function replacer with the holder as `this`; an array replacer is the list of keys to keep;
+/// getters run; a cycle is a TypeError. A throw from any of those propagates.
 pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
-    const v: Value = if (args.len > 0) args[0] else Value.undef;
-    if (v.is(.undef) or v.is(.native) or v.is(.closure)) return Value.undef;
-    const space: Value = if (args.len > 2) args[2] else Value.undef;
-    const gap = space_gap(host.arena, space);
-    assert(gap.len <= gap_max);
-    const text = json.stringify_with_gap(host.arena, &host.heap.atoms, v, gap) catch
-        return Value.undef;
-    const s = value.new_string(host.heap, text) catch return Value.undef;
-    return Value.ref(s);
+    const v = common_arg(args, 0);
+    const replacer = common_arg(args, 1);
+    var s: Serializer = .{
+        .host = host,
+        .gap = space_gap(host.arena, common_arg(args, 2)),
+        .to_json = host.heap.atoms.intern(host.heap.gpa, "toJSON") catch return Value.undef,
+    };
+    if (value.is_callable(replacer, &host.heap.atoms)) {
+        s.replacer = replacer;
+    } else if (replacer.is(.array)) {
+        s.keys = property_list(host, replacer.as(value.Array).items) orelse return Value.undef;
+    }
+    const holder = if (s.replacer.is(.undef)) Value.undef else wrapper(host) orelse return Value.undef;
+    defer gc.drop(host.heap, holder);
+    gc.dup(v);
+    const wrote = s.property(holder, .root, v) catch return Value.undef;
+    if (!wrote) return Value.undef;
+    const str = value.new_string(host.heap, s.out.items) catch return Value.undef;
+    return Value.ref(str);
+}
+
+fn common_arg(args: []const Value, i: usize) Value {
+    return if (i < args.len) args[i] else Value.undef;
+}
+
+// A property's key: an object's atom, an array's index, or the top value's "" (which no atom can
+// be, so the top value is passed along rather than read from its holder).
+const Key = union(enum) {
+    root,
+    atom: u32,
+    index: usize,
+
+    // The key as the string a toJSON, replacer or reviver is passed (OWNED).
+    fn string(k: Key, host: *Host) error{OutOfMemory}!Value {
+        var buf: [24]u8 = undefined;
+        const text = switch (k) {
+            .root => "",
+            .atom => |a| host.heap.atoms.name(a),
+            .index => |i| std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable,
+        };
+        return Value.ref(value.new_string(host.heap, text) catch return error.OutOfMemory);
+    }
+
+    // Get(holder, key), OWNED: an array's element (a hole reads undefined), else the property.
+    fn get(k: Key, host: *Host, holder: Value) error{Thrown}!Value {
+        switch (k) {
+            .root => unreachable, // the top value is passed, never read
+            .index => |i| {
+                const items = holder.as(value.Array).items;
+                if (i >= items.len) return Value.undef;
+                gc.dup(items[i]);
+                return items[i];
+            },
+            .atom => |a| return host.get_property(holder, a) catch error.Thrown,
+        }
+    }
+};
+
+const Serializer = struct {
+    host: *Host,
+    out: std.ArrayList(u8) = .empty,
+    gap: []const u8,
+    to_json: u32,
+    replacer: Value = Value.undef, // a function replacer, else undefined
+    keys: ?[]const u32 = null, // an array replacer's keys
+    // The objects and arrays being written, outermost first: one met again is a cycle.
+    stack: [limits.json_depth_max]usize = undefined,
+    depth: u32 = 0,
+
+    // An error means the throw is staged on the host channel (or an engine fault left it clear).
+    const Error = error{ Thrown, OutOfMemory };
+
+    // SerializeJSONProperty: `v` (OWNED, consumed) after its toJSON and the replacer, written to
+    // out; false when the result has no JSON form, so the caller leaves the member out.
+    fn property(s: *Serializer, holder: Value, key: Key, v_in: Value) Error!bool {
+        const a = s.host.arena;
+        const v = try s.transform(holder, key, v_in);
+        defer gc.drop(s.host.heap, v);
+        switch (v.kind()) {
+            .nul => try s.out.appendSlice(a, "null"),
+            .boolean => try s.out.appendSlice(a, if (v.as_bool()) "true" else "false"),
+            .number => {
+                const n = v.as_number();
+                const text = if (std.math.isFinite(n)) try value.number_to_string(a, n) else "null";
+                try s.out.appendSlice(a, text);
+            },
+            .string => try json.write_string(a, &s.out, v.as(value.String).bytes),
+            .array => try s.array(v),
+            .object => try s.object(v),
+            else => {
+                if (value.is_callable(v, &s.host.heap.atoms) or !value.is_object_like(v.kind())) return false;
+                try s.out.appendSlice(a, "{}"); // an exotic object with no own data to show
+            },
+        }
+        return true;
+    }
+
+    // The value after its own toJSON, then the function replacer. Consumes `v_in`; OWNED result.
+    fn transform(s: *Serializer, holder: Value, key: Key, v_in: Value) Error!Value {
+        const host = s.host;
+        var v = v_in;
+        errdefer gc.drop(host.heap, v);
+        if (value.is_object_like(v.kind())) {
+            const f = host.get_property(v, s.to_json) catch return error.Thrown;
+            defer gc.drop(host.heap, f);
+            if (value.is_callable(f, &host.heap.atoms)) {
+                const k = try key.string(host);
+                defer gc.drop(host.heap, k);
+                const r = host.call_with_this(f, v, &.{k}) catch return error.Thrown;
+                gc.drop(host.heap, v);
+                v = r;
+            }
+        }
+        if (!s.replacer.is(.undef)) {
+            const k = try key.string(host);
+            defer gc.drop(host.heap, k);
+            const r = host.call_with_this(s.replacer, holder, &.{ k, v }) catch return error.Thrown;
+            gc.drop(host.heap, v);
+            v = r;
+        }
+        return v;
+    }
+
+    fn array(s: *Serializer, v: Value) Error!void {
+        try s.enter(v);
+        defer s.depth -= 1;
+        const a = s.host.arena;
+        const len = v.as(value.Array).items.len; // the length is read once, as the spec's is
+        try s.out.append(a, '[');
+        var i: usize = 0;
+        while (i < len) : (i += 1) {
+            if (i > 0) try s.out.append(a, ',');
+            try s.indent(s.depth);
+            const elem = Key.get(.{ .index = i }, s.host, v) catch unreachable;
+            if (!try s.property(v, .{ .index = i }, elem)) try s.out.appendSlice(a, "null");
+        }
+        if (len > 0) try s.indent(s.depth - 1);
+        try s.out.append(a, ']');
+    }
+
+    fn object(s: *Serializer, v: Value) Error!void {
+        try s.enter(v);
+        defer s.depth -= 1;
+        const host = s.host;
+        const a = host.arena;
+        const keys = s.keys orelse object_builtin.enumerable_own_keys(host, v.as(Object)) orelse
+            return error.OutOfMemory;
+        try s.out.append(a, '{');
+        var emitted: u32 = 0;
+        for (keys) |k| {
+            const mark = s.out.items.len;
+            if (emitted > 0) try s.out.append(a, ',');
+            try s.indent(s.depth);
+            try json.write_string(a, &s.out, host.heap.atoms.name(k));
+            try s.out.appendSlice(a, if (s.gap.len > 0) ": " else ":");
+            const pv = try Key.get(.{ .atom = k }, host, v);
+            if (try s.property(v, .{ .atom = k }, pv)) emitted += 1 else s.out.shrinkRetainingCapacity(mark);
+        }
+        if (emitted > 0) try s.indent(s.depth - 1);
+        try s.out.append(a, '}');
+    }
+
+    // Push `v` on the stack of values being written: a cycle is a TypeError, and nesting past
+    // json_depth_max a RangeError.
+    fn enter(s: *Serializer, v: Value) Error!void {
+        const id: usize = if (v.is(.array)) @intFromPtr(v.as(value.Array)) else @intFromPtr(v.as(Object));
+        for (s.stack[0..s.depth]) |seen| if (seen == id) {
+            s.host.throw_error(.type_error, "Converting circular structure to JSON");
+            return error.Thrown;
+        };
+        if (s.depth == s.stack.len) {
+            s.host.throw_error(.range_error, "JSON nesting too deep");
+            return error.Thrown;
+        }
+        s.stack[s.depth] = id;
+        s.depth += 1;
+    }
+
+    // A newline and `level` gaps before a member or a closing bracket; nothing when compact.
+    fn indent(s: *Serializer, level: u32) Error!void {
+        if (s.gap.len == 0) return;
+        assert(level <= limits.json_depth_max);
+        try s.out.append(s.host.arena, '\n');
+        var i: u32 = 0;
+        while (i < level) : (i += 1) try s.out.appendSlice(s.host.arena, s.gap);
+    }
+};
+
+// An array replacer's keys: its strings and numbers, as atoms, each once and in order.
+fn property_list(host: *Host, items: []const Value) ?[]const u32 {
+    var keys: std.ArrayList(u32) = .empty;
+    for (items) |it| {
+        const name = switch (it.kind()) {
+            .string => it.as(value.String).bytes,
+            .number => value.number_to_string(host.arena, it.as_number()) catch return null,
+            else => continue,
+        };
+        const k = host.heap.atoms.intern(host.heap.gpa, name) catch return null;
+        if (std.mem.indexOfScalar(u32, keys.items, k) != null) continue;
+        keys.append(host.arena, k) catch return null;
+    }
+    return keys.items;
+}
+
+// The holder a replacer or reviver is first called on: the spec's {"": value}, empty here since
+// an empty key can't be held. OWNED; null on OOM.
+fn wrapper(host: *Host) ?Value {
+    const obj = value.new_object(host.heap) catch return null;
+    return Value.ref(obj);
 }
 
 // JSON.parse throws a SyntaxError on malformed text. SyntaxError is NOT one of Host.ErrorKind's
@@ -122,7 +323,7 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     defer gc.drop(host.heap, str); // the owned coercion string outlives the parse below
     const text = str.as(value.String).bytes;
-    return json.parse(host.heap, host.arena, text) catch |err| switch (err) {
+    const parsed = json.parse(host.heap, host.arena, text) catch |err| switch (err) {
         error.InvalidJson => {
             throw_syntax_error(host, "Unexpected token in JSON");
             return Value.undef;
@@ -135,6 +336,53 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
         // undefined, keeping the engine's determinism bounds non-catchable.
         else => return Value.undef,
     };
+    const reviver = common_arg(args, 1);
+    if (!value.is_callable(reviver, &host.heap.atoms)) return parsed;
+    const holder = wrapper(host) orelse {
+        gc.drop(host.heap, parsed);
+        return Value.undef;
+    };
+    defer gc.drop(host.heap, holder);
+    return internalize(host, reviver, holder, .root, parsed, 0) catch Value.undef;
+}
+
+// InternalizeJSONProperty: the reviver's value for `v` (OWNED, consumed), `key` of `holder`, after
+// each of its own members was revived in turn (a member it answers undefined for is removed).
+fn internalize(host: *Host, reviver: Value, holder: Value, key: Key, v: Value, depth: u32) error{ Thrown, OutOfMemory }!Value {
+    if (depth > limits.parse_depth_max) {
+        host.throw_error(.range_error, "JSON nesting too deep");
+        return error.Thrown;
+    }
+    defer gc.drop(host.heap, v);
+    if (v.is(.array)) {
+        const len = v.as(value.Array).items.len;
+        var i: usize = 0;
+        while (i < len) : (i += 1) {
+            const elem = try Key.get(.{ .index = i }, host, v);
+            const nv = try internalize(host, reviver, v, .{ .index = i }, elem, depth + 1);
+            const items = v.as(value.Array).items; // the reviver may have resized it
+            if (i < items.len) {
+                gc.drop(host.heap, items[i]);
+                items[i] = nv;
+            } else gc.drop(host.heap, nv);
+        }
+    } else if (v.is(.object)) {
+        const obj = v.as(Object);
+        const keys = object_builtin.enumerable_own_keys(host, obj) orelse return error.OutOfMemory;
+        for (keys) |k| {
+            const member = try Key.get(.{ .atom = k }, host, v);
+            const nv = try internalize(host, reviver, v, .{ .atom = k }, member, depth + 1);
+            if (nv.is(.undef)) {
+                _ = value.delete_key(host.heap, obj, k) catch return error.OutOfMemory;
+            } else value.define(host.heap, obj, k, nv, value.attr_default) catch {
+                gc.drop(host.heap, nv);
+                return error.OutOfMemory;
+            };
+        }
+    }
+    const k = try key.string(host);
+    defer gc.drop(host.heap, k);
+    return host.call_with_this(reviver, holder, &.{ k, v }) catch error.Thrown;
 }
 
 /// Builds the `JSON` namespace object (stringify/parse) on the GC heap, like Math: native

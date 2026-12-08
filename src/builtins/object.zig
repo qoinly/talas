@@ -750,6 +750,19 @@ fn strip_internal_atoms(host: *Host, atoms: []u32) usize {
     return n;
 }
 
+/// The own enumerable string keys of `obj` in spec order (indices ascending, then insertion order),
+/// as atoms in host.arena; null on OOM. The key list JSON.stringify and a JSON.parse reviver walk.
+pub fn enumerable_own_keys(host: *Host, obj: *const Object) ?[]u32 {
+    const n = obj.shape.prop_count;
+    assert(n <= limits.property_count_max);
+    const scratch = host.arena.alloc(u32, n) catch return null;
+    const raw = value.own_enum_atoms(obj, scratch);
+    const count = strip_internal_atoms(host, scratch[0..raw]);
+    object_order_keys(host, scratch[0..count]);
+    assert(count <= n);
+    return scratch[0..count];
+}
+
 fn object_own_keys(host: *Host, arg: Value, enumerable_only: bool) Value {
     const obj = reflect_object(arg) orelse return object_empty_array(host.heap);
     const n = obj.shape.prop_count;
