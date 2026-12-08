@@ -28,6 +28,7 @@ const gc = @import("../gc.zig");
 const limits = @import("../limits.zig");
 const host_iface = @import("../host.zig");
 const common = @import("common.zig");
+const abstract_ops = @import("../abstract_ops.zig");
 
 const Value = value.Value;
 const Object = value.Object;
@@ -67,9 +68,9 @@ fn function_call(ctx: *anyopaque, this: Value, args: []const Value) Value {
 }
 
 // Function.prototype.apply(thisArg, argsArray): invoke `this` with `thisArg` and the elements
-// of argsArray (an array; null/undefined or an unsupported array-like object means no arguments).
-// A non-callable receiver, or a PRIMITIVE argsArray, is a TypeError (now raised natively). An
-// argument list past the call-path bound (call_args_max) is a REAL RangeError - dropping
+// of argsArray: an array or any array-like object (`arguments`, `{ length, 0, 1 }`); null or
+// undefined means no arguments. A non-callable receiver, or a PRIMITIVE argsArray, is a TypeError.
+// An argument list past the call-path bound (call_args_max) is a REAL RangeError - dropping
 // arguments would be a silent lie.
 fn function_apply(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
@@ -78,22 +79,12 @@ fn function_apply(ctx: *anyopaque, this: Value, args: []const Value) Value {
         return Value.undef;
     }
     const this_arg = common.arg_at(args, 0);
-    const arr = common.arg_at(args, 1);
-    if (arr.is(.array)) {
-        const items = arr.as(Array).items;
-        if (items.len > limits.call_args_max) {
-            host.throw_error(.range_error, "too many call arguments");
-            return Value.undef;
-        }
-        return host.call_with_this(this, this_arg, items) catch Value.undef;
-    }
-    // null/undefined means no arguments, and an array-like object is unsupported here (treated as
-    // no arguments); but a PRIMITIVE argument list is a TypeError (CreateListFromArrayLike).
-    if (!arr.is(.undef) and !arr.is(.nul) and !arr.is(.object)) {
-        host.throw_error(.type_error, "Function.prototype.apply: arguments list is not an object");
-        return Value.undef;
-    }
-    return host.call_with_this(this, this_arg, &.{}) catch Value.undef;
+    const list = common.arg_at(args, 1);
+    if (list.is(.undef) or list.is(.nul)) return host.call_with_this(this, this_arg, &.{}) catch Value.undef;
+    var buf: [limits.call_args_max]Value = undefined;
+    const items = abstract_ops.create_list_from_array_like(host, list, &buf) orelse return Value.undef;
+    defer for (items) |v| gc.drop(host.heap, v);
+    return host.call_with_this(this, this_arg, items) catch Value.undef;
 }
 
 // The bound function's call handler: `this` is the bound-function object itself (the call

@@ -7562,3 +7562,21 @@ test "a thrown undefined is a throw like any other, through every native boundar
         \\Promise.resolve().then(f).then(null, function (e) { console.log('then', e === undefined); });
     , &.{ "plain:true fn:true valueOf:true getter:true forEach:true call:true apply:true Reflect.apply:true bind:true gen.throw:true", "executor true", "then true" });
 }
+
+test "apply and Reflect.apply spread an arguments object or any array-like, as CreateListFromArrayLike" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function g() { return arguments.length + ':' + Array.prototype.slice.call(arguments).join(','); }
+        \\function fwd() { return g.apply(null, arguments); }
+        \\function rfwd() { return Reflect.apply(g, null, arguments); }
+        \\console.log(fwd(1, 2, 3), rfwd('a'), fwd());
+        \\console.log(g.apply(null, { length: 3, 0: 'x', 2: 'z' }), g.apply(null, { length: '2', 0: 1, 1: 2 }), g.apply(null, {}));
+        \\console.log(g.apply(null, null), g.apply(null), g.apply(null, [1, 2]));
+        \\var E = new Error('len');
+        \\try { g.apply(null, { get length() { throw E; } }); } catch (e) { console.log('length getter', e === E); }
+        \\try { g.apply(null, { length: 2, 0: {}, get 1() { throw E; } }); } catch (e) { console.log('index getter', e === E); }
+        \\try { g.apply(null, 5); } catch (e) { console.log('primitive', e instanceof TypeError); }
+        \\try { Reflect.apply(g, null); } catch (e) { console.log('missing list', e instanceof TypeError); }
+        \\try { g.apply(null, { length: 100000 }); } catch (e) { console.log('too many', e instanceof RangeError); }
+    , &.{ "3:1,2,3 1:a 0:", "3:x,,z 2:1,2 0:", "0: 0: 2:1,2", "length getter true", "index getter true", "primitive true", "missing list true", "too many true" });
+}

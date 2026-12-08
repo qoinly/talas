@@ -182,6 +182,51 @@ pub fn call(host: *Host, f: Value, this_arg: Value, args: []const Value) !Value 
     return host.call_with_this(f, this_arg, args);
 }
 
+/// 7.3.18 CreateListFromArrayLike(obj): the values at indices 0..length of an array or an
+/// array-like object (an `arguments` object, `{ length: 2, 0: a, 1: b }`), written OWNED into
+/// `buf`; the caller drops each. Null with the throw staged: a TypeError for a non-object, a
+/// RangeError past `buf`'s room, or the throw of a getter or a length's valueOf.
+pub fn create_list_from_array_like(host: *Host, obj: Value, buf: []Value) ?[]Value {
+    if (obj.is(.array)) {
+        const items = obj.as(value.Array).items;
+        if (items.len > buf.len) {
+            host.throw_error(.range_error, "too many call arguments");
+            return null;
+        }
+        for (items, 0..) |v, i| {
+            gc.dup(v);
+            buf[i] = v;
+        }
+        return buf[0..items.len];
+    }
+    if (!value.is_object_like(obj.kind())) {
+        host.throw_error(.type_error, "arguments list is not an object");
+        return null;
+    }
+    const len_f = length_of_array_like(host, obj) catch return null;
+    if (len_f > @as(f64, @floatFromInt(buf.len))) {
+        host.throw_error(.range_error, "too many call arguments");
+        return null;
+    }
+    const len: usize = @intFromFloat(len_f);
+    var n: usize = 0;
+    while (n < len) : (n += 1) {
+        var key_buf: [24]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "{d}", .{n}) catch unreachable;
+        // An index no key was ever made for can't be on the object: undefined, as Get gives.
+        const atom = host.heap.atoms.lookup(key) orelse {
+            buf[n] = Value.undef;
+            continue;
+        };
+        buf[n] = host.get_property(obj, atom) catch {
+            for (buf[0..n]) |v| gc.drop(host.heap, v);
+            return null;
+        };
+    }
+    assert(n == len);
+    return buf[0..len];
+}
+
 pub const IteratorRecord = struct {
     iterator: Value,
     next: Value,

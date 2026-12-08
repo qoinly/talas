@@ -338,8 +338,7 @@ fn reflect_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Va
 
 // Reflect.apply(target, thisArgument, argumentsList): invoke target's [[Call]] with the given
 // `this` and the argumentsList spread as the arguments, returning the call result (owned). A
-// non-callable target, or an argumentsList that is not an array (the subset's only array-like),
-// is a TypeError (raised natively).
+// non-callable target, or an argumentsList that is not an object, is a TypeError.
 fn reflect_apply(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -349,16 +348,10 @@ fn reflect_apply(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     }
     const this_arg = common.arg_at(args, 1);
-    const list = common.arg_at(args, 2);
-    if (!list.is(.array)) {
-        host.throw_error(.type_error, "Reflect.apply argumentsList is not array-like");
+    var buf: [limits.call_args_max]Value = undefined;
+    const items = abstract_ops.create_list_from_array_like(host, common.arg_at(args, 2), &buf) orelse
         return Value.undef;
-    }
-    const items = list.as(value.Array).items;
-    if (items.len > limits.call_args_max) {
-        host.throw_error(.range_error, "Reflect.apply argument count exceeds the limit");
-        return Value.undef;
-    }
+    defer for (items) |v| gc.drop(host.heap, v);
     return host.call_with_this(target, this_arg, items) catch Value.undef;
 }
 
