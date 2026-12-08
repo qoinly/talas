@@ -2826,6 +2826,7 @@ const Compiler = struct {
             .enclosing = self,
             .durable_names = self.durable_names,
             .module_env = self.module_env,
+            .in_async = arrow.is_async,
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
@@ -2855,6 +2856,7 @@ const Compiler = struct {
             .param_count = @intCast(arrow.params.len),
             .capture_count = @intCast(sub.captures.items.len),
             .is_arrow = true,
+            .is_async = arrow.is_async,
         };
         const proto_index = try self.add_proto(proto);
         // The enclosing function pushes each capture source; make_closure then pops them into

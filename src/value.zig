@@ -1277,6 +1277,15 @@ noinline fn enter_arrow_kept(
     this_val.* = kept;
 }
 
+/// A suspending coroutine frame gives back the `this` refs its resume took (enter_arrow); the
+/// frame is abandoned without pop_frame, so nothing else would drop them.
+pub fn release_this(heap: *gc.Heap, this_val: *Value, this_cell: *?*Cell) void {
+    gc.drop(heap, this_val.*);
+    this_val.* = Value.undef;
+    if (this_cell.*) |cell| gc.drop(heap, Value.ref(cell));
+    this_cell.* = null;
+}
+
 /// What an arrow made in a frame keeps as its `this` (OWNED): the frame's `this`, or - while
 /// the frame's `this` is locked (a derived constructor before super()) - the frame's this cell,
 /// minted on first need and owned by the frame, which super() fills (publish_this).

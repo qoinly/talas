@@ -2836,7 +2836,7 @@ const Parser = struct {
         return .{ .expr = try self.mk_assign(name, fixed) };
     }
 
-    fn parse_arrow(self: *Parser, depth: u32) Error!*ast.Expr {
+    fn parse_arrow(self: *Parser, depth: u32, is_async: bool) Error!*ast.Expr {
         self.has_functions = true;
         var prologue: std.ArrayList(ast.Stmt) = .empty;
         const params = try self.parse_params(&prologue, false);
@@ -2845,10 +2845,10 @@ const Parser = struct {
         if (self.peek().kind == .lbrace) {
             const blk = try self.parse_block();
             const body = try self.prepend_prologue(prologue, blk.block.stmts);
-            arrow.* = .{ .params = params, .body = .{ .block = body } };
+            arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async };
         } else {
             // arrow_ahead admits only identifier parameters, so the prologue is empty here.
-            arrow.* = .{ .params = params, .body = .{ .expr = try self.parse_expr(depth + 1) } };
+            arrow.* = .{ .params = params, .body = .{ .expr = try self.parse_expr(depth + 1) }, .is_async = is_async };
         }
         return self.new_expr(.{ .arrow = arrow });
     }
@@ -2857,7 +2857,7 @@ const Parser = struct {
     // (which require the `(params)` list) do not cover. The lone identifier was already
     // consumed by parse_primary; the caller has confirmed `=>` is the next token. A single
     // identifier admits no default or pattern, so there is no body prologue to prepend.
-    fn parse_parenless_arrow(self: *Parser, name: []const u8, depth: u32) Error!*ast.Expr {
+    fn parse_parenless_arrow(self: *Parser, name: []const u8, depth: u32, is_async: bool) Error!*ast.Expr {
         assert(self.peek().kind == .arrow);
         self.has_functions = true;
         const params = try self.arena.alloc([]const u8, 1);
@@ -2866,9 +2866,9 @@ const Parser = struct {
         const arrow = try self.arena.create(ast.Expr.Arrow);
         if (self.peek().kind == .lbrace) {
             const blk = try self.parse_block();
-            arrow.* = .{ .params = params, .body = .{ .block = blk.block.stmts } };
+            arrow.* = .{ .params = params, .body = .{ .block = blk.block.stmts }, .is_async = is_async };
         } else {
-            arrow.* = .{ .params = params, .body = .{ .expr = try self.parse_expr(depth + 1) } };
+            arrow.* = .{ .params = params, .body = .{ .expr = try self.parse_expr(depth + 1) }, .is_async = is_async };
         }
         assert(arrow.params.len == 1);
         return self.new_expr(.{ .arrow = arrow });
@@ -3034,6 +3034,26 @@ const Parser = struct {
 
     // An `async function` expression. The `async` keyword was already consumed by
     // parse_primary; `function` follows.
+    // After `async`: an async function expression, or an async arrow - `async (params) => body`
+    // or `async x => body`.
+    fn parse_async_expr(self: *Parser, depth: u32) Error!*ast.Expr {
+        switch (self.peek().kind) {
+            .kw_function => return self.parse_async_function_expr(),
+            .lparen => {
+                _ = self.advance();
+                if (!self.arrow_ahead()) return error.UnexpectedToken;
+                return self.parse_arrow(depth, true);
+            },
+            .ident => if (self.peek_at_kind(1) == .arrow) {
+                const name = self.advance().text;
+                return self.parse_parenless_arrow(name, depth, true);
+            },
+            else => {},
+        }
+        self.err_pos = self.peek().pos;
+        return error.UnexpectedToken;
+    }
+
     fn parse_async_function_expr(self: *Parser) Error!*ast.Expr {
         self.has_functions = true;
         _ = try self.expect(.kw_function);
@@ -3070,7 +3090,7 @@ const Parser = struct {
     fn parse_group_or_arrow_expr(self: *Parser, depth: u32) Error!*ast.Expr {
         assert(self.pos > 0);
         assert(self.tokens[self.pos - 1].kind == .lparen);
-        if (self.arrow_ahead()) return try self.parse_arrow(depth);
+        if (self.arrow_ahead()) return try self.parse_arrow(depth, false);
         const inner = try self.parse_sequence(depth + 1);
         _ = try self.expect(.rparen);
         switch (inner.*) {
@@ -3149,7 +3169,7 @@ const Parser = struct {
                     break :blk error.ArgumentsInClassField;
                 }
                 break :blk if (self.peek().kind == .arrow)
-                    try self.parse_parenless_arrow(token.text, depth)
+                    try self.parse_parenless_arrow(token.text, depth, false)
                 else
                     self.new_expr(.{ .ident = token.text });
             },
@@ -3166,7 +3186,7 @@ const Parser = struct {
                 break :blk error.UnexpectedToken;
             },
             .kw_function => self.parse_function_expr(),
-            .kw_async => self.parse_async_function_expr(),
+            .kw_async => self.parse_async_expr(depth),
             .lbracket => self.parse_array(depth),
             .lbrace => self.parse_object(depth),
             .lparen => self.parse_group_or_arrow_expr(depth),

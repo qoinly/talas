@@ -8547,3 +8547,27 @@ test "a promise resolved with a native promise adopts it through a thenable job,
         \\Promise.resolve().then(function () {}).then(function () {}).then(function () {}).then(function () {}).then(function () {}).then(function () {}).then(function () { console.log(log.join(' ')); });
     , &.{"1 await 2 3 ctor async-ret 4 x 5"});
 }
+
+test "an async arrow is an async function with the arrow's this, in both parenthesized and bare forms" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var log = [];
+        \\var f = async () => 1, g = async x => x * 2;
+        \\var h = async (a, b) => { var v = await Promise.resolve(a); return v + b; };
+        \\var o = { v: 'ov', m: function () { return (async () => { await null; var first = this.v; await null; return first + '/' + this.v; })(); } };
+        \\f().then(function (v) { log.push('f' + v); });
+        \\g(4).then(function (v) { log.push('g' + v); });
+        \\h(1, 2).then(function (v) { log.push('h' + v); });
+        \\o.m().then(function (v) { log.push('this ' + v); });
+        \\(async () => { throw new Error('boom'); })().catch(function (e) { log.push('caught ' + e.message); });
+        \\(async () => { for (var x of [1, 2]) { await x; log.push('loop' + x); } })();
+        \\var nested = { v: 'n', m: function () { return (async () => (async () => this.v)())(); } };
+        \\nested.m().then(function (v) { log.push('nested ' + v); });
+        \\var stuck = { v: 's', m: function () { (async () => { await new Promise(function () {}); log.push(this.v); })(); } }; stuck.m();
+        \\class A { constructor() { this.x = 'ax'; } }
+        \\class B extends A { constructor() { super(); this.p = (async () => { await null; return this.x; })(); } }
+        \\new B().p.then(function (v) { log.push('ctor ' + v); });
+        \\console.log(typeof f, f() instanceof Promise);
+        \\Promise.resolve().then(function () {}).then(function () {}).then(function () {}).then(function () {}).then(function () { console.log(log.sort().join(' ')); });
+    , &.{ "function true", "caught boom ctor ax f1 g8 h3 loop1 loop2 nested n this ov/ov" });
+}

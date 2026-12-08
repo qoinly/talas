@@ -2097,6 +2097,10 @@ pub const VmReg = struct {
             .program = coro.closure.program,
             .coro = coro,
         };
+        // An async arrow resumes with the this it kept (each resume takes its own refs, which
+        // the suspend gives back - see release_this).
+        const entered = &self.frames[self.fp];
+        value.enter_arrow(self.heap, coro.closure, &entered.this_val, &entered.this_locked, &entered.this_cell);
         self.fp += 1;
     }
 
@@ -2186,6 +2190,7 @@ pub const VmReg = struct {
         const top = base + frame.chunk.reg_count;
         var dead: u32 = base + a + 1;
         while (dead < top) : (dead += 1) gc.drop(self.heap, self.reg[dead]);
+        value.release_this(self.heap, &frame.this_val, &frame.this_cell);
         self.locals_top = base; // abandon the window WITHOUT pop_frame (refs moved, not dropped)
         self.fp -= 1;
         self.boundary_result = yielded;

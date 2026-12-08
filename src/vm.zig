@@ -3007,6 +3007,10 @@ pub const Vm = struct {
             .program = coro.closure.program,
             .coro = coro,
         };
+        // An async arrow resumes with the this it kept (each resume takes its own refs, which
+        // the suspend gives back - see release_this).
+        const entered = &self.frames[self.fp];
+        value.enter_arrow(self.heap, coro.closure, &entered.this_val, &entered.this_locked, &entered.this_cell);
         self.fp += 1;
     }
 
@@ -3071,6 +3075,7 @@ pub const Vm = struct {
         @memcpy(coro.saved_locals, self.locals[frame.locals_base..][0..coro.saved_locals.len]);
         coro.ip = frame.ip;
         coro.status = .suspended;
+        value.release_this(self.heap, &frame.this_val, &frame.this_cell);
         self.locals_top = frame.locals_base;
         self.fp -= 1;
         self.push(yielded);

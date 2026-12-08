@@ -211,7 +211,8 @@ pub const Expr = union(enum) {
     };
     // An arrow returns its expression body (`(x) => e`), or - for a block body
     // (`(x) => { ... }`) - via an explicit `return` or undefined off the end.
-    pub const Arrow = struct { params: []const []const u8, body: Body };
+    // is_async: an `async` arrow, a coroutine like an async function (with the arrow's this).
+    pub const Arrow = struct { params: []const []const u8, body: Body, is_async: bool = false };
     pub const Body = union(enum) { expr: *Expr, block: []const Stmt };
     // Any `function` form. A PLAIN function (neither flag) is a named or anonymous
     // block-body arrow: same closure/capture machinery, plus an optional self-name and

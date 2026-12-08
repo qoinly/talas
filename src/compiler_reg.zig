@@ -1983,6 +1983,9 @@ const RegCompiler = struct {
             .enclosing = self,
             .durable_names = self.durable_names,
             .module_env = self.module_env,
+            .in_async = arrow.is_async,
+            // An async arrow is a coroutine: its params are the saved-locals split base.
+            .param_count = @intCast(arrow.params.len),
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
@@ -2024,7 +2027,7 @@ const RegCompiler = struct {
             @intCast(arrow.params.len),
             std.math.maxInt(u32),
             false,
-            false,
+            arrow.is_async,
             false,
             true,
             dst,
