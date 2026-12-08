@@ -1350,6 +1350,36 @@ test "collect_cycles frees a closure-prototype cycle and returns to the rooted b
     try std.testing.expectEqual(@as(u32, 1), heap.live_count); // only the rooted shape remains
 }
 
+test "collect_cycles walks an arrow's kept this: a rooted this keeps its count, an unrooted cycle frees" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const proto = test_fn_proto();
+    const obj = try value.new_object(&heap);
+    const clo = try value.new_closure(&heap, &proto, &.{}, null);
+    // obj -> clo (a property) and clo -> obj (its kept `this`): a cycle through lexical_this.
+    try obj.set(&heap, 0, Value.ref(clo));
+    dup(Value.ref(clo)); // the slot took the ref it was given; this test keeps its own
+    dup(Value.ref(obj));
+    clo.lexical_this = Value.ref(obj);
+    drop(&heap, Value.ref(clo)); // clo now lives only through obj; obj is held by this test
+    collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 2), heap.user_live_count());
+    try std.testing.expectEqual(@as(u32, 2), obj.header.ref_count);
+    try std.testing.expectEqual(@as(u32, 1), clo.header.ref_count);
+    drop(&heap, Value.ref(obj));
+    collect_cycles(&heap);
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+    // No cycle: freeing the closure releases the this it kept.
+    const kept = try value.new_object(&heap);
+    const arrow = try value.new_closure(&heap, &proto, &.{}, null);
+    dup(Value.ref(kept));
+    arrow.lexical_this = Value.ref(kept);
+    drop(&heap, Value.ref(arrow));
+    try std.testing.expectEqual(@as(u32, 1), kept.header.ref_count);
+    drop(&heap, Value.ref(kept));
+    try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
 test "objects adding the same key share one shape; a second key forks" {
     var heap = Heap.init(std.testing.allocator);
     defer heap.deinit();
