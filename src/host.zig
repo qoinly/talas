@@ -355,7 +355,10 @@ pub const Host = struct {
             defer gc.drop(self.heap, err);
             return job.reject(self.heap, self.jobs, p, err);
         }
-        if (val.is(.promise) or !value.is_object_like(val.kind())) {
+        // A primitive fulfills. Every object - a native promise included, as the spec has it -
+        // goes through its `then`: a promise is adopted by a PromiseResolveThenableJob that calls
+        // its then, two ticks later than adopting it in place (the order node and V8 show).
+        if (!value.is_object_like(val.kind())) {
             return job.resolve(self.heap, self.jobs, p, val);
         }
         // No object can have a `then` before the atom exists.

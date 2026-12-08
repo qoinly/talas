@@ -8531,3 +8531,19 @@ test "generator.return() while suspended inside for-of loops closes their iterat
         \\console.log(log.join(' | '));
     , &.{"11 | 12 | close inner | close outer | 42:true | {\"done\":true} | 7:true:{\"done\":true} | {\"value\":9,\"done\":true} | return throws true | close inner | close outer"});
 }
+
+test "a promise resolved with a native promise adopts it through a thenable job, two ticks later, as the spec orders it" {
+    const ta = std.testing.allocator;
+    // The order worked through the spec job by job: each promise-resolved-with-a-promise takes
+    // the PromiseResolveThenableJob and then the reaction its `then` registers; await of a
+    // native promise stays direct (Await's PromiseResolve returns the promise itself).
+    try expect_logged(ta,
+        \\var log = [];
+        \\Promise.resolve().then(function () { log.push(1); }).then(function () { log.push(2); }).then(function () { log.push(3); }).then(function () { log.push(4); }).then(function () { log.push(5); });
+        \\Promise.resolve().then(function () { return Promise.resolve(); }).then(function () { log.push('x'); });
+        \\new Promise(function (r) { r(Promise.resolve()); }).then(function () { log.push('ctor'); });
+        \\(async function () { return Promise.resolve(); })().then(function () { log.push('async-ret'); });
+        \\(async function () { await Promise.resolve(); log.push('await'); })();
+        \\Promise.resolve().then(function () {}).then(function () {}).then(function () {}).then(function () {}).then(function () {}).then(function () {}).then(function () { console.log(log.join(' ')); });
+    , &.{"1 await 2 3 ctor async-ret 4 x 5"});
+}
