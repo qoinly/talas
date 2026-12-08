@@ -767,11 +767,23 @@ const RegCompiler = struct {
         if (self.enclosing == null and !self.top_level_locals and !decl.is_synthetic) return;
         // Dedup: a name already reserved (an earlier var, or a param) keeps its one slot.
         if (self.find_local_any(decl.name) != null) return;
-        const visible = decl.is_var and self.enclosing == null and self.top_level_locals;
+        // A var is the function's binding from its start (a closure made before its line
+        // captures it); a let/const stays invisible until its line.
+        const visible = decl.is_var and (self.enclosing != null or self.top_level_locals);
         const slot = try self.declare_local(decl.name, decl.is_const, visible);
         const r = try self.reserve_reg();
         assert(r == slot); // a pinned local's declare index IS its register
         try self.init_hoist_cell(slot);
+        // A boxed function var gets its one cell at entry too; its line writes through it.
+        if (self.is_entry_celled_var(slot, decl) and !self.is_hoist_name(decl.name)) {
+            try self.emit(.r_undef, slot, 0, 0);
+            try self.emit(.r_init_cell, slot, slot, 0);
+        }
+    }
+
+    // A boxed `var` of a function: celled at entry, written through at its line.
+    fn is_entry_celled_var(self: *const RegCompiler, slot: u32, decl: ast.Stmt.VarDecl) bool {
+        return self.enclosing != null and decl.is_var and !decl.is_synthetic and self.local_boxed.items[slot];
     }
 
     // Birth the entry cell of a hoist-shared slot, before hoist_fn_decls builds any closure:
@@ -2729,7 +2741,7 @@ const RegCompiler = struct {
         // (the slot starts undefined). A boxed var keeps its store, which makes its shared cell -
         // unless it is a parameter, whose cell the entry prologue already made.
         if (decl.value == null and decl.is_var and
-            (!self.local_boxed.items[slot] or slot < self.param_count))
+            (!self.local_boxed.items[slot] or slot < self.param_count or self.is_entry_celled_var(slot, decl)))
         {
             // Redeclaring a const binding stays the early error it is with an initializer.
             if (self.local_const.items[slot] and self.local_visible.items[slot]) {
@@ -2754,7 +2766,7 @@ const RegCompiler = struct {
             // would sever the captures a hoisted declaration took at entry); any other boxed
             // var re-cells so a loop re-entry gets a fresh binding.
             const module_root = self.module_env and self.enclosing == null;
-            const through = module_root or self.is_hoist_name(decl.name);
+            const through = module_root or self.is_hoist_name(decl.name) or self.is_entry_celled_var(slot, decl);
             try self.emit(if (through) .r_store_cell else .r_init_cell, slot, t, 0);
             self.free_to(save);
         } else if (decl.value) |expr| {

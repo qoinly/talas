@@ -1141,6 +1141,8 @@ const Compiler = struct {
     // The parameter slots [0, param_slots) of the function being compiled (a boxed one's cell
     // is made at entry by box_params_prologue).
     param_slots: u32 = 0,
+    // The boxed vars predeclare_vars hoisted to the function's top: celled at entry.
+    predeclared_boxed: std.ArrayList(u32) = .empty,
     // The for-of loops of this function being compiled, outermost first.
     closers: std.ArrayList(Closer) = .empty,
     // Closers below this index belong to code around a finalizer being compiled, which no jump
@@ -1335,21 +1337,28 @@ const Compiler = struct {
         return null;
     }
 
+    // Declare every `var` of a function body (or a function-free script) at its top, so one
+    // declared in a nested block is the function's binding, visible after the block too. In a
+    // function a boxed or hoist-shared var keeps its declaration-line binding (its cell is made
+    // there).
     fn predeclare_vars(self: *Compiler, stmts: []const ast.Stmt, depth: u32) Error!void {
-        assert(self.enclosing == null);
-        assert(self.top_level_locals);
+        assert(self.enclosing != null or self.top_level_locals);
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         for (stmts) |stmt| try self.predeclare_var_stmt(stmt, depth);
     }
 
     fn predeclare_var_stmt(self: *Compiler, stmt: ast.Stmt, depth: u32) Error!void {
-        assert(self.enclosing == null);
-        assert(self.top_level_locals);
+        assert(self.enclosing != null or self.top_level_locals);
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
             .var_decl => |decl| {
-                if (decl.is_var and self.resolve_local(decl.name) == null) {
-                    _ = try self.declare_local(decl.name, false);
+                const in_fn = self.enclosing != null;
+                const skip = in_fn and self.is_hoist_name(decl.name);
+                if (decl.is_var and !decl.is_synthetic and !skip and self.resolve_local(decl.name) == null) {
+                    const slot = try self.declare_local(decl.name, false);
+                    // A boxed function var gets its one cell at entry (box_predeclared), and its
+                    // declaration line writes through it, so every closure shares that binding.
+                    if (in_fn and self.local_boxed.items[slot]) try self.predeclared_boxed.append(self.arena, slot);
                 }
             },
             .block => |b| try self.predeclare_vars(b.stmts, depth + 1),
@@ -1373,6 +1382,15 @@ const Compiler = struct {
             .import_decl, .export_decl => return error.Unimplemented,
             .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
         }
+    }
+
+    // Make the entry cell of each boxed var predeclare_vars hoisted (as a boxed param's is).
+    fn box_predeclared(self: *Compiler) Error!void {
+        for (self.predeclared_boxed.items) |slot| try self.emit(.make_cell, slot);
+    }
+
+    fn is_predeclared_boxed(self: *const Compiler, slot: u32) bool {
+        return std.mem.indexOfScalar(u32, self.predeclared_boxed.items, slot) != null;
     }
 
     fn collect_global_vars(self: *Compiler, stmts: []const ast.Stmt, depth: u32) Error!void {
@@ -1638,7 +1656,7 @@ const Compiler = struct {
                     // its store, which makes the cell its captures share - unless it is a
                     // parameter, whose cell the entry prologue already made.
                     if (decl.value == null and decl.is_var and
-                        (!self.local_boxed.items[slot] or slot < self.param_slots))
+                        (!self.local_boxed.items[slot] or slot < self.param_slots or self.is_predeclared_boxed(slot)))
                     {
                         // Take back the undefined pushed above: it was the last op emitted.
                         const last = self.code.pop().?;
@@ -1650,7 +1668,7 @@ const Compiler = struct {
                     // entry); any other boxed var re-cells so a loop re-entry gets a
                     // fresh binding.
                     if (self.local_boxed.items[slot]) {
-                        const through = module_root or self.is_hoist_name(decl.name);
+                        const through = module_root or self.is_hoist_name(decl.name) or self.is_predeclared_boxed(slot);
                         try self.emit(if (through) .store_cell else .init_cell, slot);
                     } else {
                         try self.emit(.store_local, slot);
@@ -2859,6 +2877,8 @@ const Compiler = struct {
             .expr => |e| try sub.compile_expr(e, depth + 1),
             .block => |stmts| {
                 try sub.hoist_shared_prologue(); // birth hoist-shared cells before any closure
+                try sub.predeclare_vars(stmts, depth + 1); // a block's var is the function's binding
+                try sub.box_predeclared();
                 sub.in_hoist = true; // hoist-time captures may bind still-invisible slots
                 try sub.hoist_fn_decls(stmts, depth + 1); // bind hoisted declarations first
                 sub.in_hoist = false;
@@ -2919,6 +2939,8 @@ const Compiler = struct {
             std.math.maxInt(u32);
         try sub.box_params_prologue(@intCast(func.params.len)); // box captured params at entry
         try sub.hoist_shared_prologue(); // birth hoist-shared cells before any closure builds
+        try sub.predeclare_vars(func.body, depth + 1); // a block's var is the function's binding
+        try sub.box_predeclared();
         sub.in_hoist = true; // hoist-time captures may bind still-invisible slots
         try sub.hoist_fn_decls(func.body, depth + 1); // bind hoisted declarations first
         sub.in_hoist = false;

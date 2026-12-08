@@ -8678,3 +8678,19 @@ test "a caught throw costs fuel for the error and the unwound frames, so a throw
         }
     }
 }
+
+test "a var declared in a nested block is the function's binding on both backends" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function c() { { var x = 5; } return x; }
+        \\function b() { for (var i = 0; i < 3; i++) { var x; x = (x || 0) + 1; } return x + ':' + i; }
+        \\function d() { if (true) { var y = 'y'; } try { var z = 'z'; } catch (e) {} return y + z; }
+        \\function e() { var r = typeof w; { var w = 1; } return r; }
+        \\var arrow = () => { { var q = 'q'; } return q; };
+        \\function cap() { { var k = 1; } var f = function () { return k; }; return f(); }
+        \\function boxed() { { var m = 1; } var f = function () { m = m + 1; }; f(); return m; }
+        \\console.log(c(), b(), d(), e(), arrow(), cap(), boxed());
+        \\function early() { var get = function () { return n; }; { var n = 1; } n = n + 1; return get(); }
+        \\console.log(early());
+    , &.{ "5 3:3 yz undefined q 1 2", "2" });
+}
