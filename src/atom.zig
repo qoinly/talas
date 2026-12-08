@@ -20,7 +20,6 @@ pub const AtomTable = struct {
     /// Bounded by atom_count_max so a flood of distinct keys fails fast. On any
     /// allocation failure the half-built map entry is rolled back (no borrowed key).
     pub fn intern(self: *AtomTable, gpa: std.mem.Allocator, key: []const u8) Error!u32 {
-        assert(key.len > 0);
         const gop = try self.map.getOrPut(gpa, key);
         if (gop.found_existing) return gop.value_ptr.*;
         if (self.names.items.len >= limits.atom_count_max) {
@@ -47,7 +46,6 @@ pub const AtomTable = struct {
     /// computed key (`obj[expr]`) that was never seen is a property of no object, so
     /// it resolves to a miss here; an adversarial embed cannot grow the table this way.
     pub fn lookup(self: *const AtomTable, key: []const u8) ?u32 {
-        assert(key.len > 0);
         return self.map.get(key);
     }
 

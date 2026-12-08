@@ -80,7 +80,7 @@ pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
     } else if (replacer.is(.array)) {
         s.keys = property_list(host, replacer.as(value.Array).items) orelse return Value.undef;
     }
-    const holder = if (s.replacer.is(.undef)) Value.undef else wrapper(host) orelse return Value.undef;
+    const holder = if (s.replacer.is(.undef)) Value.undef else wrapper(host, v) orelse return Value.undef;
     defer gc.drop(host.heap, holder);
     gc.dup(v);
     const wrote = s.property(holder, .root, v) catch |err| {
@@ -385,10 +385,20 @@ fn is_string_or_number_object(host: *Host, obj: *const Object) bool {
         !obj.get_named(atoms, "\x00number_data").is(.undef);
 }
 
-// The holder a replacer or reviver is first called on: the spec's {"": value}, empty here since
-// an empty key can't be held. OWNED; null on OOM.
-fn wrapper(host: *Host) ?Value {
+// The holder a replacer or reviver is first called on: the spec's {"": v} (v BORROWED; the
+// holder keeps its own ref). OWNED; null on OOM.
+fn wrapper(host: *Host, v: Value) ?Value {
     const obj = value.new_object(host.heap) catch return null;
+    const key = host.heap.atoms.intern(host.heap.gpa, "") catch {
+        gc.drop(host.heap, Value.ref(obj));
+        return null;
+    };
+    gc.dup(v);
+    obj.set(host.heap, key, v) catch {
+        gc.drop(host.heap, v);
+        gc.drop(host.heap, Value.ref(obj));
+        return null;
+    };
     return Value.ref(obj);
 }
 
@@ -473,7 +483,7 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     const reviver = common_arg(args, 1);
     if (!value.is_callable(reviver, &host.heap.atoms)) return parsed;
-    const holder = wrapper(host) orelse {
+    const holder = wrapper(host, parsed) orelse {
         gc.drop(host.heap, parsed);
         return Value.undef;
     };

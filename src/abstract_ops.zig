@@ -753,7 +753,6 @@ fn store_array_index(host: *Host, arr: *value.Array, idx: u32, v: Value) void {
 fn computed_key_id(host: *Host, key: Value) ?u32 {
     if (key.is(.string)) {
         const bytes = key.as(value.String).bytes;
-        if (bytes.len == 0) return null; // an empty key is out of the atom subset
         const id = host.heap.atoms.intern(host.heap.gpa, bytes) catch return null;
         assert(id & value.symbol_key_bit == 0); // a string key stays in the atom half
         return id;
@@ -765,7 +764,6 @@ fn computed_key_id(host: *Host, key: Value) ?u32 {
         return id;
     }
     const s = value.to_string(host.arena, key) catch return null;
-    if (s.len == 0) return null;
     const id = host.heap.atoms.intern(host.heap.gpa, s) catch return null;
     assert(id & value.symbol_key_bit == 0);
     return id;

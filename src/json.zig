@@ -33,6 +33,18 @@ pub const Error = error{
 // is a refcounted heap String; object keys are interned to engine-durable atoms. A string
 // is decoded into the one reused `text` buffer, so it is consumed (copied into a String or
 // interned) before the next string is read. A parse failure drops whatever subtree was built.
+// A code point as UTF-8, or - for a lone surrogate, which a JS string may hold - as its
+// WTF-8 three-byte form (what the engine's strings use for one). Returns the length.
+fn encode_wtf8(code: u21, out: *[4]u8) usize {
+    if (code >= 0xD800 and code <= 0xDFFF) {
+        out[0] = 0xED;
+        out[1] = @intCast(0x80 | ((code >> 6) & 0x3F));
+        out[2] = @intCast(0x80 | (code & 0x3F));
+        return 3;
+    }
+    return std.unicode.utf8Encode(code, out) catch unreachable; // a valid scalar value
+}
+
 const Parser = struct {
     src: []const u8,
     pos: usize = 0,
@@ -72,6 +84,10 @@ const Parser = struct {
             'n' => self.parse_literal("null", Value.nul),
             else => self.parse_number(),
         };
+    }
+
+    fn skip_digits(self: *Parser) void {
+        while (self.pos < self.src.len and self.src[self.pos] >= '0' and self.src[self.pos] <= '9') self.pos += 1;
     }
 
     fn parse_literal(self: *Parser, word: []const u8, v: Value) Error!Value {
@@ -201,26 +217,65 @@ const Parser = struct {
             return;
         }
         if (e != 'u') return error.InvalidJson;
-        if (self.pos + 5 > self.src.len) return error.InvalidJson;
-        const hex = self.src[self.pos + 1 .. self.pos + 5];
-        const code = std.fmt.parseInt(u21, hex, 16) catch return error.InvalidJson;
+        self.pos += 1;
+        var code: u21 = try self.hex4();
+        // A high surrogate followed by an escaped low one is one code point (an emoji as a
+        // JSON encoder that writes UTF-16 escapes emits it).
+        if (code >= 0xD800 and code <= 0xDBFF and self.pos + 6 <= self.src.len and
+            self.src[self.pos] == '\\' and self.src[self.pos + 1] == 'u')
+        {
+            const save = self.pos;
+            self.pos += 2;
+            const low = try self.hex4();
+            if (low >= 0xDC00 and low <= 0xDFFF) {
+                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+            } else self.pos = save; // not a pair: the next escape stands alone
+        }
         var utf8: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(code, &utf8) catch return error.InvalidJson;
+        const n = encode_wtf8(code, &utf8);
         try buf.appendSlice(self.heap.gpa, utf8[0..n]);
-        self.pos += 5;
     }
 
+    // Exactly four hex digits (no sign, no prefix) at pos, consumed.
+    fn hex4(self: *Parser) Error!u21 {
+        if (self.pos + 4 > self.src.len) return error.InvalidJson;
+        var code: u21 = 0;
+        for (self.src[self.pos .. self.pos + 4]) |c| {
+            const d: u21 = switch (c) {
+                '0'...'9' => c - '0',
+                'a'...'f' => c - 'a' + 10,
+                'A'...'F' => c - 'A' + 10,
+                else => return error.InvalidJson,
+            };
+            code = code * 16 + d;
+        }
+        self.pos += 4;
+        return code;
+    }
+
+    // The JSON number grammar: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)? - so `01`, `.5`,
+    // `1.`, `+1` and `1e` are not numbers.
     fn parse_number(self: *Parser) Error!Value {
         const start = self.pos;
         if (self.peek() == '-') self.pos += 1;
-        while (self.pos < self.src.len) {
-            switch (self.src[self.pos]) {
-                '0'...'9', '.', 'e', 'E', '+', '-' => self.pos += 1,
-                else => break,
-            }
+        if (self.peek() == '0') {
+            self.pos += 1;
+        } else if (self.peek() >= '1' and self.peek() <= '9') {
+            self.skip_digits();
+        } else return error.InvalidJson;
+        if (self.peek() == '.') {
+            self.pos += 1;
+            if (!(self.peek() >= '0' and self.peek() <= '9')) return error.InvalidJson;
+            self.skip_digits();
+        }
+        if (self.peek() == 'e' or self.peek() == 'E') {
+            self.pos += 1;
+            if (self.peek() == '+' or self.peek() == '-') self.pos += 1;
+            if (!(self.peek() >= '0' and self.peek() <= '9')) return error.InvalidJson;
+            self.skip_digits();
         }
         const token = self.src[start..self.pos];
-        if (token.len == 0) return error.InvalidJson;
+        assert(token.len > 0);
         const n = std.fmt.parseFloat(f64, token) catch return error.InvalidJson;
         return Value.num(n);
     }
@@ -249,7 +304,23 @@ pub fn write_string(
 ) error{OutOfMemory}!void {
     const hex = "0123456789abcdef";
     try buf.append(arena, '"');
-    for (s) |c| switch (c) {
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        // A lone surrogate (its WTF-8 form ED A0..BF xx, which UTF-8 never holds) is written
+        // as the \udXXX escape: the text stays valid UTF-8 and parses back to the same unit.
+        if (c == 0xED and i + 2 < s.len and s[i + 1] >= 0xA0 and s[i + 1] <= 0xBF) {
+            const unit: u16 = (@as(u16, c & 0x0F) << 12) | (@as(u16, s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
+            try buf.appendSlice(arena, "\\u");
+            var k: u4 = 3;
+            while (true) : (k -= 1) {
+                try buf.append(arena, hex[(unit >> (@as(u4, k) * 4)) & 0xf]);
+                if (k == 0) break;
+            }
+            i += 2;
+            continue;
+        }
+        switch (c) {
         '"' => try buf.appendSlice(arena, "\\\""),
         '\\' => try buf.appendSlice(arena, "\\\\"),
         '\n' => try buf.appendSlice(arena, "\\n"),
@@ -266,7 +337,8 @@ pub fn write_string(
                 try buf.append(arena, c);
             }
         },
-    };
+        }
+    }
     try buf.append(arena, '"');
 }
 

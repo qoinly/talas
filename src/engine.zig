@@ -8284,3 +8284,20 @@ test "native recursion past the host's stack bound is a catchable RangeError, no
     defer d.deinit();
     try std.testing.expectEqual(@as(usize, 512 << 10), d.native_stack_bytes_max);
 }
+
+test "JSON.parse follows the number and escape grammar, joins surrogate pairs, an empty key works, and the root holder is {\"\": v}" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var r = [];
+        \\function bad(t) { try { JSON.parse(t); r.push('accepted ' + t); } catch (e) { r.push(e instanceof SyntaxError ? 'x' : 'other'); } }
+        \\['01', '.5', '1.', '+1', '1e', '-', '"\\u+123"', '"\\u12"', '"\\uzzzz"', '[01]', '-01', '1.e5'].forEach(bad);
+        \\console.log(r.join(''));
+        \\var e = JSON.parse('"\\ud83d\\ude00"'); console.log(e.length, e === '\u{1F600}', JSON.stringify(e) === '"\u{1F600}"');
+        \\console.log(JSON.parse('[0, -0.5, 1e3, 2E-2, -1.5e+2, 10]').join());
+        \\var lone = JSON.parse('"a\\ud83db"'); console.log(lone.length, JSON.stringify(lone), JSON.parse(JSON.stringify(lone)) === lone);
+        \\var hi = JSON.parse('"\\ud83d\\u0041"'); console.log(JSON.stringify(hi));
+        \\var h; JSON.stringify(5, function (k, v) { if (k === '') h = this; return v; }); console.log(JSON.stringify(h), Object.keys(h).length);
+        \\var g; JSON.parse('[1]', function (k, v) { if (k === '') g = this; return v; }); console.log(JSON.stringify(g));
+        \\var o = {a: 1}; o[''] = 2; o['b'] = 3; console.log(Object.keys(o).join('|'), '' in o, JSON.stringify(o), delete o[''], JSON.stringify(o)); var m = new Map([['', 1]]); console.log(m.get(''));
+    , &.{ "xxxxxxxxxxxx", "4 true true", "0,-0.5,1000,0.02,-150,10", "5 \"a\\ud83db\" true", "\"\\ud83dA\"", "{\"\":5} 1", "{\"\":[1]}", "a||b true {\"a\":1,\"\":2,\"b\":3} true {\"a\":1,\"b\":3}", "1" });
+}
