@@ -1044,8 +1044,19 @@ const Parser = struct {
         var heritage: ?*ast.Expr = null;
         if (self.peek().kind == .kw_extends) {
             _ = self.advance();
+            const start = self.pos;
             heritage = try self.parse_unary(depth + 1);
             // (The heritage expression is outside the class body: its own super rules apply.)
+            // A heritage is a left-hand-side expression: a bare arrow is not one (a
+            // parenthesized one is, and fails at run time as no constructor). It is bare unless
+            // it opens with a `(` that is not its own parameter list.
+            if (heritage.?.* == .arrow) {
+                const end = self.pos;
+                self.pos = start + 1;
+                const bare = self.tokens[start].kind != .lparen or self.arrow_ahead();
+                self.pos = end;
+                if (bare) return self.early_error();
+            }
         }
         _ = try self.expect(.lbrace);
         const derived_save = self.class_derived;
@@ -2844,13 +2855,36 @@ const Parser = struct {
         const arrow = try self.arena.create(ast.Expr.Arrow);
         if (self.peek().kind == .lbrace) {
             const blk = try self.parse_block();
+            try self.check_arrow_params(params, blk.block.stmts, is_async);
             const body = try self.prepend_prologue(prologue, blk.block.stmts);
             arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async };
         } else {
             // arrow_ahead admits only identifier parameters, so the prologue is empty here.
+            try self.check_arrow_params(params, &.{}, is_async);
             arrow.* = .{ .params = params, .body = .{ .expr = try self.parse_expr(depth + 1) }, .is_async = is_async };
         }
         return self.new_expr(.{ .arrow = arrow });
+    }
+
+    // An arrow's early errors on its parameters: a name given twice, or one its body declares
+    // again with let/const; an async arrow's parameter may not be named arguments, eval or await.
+    fn check_arrow_params(self: *Parser, params: []const []const u8, body: []const ast.Stmt, is_async: bool) Error!void {
+        for (params, 0..) |p, i| {
+            if (p.len > 0 and p[0] == ' ') continue; // a pattern parameter's synthetic slot
+            for (params[0..i]) |q| if (std.mem.eql(u8, p, q)) return self.early_error();
+            if (is_async and (std.mem.eql(u8, p, "arguments") or std.mem.eql(u8, p, "eval") or
+                std.mem.eql(u8, p, "await"))) return self.early_error();
+            for (body) |st| switch (st) {
+                .var_decl => |d| if (!d.is_var and !d.is_synthetic and std.mem.eql(u8, d.name, p))
+                    return self.early_error(),
+                else => {},
+            };
+        }
+    }
+
+    fn early_error(self: *Parser) Error {
+        self.err_pos = self.tokens[if (self.pos > 0) self.pos - 1 else 0].pos;
+        return error.UnexpectedToken;
     }
 
     // A parenless single-parameter arrow: `x => body`, the form `arrow_ahead`/`parse_arrow`
@@ -2866,8 +2900,10 @@ const Parser = struct {
         const arrow = try self.arena.create(ast.Expr.Arrow);
         if (self.peek().kind == .lbrace) {
             const blk = try self.parse_block();
+            try self.check_arrow_params(params, blk.block.stmts, is_async);
             arrow.* = .{ .params = params, .body = .{ .block = blk.block.stmts }, .is_async = is_async };
         } else {
+            try self.check_arrow_params(params, &.{}, is_async);
             arrow.* = .{ .params = params, .body = .{ .expr = try self.parse_expr(depth + 1) }, .is_async = is_async };
         }
         assert(arrow.params.len == 1);
@@ -3037,14 +3073,16 @@ const Parser = struct {
     // After `async`: an async function expression, or an async arrow - `async (params) => body`
     // or `async x => body`.
     fn parse_async_expr(self: *Parser, depth: u32) Error!*ast.Expr {
+        // `async` and an arrow's parameters may not be split by a line break.
+        const split = self.peek().line_before;
         switch (self.peek().kind) {
             .kw_function => return self.parse_async_function_expr(),
-            .lparen => {
+            .lparen => if (!split) {
                 _ = self.advance();
                 if (!self.arrow_ahead()) return error.UnexpectedToken;
                 return self.parse_arrow(depth, true);
             },
-            .ident => if (self.peek_at_kind(1) == .arrow) {
+            .ident => if (!split and self.peek_at_kind(1) == .arrow) {
                 const name = self.advance().text;
                 return self.parse_parenless_arrow(name, depth, true);
             },

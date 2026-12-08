@@ -8572,6 +8572,40 @@ test "an async arrow is an async function with the arrow's this, in both parenth
     , &.{ "function true", "caught boom ctor ax f1 g8 h3 loop1 loop2 nested n this ov/ov" });
 }
 
+test "an arrow's parameter early errors and an async arrow's own are SyntaxErrors" {
+    const ta = std.testing.allocator;
+    const bad = [_][]const u8{
+        "async (a, a) => 1",
+        "async (arguments) => 1",
+        "async (eval) => 1",
+        "async (await) => 1",
+        "async (x) => { let x; }",
+        "async\n(x) => 1",
+        "class C extends async () => {} {}",
+        "class C extends (x) => x {}",
+        "(a, a) => 1",
+        "(x) => { const x = 1; }",
+    };
+    for (bad) |src| {
+        var e = try Engine.init(ta);
+        defer e.deinit();
+        try register_std(&e);
+        e.run_script(src) catch |err| {
+            std.testing.expectEqual(error.UnexpectedToken, err) catch |x| {
+                std.debug.print("wrong error for: {s}\n", .{src});
+                return x;
+            };
+            continue;
+        };
+        std.debug.print("accepted: {s}\n", .{src});
+        return error.TestUnexpectedResult;
+    }
+    try expect_logged(ta,
+        \\var f = async (x) => { var x; return x; }, g = async (a, b) => a + b, h = (a, b) => { let c = a; return c + b; };
+        \\Promise.all([f(1), g(1, 2)]).then(function (r) { console.log(r.join(), h(1, 2)); });
+    , &.{"1,3 3"});
+}
+
 test "var x without an initializer assigns nothing: a parameter or an earlier value stays" {
     const ta = std.testing.allocator;
     try expect_logged(ta,
