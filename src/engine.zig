@@ -95,7 +95,10 @@ pub const Engine = struct {
     /// starts (run, run_script, run_register, run_module*, call) - and that start also sets
     /// this field to null first, so the field itself never dangles. A slice a host copied out
     /// of it is valid until that next start: copy the bytes to keep them longer. A job drain
-    /// (run_pending_jobs, run_one_job) resets nothing, so it keeps an earlier slice valid.
+    /// (run_pending_jobs, run_one_job) gives back only what each job allocated, never a failed
+    /// job's message nor anything the run allocated before it, so an earlier slice stays valid.
+    /// An out-of-memory message quoting the run's own error lives in the engine (err_buf) and
+    /// is likewise valid until the next start.
     err_message: ?[]const u8 = null,
     // Exact scratch bytes the last run consumed. Free telemetry: the bump arena's
     // end offset is the precise per-run footprint.
@@ -104,6 +107,8 @@ pub const Engine = struct {
     // with error.OutOfMemory and a message instead of carrying on with natives that quietly
     // answered undefined (a console.log that printed nothing, a JSON.parse that gave nothing).
     scratch_exhausted: bool = false,
+    // Room for the out-of-memory message that also quotes the run's own error.
+    err_buf: [512]u8 = undefined,
     // The last successful run's top-level completion value (the REPL echoes it; a
     // heap value here is owned by the engine and survives the arena reset because
     // it lives on the GC heap). Dropped at deinit and replaced each run.
@@ -246,8 +251,26 @@ pub const Engine = struct {
     fn scratch_error(self: *Engine) error{OutOfMemory} {
         assert(self.scratch_exhausted);
         self.scratch_exhausted = false;
-        self.err_message = scratch_exhausted_message;
+        // The run's own error (a user throw, an exhausted budget) stays in the message after
+        // the cause: it is what the script saw.
+        self.err_message = if (self.err_message) |was|
+            std.fmt.bufPrint(&self.err_buf, "{s} (then: {s})", .{ scratch_exhausted_message, was }) catch
+                scratch_exhausted_message
+        else
+            scratch_exhausted_message;
         return error.OutOfMemory;
+    }
+
+    // Give the scratch arena back to `mark` after a job: what it allocated is garbage once it
+    // finished, except an error message it left (which then keeps the arena as it is).
+    fn trim_scratch(self: *Engine, mark: usize) void {
+        if (self.fba.end_index <= mark) return;
+        if (self.err_message) |m| {
+            const base = @intFromPtr(self.scratch.ptr);
+            const p = @intFromPtr(m.ptr);
+            if (p >= base + mark and p < base + self.fba.end_index) return;
+        }
+        self.fba.end_index = mark;
     }
 
     const scratch_exhausted_message = "out of memory: the run's scratch arena (" ++
@@ -261,6 +284,7 @@ pub const Engine = struct {
             .jobs = &self.jobs,
             .persist = self.base,
             .arena = arena,
+            .scratch = &self.fba,
             .time_ms = self.time_ms,
             .random_prng = &self.random_prng,
             .random_seeded = self.random_seeded,
@@ -1319,6 +1343,9 @@ pub const Engine = struct {
     pub fn run_one_job(self: *Engine) RunError!void {
         const j = self.jobs.dequeue() orelse return;
         defer job.drop_job(&self.heap, j);
+        // A job's scratch is garbage once it has run: a long drain runs in constant arena space.
+        const job_mark = self.fba.end_index;
+        defer self.trim_scratch(job_mark);
         self.err_message = null;
         if (j.coro) |c| return self.run_await_job(c, j.argument, j.is_rejection);
         if (j.combinator) |cb| {
@@ -7982,15 +8009,27 @@ test "a run whose scratch arena ran out ends with an out-of-memory error, never 
             const quiet = if (reg) e.run_register("hog(); console.log('after');") else e.run_script("hog(); console.log('after');");
             try std.testing.expectError(error.OutOfMemory, quiet);
             try std.testing.expect(std.mem.indexOf(u8, e.err_message.?, "scratch arena") != null);
-            // The script tripped over the undefined: the exhaustion is the error, not the symptom.
+            // The script tripped over the undefined: the exhaustion is the error, and the
+            // message still quotes what the script saw.
             const tripped = if (reg) e.run_register("hog().x;") else e.run_script("hog().x;");
             try std.testing.expectError(error.OutOfMemory, tripped);
+            try std.testing.expect(std.mem.startsWith(u8, e.err_message.?, "out of memory: the run's scratch arena"));
+            try std.testing.expect(std.mem.indexOf(u8, e.err_message.?, "(then: ") != null);
+            const thrown = if (reg) e.run_register("hog(); throw new Error('mine');") else e.run_script("hog(); throw new Error('mine');");
+            try std.testing.expectError(error.OutOfMemory, thrown);
+            try std.testing.expect(std.mem.indexOf(u8, e.err_message.?, "mine") != null);
             // A later run starts with a fresh arena and no mark.
             if (reg) try e.run_register("console.log('fresh');") else try e.run_script("console.log('fresh');");
             try std.testing.expectEqualStrings("fresh", e.console.items[0]);
             // A job that exhausted it fails the drain.
             if (reg) try e.run_register("Promise.resolve().then(function () { hog(); });") else try e.run_script("Promise.resolve().then(function () { hog(); });");
             try std.testing.expectError(error.OutOfMemory, e.run_pending_jobs());
+            // A long drain runs in constant scratch: each job gives back what it used.
+            if (reg) try e.run_register("var n = 0; function step(k) { if (k > 0) return Promise.resolve(k).then(function (v) { n += [v, 1.5].join().length; try { undefined['p' + v]; } catch (e) { n++; } return step(v - 1); }); } step(20000).then(function () { console.log('drained', n > 0); });") else try e.run_script("var n = 0; function step(k) { if (k > 0) return Promise.resolve(k).then(function (v) { n += [v, 1.5].join().length; try { undefined['p' + v]; } catch (e) { n++; } return step(v - 1); }); } step(20000).then(function () { console.log('drained', n > 0); });");
+            const before_drain = e.fba.end_index;
+            try e.run_pending_jobs();
+            try std.testing.expectEqualStrings("drained true", e.console.items[0]);
+            try std.testing.expect(e.fba.end_index - before_drain < 16 * 1024);
             // A host stepping jobs one at a time gets no drain check; the next run starts clean.
             if (reg) try e.run_register("Promise.resolve().then(function () { hog(); });") else try e.run_script("Promise.resolve().then(function () { hog(); });");
             try e.run_one_job();
@@ -8045,4 +8084,49 @@ test "discard_pending_jobs drops queued jobs and unreported rejections so the ne
             try std.testing.expectEqualStrings("job 2", e.console.items[0]);
         }
     }
+}
+
+test "a long loop of string-building natives runs in constant scratch arena space" {
+    const ta = std.testing.allocator;
+    const src =
+        \\var s = 0, o = {}, d = new Date(86400000), re = /(\d+)-(\w+)/, t;
+        \\for (var i = 0; i < 20000; i++) {
+        \\  s += [1.5, i].join().length + 'a-b-c'.replace('b', 'xy').length + 'a1b2'.replace(/\d/g, '#').length;
+        \\  s += (i * 1.5).toFixed(2).length;
+        \\  t = 'k' + (i % 100); o[t] = i; if (t == i) s++; if (t + (i * 1.25) == i * 1.25) s++; if ((i * 1.25) in o) s++;
+        \\  try { undefined['p' + i]; } catch (e) { s++; } try { null.x; } catch (e) { s++; }
+        \\  if ([i, 1] == 'x') s++; if ((i * 1.25) in String.prototype.trim) s++; delete String.prototype.trim[i * 1.25];
+        \\  if (i % 4 === 0) { s += d.toISOString().length + String(d).length + re.exec('12-ab 34-cd')[2].length; }
+        \\}
+        \\console.log(s, Object.keys(o).length);
+    ;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            try std.testing.expectEqual(@as(usize, 1), e.console.items.len);
+            try std.testing.expect(std.mem.endsWith(u8, e.console.items[0], " 100"));
+            // Every call's temporaries were given back: the run's high-water is the compile plus
+            // one call's worth, nowhere near the 4 MB arena (it was ~100 B an iteration before).
+            try std.testing.expect(e.scratch_used < 64 * 1024);
+        }
+    }
+}
+
+test "trim_scratch gives a job's scratch back but keeps an error message the job left there" {
+    var e = try Engine.init(std.testing.allocator);
+    defer e.deinit();
+    const a = e.scratch_allocator();
+    _ = try a.alloc(u8, 32); // the run's own data
+    const mark = e.fba.end_index;
+    _ = try a.alloc(u8, 64);
+    e.err_message = try a.dupe(u8, "a message the job left");
+    e.trim_scratch(mark);
+    try std.testing.expect(e.fba.end_index > mark); // the message is still there
+    try std.testing.expectEqualStrings("a message the job left", e.err_message.?);
+    e.err_message = "static";
+    e.trim_scratch(mark);
+    try std.testing.expectEqual(mark, e.fba.end_index);
 }

@@ -63,7 +63,9 @@ pub const Error = error{
 // try-entry (the unwind drains down to it), fp the frame count at try-entry (the unwind pops
 // callee frames down to it). fp identifies the owning frame, so pop_frame can trim a leaving
 // frame's handlers and the unwind can stop at the right frame.
-const Handler = struct { fp: u32, catch_pc: u32, value_base: u32 };
+// scratch: the scratch arena's fill when the try began; a catch gives back what the try block
+// left there (a caught fault's message, a native's that threw).
+const Handler = struct { fp: u32, catch_pc: u32, value_base: u32, scratch: usize = 0 };
 
 const Frame = struct {
     closure: ?*Closure,
@@ -113,6 +115,8 @@ pub const Vm = struct {
     // The open-try-region stack: push_handler records a Handler, pop_handler/throw_/pop_frame
     // remove them. hp is the active count.
     handlers: [limits.handler_stack_max]Handler = undefined,
+    // The scratch fill the last caught handler recorded (see Handler.scratch).
+    caught_scratch: usize = 0,
     hp: u32 = 0,
     // The native re-entry depth (call_value / call_with_this). A callable-object handler
     // dispatches on the native stack WITHOUT a frame, so the fp bound cannot catch a chain
@@ -140,6 +144,16 @@ pub const Vm = struct {
         assert(self.sp > 0);
         self.sp -= 1;
         return self.stack[self.sp];
+    }
+
+    // Call a native (or a host object's call/construct handler) and give back the scratch arena
+    // it used: its result and any staged throw are heap Values, so its temporaries are garbage
+    // once it returns. A long loop of string-building natives then runs in constant arena space.
+    inline fn scoped_native(self: *Vm, f: value.NativeFn, ctx: *anyopaque, this: Value, args: []const Value) Value {
+        const mark = self.host.scratch_mark();
+        const r = f(ctx, this, args);
+        self.host.scratch_trim(mark, self.err_message);
+        return r;
     }
 
     fn push_frame(
@@ -230,6 +244,8 @@ pub const Vm = struct {
         const frame = &self.frames[self.fp - 1];
         self.push(thrown); // the catch block begins by storing this into its slot
         frame.ip = h.catch_pc;
+        self.caught_scratch = h.scratch;
+        self.host.scratch_trim(h.scratch, self.err_message);
         return true;
     }
 
@@ -338,6 +354,9 @@ pub const Vm = struct {
                         const caught = self.unwind_to_handler(thrown, min_fp);
                         assert(caught); // handler_above proved one is open in this segment
                         self.err_message = null; // a fresh message for the next fault
+                        // The fault's message now lives in the caught Error: its scratch text
+                        // (and the try block's) is garbage.
+                        self.host.scratch_trim(self.caught_scratch, null);
                         continue;
                     }
                 }
@@ -1104,6 +1123,7 @@ pub const Vm = struct {
                     .fp = self.fp,
                     .catch_pc = inst.operand,
                     .value_base = self.sp,
+                    .scratch = self.host.scratch_mark(),
                 };
                 self.hp += 1;
                 inst = self.step(frame);
@@ -2252,7 +2272,7 @@ pub const Vm = struct {
                 // The native borrows the args; we drop what we lent. It returns a
                 // fresh owned reference, so the result is pushed without a dup. A plain
                 // call has no receiver, so `this` is undefined.
-                const result = fn_ptr(ctx, Value.undef, args[0..argc]);
+                const result = self.scoped_native(fn_ptr, ctx, Value.undef, args[0..argc]);
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, callee);
                 if (self.host.pending_set) {
@@ -2292,7 +2312,7 @@ pub const Vm = struct {
                 const ctx: *anyopaque = @ptrCast(self.host);
                 // The handler receives the callable object itself as `this` (borrowed, dropped
                 // below) so a bound function reads its own slots; Symbol/Object ignore it.
-                const result = handler(ctx, callee, args[0..argc]);
+                const result = self.scoped_native(handler, ctx, callee, args[0..argc]);
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, callee);
                 if (self.host.pending_set) {
@@ -2325,7 +2345,7 @@ pub const Vm = struct {
                 const ctx: *anyopaque = @ptrCast(self.host);
                 // The native receives the receiver as `this` (borrowed); the VM still
                 // owns and drops it after the call.
-                const result = fn_ptr(ctx, receiver, args[0..argc]);
+                const result = self.scoped_native(fn_ptr, ctx, receiver, args[0..argc]);
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, method);
                 gc.drop(self.heap, receiver);
@@ -2392,7 +2412,7 @@ pub const Vm = struct {
             const cobj = callee.as(value.Object);
             if (value.object_construct_handler(cobj, &self.heap.atoms)) |handler| {
                 const ctx: *anyopaque = @ptrCast(self.host);
-                const result = handler(ctx, Value.undef, args[0..argc]);
+                const result = self.scoped_native(handler, ctx, Value.undef, args[0..argc]);
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, callee);
                 if (self.host.pending_set) {
@@ -2516,6 +2536,9 @@ pub const Vm = struct {
     }
 
     fn native_has_property_key(self: *Vm, fn_ptr: value.NativeFn, key: Value) Error!bool {
+        // Scratch for the key / string / coercion text: garbage once this returns.
+        const scratch_mark = self.host.scratch_mark();
+        defer self.host.scratch_trim(scratch_mark, self.err_message);
         if (key.is(.string))
             return self.native_has_property_name(fn_ptr, key.as(value.String).bytes);
         if (key.is(.symbol)) return self.native_has_property_symbol(key.as(value.Symbol));
@@ -2551,6 +2574,9 @@ pub const Vm = struct {
     // property of nothing). A string key reads its bytes directly; any other key coerces to a
     // string in the scratch arena first. Allocation-free for a string key.
     fn key_atom_lookup(self: *Vm, key: Value) Error!?u32 {
+        // Scratch for the key / string / coercion text: garbage once this returns.
+        const scratch_mark = self.host.scratch_mark();
+        defer self.host.scratch_trim(scratch_mark, self.err_message);
         if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
         if (key.is(.symbol)) return self.heap.symbol_keys.lookup(key.as(value.Symbol));
         if (key.is(.object)) {
@@ -2622,6 +2648,9 @@ pub const Vm = struct {
     }
 
     fn delete_native_key(self: *Vm, fn_ptr: value.NativeFn, key: Value) Error!bool {
+        // Scratch for the key / string / coercion text: garbage once this returns.
+        const scratch_mark = self.host.scratch_mark();
+        defer self.host.scratch_trim(scratch_mark, self.err_message);
         if (key.is(.symbol)) return true;
         if (key.is(.string)) {
             const prop = gc.Heap.native_prop_from_name(key.as(value.String).bytes) orelse
@@ -2704,7 +2733,7 @@ pub const Vm = struct {
         switch (callee.kind()) {
             .native => {
                 const ctx: *anyopaque = @ptrCast(self.host);
-                const r = callee.as_native()(ctx, Value.undef, args);
+                const r = self.scoped_native(callee.as_native(), ctx, Value.undef, args);
                 // Leave a staged native throw in the host channel for the enclosing dispatch arm
                 // to drain; surface error.Thrown so this re-entry's caller stops at once.
                 if (self.host.pending_set) {
@@ -2753,7 +2782,7 @@ pub const Vm = struct {
                 const ctx: *anyopaque = @ptrCast(self.host);
                 // The callable object is its own `this` (borrowed) so a bound function reads its
                 // slots; the caller still owns callee on return.
-                const r = handler(ctx, callee, args);
+                const r = self.scoped_native(handler, ctx, callee, args);
                 if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return error.Thrown;
@@ -2784,7 +2813,7 @@ pub const Vm = struct {
         switch (callee.kind()) {
             .native => {
                 const ctx: *anyopaque = @ptrCast(self.host);
-                const r = callee.as_native()(ctx, this_val, args);
+                const r = self.scoped_native(callee.as_native(), ctx, this_val, args);
                 if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return self.raise_pending();
@@ -2825,7 +2854,7 @@ pub const Vm = struct {
                 const handler = value.object_call_handler(obj, &self.heap.atoms) orelse
                     return error.NotCallable;
                 const ctx: *anyopaque = @ptrCast(self.host);
-                const r = handler(ctx, callee, args); // the object is its own this (reads slots)
+                const r = self.scoped_native(handler, ctx, callee, args); // the object is its own this (reads slots)
                 if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return self.raise_pending();
@@ -3100,6 +3129,9 @@ pub const Vm = struct {
     }
 
     fn exec_add_concat(self: *Vm, a: Value, b: Value) Error!void {
+        // Scratch for the key / string / coercion text: garbage once this returns.
+        const scratch_mark = self.host.scratch_mark();
+        defer self.host.scratch_trim(scratch_mark, self.err_message);
         const as = value.to_string(self.arena, a) catch return error.OutOfMemory;
         const bs = value.to_string(self.arena, b) catch return error.OutOfMemory;
         // Concatenate in the scratch arena, then copy onto the heap so the result
@@ -3221,6 +3253,9 @@ pub const Vm = struct {
     // reference identity and primitive-vs-primitive uses the shared helper (whose object-vs-
     // primitive arm now only serves the non-`.object` reference kinds - arrays, functions).
     fn exec_abstract_equal(self: *Vm, negate: bool) Error!void {
+        // Scratch for the key / string / coercion text: garbage once this returns.
+        const scratch_mark = self.host.scratch_mark();
+        defer self.host.scratch_trim(scratch_mark, self.err_message);
         const b = self.pop();
         const a = self.pop();
         defer gc.drop(self.heap, a);

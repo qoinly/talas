@@ -111,6 +111,20 @@ const script_forof =
     \\run();
 ;
 
+// A million iterations of the natives that build strings in the run scratch arena (join,
+// replace, toFixed, concatenation, computed keys, and every 4th: Date text and regexp exec).
+// Before per-call scratch reclaiming this ran out of the 4 MB arena near 46k iterations.
+const script_string_natives =
+    \\var s = 0, o = {}, d = new Date(86400000), re = /(\d+)-(\w+)/, t;
+    \\for (var i = 0; i < 1000000; i++) {
+    \\  s += [1.5, i].join().length + 'a-b-c'.replace('b', 'xy').length + 'a1b2'.replace(/\d/g, '#').length;
+    \\  s += (i * 1.5).toFixed(2).length;
+    \\  t = 'k' + (i % 100); o[t] = i; if (t == i) s++;
+    \\  if (i % 4 === 0) { s += d.toISOString().length + String(d).length + re.exec('12-ab 34-cd')[2].length; }
+    \\}
+    \\console.log(s);
+;
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = std.heap.smp_allocator;
@@ -135,6 +149,7 @@ pub fn main(init: std.process.Init) !void {
     try bench_hot(io, gpa, "hot-loop (in-fn)", script_loop_local, 500_000);
     try bench_hot(io, gpa, "hot-loop (global)", @embedFile("xbench_loop.js"), 500_000);
     try bench_regexp(io, gpa, "regexp (3 execs)", script_regexp, 60_000);
+    try bench_long(io, gpa, "string natives 1M", script_string_natives, 1_000_000);
     try bench_forof(io, gpa, "for-of (150k steps)", script_forof, 150_000);
     try bench_hot(io, gpa, "call (plain)", script_call_plain, 500_000);
     try bench_hot(io, gpa, "call (method)", script_call_method, 500_000);
@@ -254,6 +269,25 @@ fn bench_json(io: std.Io, gpa: std.mem.Allocator, name: []const u8, count: u32) 
         "{s:<18} bytes={d:>8}  min={d:>6} us/round-trip  {d} MB/s\n",
         .{ name, bytes, min_ns / 1000, bytes * 1000 / @max(min_ns, 1) },
     );
+}
+
+// A long loop with the std bundle and a raised instruction budget (as a host running long
+// scripts sets it): ns per iteration and the run's scratch-arena high-water.
+fn bench_long(io: std.Io, gpa: std.mem.Allocator, name: []const u8, source: []const u8, iters: u64) !void {
+    var engine = try Engine.init(gpa);
+    defer engine.deinit();
+    try register_std(&engine);
+    engine.budget = 1 << 34;
+    try engine.run(source);
+    var min_ns: u64 = std.math.maxInt(u64);
+    var t: u64 = 0;
+    while (t < 3) : (t += 1) {
+        const start = std.Io.Clock.now(.awake, io);
+        try engine.run(source);
+        const elapsed: u64 = @intCast(start.untilNow(io, .awake).nanoseconds);
+        min_ns = @min(min_ns, elapsed);
+    }
+    std.debug.print("{s:<18} iters={d:>7}  min={d:>6} ns/iter  scratch={d} B\n", .{ name, iters, min_ns / iters, engine.scratch_used });
 }
 
 fn build_big(gpa: std.mem.Allocator, count: u32) ![]u8 {

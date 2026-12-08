@@ -148,7 +148,9 @@ this_locked: bool = false,
 // thrown value is delivered into (the register file has no value stack), fp the frame count at
 // try-entry (the unwind pops callee frames down to it and pop_frame trims a leaving frame's
 // handlers).
-const Handler = struct { fp: u32, catch_pc: u32, catch_reg: u32 };
+// scratch: the scratch arena's fill when the try began; a catch gives back what the try block
+// left there (a caught fault's message, a native's that threw).
+const Handler = struct { fp: u32, catch_pc: u32, catch_reg: u32, scratch: usize = 0 };
 
 pub const VmReg = struct {
     heap: *gc.Heap,
@@ -177,6 +179,8 @@ pub const VmReg = struct {
     // The open-try-region stack: r_push_handler records a Handler, r_pop_handler/r_throw/
     // pop_frame remove them. hp is the active count.
     handlers: [limits.handler_stack_max]Handler = undefined,
+    // The scratch fill the last caught handler recorded (see Handler.scratch).
+    caught_scratch: usize = 0,
     hp: u32 = 0,
     // The native re-entry depth (call_value / call_with_this). A callable-object handler
     // dispatches on the native stack WITHOUT a frame, so the fp bound cannot catch a chain
@@ -199,6 +203,16 @@ pub const VmReg = struct {
     // NOT fill (R6): enter_closure writes the param slots [0..prefill) right after this, so
     // zeroing them here is a wasted double-write. The caller MUST fill every slot below
     // prefill before any read.
+    // Call a native (or a host object's call/construct handler) and give back the scratch arena
+    // it used: its result and any staged throw are heap Values, so its temporaries are garbage
+    // once it returns. A long loop of string-building natives then runs in constant arena space.
+    inline fn scoped_native(self: *VmReg, f: value.NativeFn, ctx: *anyopaque, this: Value, args: []const Value) Value {
+        const mark = self.host.scratch_mark();
+        const r = f(ctx, this, args);
+        self.host.scratch_trim(mark, self.err_message);
+        return r;
+    }
+
     fn push_frame(
         self: *VmReg,
         chunk: *const bc.Chunk,
@@ -278,6 +292,8 @@ pub const VmReg = struct {
         // write drops the catch slot's prior occupant then installs the owned thrown ref.
         self.write(frame.reg_base + h.catch_reg, thrown);
         frame.ip = h.catch_pc;
+        self.caught_scratch = h.scratch;
+        self.host.scratch_trim(h.scratch, self.err_message);
         return true;
     }
 
@@ -372,6 +388,9 @@ pub const VmReg = struct {
                         const caught = self.unwind_to_handler(thrown, boundary_fp);
                         assert(caught); // handler_above proved one is open in this segment
                         self.err_message = null; // a fresh message for the next fault
+                        // The fault's message now lives in the caught Error: its scratch text
+                        // (and the try block's) is garbage.
+                        self.host.scratch_trim(self.caught_scratch, null);
                         continue;
                     }
                 }
@@ -1470,7 +1489,12 @@ pub const VmReg = struct {
                 const i = code[ip];
                 self.fuel -|= 1;
                 if (self.hp >= limits.handler_stack_max) return error.HandlerOverflow;
-                self.handlers[self.hp] = .{ .fp = self.fp, .catch_pc = i.a, .catch_reg = i.dst };
+                self.handlers[self.hp] = .{
+                    .fp = self.fp,
+                    .catch_pc = i.a,
+                    .catch_reg = i.dst,
+                    .scratch = self.host.scratch_mark(),
+                };
                 self.hp += 1;
                 ip += 1;
                 continue :dispatch code[ip].op;
@@ -1546,7 +1570,7 @@ pub const VmReg = struct {
             .native => {
                 const fn_ptr = callee.as_native();
                 const ctx: *anyopaque = @ptrCast(self.host);
-                const result = fn_ptr(ctx, Value.undef, args);
+                const result = self.scoped_native(fn_ptr, ctx, Value.undef, args);
                 self.reclaim_window(win, 1 + @as(u32, argc)); // callee + args -> dropped, nulled
                 if (self.host.pending_set) {
                     gc.drop(self.heap, result); // the throwing native returned undefined
@@ -1581,7 +1605,7 @@ pub const VmReg = struct {
                 // The handler receives the callable object as `this` (borrowed; the window
                 // reclaim below drops it) so a bound function reads its slots; Symbol/Object
                 // ignore it.
-                const result = handler(ctx, callee, args);
+                const result = self.scoped_native(handler, ctx, callee, args);
                 self.reclaim_window(win, 1 + @as(u32, argc));
                 if (self.host.pending_set) {
                     gc.drop(self.heap, result);
@@ -1606,7 +1630,7 @@ pub const VmReg = struct {
             .native => {
                 const fn_ptr = method.as_native();
                 const ctx: *anyopaque = @ptrCast(self.host);
-                const result = fn_ptr(ctx, recv, args); // recv as `this` (borrowed)
+                const result = self.scoped_native(fn_ptr, ctx, recv, args); // recv as `this` (borrowed)
                 self.reclaim_window(win, 2 + @as(u32, argc)); // recv + method + args
                 if (self.host.pending_set) {
                     gc.drop(self.heap, result);
@@ -1666,7 +1690,7 @@ pub const VmReg = struct {
             const cobj = callee.as(value.Object);
             if (value.object_construct_handler(cobj, &self.heap.atoms)) |handler| {
                 const ctx: *anyopaque = @ptrCast(self.host);
-                const result = handler(ctx, Value.undef, args);
+                const result = self.scoped_native(handler, ctx, Value.undef, args);
                 self.reclaim_window(win, 1 + @as(u32, argc));
                 if (self.host.pending_set) {
                     gc.drop(self.heap, result);
@@ -1695,6 +1719,9 @@ pub const VmReg = struct {
     }
 
     fn delete_native_key(self: *VmReg, fn_ptr: value.NativeFn, key: Value) Error!bool {
+        // Scratch for the key / string / coercion text: garbage once this returns.
+        const scratch_mark = self.host.scratch_mark();
+        defer self.host.scratch_trim(scratch_mark, self.err_message);
         if (key.is(.symbol)) return true;
         if (key.is(.string)) {
             const prop = gc.Heap.native_prop_from_name(key.as(value.String).bytes) orelse
@@ -1779,6 +1806,9 @@ pub const VmReg = struct {
     }
 
     fn native_has_property_key(self: *VmReg, fn_ptr: value.NativeFn, key: Value) Error!bool {
+        // Scratch for the key / string / coercion text: garbage once this returns.
+        const scratch_mark = self.host.scratch_mark();
+        defer self.host.scratch_trim(scratch_mark, self.err_message);
         if (key.is(.string))
             return self.native_has_property_name(fn_ptr, key.as(value.String).bytes);
         if (key.is(.symbol)) return self.native_has_property_symbol(key.as(value.Symbol));
@@ -1814,6 +1844,9 @@ pub const VmReg = struct {
     // property of nothing). A string key reads its bytes directly (allocation-free); any other
     // key coerces to a string in the scratch arena first. Mirrors the stack VM's helper.
     fn key_atom_lookup(self: *VmReg, key: Value) Error!?u32 {
+        // Scratch for the key / string / coercion text: garbage once this returns.
+        const scratch_mark = self.host.scratch_mark();
+        defer self.host.scratch_trim(scratch_mark, self.err_message);
         if (key.is(.string)) return self.heap.atoms.lookup(key.as(value.String).bytes);
         if (key.is(.symbol)) return self.heap.symbol_keys.lookup(key.as(value.Symbol));
         if (key.is(.object)) {
@@ -2328,7 +2361,7 @@ pub const VmReg = struct {
         switch (callee.kind()) {
             .native => {
                 const ctx: *anyopaque = @ptrCast(self.host);
-                const r = callee.as_native()(ctx, Value.undef, args);
+                const r = self.scoped_native(callee.as_native(), ctx, Value.undef, args);
                 // Leave a staged native throw in the host channel for the enclosing dispatch arm
                 // to drain; surface error.Thrown so this re-entry's caller stops at once.
                 if (self.host.pending_set) {
@@ -2393,7 +2426,7 @@ pub const VmReg = struct {
                 const ctx: *anyopaque = @ptrCast(self.host);
                 // The callable object is its own `this` (borrowed) so a bound function reads its
                 // slots; the caller still owns callee on return.
-                const r = handler(ctx, callee, args);
+                const r = self.scoped_native(handler, ctx, callee, args);
                 if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return error.Thrown;
@@ -2424,7 +2457,7 @@ pub const VmReg = struct {
         switch (callee.kind()) {
             .native => {
                 const ctx: *anyopaque = @ptrCast(self.host);
-                const r = callee.as_native()(ctx, this_val, args);
+                const r = self.scoped_native(callee.as_native(), ctx, this_val, args);
                 if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return self.raise_pending();
@@ -2476,7 +2509,7 @@ pub const VmReg = struct {
                 const handler = value.object_call_handler(obj, &self.heap.atoms) orelse
                     return error.NotCallable;
                 const ctx: *anyopaque = @ptrCast(self.host);
-                const r = handler(ctx, callee, args); // the object is its own this (reads slots)
+                const r = self.scoped_native(handler, ctx, callee, args); // the object is its own this (reads slots)
                 if (self.host.pending_set) {
                     gc.drop(self.heap, r);
                     return self.raise_pending();
@@ -2660,6 +2693,9 @@ pub const VmReg = struct {
     // compares the primitives; object-vs-object stays reference identity and primitive-vs-
     // primitive uses the shared helper. Mirrors the stack VM's abstract_equal_coerced.
     noinline fn abstract_equal_coerced(self: *VmReg, a: Value, b: Value) Error!bool {
+        // Scratch for the key / string / coercion text: garbage once this returns.
+        const scratch_mark = self.host.scratch_mark();
+        defer self.host.scratch_trim(scratch_mark, self.err_message);
         if (a.is(.object) and value.is_coercible_primitive(b)) {
             const pa = try self.to_primitive(a, .number);
             defer gc.drop(self.heap, pa);
@@ -2749,6 +2785,9 @@ pub const VmReg = struct {
     // built in the scratch arena then copied onto the heap, so it outlives the arena reset (a
     // global or array may keep it). Mirrors the stack VM's exec_add_concat.
     fn add_concat(self: *VmReg, a: Value, b: Value) Error!Value {
+        // Scratch for the key / string / coercion text: garbage once this returns.
+        const scratch_mark = self.host.scratch_mark();
+        defer self.host.scratch_trim(scratch_mark, self.err_message);
         const as = value.to_string(self.arena, a) catch return error.OutOfMemory;
         const bs = value.to_string(self.arena, b) catch return error.OutOfMemory;
         const joined = std.mem.concat(self.arena, u8, &.{ as, bs }) catch return error.OutOfMemory;
@@ -3379,7 +3418,9 @@ test "vm_reg: r_add with dst aliasing a source increments i correctly (R3)" {
         .{ .op = .r_halt, .a = 0 }, // 7: completion = i
     };
     var chunk = reg_chunk(&code, &consts, 4);
-    var vr = VmReg{ .heap = &heap, .entry_chunk = &chunk };
+    var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
+    no_host.scratch = null;
+    var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expectEqual(@as(f64, 5), r.as_number());
     // Leak oracle: a numeric run touches no GC object, so the heap stays empty.
@@ -3404,7 +3445,9 @@ test "vm_reg: numeric ops match IEEE semantics (div/mod/sub/mul)" {
             .{ .op = .r_halt, .a = 2 },
         };
         var chunk = reg_chunk(&code, &consts, 3);
-        var vr = VmReg{ .heap = &heap, .entry_chunk = &chunk };
+        var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
+        no_host.scratch = null;
+        var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
         const r = try vr.run();
         try testing.expectEqual(c.want, r.as_number());
     }
@@ -3427,7 +3470,9 @@ test "vm_reg: string concat with dst == a == b materializes before the drop (R3 
     };
     var chunk = reg_chunk(&code, &consts, 1);
     chunk.string_ic = &string_ic;
-    var vr = VmReg{ .heap = &heap, .arena = fba.allocator(), .entry_chunk = &chunk };
+    var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
+    no_host.scratch = null;
+    var vr = VmReg{ .host = &no_host, .heap = &heap, .arena = fba.allocator(), .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expect(r.is(.string));
     try testing.expectEqualStrings("xx", r.as(value.String).bytes);
@@ -3444,7 +3489,9 @@ test "vm_reg: r_mov self-move on a GC object nets the refcount unchanged (R4)" {
         .{ .op = .r_halt, .a = 0 },
     };
     var chunk = reg_chunk(&code, &.{}, 1);
-    var vr = VmReg{ .heap = &heap, .entry_chunk = &chunk };
+    var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
+    no_host.scratch = null;
+    var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expect(r.is(.object));
     gc.drop(&heap, r);
@@ -3461,7 +3508,9 @@ test "vm_reg: r_make_array moves its sources and nulls them (R8), dst == base" {
         .{ .op = .r_halt, .a = 0 },
     };
     var chunk = reg_chunk(&code, &.{}, 2);
-    var vr = VmReg{ .heap = &heap, .entry_chunk = &chunk };
+    var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
+    no_host.scratch = null;
+    var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expect(r.is(.array));
     try testing.expectEqual(@as(usize, 2), r.as(value.Array).items.len);
@@ -3484,7 +3533,9 @@ test "vm_reg: make_object + init_prop + get_prop round-trips a property (R4 borr
     };
     var chunk = reg_chunk(&code, &consts, 3);
     chunk.prop_ic = &prop_ic;
-    var vr = VmReg{ .heap = &heap, .entry_chunk = &chunk };
+    var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
+    no_host.scratch = null;
+    var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expectEqual(@as(f64, 42), r.as_number());
     try testing.expectEqual(@as(u32, 0), heap.user_live_count());
@@ -3521,7 +3572,9 @@ test "vm_reg: overwriting a string-valued property frees the old string exactly 
     var chunk = reg_chunk(&code, &consts, 3);
     chunk.prop_ic = &prop_ic;
     chunk.string_ic = &string_ic;
-    var vr = VmReg{ .heap = &heap, .arena = fba.allocator(), .entry_chunk = &chunk };
+    var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
+    no_host.scratch = null;
+    var vr = VmReg{ .host = &no_host, .heap = &heap, .arena = fba.allocator(), .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expect(r.is(.string));
     try testing.expectEqualStrings("bye", r.as(value.String).bytes);
@@ -3579,7 +3632,9 @@ test "vm_reg: make_closure + call + return delivers the result through the windo
         .reg_code = &e_code,
         .reg_count = 3,
     };
-    var vr = VmReg{ .heap = &heap, .entry_chunk = &chunk };
+    var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
+    no_host.scratch = null;
+    var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expectEqual(@as(f64, 11), r.as_number());
     // The closure was created, called, and dropped at the entry unwind (program is null).
@@ -3600,7 +3655,9 @@ test "vm_reg: a thrown GC value survives the window unwind and reaches the catch
         .{ .op = .r_halt, .a = 0 }, // catch_pc: completion = reg0 (the caught object)
     };
     var chunk = reg_chunk(&code, &.{}, 2);
-    var vr = VmReg{ .heap = &heap, .entry_chunk = &chunk };
+    var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
+    no_host.scratch = null;
+    var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expect(r.is(.object)); // the thrown object reached the catch
     try testing.expectEqual(@as(u32, 0), vr.hp); // the handler was consumed by the throw
@@ -3623,7 +3680,9 @@ test "vm_reg: a return through a try region trims the handler so the return is n
         .{ .op = .r_halt, .a = 1 },
     };
     var chunk = reg_chunk(&code, &consts, 2);
-    var vr = VmReg{ .heap = &heap, .entry_chunk = &chunk };
+    var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
+    no_host.scratch = null;
+    var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expectEqual(@as(f64, 5), r.as_number()); // the halt was not diverted to the catch
     try testing.expectEqual(@as(u32, 0), vr.hp); // the handler was trimmed at the frame exit
@@ -3845,7 +3904,9 @@ test "vm_reg: call_value re-enters a script closure and returns its result" {
     // A dummy entry chunk satisfies the field; call_value drives directly, no entry run.
     const halt = [_]RInst{.{ .op = .r_halt, .a = 0 }};
     var dummy = reg_chunk(&halt, &.{}, 1);
-    var vr = VmReg{ .heap = &heap, .entry_chunk = &dummy };
+    var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
+    no_host.scratch = null;
+    var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &dummy };
     const r = try vr.call_value(Value.ref(clo), &.{Value.num(41)});
     try testing.expectEqual(@as(f64, 42), r.as_number());
     gc.drop(&heap, Value.ref(clo)); // drop the test's own closure ref
@@ -3876,7 +3937,9 @@ test "vm_reg: a yield drops the dead operand sub-temps above it (no leak)" {
     const coro = try value.new_coroutine(&heap, clo, try heap.gpa.alloc(Value, 0));
     const halt = [_]RInst{.{ .op = .r_halt, .a = 0 }};
     var dummy = reg_chunk(&halt, &.{}, 1);
-    var vr = VmReg{ .heap = &heap, .arena = fba.allocator(), .entry_chunk = &dummy };
+    var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
+    no_host.scratch = null;
+    var vr = VmReg{ .host = &no_host, .heap = &heap, .arena = fba.allocator(), .entry_chunk = &dummy };
 
     var r = try vr.resume_coroutine(coro, Value.undef);
     try testing.expect(!r.done and r.value.is(.boolean) and !r.value.as_bool()); // obj1 !== obj2

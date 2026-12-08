@@ -130,6 +130,30 @@ pub const Host = struct {
     pending_error: Value = Value.undef,
     // Whether a throw is staged: the thrown value may itself be undefined.
     pending_set: bool = false,
+    // The run scratch arena behind `arena`, for call-scoped reclaiming (scratch_mark /
+    // scratch_trim); null when the host has no such arena (then both are no-ops).
+    scratch: ?*std.heap.FixedBufferAllocator = null,
+
+    /// The scratch arena's current fill: what a native call (or a VM helper) starts from.
+    pub inline fn scratch_mark(self: *const Host) usize {
+        const fba = self.scratch orelse return 0;
+        return fba.end_index;
+    }
+
+    /// Give back the scratch arena above `mark` once the work that started there is done: a
+    /// native call's temporaries (its results are heap Values) or a VM helper's. `keep` is the
+    /// VM's error message: one made inside the scope outlives it, so then nothing is given back.
+    /// Scopes nest like a stack, so an outer scope's data below `mark` is never touched.
+    pub inline fn scratch_trim(self: *const Host, mark: usize, keep: ?[]const u8) void {
+        const fba = self.scratch orelse return;
+        if (fba.end_index <= mark) return;
+        if (keep) |k| {
+            const base = @intFromPtr(fba.buffer.ptr);
+            const p = @intFromPtr(k.ptr);
+            if (p >= base + mark and p < base + fba.end_index) return;
+        }
+        fba.end_index = mark;
+    }
 
     pub fn global(self: *const Host, name: []const u8) ?Value {
         return self.globals.get(name);
@@ -440,4 +464,29 @@ pub fn set_kind_proto(heap: *gc.Heap, k: value.Kind, p: *Object) void {
     const slot = &heap.kind_proto[@intFromEnum(k)];
     if (slot.*) |old| gc.drop(heap, Value.ref(old));
     slot.* = p;
+}
+
+test "scratch_trim gives back a scope's scratch, keeps an error message made inside it, and nests" {
+    var buf: [256]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var host: Host = undefined;
+    host.scratch = &fba;
+    const a = fba.allocator();
+    _ = try a.alloc(u8, 10); // the caller's own data, below every mark
+    const outer = host.scratch_mark();
+    _ = try a.alloc(u8, 20);
+    const inner = host.scratch_mark();
+    _ = try a.alloc(u8, 30);
+    host.scratch_trim(inner, null); // a nested call ends: back to its mark only
+    try std.testing.expectEqual(inner, fba.end_index);
+    const msg = try a.dupe(u8, "cannot read 'x' of undefined");
+    host.scratch_trim(outer, msg); // a message made in the scope outlives it: nothing given back
+    try std.testing.expect(fba.end_index > outer);
+    host.scratch_trim(outer, "a static message");
+    try std.testing.expectEqual(outer, fba.end_index);
+    host.scratch_trim(outer + 5, null); // never raises the fill
+    try std.testing.expectEqual(outer, fba.end_index);
+    host.scratch = null;
+    try std.testing.expectEqual(@as(usize, 0), host.scratch_mark()); // no arena: both are no-ops
+    host.scratch_trim(0, null);
 }
