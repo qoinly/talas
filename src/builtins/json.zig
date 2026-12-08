@@ -185,6 +185,11 @@ const Serializer = struct {
             gc.drop(host.heap, v);
             v = r;
         }
+        if (v.is(.object)) {
+            const r = try unbox(host, v.as(Object)) orelse return v;
+            gc.drop(host.heap, v);
+            v = r;
+        }
         return v;
     }
 
@@ -283,6 +288,23 @@ fn is_configurable(obj: *const Object, key: u32) bool {
 }
 
 // Whether `obj` has a [[StringData]] or [[NumberData]] slot (a String or Number object).
+// A Number, String or Boolean object as the primitive JSON writes for it (OWNED): ToNumber,
+// ToString (a user valueOf/toString runs, and may throw), or the [[BooleanData]]; null for any
+// other object.
+fn unbox(host: *Host, obj: *Object) error{Thrown}!?Value {
+    const atoms = &host.heap.atoms;
+    if (!obj.get_named(atoms, "\x00number_data").is(.undef)) {
+        const n = abstract_ops.to_number(host, Value.ref(obj)) catch return error.Thrown;
+        return Value.num(n);
+    }
+    if (!obj.get_named(atoms, "\x00string_data").is(.undef)) {
+        return abstract_ops.to_string(host, Value.ref(obj)) catch error.Thrown;
+    }
+    const b = obj.get_named(atoms, "\x00boolean_data");
+    if (b.is(.boolean)) return b;
+    return null;
+}
+
 fn is_string_or_number_object(host: *Host, obj: *const Object) bool {
     const atoms = &host.heap.atoms;
     return !obj.get_named(atoms, "\x00string_data").is(.undef) or
