@@ -7664,3 +7664,12 @@ test "an arrow's this is the this of the function that made it, whatever the cal
         \\var cyc = { v: 'cyc' }; cyc.f = function () { return () => this.v; }.call(cyc); cyc = null;
     , &.{ "2,3", "p", "qqqq", "5 5", "ax true", "m true", "new true", "Reflect.construct true", "extends true" });
 }
+
+test "a static field's initializer runs with the class as this, and an arrow in it keeps that this" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\class C { static f = () => this; static self = this; static n = 2; static m = C.n + 1; }
+        \\console.log(C.f() === C, C.self === C, C.m, C.f.call(1) === C);
+        \\var K = class { static g = () => this; }; console.log(K.g() === K);
+    , &.{ "true true 3 true", "true" });
+}

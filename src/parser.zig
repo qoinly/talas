@@ -1209,8 +1209,22 @@ const Parser = struct {
                 m.value,
             );
         }
-        const store = try self.mk_set_prop(try self.mk_ident(bind_name), m.key, m.value);
+        const init = try self.mk_static_init(m.value, bind_name);
+        const store = try self.mk_set_prop(try self.mk_ident(bind_name), m.key, init);
         return .{ .expr = store };
+    }
+
+    // A static field's initializer runs with the class as `this` (an arrow in it keeps that
+    // `this`): `(function () { return value; }).call(C)`.
+    fn mk_static_init(self: *Parser, v: *ast.Expr, bind_name: []const u8) Error!*ast.Expr {
+        const body = try self.arena.alloc(ast.Stmt, 1);
+        body[0] = .{ .return_ = v };
+        const func = try self.arena.create(ast.Expr.Func);
+        func.* = .{ .params = &.{}, .body = body };
+        const callee = try self.mk_member(try self.new_expr(.{ .func = func }), "call");
+        const args = try self.arena.alloc(*ast.Expr, 1);
+        args[0] = try self.mk_ident(bind_name);
+        return self.new_expr(.{ .call = .{ .callee = callee, .args = args } });
     }
 
     fn expand_class(self: *Parser, cls: *const ast.Expr.Class, target: ClassTarget) Error!ast.Stmt {
