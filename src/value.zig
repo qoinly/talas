@@ -1189,22 +1189,76 @@ pub fn new_closure(
     return clo;
 }
 
-/// The `this` a frame entering `closure` binds, OWNED: `this_val` (consumed) for any function but
-/// an arrow, which enters with the `this` it kept from the frame that made it.
-pub inline fn arrow_this(heap: *gc.Heap, closure: ?*const Closure, this_val: Value) Value {
-    const clo = closure orelse return this_val;
+/// The `this` binding of a frame entering `closure`, set up in place: any function but an arrow
+/// keeps the passed `this_val`; an arrow drops it and enters with the `this` it kept from the
+/// frame that made it (see arrow_kept_this). An arrow made in a derived constructor before
+/// super() kept that frame's this CELL: until super() fills it, the arrow's frame is locked
+/// (reading `this` is the TDZ ReferenceError) and shares the cell with arrows it makes.
+pub inline fn enter_arrow(
+    heap: *gc.Heap,
+    closure: ?*const Closure,
+    this_val: *Value,
+    this_locked: *bool,
+    this_cell: *?*Cell,
+) void {
+    const clo = closure orelse return;
     if (clo.proto.is_arrow) {
         @branchHint(.unlikely); // every call enters here: keep the non-arrow path straight
-        return arrow_this_kept(heap, clo, this_val);
+        enter_arrow_kept(heap, clo, this_val, this_locked, this_cell);
     }
-    return this_val;
 }
 
-// The arrow arm of arrow_this, out of line so the call path stays small.
-noinline fn arrow_this_kept(heap: *gc.Heap, clo: *const Closure, this_val: Value) Value {
-    gc.drop(heap, this_val);
-    gc.dup(clo.lexical_this);
-    return clo.lexical_this;
+// The arrow arm of enter_arrow, out of line so the call path stays small.
+noinline fn enter_arrow_kept(
+    heap: *gc.Heap,
+    clo: *const Closure,
+    this_val: *Value,
+    this_locked: *bool,
+    this_cell: *?*Cell,
+) void {
+    gc.drop(heap, this_val.*);
+    const kept = clo.lexical_this;
+    if (kept.is(.cell)) {
+        const cell = kept.as(Cell);
+        gc.dup(kept);
+        this_cell.* = cell; // the frame owns this ref
+        if (cell.value.is(.undef)) {
+            this_val.* = Value.undef;
+            this_locked.* = true; // super() has not run yet
+            return;
+        }
+        gc.dup(cell.value);
+        this_val.* = cell.value;
+        return;
+    }
+    gc.dup(kept);
+    this_val.* = kept;
+}
+
+/// What an arrow made in a frame keeps as its `this` (OWNED): the frame's `this`, or - while
+/// the frame's `this` is locked (a derived constructor before super()) - the frame's this cell,
+/// minted on first need and owned by the frame, which super() fills (publish_this).
+pub fn arrow_kept_this(heap: *gc.Heap, this_val: Value, this_locked: bool, this_cell: *?*Cell) gc.Error!Value {
+    if (!this_locked) {
+        gc.dup(this_val);
+        return this_val;
+    }
+    const cell = this_cell.* orelse cell: {
+        const c = try new_cell(heap, Value.undef);
+        this_cell.* = c;
+        break :cell c;
+    };
+    gc.dup(Value.ref(cell));
+    return Value.ref(cell);
+}
+
+/// super() bound `this_val` in a frame: the arrows that kept the frame's this cell see it now.
+pub fn publish_this(heap: *gc.Heap, this_cell: ?*Cell, this_val: Value) void {
+    const cell = this_cell orelse return;
+    gc.dup(this_val);
+    const old = cell.value;
+    cell.value = this_val;
+    gc.drop(heap, old);
 }
 
 /// A fresh single-slot cell (refcount 1) owning `initial` - the caller TRANSFERS one ref on

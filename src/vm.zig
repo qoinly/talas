@@ -85,7 +85,10 @@ const Frame = struct {
     is_construct: bool = false,
     // A derived-class constructor frame: `this` is unreadable until super()
     // runs (a REAL runtime check - the spec's this-TDZ ReferenceError).
-    this_locked: bool = false,
+this_locked: bool = false,
+    // A derived constructor's (or a pending arrow's) this cell, shared with the arrows made
+    // while `this` is locked; super() fills it. OWNED by the frame; null when never needed.
+    this_cell: ?*value.Cell = null,
 };
 
 pub const Vm = struct {
@@ -169,10 +172,12 @@ pub const Vm = struct {
             .locals_base = base,
             .value_base = self.sp,
             .program = program,
-            .this_val = value.arrow_this(self.heap, closure, this_val),
+            .this_val = this_val,
             .is_construct = is_construct,
             .this_locked = if (closure) |c| c.proto.is_derived_ctor else false,
         };
+        const entered = &self.frames[self.fp];
+        value.enter_arrow(self.heap, closure, &entered.this_val, &entered.this_locked, &entered.this_cell);
         self.fp += 1;
     }
 
@@ -186,6 +191,7 @@ pub const Vm = struct {
         if (frame.closure) |clo| gc.drop(self.heap, Value.ref(clo));
         // The frame owns its `this` binding (the receiver / fresh instance); drop it once.
         gc.drop(self.heap, frame.this_val);
+        if (frame.this_cell) |cell| gc.drop(self.heap, Value.ref(cell));
         self.locals_top = frame.locals_base;
         self.fp -= 1;
         // Trim handlers that belonged to the leaving frame: a frame that exits via return/halt/
@@ -1547,6 +1553,7 @@ pub const Vm = struct {
         } else {
             gc.drop(self.heap, r);
         }
+        value.publish_this(self.heap, frame.this_cell, frame.this_val);
         self.push(Value.undef);
     }
 
@@ -1568,6 +1575,7 @@ pub const Vm = struct {
         } else {
             gc.drop(self.heap, r);
         }
+        value.publish_this(self.heap, frame.this_cell, frame.this_val);
         self.push(Value.undef);
     }
 
@@ -2190,9 +2198,11 @@ pub const Vm = struct {
         };
         if (proto.is_arrow) {
             assert(self.fp > 0);
-            const this_val = self.frames[self.fp - 1].this_val;
-            gc.dup(this_val);
-            clo.lexical_this = this_val;
+            const maker = &self.frames[self.fp - 1];
+            clo.lexical_this = value.arrow_kept_this(self.heap, maker.this_val, maker.this_locked, &maker.this_cell) catch |err| {
+                gc.drop(self.heap, Value.ref(clo));
+                return err;
+            };
         }
         self.push(Value.ref(clo));
     }

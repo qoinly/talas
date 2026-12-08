@@ -7703,3 +7703,21 @@ test "arguments in a class field initializer is a SyntaxError, but a function or
         \\console.log(A.x(1, 2, 3), new A().y.m(1), A.z(), f(1, 2));
     , &.{"3 1 2 2"});
 }
+
+test "an arrow called before super() in a derived constructor is the this TDZ ReferenceError, and sees the instance after" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\class A { constructor() { this.x = 'ax'; } }
+        \\class D extends A { constructor() { var g = () => this; try { g(); console.log('D no throw'); } catch (e) { console.log('D tdz', e instanceof ReferenceError); } super(); console.log('D after', g() === this, g().x); } }
+        \\new D();
+        \\class N extends A { constructor() { var outer = () => () => this.x; var inner = outer(); try { inner(); console.log('N no throw'); } catch (e) { console.log('N tdz', e instanceof ReferenceError); } super(); console.log('N after', inner(), outer()()); } }
+        \\new N();
+        \\class K extends A { constructor() { var early = () => this; super(); this.f = () => this.x; this.same = early() === this; } }
+        \\var k = new K(); console.log('K', k.f(), k.same);
+        \\class R extends A { constructor() { var g = () => this; super(); return { r: g() === this }; } }
+        \\console.log('R', new R().r);
+        \\class P { constructor() { this.v = 'p'; } }
+        \\class Q extends P { constructor() { super(); var h = () => this.v; this.h = h; } }
+        \\console.log('Q', new Q().h());
+    , &.{ "D tdz true", "D after true ax", "N tdz true", "N after ax ax", "K ax true", "R true", "Q p" });
+}
