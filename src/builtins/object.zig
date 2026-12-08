@@ -703,8 +703,12 @@ fn object_order_keys(host: *Host, atoms: []u32) void {
     assert(n <= limits.property_count_max);
     if (n < 2) return;
     const IdxKey = struct { val: u32, atom: u32 };
-    const idx = host.arena.alloc(IdxKey, n) catch return;
-    const rest = host.arena.alloc(u32, n) catch return;
+    // Bounded by property_count_max, so the sort space is on the stack: a hot Object.keys or
+    // JSON.stringify loop must not spend the run's scratch arena.
+    var idx_buf: [limits.property_count_max]IdxKey = undefined;
+    var rest_buf: [limits.property_count_max]u32 = undefined;
+    const idx = idx_buf[0..n];
+    const rest = rest_buf[0..n];
     var n_idx: u32 = 0;
     var n_rest: u32 = 0;
     for (atoms) |a| {
@@ -751,16 +755,19 @@ fn strip_internal_atoms(host: *Host, atoms: []u32) usize {
 }
 
 /// The own enumerable string keys of `obj` in spec order (indices ascending, then insertion order),
-/// as atoms in host.arena; null on OOM. The key list JSON.stringify and a JSON.parse reviver walk.
-pub fn enumerable_own_keys(host: *Host, obj: *const Object) ?[]u32 {
+/// as atoms in a slice allocated with `gpa` that the caller frees; null on OOM. The key list JSON.stringify and a JSON.parse reviver walk.
+pub fn enumerable_own_keys(host: *Host, gpa: std.mem.Allocator, obj: *const Object) ?[]u32 {
     const n = obj.shape.prop_count;
     assert(n <= limits.property_count_max);
-    const scratch = host.arena.alloc(u32, n) catch return null;
+    const scratch = gpa.alloc(u32, n) catch return null;
     const raw = value.own_enum_atoms(obj, scratch);
     const count = strip_internal_atoms(host, scratch[0..raw]);
     object_order_keys(host, scratch[0..count]);
     assert(count <= n);
-    return scratch[0..count];
+    return gpa.realloc(scratch, count) catch {
+        gpa.free(scratch);
+        return null;
+    };
 }
 
 fn object_own_keys(host: *Host, arg: Value, enumerable_only: bool) Value {

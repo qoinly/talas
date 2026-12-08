@@ -15,15 +15,19 @@ const Globals = host_iface.Globals;
 
 /// console.log: coerce each argument to a string, join with spaces, and append
 /// the line to the captured console output. The line is owned by the persistent
-/// allocator so it survives the per-run arena reset.
+/// allocator so it survives the per-run arena reset; the coercions use a call-local arena on
+/// it, freed on return, so a long-running script's logging costs no run-arena space.
 pub fn console_log(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
+    var temp = std.heap.ArenaAllocator.init(host.persist);
+    defer temp.deinit();
+    const a = temp.allocator();
     var line: std.ArrayList(u8) = .empty;
     for (args, 0..) |arg, i| {
-        if (i > 0) line.append(host.arena, ' ') catch return Value.undef;
-        const text = value.to_string(host.arena, arg) catch return Value.undef;
-        line.appendSlice(host.arena, text) catch return Value.undef;
+        if (i > 0) line.append(a, ' ') catch return Value.undef;
+        const text = value.to_string(a, arg) catch return Value.undef;
+        line.appendSlice(a, text) catch return Value.undef;
     }
     const owned = host.persist.dupe(u8, line.items) catch return Value.undef;
     host.console.append(host.persist, owned) catch return Value.undef;

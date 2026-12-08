@@ -139,6 +139,9 @@ pub fn main(init: std.process.Init) !void {
     try bench_hot(io, gpa, "call (plain)", script_call_plain, 500_000);
     try bench_hot(io, gpa, "call (method)", script_call_method, 500_000);
     try bench_hot(io, gpa, "call (arrow)", script_call_arrow, 500_000);
+    // JSON round-trips: the data is built once, then each timed run stringifies and parses it.
+    try bench_json(io, gpa, "json rt 200KB", 1_800);
+    try bench_json(io, gpa, "json rt 1MB", 9_000);
     try @import("talas").register_spike_compare(gpa, io);
 }
 
@@ -219,6 +222,38 @@ fn bench_forof(io: std.Io, gpa: std.mem.Allocator, name: []const u8, source: []c
         min_ns = @min(min_ns, elapsed);
     }
     std.debug.print("{s:<18} iters={d:>7}  min={d:>6} ns/step\n", .{ name, steps, min_ns / steps });
+}
+
+// One JSON round-trip of an array of `count` records (~115 B of JSON each): stringify, parse,
+// and a length check, timed per run (min of `trials`), with the text size and throughput.
+fn bench_json(io: std.Io, gpa: std.mem.Allocator, name: []const u8, count: u32) !void {
+    var engine = try Engine.init(gpa);
+    defer engine.deinit();
+    try register_std(&engine);
+    const setup = try std.fmt.allocPrint(gpa,
+        \\var pad = 'x'.repeat(60), data = [];
+        \\for (var i = 0; i < {d}; i++) data.push({{ id: i, name: 'item ' + i, pad: pad, tags: ['a', 'b'], v: i * 1.5 }});
+        \\var bytes = JSON.stringify(data).length;
+    , .{count});
+    defer gpa.free(setup);
+    try engine.run(setup);
+    const round_trip = "var back = JSON.parse(JSON.stringify(data)); if (back.length !== data.length) throw 1;";
+    var w: u64 = 0;
+    while (w < 2) : (w += 1) try engine.run(round_trip);
+    try engine.run("bytes");
+    const bytes: u64 = @intFromFloat(engine.completion().as_number());
+    var min_ns: u64 = std.math.maxInt(u64);
+    var t: u64 = 0;
+    while (t < trials) : (t += 1) {
+        const start = std.Io.Clock.now(.awake, io);
+        try engine.run(round_trip);
+        const elapsed: u64 = @intCast(start.untilNow(io, .awake).nanoseconds);
+        min_ns = @min(min_ns, elapsed);
+    }
+    std.debug.print(
+        "{s:<18} bytes={d:>8}  min={d:>6} us/round-trip  {d} MB/s\n",
+        .{ name, bytes, min_ns / 1000, bytes * 1000 / @max(min_ns, 1) },
+    );
 }
 
 fn build_big(gpa: std.mem.Allocator, count: u32) ![]u8 {

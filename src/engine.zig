@@ -94,6 +94,10 @@ pub const Engine = struct {
     // Exact scratch bytes the last run consumed. Free telemetry: the bump arena's
     // end offset is the precise per-run footprint.
     scratch_used: usize = 0,
+    // Set when an allocation from the run scratch arena failed: the run (or job drain) ends
+    // with error.OutOfMemory and a message instead of carrying on with natives that quietly
+    // answered undefined (a console.log that printed nothing, a JSON.parse that gave nothing).
+    scratch_exhausted: bool = false,
     // The last successful run's top-level completion value (the REPL echoes it; a
     // heap value here is owned by the engine and survives the arena reset because
     // it lives on the GC heap). Dropped at deinit and replaced each run.
@@ -174,6 +178,75 @@ pub const Engine = struct {
 
     // The Host wiring shared by a top-level run and every drained microtask: the
     // same engine state, over the given (tick) arena.
+    // The run scratch arena (self.fba) behind an allocator that remembers a failed allocation
+    // in scratch_exhausted. Made on demand: the Engine moves after init, so nothing may keep a
+    // pointer into it between runs.
+    fn scratch_allocator(self: *Engine) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &scratch_vtable };
+    }
+
+    const scratch_vtable: std.mem.Allocator.VTable = .{
+        .alloc = scratch_alloc,
+        .resize = scratch_resize,
+        .remap = scratch_remap,
+        .free = scratch_free,
+    };
+
+    fn scratch_alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Engine = @ptrCast(@alignCast(ctx));
+        const p = std.heap.FixedBufferAllocator.alloc(&self.fba, len, alignment, ra);
+        if (p == null) self.scratch_exhausted = true;
+        return p;
+    }
+
+    // A refused resize or remap is no failure: the caller falls back to alloc + copy, and that
+    // alloc is what records an exhausted arena.
+    fn scratch_resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *Engine = @ptrCast(@alignCast(ctx));
+        return std.heap.FixedBufferAllocator.resize(&self.fba, memory, alignment, new_len, ra);
+    }
+
+    fn scratch_remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *Engine = @ptrCast(@alignCast(ctx));
+        return std.heap.FixedBufferAllocator.remap(&self.fba, memory, alignment, new_len, ra);
+    }
+
+    fn scratch_free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *Engine = @ptrCast(@alignCast(ctx));
+        std.heap.FixedBufferAllocator.free(&self.fba, memory, alignment, ra);
+    }
+
+    // Start a run's scratch: a discarded arena and a clear exhaustion mark.
+    fn reset_scratch(self: *Engine) void {
+        self.fba.reset();
+        self.scratch_exhausted = false;
+    }
+
+    // After a run (or a job drain) that otherwise succeeded: an exhausted scratch arena means
+    // some native answered as if nothing happened, so the run is an OutOfMemory error with a
+    // message, never a silent success.
+    fn check_scratch(self: *Engine) RunError!void {
+        if (!self.scratch_exhausted) return;
+        return self.scratch_error();
+    }
+
+    // A run that failed after the scratch arena ran out failed BECAUSE of it (a native answered
+    // undefined, and the script tripped over that): report the exhaustion, not the symptom.
+    fn scratch_or(self: *Engine, err: anytype) @TypeOf(err) {
+        if (!self.scratch_exhausted) return err;
+        return self.scratch_error();
+    }
+
+    fn scratch_error(self: *Engine) error{OutOfMemory} {
+        assert(self.scratch_exhausted);
+        self.scratch_exhausted = false;
+        self.err_message = scratch_exhausted_message;
+        return error.OutOfMemory;
+    }
+
+    const scratch_exhausted_message = "out of memory: the run's scratch arena (" ++
+        std.fmt.comptimePrint("{d}", .{limits.arena_bytes}) ++ " bytes) is exhausted";
+
     fn make_host(self: *Engine, arena: std.mem.Allocator) Host {
         return .{
             .globals = &self.globals,
@@ -209,13 +282,15 @@ pub const Engine = struct {
     /// Run `source` as a REPL line: top-level `var`s are globals that persist across
     /// runs. The tests and the interactive REPL use this.
     pub fn run(self: *Engine, source: []const u8) RunError!void {
-        return self.run_mode(source, false);
+        self.run_mode(source, false) catch |err| return self.scratch_or(err);
+        try self.check_scratch();
     }
 
     /// Run `source` as a one-shot SCRIPT (a file / piped stdin): a function-free script's
     /// top-level `var`s become frame locals (faster), since nothing persists or escapes.
     pub fn run_script(self: *Engine, source: []const u8) RunError!void {
-        return self.run_mode(source, true);
+        self.run_mode(source, true) catch |err| return self.scratch_or(err);
+        try self.check_scratch();
     }
 
     // Dispatch the run through the backend the build selected: the register VM under
@@ -262,8 +337,8 @@ pub const Engine = struct {
 
         // A run starts a new tick: a fresh fuel budget and a discarded arena.
         self.tick_fuel = self.budget;
-        self.fba.reset();
-        const arena = self.fba.allocator();
+        self.reset_scratch();
+        const arena = self.scratch_allocator();
         defer self.scratch_used = self.fba.end_index;
         // Cycle collection runs only at this run boundary, a safe point where the
         // VM stack and locals have unwound.
@@ -362,7 +437,8 @@ pub const Engine = struct {
     /// the same backend run_mode already selects, so the cross-check degenerates to an
     /// identity (harmless). The completion lands in self.last_completion, like the stack path.
     pub fn run_register(self: *Engine, source: []const u8) RegRunError!void {
-        return self.run_reg(source, true);
+        self.run_reg(source, true) catch |err| return self.scratch_or(err);
+        try self.check_scratch();
     }
 
     // The register-backend run, parameterized by script_mode exactly like run_stack: a
@@ -381,8 +457,8 @@ pub const Engine = struct {
         assert(source.len <= limits.source_bytes_max);
 
         self.tick_fuel = self.budget;
-        self.fba.reset();
-        const arena = self.fba.allocator();
+        self.reset_scratch();
+        const arena = self.scratch_allocator();
         defer self.scratch_used = self.fba.end_index;
         defer gc.maybe_collect(&self.heap);
 
@@ -487,21 +563,23 @@ pub const Engine = struct {
                     if (self.err_message == null) self.err_message = "unsupported construct";
                     return error.NotCallable;
                 }
-                return @as(RunError, @errorCast(err));
+                return self.scratch_or(@as(RunError, @errorCast(err)));
             };
-            return;
+            return self.check_scratch();
         }
         self.run_module_impl(false, specifier) catch |err| {
             if (err == error.Unimplemented) {
                 if (self.err_message == null) self.err_message = "unsupported construct";
                 return error.NotCallable;
             }
-            return err;
+            return self.scratch_or(err);
         };
+        try self.check_scratch();
     }
 
     pub fn run_module_register(self: *Engine, specifier: []const u8) RegRunError!void {
-        return self.run_module_impl(true, specifier);
+        self.run_module_impl(true, specifier) catch |err| return self.scratch_or(err);
+        try self.check_scratch();
     }
 
     fn run_module_impl(
@@ -513,7 +591,7 @@ pub const Engine = struct {
         self.err_message = null;
         self.reset_console();
         self.tick_fuel = self.budget;
-        self.fba.reset();
+        self.reset_scratch();
         defer self.scratch_used = self.fba.end_index;
         defer gc.maybe_collect(&self.heap);
         if (self.module_resolver == null) {
@@ -535,7 +613,7 @@ pub const Engine = struct {
     ) RegRunError!module.Resolved {
         const resolved = self.module_resolver.?(self.module_resolver_ctx, spec, referrer) orelse {
             self.err_message = std.fmt.allocPrint(
-                self.fba.allocator(),
+                self.scratch_allocator(),
                 "cannot resolve module '{s}' imported from '{s}'",
                 .{ spec, if (referrer.len == 0) "the entry" else referrer },
             ) catch error_what(error.ModuleResolution);
@@ -705,7 +783,7 @@ pub const Engine = struct {
 
     fn module_error_message(self: *Engine, what: []const u8, key: []const u8) void {
         self.err_message = std.fmt.allocPrint(
-            self.fba.allocator(),
+            self.scratch_allocator(),
             "{s} in '{s}'",
             .{ what, key },
         ) catch what;
@@ -718,7 +796,7 @@ pub const Engine = struct {
         pos: u32,
         key: []const u8,
     ) void {
-        const base_msg = positioned_error(self.fba.allocator(), err, source, pos);
+        const base_msg = positioned_error(self.scratch_allocator(), err, source, pos);
         self.module_error_message(base_msg, key);
     }
 
@@ -794,7 +872,7 @@ pub const Engine = struct {
 
     fn unknown_export(self: *Engine, dep_key: []const u8, name: []const u8) RegRunError {
         self.err_message = std.fmt.allocPrint(
-            self.fba.allocator(),
+            self.scratch_allocator(),
             "module '{s}' has no export named '{s}'",
             .{ dep_key, name },
         ) catch error_what(error.UnknownExport);
@@ -909,7 +987,7 @@ pub const Engine = struct {
     /// data properties in sorted name order.
     fn namespace_object(self: *Engine, dep: *module.Record) RegRunError!Value {
         if (!dep.namespace.is(.undef)) return dep.namespace;
-        const arena = self.fba.allocator();
+        const arena = self.scratch_allocator();
         var names = try arena.alloc([]const u8, dep.exports.count());
         var it = dep.exports.keyIterator();
         var n: usize = 0;
@@ -935,7 +1013,7 @@ pub const Engine = struct {
         comptime use_reg: bool,
         rec: *module.Record,
     ) RegRunError!Value {
-        const arena = self.fba.allocator();
+        const arena = self.scratch_allocator();
         var seeds: std.ArrayList(bc.CellSeed) = .empty;
         for (rec.import_cells, rec.meta.imports) |cell, desc| {
             try seeds.append(arena, .{ .slot = desc.local_slot, .cell = cell });
@@ -1086,7 +1164,7 @@ pub const Engine = struct {
         self.err_message = null;
         self.reset_console();
         self.tick_fuel = self.budget;
-        self.fba.reset();
+        self.reset_scratch();
         defer self.scratch_used = self.fba.end_index;
         if (callee.is(.closure)) {
             // The register backend rejects these itself; the stack backend's
@@ -1098,7 +1176,7 @@ pub const Engine = struct {
                 return error.NotCallable;
             }
         }
-        const arena = self.fba.allocator();
+        const arena = self.scratch_allocator();
         var host = self.make_host(arena);
         defer host.drop_pending_error();
         if (comptime build_options.register_vm) {
@@ -1113,11 +1191,16 @@ pub const Engine = struct {
             };
             host.vm_reg = &vr;
             defer self.tick_fuel = vr.fuel;
-            return vr.call_value(callee, args) catch |err| {
+            const r = vr.call_value(callee, args) catch |err| {
                 self.err_message = vr.err_message orelse error_what_reg(err);
                 if (err == error.Unimplemented) return error.NotCallable;
-                return @as(RunError, @errorCast(err));
+                return self.scratch_or(@as(RunError, @errorCast(err)));
             };
+            self.check_scratch() catch |err| {
+                gc.drop(&self.heap, r);
+                return err;
+            };
+            return r;
         }
         var vm: Vm = .{
             .entry_chunk = &empty_chunk,
@@ -1130,10 +1213,15 @@ pub const Engine = struct {
             .frames = undefined,
         };
         defer self.tick_fuel = vm.fuel;
-        return vm.call_entry(callee, args) catch |err| {
+        const r = vm.call_entry(callee, args) catch |err| {
             self.err_message = vm.err_message orelse error_what(err);
+            return self.scratch_or(err);
+        };
+        self.check_scratch() catch |err| {
+            gc.drop(&self.heap, r);
             return err;
         };
+        return r;
     }
 
     /// Release a Value the caller OWNS - one returned by call or
@@ -1258,7 +1346,7 @@ pub const Engine = struct {
             &.{ Value.ref(r.resolve), Value.ref(r.reject) }
         else
             &.{j.argument};
-        const arena = self.fba.allocator();
+        const arena = self.scratch_allocator();
         var host = self.make_host(arena);
         // A native job handler that threw via the host channel has no enclosing dispatch frame to
         // drain it (the register path calls call_value directly); drop any staged Error so the
@@ -1344,7 +1432,7 @@ pub const Engine = struct {
             if (coro.result_promise) |rp| try job.reject(&self.heap, &self.jobs, rp, arg);
             return;
         }
-        const arena = self.fba.allocator();
+        const arena = self.scratch_allocator();
         var host = self.make_host(arena);
         // The coroutine resumes on the build's backend: the register VM under -Dregister_vm=true
         // (every coroutine the register backend created carries reg_code), the stack VM
@@ -1433,13 +1521,14 @@ pub const Engine = struct {
                 self.err_message = error_what(error.TooManyJobs);
                 return error.TooManyJobs;
             }
-            try self.run_one_job();
+            self.run_one_job() catch |err| return self.scratch_or(err);
             // A job may have freed objects and fired finalizers; queue them.
             self.flush_finalizers();
             drained += 1;
         }
         assert(!self.jobs.has_pending());
         self.report_unhandled_rejections();
+        try self.check_scratch();
     }
 
     // Moves finalizers the GC queued (a freed target's cleanup + held value) onto
@@ -1635,7 +1724,7 @@ fn native_apply(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn native_parse_json(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or !args[0].is(.string)) return Value.undef;
-    return json.parse(host.heap, host.arena, args[0].as(value.String).bytes) catch Value.undef;
+    return json.parse(host.heap, args[0].as(value.String).bytes) catch Value.undef;
 }
 
 fn native_array_len(ctx: *anyopaque, _: Value, args: []const Value) Value {
@@ -7829,4 +7918,68 @@ test "replace and replaceAll with a string pattern call a replacement function p
         \\var E = new Error('r'); try { 'a'.replace('a', function () { throw E; }); } catch (e) { console.log(e === E); }
         \\console.log('ab'.replace('a', function () { return { toString: function () { return 'T'; } }; }), 'ab'.replace('z', function () { return 'no'; }));
     , &.{ "[a05]-b-a", "0-b-4 .x.y. aa$b", "true", "Tb ab" });
+}
+
+test "a megabyte JSON round-trip and a long log run need no run-arena space" {
+    const ta = std.testing.allocator;
+    // About 4.9 MB of JSON, more than the whole 4 MB run arena: stringify, parse and stringify
+    // again, twice over (each round used to leave its buffers in that arena).
+    try expect_logged(ta,
+        \\var pad = 'x'.repeat(320), a = [];
+        \\for (var i = 0; i < 12000; i++) a.push({ id: i, name: 'item ' + i, pad: pad, tags: ['a', 'b'], v: i * 1.5, s: 'q"\né' });
+        \\var s, b, ok = true;
+        \\for (var r = 0; r < 2; r++) { s = JSON.stringify(a); b = JSON.parse(s); ok = ok && JSON.stringify(b) === s; }
+        \\console.log(s.length > 4500000, ok, b.length, b[11999].name, b[5].s === 'q"\né', JSON.parse(JSON.stringify(b.slice(0, 50), null, 2)).length);
+        \\var t = '0,'; for (var k = 0; k < 17; k++) t = t + t;
+        \\try { JSON.parse('[' + t + '0]'); console.log('no throw'); } catch (e) { console.log('long array', e instanceof RangeError); }
+    , &.{ "true true 12000 item 11999 true 50", "long array true" });
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            const src = "for (var i = 0; i < 60000; i++) console.log('line number', i, 1.5 * i);";
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            try std.testing.expectEqual(@as(usize, 60000), e.console.items.len);
+            try std.testing.expectEqualStrings("line number 59999 89998.5", e.console.items[59999]);
+        }
+    }
+}
+
+// A native that takes more than the whole run arena and, like any native that cannot get its
+// scratch, answers undefined.
+fn native_hog_scratch(ctx: *anyopaque, _: Value, _: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    _ = host.arena.alloc(u8, limits.arena_bytes + 1) catch return Value.undef;
+    return Value.num(1);
+}
+
+test "a run whose scratch arena ran out ends with an out-of-memory error, never a silent success" {
+    const ta = std.testing.allocator;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            try e.define_native("hog", &native_hog_scratch);
+            // It ran to the end, but a native failed quietly on the way: an error.
+            const quiet = if (reg) e.run_register("hog(); console.log('after');") else e.run_script("hog(); console.log('after');");
+            try std.testing.expectError(error.OutOfMemory, quiet);
+            try std.testing.expect(std.mem.indexOf(u8, e.err_message.?, "scratch arena") != null);
+            // The script tripped over the undefined: the exhaustion is the error, not the symptom.
+            const tripped = if (reg) e.run_register("hog().x;") else e.run_script("hog().x;");
+            try std.testing.expectError(error.OutOfMemory, tripped);
+            // A later run starts with a fresh arena and no mark.
+            if (reg) try e.run_register("console.log('fresh');") else try e.run_script("console.log('fresh');");
+            try std.testing.expectEqualStrings("fresh", e.console.items[0]);
+            // A job that exhausted it fails the drain.
+            if (reg) try e.run_register("Promise.resolve().then(function () { hog(); });") else try e.run_script("Promise.resolve().then(function () { hog(); });");
+            try std.testing.expectError(error.OutOfMemory, e.run_pending_jobs());
+            // A host stepping jobs one at a time gets no drain check; the next run starts clean.
+            if (reg) try e.run_register("Promise.resolve().then(function () { hog(); });") else try e.run_script("Promise.resolve().then(function () { hog(); });");
+            try e.run_one_job();
+            if (reg) try e.run_register("console.log('clean');") else try e.run_script("console.log('clean');");
+            try std.testing.expectEqualStrings("clean", e.console.items[0]);
+        }
+    }
 }

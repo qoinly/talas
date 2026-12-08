@@ -1,6 +1,7 @@
-//! A hand-rolled JSON parser that builds the engine's Value tree in an arena.
+//! A hand-rolled JSON parser that builds the engine's Value tree on the GC heap.
 //! Zero-dependency, recursion bounded by json_depth_max; malformed input is an
-//! error the caller surfaces.
+//! error the caller surfaces. Its only scratch is one string buffer on heap.gpa, reused for
+//! every string and freed at the end, so a large text costs no run-arena space.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -15,6 +16,8 @@ const Object = value.Object;
 pub const Error = error{
     InvalidJson,
     NestingTooDeep,
+    // An array longer than limits.array_len_max.
+    ArrayTooLong,
     TooManyObjects,
     TooManyAtoms,
     PropertyCountExceeded,
@@ -25,14 +28,14 @@ pub const Error = error{
 
 // Objects and arrays are built on the GC heap (so a script can hold them); their
 // payloads (slots, items) use heap.gpa so the collector frees them. A string value
-// is a refcounted heap String (it may be stored and outlive the arena); object keys
-// are interned to engine-durable atoms (set_named), so the parsed object owns no
-// borrowed key once the arena resets. A parse failure drops whatever subtree was built.
+// is a refcounted heap String; object keys are interned to engine-durable atoms. A string
+// is decoded into the one reused `text` buffer, so it is consumed (copied into a String or
+// interned) before the next string is read. A parse failure drops whatever subtree was built.
 const Parser = struct {
     src: []const u8,
     pos: usize = 0,
     heap: *gc.Heap,
-    arena: std.mem.Allocator,
+    text: std.ArrayList(u8) = .empty,
 
     fn peek(self: *const Parser) u8 {
         if (self.pos >= self.src.len) return 0;
@@ -83,14 +86,15 @@ const Parser = struct {
         while (true) {
             self.skip_ws();
             if (self.peek() != '"') return error.InvalidJson;
-            const key = try self.parse_string();
+            // The key is interned before the value is read: the value's strings reuse the buffer.
+            const key = try self.heap.atoms.intern(self.heap.gpa, try self.parse_string());
             self.skip_ws();
             if (self.peek() != ':') return error.InvalidJson;
             self.pos += 1;
             const child = try self.parse_value(depth + 1);
             // set MOVES child into obj; drop it only if the transfer itself fails.
             // An errdefer would double-drop once a separator error follows the move.
-            obj.set_named(self.heap, key, child) catch |err| {
+            obj.set(self.heap, key, child) catch |err| {
                 gc.drop(self.heap, child);
                 return err;
             };
@@ -117,6 +121,7 @@ const Parser = struct {
         self.skip_ws();
         if (self.peek() != ']') {
             while (true) {
+                if (items.items.len == limits.array_len_max) return error.ArrayTooLong;
                 const elem = try self.parse_value(depth + 1);
                 // append takes ownership; drop elem if it fails, else the
                 // freshly-parsed value leaks before items owns it.
@@ -142,22 +147,25 @@ const Parser = struct {
         return Value.ref(arr);
     }
 
+    // The decoded string, BORROWED from the reused buffer until the next parse_string. A run of
+    // plain bytes is copied in one slice.
     fn parse_string(self: *Parser) Error![]const u8 {
         assert(self.peek() == '"');
         self.pos += 1;
-        var buf: std.ArrayList(u8) = .empty;
+        self.text.clearRetainingCapacity();
         while (self.pos < self.src.len) {
             const c = self.src[self.pos];
             if (c == '"') {
                 self.pos += 1;
-                return buf.items;
+                return self.text.items;
             }
             if (c == '\\') {
-                try self.parse_escape(&buf);
+                try self.parse_escape(&self.text);
                 continue;
             }
-            try buf.append(self.arena, c);
-            self.pos += 1;
+            const run_end = std.mem.indexOfAnyPos(u8, self.src, self.pos, "\"\\") orelse self.src.len;
+            try self.text.appendSlice(self.heap.gpa, self.src[self.pos..run_end]);
+            self.pos = run_end;
         }
         return error.InvalidJson;
     }
@@ -179,7 +187,7 @@ const Parser = struct {
             else => null,
         };
         if (simple) |byte| {
-            try buf.append(self.arena, byte);
+            try buf.append(self.heap.gpa, byte);
             self.pos += 1;
             return;
         }
@@ -189,7 +197,7 @@ const Parser = struct {
         const code = std.fmt.parseInt(u21, hex, 16) catch return error.InvalidJson;
         var utf8: [4]u8 = undefined;
         const n = std.unicode.utf8Encode(code, &utf8) catch return error.InvalidJson;
-        try buf.appendSlice(self.arena, utf8[0..n]);
+        try buf.appendSlice(self.heap.gpa, utf8[0..n]);
         self.pos += 5;
     }
 
@@ -209,8 +217,9 @@ const Parser = struct {
     }
 };
 
-pub fn parse(heap: *gc.Heap, arena: std.mem.Allocator, source: []const u8) Error!Value {
-    var parser = Parser{ .src = source, .heap = heap, .arena = arena };
+pub fn parse(heap: *gc.Heap, source: []const u8) Error!Value {
+    var parser = Parser{ .src = source, .heap = heap };
+    defer parser.text.deinit(heap.gpa);
     const v = try parser.parse_value(0);
     errdefer gc.drop(heap, v);
     parser.skip_ws();
@@ -256,7 +265,7 @@ test "json parses a nested object and array" {
     var heap = gc.Heap.init(std.testing.allocator);
     defer heap.deinit();
     const src = "{\"items\":[{\"id\":1,\"name\":\"alice\"}],\"ok\":true}";
-    const v = try parse(&heap, arena.allocator(), src);
+    const v = try parse(&heap, src);
     defer gc.drop(&heap, v);
     try std.testing.expect(v.is(.object));
     const atoms = &heap.atoms;
@@ -271,18 +280,15 @@ test "json parses a nested object and array" {
 }
 
 test "json rejects malformed input and leaks nothing" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
     var heap = gc.Heap.init(std.testing.allocator);
     defer heap.deinit();
-    const a = arena.allocator();
-    try std.testing.expectError(error.InvalidJson, parse(&heap, a, "{\"a\":}"));
-    try std.testing.expectError(error.InvalidJson, parse(&heap, a, "[1,2"));
-    try std.testing.expectError(error.InvalidJson, parse(&heap, a, "[{\"a\":1},2"));
+    try std.testing.expectError(error.InvalidJson, parse(&heap, "{\"a\":}"));
+    try std.testing.expectError(error.InvalidJson, parse(&heap, "[1,2"));
+    try std.testing.expectError(error.InvalidJson, parse(&heap, "[{\"a\":1},2"));
     // A GC child set into an object, then a bad separator: the child must be
     // dropped exactly once (by the object), never twice.
-    try std.testing.expectError(error.InvalidJson, parse(&heap, a, "{\"a\":{} 2}"));
-    try std.testing.expectError(error.InvalidJson, parse(&heap, a, "{\"a\":[1] 3}"));
+    try std.testing.expectError(error.InvalidJson, parse(&heap, "{\"a\":{} 2}"));
+    try std.testing.expectError(error.InvalidJson, parse(&heap, "{\"a\":[1] 3}"));
     try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
@@ -299,33 +305,27 @@ test "json enforces a depth cap and leaks nothing" {
     try src.append(a, '1');
     i = 0;
     while (i < depth) : (i += 1) try src.append(a, ']');
-    try std.testing.expectError(error.NestingTooDeep, parse(&heap, a, src.items));
+    try std.testing.expectError(error.NestingTooDeep, parse(&heap, src.items));
     try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
 test "json parses whitespace, escapes, and deeply nested input" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
     var heap = gc.Heap.init(std.testing.allocator);
     defer heap.deinit();
     // Leading/trailing/interior whitespace around tokens is ignored.
-    const v = try parse(&heap, a, "  {  \"a\" : [ 1 , 2 ] , \"b\" : null }  ");
+    const v = try parse(&heap, "  {  \"a\" : [ 1 , 2 ] , \"b\" : null }  ");
     defer gc.drop(&heap, v);
     try std.testing.expect(v.is(.object));
     const arr = v.as(Object).get_named(&heap.atoms, "a");
     try std.testing.expectEqual(@as(usize, 2), arr.as(value.Array).items.len);
     try std.testing.expect(v.as(Object).get_named(&heap.atoms, "b").is(.nul));
     // String escapes decode: \n \t \" \\ and a \u escape.
-    const s = try parse(&heap, a, "\"a\\nb\\t\\\"\\\\\\u0041\"");
+    const s = try parse(&heap, "\"a\\nb\\t\\\"\\\\\\u0041\"");
     defer gc.drop(&heap, s);
     try std.testing.expectEqualStrings("a\nb\t\"\\A", s.as(value.String).bytes);
 }
 
 test "json frees a partial tree when a heap allocation fails mid-build" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
     const src = "[{\"x\":1},{\"y\":2},{\"z\":3}]";
     var fail_index: usize = 0;
     while (fail_index < 32) : (fail_index += 1) {
@@ -334,7 +334,7 @@ test "json frees a partial tree when a heap allocation fails mid-build" {
             .{ .fail_index = fail_index },
         );
         var heap = gc.Heap.init(failing.allocator());
-        if (parse(&heap, a, src)) |v| {
+        if (parse(&heap, src)) |v| {
             gc.drop(&heap, v);
         } else |err| {
             try std.testing.expect(err == error.OutOfMemory);

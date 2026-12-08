@@ -69,9 +69,11 @@ pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const replacer = common_arg(args, 1);
     var s: Serializer = .{
         .host = host,
+        .gpa = host.heap.gpa,
         .gap = space_gap(host.arena, common_arg(args, 2)),
         .to_json = host.heap.atoms.intern(host.heap.gpa, "toJSON") catch return Value.undef,
     };
+    defer s.out.deinit(s.gpa);
     if (value.is_callable(replacer, &host.heap.atoms)) {
         s.replacer = replacer;
     } else if (replacer.is(.array)) {
@@ -80,10 +82,26 @@ pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const holder = if (s.replacer.is(.undef)) Value.undef else wrapper(host) orelse return Value.undef;
     defer gc.drop(host.heap, holder);
     gc.dup(v);
-    const wrote = s.property(holder, .root, v) catch return Value.undef;
+    const wrote = s.property(holder, .root, v) catch |err| {
+        if (err == error.OutOfMemory) throw_out_of_memory(host, "JSON.stringify");
+        return Value.undef;
+    };
     if (!wrote) return Value.undef;
-    const str = value.new_string(host.heap, s.out.items) catch return Value.undef;
+    const str = value.new_string(host.heap, s.out.items) catch {
+        throw_out_of_memory(host, "JSON.stringify");
+        return Value.undef;
+    };
     return Value.ref(str);
+}
+
+// A JSON call that ran out of memory throws a catchable RangeError rather than answering
+// undefined as if nothing happened (unless a throw is already staged).
+fn throw_out_of_memory(host: *Host, what: []const u8) void {
+    if (host.pending_set) return;
+    host.throw_error(.range_error, if (std.mem.eql(u8, what, "JSON.parse"))
+        "JSON.parse: out of memory"
+    else
+        "JSON.stringify: out of memory");
 }
 
 fn common_arg(args: []const Value, i: usize) Value {
@@ -125,6 +143,9 @@ const Key = union(enum) {
 
 const Serializer = struct {
     host: *Host,
+    // The text and every per-value scratch (key lists) live here and are freed by the end of
+    // the call, so a large value costs no run-arena space.
+    gpa: std.mem.Allocator,
     out: std.ArrayList(u8) = .empty,
     gap: []const u8,
     to_json: u32,
@@ -140,7 +161,7 @@ const Serializer = struct {
     // SerializeJSONProperty: `v` (OWNED, consumed) after its toJSON and the replacer, written to
     // out; false when the result has no JSON form, so the caller leaves the member out.
     fn property(s: *Serializer, holder: Value, key: Key, v_in: Value) Error!bool {
-        const a = s.host.arena;
+        const a = s.gpa;
         const v = try s.transform(holder, key, v_in);
         defer gc.drop(s.host.heap, v);
         switch (v.kind()) {
@@ -148,7 +169,10 @@ const Serializer = struct {
             .boolean => try s.out.appendSlice(a, if (v.as_bool()) "true" else "false"),
             .number => {
                 const n = v.as_number();
-                const text = if (std.math.isFinite(n)) try value.number_to_string(a, n) else "null";
+                // A number's text fits a small stack buffer (it is at most a few dozen bytes).
+                var buf: [256]u8 = undefined;
+                var fixed = std.heap.FixedBufferAllocator.init(&buf);
+                const text = if (std.math.isFinite(n)) try value.number_to_string(fixed.allocator(), n) else "null";
                 try s.out.appendSlice(a, text);
             },
             .string => try json.write_string(a, &s.out, v.as(value.String).bytes),
@@ -196,7 +220,7 @@ const Serializer = struct {
     fn array(s: *Serializer, v: Value) Error!void {
         try s.enter(v);
         defer s.depth -= 1;
-        const a = s.host.arena;
+        const a = s.gpa;
         const len = v.as(value.Array).items.len; // the length is read once, as the spec's is
         try s.out.append(a, '[');
         var i: usize = 0;
@@ -214,9 +238,19 @@ const Serializer = struct {
         try s.enter(v);
         defer s.depth -= 1;
         const host = s.host;
-        const a = host.arena;
-        const keys = s.keys orelse object_builtin.enumerable_own_keys(host, v.as(Object)) orelse
-            return error.OutOfMemory;
+        const a = s.gpa;
+        // An ordinary record's key list fits the stack; a wider object's spills to gpa.
+        var key_buf: [64]u32 = undefined;
+        var key_fixed = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(&key_buf));
+        var spilled = false;
+        const own: ?[]u32 = if (s.keys != null) null else own: {
+            if (object_builtin.enumerable_own_keys(host, key_fixed.allocator(), v.as(Object))) |k| break :own k;
+            spilled = true;
+            break :own object_builtin.enumerable_own_keys(host, a, v.as(Object)) orelse
+                return error.OutOfMemory;
+        };
+        defer if (spilled) a.free(own.?);
+        const keys = s.keys orelse own.?;
         try s.out.append(a, '{');
         var emitted: u32 = 0;
         for (keys) |k| {
@@ -252,9 +286,9 @@ const Serializer = struct {
     fn indent(s: *Serializer, level: u32) Error!void {
         if (s.gap.len == 0) return;
         assert(level <= limits.json_depth_max);
-        try s.out.append(s.host.arena, '\n');
+        try s.out.append(s.gpa, '\n');
         var i: u32 = 0;
-        while (i < level) : (i += 1) try s.out.appendSlice(s.host.arena, s.gap);
+        while (i < level) : (i += 1) try s.out.appendSlice(s.gpa, s.gap);
     }
 };
 
@@ -365,7 +399,7 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     defer gc.drop(host.heap, str); // the owned coercion string outlives the parse below
     const text = str.as(value.String).bytes;
-    const parsed = json.parse(host.heap, host.arena, text) catch |err| switch (err) {
+    const parsed = json.parse(host.heap, text) catch |err| switch (err) {
         error.InvalidJson => {
             throw_syntax_error(host, "Unexpected token in JSON");
             return Value.undef;
@@ -374,9 +408,24 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
             abstract_ops.throw_if_property_flood(host, err);
             return Value.undef;
         },
-        // OOM and the remaining resource bounds are not spec errors: degrade to
-        // undefined, keeping the engine's determinism bounds non-catchable.
-        else => return Value.undef,
+        error.OutOfMemory => {
+            throw_out_of_memory(host, "JSON.parse");
+            return Value.undef;
+        },
+        // A text past an engine bound is a catchable RangeError naming the bound, never a
+        // silent undefined.
+        error.NestingTooDeep => {
+            host.throw_error(.range_error, "JSON.parse: nesting too deep");
+            return Value.undef;
+        },
+        error.ArrayTooLong => {
+            host.throw_error(.range_error, "JSON.parse: array longer than the engine allows");
+            return Value.undef;
+        },
+        error.TooManyObjects, error.TooManyAtoms, error.TooManyShapes, error.TooManySymbolKeys => {
+            host.throw_error(.range_error, "JSON.parse: text exceeds the engine's object bounds");
+            return Value.undef;
+        },
     };
     const reviver = common_arg(args, 1);
     if (!value.is_callable(reviver, &host.heap.atoms)) return parsed;
@@ -385,7 +434,10 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     };
     defer gc.drop(host.heap, holder);
-    return internalize(host, reviver, holder, .root, parsed, 0) catch Value.undef;
+    return internalize(host, reviver, holder, .root, parsed, 0) catch |err| {
+        if (err == error.OutOfMemory) throw_out_of_memory(host, "JSON.parse");
+        return Value.undef;
+    };
 }
 
 // InternalizeJSONProperty: the reviver's value for `v` (OWNED, consumed), `key` of `holder`, after
@@ -410,7 +462,9 @@ fn internalize(host: *Host, reviver: Value, holder: Value, key: Key, v: Value, d
         }
     } else if (v.is(.object)) {
         const obj = v.as(Object);
-        const keys = object_builtin.enumerable_own_keys(host, obj) orelse return error.OutOfMemory;
+        const keys = object_builtin.enumerable_own_keys(host, host.heap.gpa, obj) orelse
+            return error.OutOfMemory;
+        defer host.heap.gpa.free(keys);
         for (keys) |k| {
             const member = try Key.get(.{ .atom = k }, host, v);
             const nv = try internalize(host, reviver, v, .{ .atom = k }, member, depth + 1);
