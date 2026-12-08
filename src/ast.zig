@@ -348,7 +348,9 @@ pub const Stmt = union(enum) {
             specifier: []const u8,
         };
     };
-    pub const While = struct { cond: *Expr, body: *Stmt };
+    // `iter_state` marks a desugared for-of: the name of its opened source. A break, continue or
+    // return that leaves the loop closes it (IteratorClose with a normal completion).
+    pub const While = struct { cond: *Expr, body: *Stmt, iter_state: ?*Expr = null };
     pub const DoWhile = struct { body: *Stmt, cond: *Expr };
     pub const For = struct { init: ?*Stmt, cond: ?*Expr, update: ?*Expr, body: *Stmt };
     pub const If = struct { cond: *Expr, then: *Stmt, else_: ?*Stmt };

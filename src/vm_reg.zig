@@ -806,6 +806,17 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_iter_close => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                // A break/continue/return leaving a for-of closes its iterator; a throw from
+                // return() (or its non-object answer) re-raises as an exception.
+                assert(!self.host.pending_set);
+                abstract_ops.for_of_close(self.host, self.reg[base + i.a]);
+                if (self.host.pending_set) return self.raise_pending();
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_for_in_keys => {
                 const i = code[ip];
                 self.fuel -|= 1;

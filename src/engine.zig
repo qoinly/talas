@@ -7608,3 +7608,36 @@ test "apply and Reflect.apply spread an arguments object or any array-like, as C
         \\try { g.apply(null, { length: 100000 }); } catch (e) { console.log('too many', e instanceof RangeError); }
     , &.{ "3:1,2,3 1:a 0:", "3:x,,z 2:1,2 0:", "0: 0: 2:1,2", "length getter true", "index getter true", "primitive true", "missing list true", "too many true" });
 }
+
+test "a break, continue or return leaving a for-of closes its iterator, and a throwing return() is what the loop throws" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var log = [], E = new Error('ret'), O = new Error('orig');
+        \\function mk(name, n, ret) { var i = 0; var it = { next: function () { i = i + 1; return { value: i, done: i > n }; }, return: ret || function () { log.push(name); return {}; } }; var o = {}; o[Symbol.iterator] = function () { return it; }; return o; }
+        \\function thrower() { throw E; }
+        \\for (var a of mk('done', 2)) {} for (var a of mk('cont', 3)) { continue; } L: for (var a of mk('self', 2)) { continue L; }
+        \\for (var a of mk('sw', 2)) { switch (a) { case 1: break; } } for (var a of mk('wh', 2)) { while (true) break; }
+        \\log.push('|'); for (var a of mk('outer', 2)) { for (var b of mk('inner', 2)) { break; } }
+        \\log.push('|'); O1: for (var a of mk('o', 2)) { for (var b of mk('i', 2)) { break O1; } }
+        \\log.push('|'); O2: for (var a of mk('oc', 2)) { for (var b of mk('ic', 2)) { continue O2; } }
+        \\function f() { try { for (var a of mk('t', 2)) { try { for (var b of mk('u', 2)) { return 1; } } finally { log.push('fin'); } } } finally { log.push('fin2'); } }
+        \\log.push('|'); f(); for (var a of [1, 2]) { break; } for (var c of 'ab') { break; }
+        \\function* h() { for (var x of mk('gen', 3)) { yield x; return 9; } }
+        \\log.push('|'); var hi = h(); hi.next(); hi.next();
+        \\var fy = (function* () { for (var x of mk('fy', 2)) { try {} finally { yield* ['p']; } } })(); var fs, fo = []; while (!(fs = fy.next()).done) fo.push(fs.value);
+        \\log.push(fo.join());
+        \\console.log(log.join(' '));
+        \\var r = [];
+        \\try { for (var x of mk('', 3, thrower)) { break; } r.push('no'); } catch (e) { r.push('break:' + (e === E)); }
+        \\function g() { for (var x of mk('', 3, thrower)) { return 1; } }
+        \\try { g(); r.push('no'); } catch (e) { r.push('return:' + (e === E)); }
+        \\try { M: for (var y of [1]) { for (var x of mk('', 3, thrower)) { continue M; } } r.push('no'); } catch (e) { r.push('continue:' + (e === E)); }
+        \\try { for (var x of mk('', 3, thrower)) { throw O; } } catch (e) { r.push('abrupt:' + (e === O)); }
+        \\try { for (var x of mk('', 3, function () { return 1; })) { break; } r.push('no'); } catch (e) { r.push('primitive:' + (e instanceof TypeError)); }
+        \\try { for (var x of mk('', 3, thrower)) { try { break; } catch (e) { r.push('inner catch'); } } } catch (e) { r.push('outer catch:' + (e === E)); }
+        \\console.log(r.join(' '));
+    , &.{
+        "| inner inner | i o | ic ic | u fin t fin2 | gen p,p", // a break inside a finally's yield* closes no outer for-of
+        "break:true return:true continue:true abrupt:true primitive:true outer catch:true",
+    });
+}

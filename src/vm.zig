@@ -739,6 +739,15 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .iter_close => {
+                const state = self.pop();
+                defer gc.drop(self.heap, state);
+                assert(!self.host.pending_set);
+                abstract_ops.for_of_close(self.host, state);
+                if (self.host.pending_set) return self.raise_pending();
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .for_in_keys => {
                 try self.exec_for_in_keys();
                 inst = self.step(frame);

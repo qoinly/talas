@@ -64,7 +64,19 @@ const NameSet = struct {
 };
 
 const LabeledJump = struct { name: []const u8, index: u32 };
-const LabelRegion = struct { name: []const u8, is_loop: bool, switch_depth: u32, try_depth: u32 };
+// break_level: the breakable-region count (break_depth) where the label stands; the loop or
+// statement it labels sits one level deeper.
+const LabelRegion = struct {
+    name: []const u8,
+    is_loop: bool,
+    switch_depth: u32,
+    try_depth: u32,
+    break_level: u32,
+};
+
+// An enclosing for-of whose iterator a break/continue/return leaving it must close: its opened
+// source, its breakable-region level (break_depth inside it) and the try depth at its entry.
+const Closer = struct { state: *const ast.Expr, level: u32, try_depth: u32 };
 
 // The capture-and-assign pre-pass. For one function it answers: which of the function's own
 // locals are BOTH captured by a nested function AND assigned somewhere (its own body or a
@@ -1124,6 +1136,11 @@ const Compiler = struct {
     hoisted_globals: std.StringHashMapUnmanaged(void) = .{},
     labeled_break_sites: std.ArrayList(LabeledJump) = .empty,
     labeled_continue_sites: std.ArrayList(LabeledJump) = .empty,
+    // The for-of loops of this function being compiled, outermost first.
+    closers: std.ArrayList(Closer) = .empty,
+    // Closers below this index belong to code around a finalizer being compiled, which no jump
+    // in it may leave (its break_depth restarts at 0, so their levels do not compare).
+    closer_floor: usize = 0,
     // The loop-label CHAIN pending for the next loop: every name in
     // `a: b: while` patches its continues to that one loop.
     pending_loop_labels: std.ArrayList([]const u8) = .empty,
@@ -1670,9 +1687,10 @@ const Compiler = struct {
                 if (self.finalizer_depth > 0) return error.Unimplemented;
                 if (val) |v| try self.compile_expr(v, depth + 1) else try self.emit(.push_undef, 0);
                 // The operand is already on the stack; every active finalizer
-                // runs (innermost first) before the frame returns. The armed
-                // handlers die with the frame (they carry its fp).
-                try self.pop_crossed_trys(0);
+                // runs (innermost first) before the frame returns, and every
+                // for-of left closes its iterator. The armed handlers die with
+                // the frame (they carry its fp).
+                try self.unwind(0, 0);
                 try self.emit(.return_, 0);
             },
             // At the top level of a function/program the hoist pre-pass
@@ -1694,7 +1712,7 @@ const Compiler = struct {
             .break_ => |label| {
                 if (label) |name| {
                     const target = self.find_label(name) orelse return error.IllegalBreak;
-                    try self.pop_crossed_trys(target.try_depth);
+                    try self.unwind(target.try_depth, target.break_level + 1);
                     try self.pop_crossed_switches(target.switch_depth);
                     const j = try self.emit_jump(.jump);
                     try self.labeled_break_sites.append(self.arena, .{ .name = name, .index = j });
@@ -1703,7 +1721,7 @@ const Compiler = struct {
                 // A break outside any switch/loop is a syntax error; else emit a forward jump
                 // (target patched to the enclosing region's end) and record it.
                 if (self.break_depth == 0) return error.IllegalBreak;
-                try self.pop_crossed_trys(self.break_try_depth);
+                try self.unwind(self.break_try_depth, self.break_depth);
                 const j = try self.emit_jump(.jump);
                 try self.break_sites.append(self.arena, j);
             },
@@ -1711,7 +1729,7 @@ const Compiler = struct {
                 if (label) |name| {
                     const target = self.find_label(name) orelse return error.IllegalContinue;
                     if (!target.is_loop) return error.IllegalContinue;
-                    try self.pop_crossed_trys(target.try_depth);
+                    try self.unwind(target.try_depth, target.break_level + 2);
                     try self.pop_crossed_switches(target.switch_depth);
                     const j = try self.emit_jump(.jump);
                     try self.labeled_continue_sites.append(
@@ -1725,7 +1743,8 @@ const Compiler = struct {
                 // the value stack), then emit a jump recorded for the nearest enclosing loop to
                 // patch to its continue target.
                 if (self.continue_depth == 0) return error.IllegalContinue;
-                try self.pop_crossed_trys(self.loop_try_depth);
+                // An unlabeled continue stays in its innermost loop, so it leaves no for-of.
+                try self.unwind(self.loop_try_depth, std.math.maxInt(u32));
                 assert(self.switch_depth >= self.loop_switch_depth);
                 var crossed = self.switch_depth - self.loop_switch_depth;
                 while (crossed > 0) : (crossed -= 1) try self.emit(.pop, 0);
@@ -1753,16 +1772,28 @@ const Compiler = struct {
 
     const Finalizer = struct { stmts: []const ast.Stmt, owner_depth: u32 };
 
-    // A jump that exits try regions discards each armed handler on the way
-    // out AND runs the region's finalizer right after its pop (innermost
-    // first), so `break`/`continue`/`return` through try/finally observe the
-    // spec's cleanup order. The finalizer stack itself is restored by the
-    // enclosing compile_try_finally - only CODE is emitted here.
-    fn pop_crossed_trys(self: *Compiler, target_try_depth: u32) Error!void {
+    // A jump that exits try regions discards each armed handler on the way out AND runs the
+    // region's finalizer right after its pop (innermost first), so `break`/`continue`/`return`
+    // through try/finally observe the spec's cleanup order. The finalizer stack itself is
+    // restored by the enclosing compile_try_finally - only CODE is emitted here.
+    // A jump leaving regions down to try depth `target_try_depth` and breakable level `floor`:
+    // innermost first, each for-of left (level >= floor) closes its iterator, and each try region
+    // left pops its handler and runs its finalizer, so a for-of inside a try closes before the
+    // try's finally runs and one outside it closes after.
+    fn unwind(self: *Compiler, target_try_depth: u32, floor: u32) Error!void {
         assert(self.try_depth >= target_try_depth);
         var td = self.try_depth;
+        var ci = self.closers.items.len;
         var fi = self.finalizers.items.len;
-        while (td > target_try_depth) {
+        while (true) {
+            while (ci > self.closer_floor and self.closers.items[ci - 1].level >= floor and
+                self.closers.items[ci - 1].try_depth == td)
+            {
+                ci -= 1;
+                try self.compile_expr(self.closers.items[ci].state, 0);
+                try self.emit(.iter_close, 0);
+            }
+            if (td == target_try_depth) break;
             try self.emit(.pop_handler, 0);
             while (fi > 0 and self.finalizers.items[fi - 1].owner_depth == td) {
                 fi -= 1;
@@ -1781,6 +1812,7 @@ const Compiler = struct {
             .is_loop = label.is_loop,
             .switch_depth = self.switch_depth,
             .try_depth = self.try_depth,
+            .break_level = self.break_depth,
         });
         const pending_base = self.pending_loop_labels.items.len;
         if (label.is_loop) try self.pending_loop_labels.append(self.arena, label.name);
@@ -1916,7 +1948,7 @@ const Compiler = struct {
     // try/finally: an OUTER handler guards the whole try[/catch]; the
     // finalizer compiles INLINE on the normal path and again on the outer
     // catch path (run, then RETHROW the caught value still on the stack).
-    // Jumps that exit the region get their own inline copy (pop_crossed_trys),
+    // Jumps that exit the region get their own inline copy (unwind),
     // so every exit runs the finalizer exactly once.
     fn compile_try_finally(
         self: *Compiler,
@@ -1954,14 +1986,17 @@ const Compiler = struct {
         const saved_break = self.break_depth;
         const saved_continue = self.continue_depth;
         const saved_floor = self.label_floor;
+        const saved_closer_floor = self.closer_floor;
         self.break_depth = 0;
         self.continue_depth = 0;
         self.label_floor = self.labels.items.len;
+        self.closer_floor = self.closers.items.len;
         defer {
             self.finalizer_depth -= 1;
             self.break_depth = saved_break;
             self.continue_depth = saved_continue;
             self.label_floor = saved_floor;
+            self.closer_floor = saved_closer_floor;
         }
         for (fin) |s| try self.compile_stmt(s, depth + 1);
     }
@@ -2065,7 +2100,13 @@ const Compiler = struct {
         try self.compile_expr(w.cond, 0);
         const exit = try self.emit_jump(.jump_if_false);
         const region = self.enter_loop();
+        if (w.iter_state) |state| try self.closers.append(self.arena, .{
+            .state = state,
+            .level = self.break_depth,
+            .try_depth = self.try_depth,
+        });
         try self.compile_stmt(w.body.*, depth + 1);
+        if (w.iter_state != null) _ = self.closers.pop();
         try self.emit(.jump, loop_start);
         self.patch_jump(exit);
         // continue re-tests the condition: its target is the loop's cond test (loop_start).

@@ -1577,6 +1577,20 @@ pub fn iterator_close(host: *Host, iter: *const IteratorRecord) !void {
     }
 }
 
+/// IteratorClose with a normal completion for a for-of loop left by break, continue or return:
+/// `state` is the loop's opened source. An array or string source (stepped by index) has no
+/// iterator to close. (A finished iterator never gets here: the loop's own test exits it.) A
+/// throw from return(), or a non-object answer, is staged on the host channel for the caller.
+pub fn for_of_close(host: *Host, state: Value) void {
+    if (!state.is(.object)) return;
+    const obj = dstr_state_of(host, state) orelse return;
+    const iter: IteratorRecord = .{
+        .iterator = obj.get_named(&host.heap.atoms, dstr_it_key),
+        .next = Value.undef,
+    };
+    iterator_close(host, &iter) catch return;
+}
+
 /// IteratorClose for a throw completion: the iterator's return() runs with the native channel
 /// clear, and whatever it throws is dropped, so the throw already staged is what propagates.
 pub fn iterator_close_abrupt(host: *Host, iter: *const IteratorRecord) void {

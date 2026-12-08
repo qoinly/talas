@@ -1934,17 +1934,16 @@ const Parser = struct {
             },
         });
         var loop: std.ArrayList(ast.Stmt) = .empty;
+        // The loop runs while `!(step = iter_step(state, counter)).done`: the done exit is the
+        // loop's own test, not a break, so every break/continue/return in the body leaves an
+        // unfinished iterator, which the compiler closes.
         const step_call = try self.mk_iter_step(
             try self.mk_ident(state),
             try self.mk_ident(counter),
         );
-        try loop.append(self.arena, .{ .expr = try self.mk_assign(step, step_call) });
-        const brk = try self.arena.create(ast.Stmt);
-        brk.* = .{ .break_ = null };
-        try loop.append(self.arena, .{ .if_ = .{
-            .cond = try self.mk_member(try self.mk_ident(step), "done"),
-            .then = brk,
-            .else_ = null,
+        const not_done = try self.new_expr(.{ .unary = .{
+            .op = .not,
+            .operand = try self.mk_member(try self.mk_assign(step, step_call), "done"),
         } });
         const bump = try self.new_expr(.{ .binary = .{
             .op = .add,
@@ -1977,8 +1976,11 @@ const Parser = struct {
         try loop.append(self.arena, body.*);
         const loop_body = try self.arena.create(ast.Stmt);
         loop_body.* = .{ .block = .{ .stmts = loop.items, .scoped = true } };
-        const always = try self.new_expr(.{ .boolean = true });
-        try out.append(self.arena, .{ .while_ = .{ .cond = always, .body = loop_body } });
+        try out.append(self.arena, .{ .while_ = .{
+            .cond = not_done,
+            .body = loop_body,
+            .iter_state = try self.mk_ident(state),
+        } });
         return .{ .block = .{ .stmts = out.items, .scoped = false } };
     }
 
