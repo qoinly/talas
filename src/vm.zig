@@ -415,7 +415,7 @@ pub const Vm = struct {
             // script can catch (as in V8), not the end of the run.
             // A run limit's out-of-memory (a string past its bound, the heap budget, a spent
             // scratch arena) is a catchable RangeError too; a real one stays fatal.
-            error.OutOfMemory => blk: {
+            error.OutOfMemory, error.TooManyObjects, error.TooManyAtoms => blk: {
                 const msg = self.host.take_limit_message() orelse break :blk null;
                 self.err_message = msg;
                 break :blk self.mint_error(.range_error);

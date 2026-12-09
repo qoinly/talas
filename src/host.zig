@@ -513,7 +513,7 @@ pub const Host = struct {
                 if (!self.pending_set) self.throw_error(.range_error, "Maximum call stack size exceeded");
                 return;
             },
-            error.OutOfMemory => {
+            error.OutOfMemory, error.TooManyObjects, error.TooManyAtoms => {
                 // A run limit's refusal is the RangeError a script catches; a real one stays fatal.
                 if (self.take_limit_message()) |m| self.throw_error(.range_error, m);
                 return;

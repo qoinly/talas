@@ -148,6 +148,8 @@ pub const Heap = struct {
     // may go limits.heap_grace_bytes past, so that error can always be made.
     bytes_max: u64 = limits.heap_bytes_max,
     budget_refused: bool = false,
+    // Set when a count bound (limits.gc_object_max) refused a cell: the RangeError's message.
+    count_refused: ?[]const u8 = null,
     budget_grace: bool = false,
     // The JSON.stringify text bound (builtins/json.zig).
     json_text_bytes_max: usize = limits.json_text_bytes_max,
@@ -326,6 +328,12 @@ pub const Heap = struct {
         return self.live_count - internal;
     }
 
+    /// Whether `extra` more bytes fit the heap's budget, without marking a refusal: for an
+    /// allocation the engine can do without (a lookup table).
+    pub inline fn fits(self: *const Heap, extra: u64) bool {
+        return self.bytes_allocated +| extra <= self.bytes_max;
+    }
+
     /// Whether `extra` more bytes fit the heap's budget; refused (marking budget_refused) when
     /// not. Called before a charged allocation is made.
     pub inline fn admit(self: *Heap, extra: u64) Error!void {
@@ -357,6 +365,14 @@ pub const Heap = struct {
             self.budget_refused = false;
             return "Out of memory: the heap budget is spent";
         }
+        if (self.atoms.refused) |msg| {
+            self.atoms.refused = null;
+            return msg;
+        }
+        if (self.count_refused) |msg| {
+            self.count_refused = null;
+            return msg;
+        }
         return null;
     }
 
@@ -364,6 +380,8 @@ pub const Heap = struct {
     pub fn clear_refusals(self: *Heap) void {
         self.string_refused = false;
         self.budget_refused = false;
+        self.atoms.refused = null;
+        self.count_refused = null;
     }
 
     /// A non-empty list at teardown is a leaked object - a missing drop.
@@ -450,6 +468,7 @@ pub const Heap = struct {
         r.slot_index = 0;
         r.prop_count = 0;
         r.hashed = null;
+        r.hashed_bytes = 0;
         self.next_shape_id += 1;
         self.root_shape = r;
         return r;
@@ -461,7 +480,10 @@ pub const Heap = struct {
     /// payload via account_alloc so the heap total reflects real memory.
     pub fn create(self: *Heap, comptime T: type, obj_kind: ObjKind) Error!*T {
         comptime assert_headered(T);
-        if (self.live_count >= limits.gc_object_max) return error.TooManyObjects;
+        if (self.live_count >= limits.gc_object_max) {
+            self.count_refused = "Too many objects";
+            return error.TooManyObjects;
+        }
         try self.admit(@sizeOf(T));
         const obj = try self.gpa.create(T);
         obj.header = .{
@@ -654,8 +676,8 @@ pub const Heap = struct {
                 if (shp.hashed) |*h| h.deinit(self.gpa);
                 assert(self.shape_count > 0);
                 self.shape_count -= 1;
-                assert(self.bytes_allocated >= @sizeOf(value.Shape));
-                self.bytes_allocated -= @sizeOf(value.Shape);
+                assert(self.bytes_allocated >= @sizeOf(value.Shape) + shp.hashed_bytes);
+                self.bytes_allocated -= @sizeOf(value.Shape) + shp.hashed_bytes;
                 self.gpa.destroy(shp);
             },
         }

@@ -15,17 +15,32 @@ pub const AtomTable = struct {
     // atom -> its owned name; the map keys point at these same slices, so the names
     // are freed once (here) and the map only frees its index arrays.
     names: std.ArrayListUnmanaged([]const u8) = .empty,
+    // The total bytes of the names held (bounded by limits.atom_bytes_max).
+    bytes: u64 = 0,
+    // Set when a key was refused (too long, or the table full): the message of the RangeError
+    // the script sees; taken by Heap.take_refusal.
+    refused: ?[]const u8 = null,
 
     /// The atom for `key`, minting a new one (owning a copy of the key) if absent.
     /// Bounded by atom_count_max so a flood of distinct keys fails fast. On any
     /// allocation failure the half-built map entry is rolled back (no borrowed key).
     pub fn intern(self: *AtomTable, gpa: std.mem.Allocator, key: []const u8) Error!u32 {
-        const gop = try self.map.getOrPut(gpa, key);
-        if (gop.found_existing) return gop.value_ptr.*;
+        if (self.map.get(key)) |atom| return atom;
+        // A new key: refused past its length bound or the table's count and byte bounds.
+        if (key.len > limits.atom_key_bytes_max) {
+            self.refused = "Property key too long";
+            return Error.OutOfMemory;
+        }
         if (self.names.items.len >= limits.atom_count_max) {
-            _ = self.map.remove(key);
+            self.refused = "Too many distinct property keys";
             return Error.TooManyAtoms;
         }
+        if (self.bytes + key.len > limits.atom_bytes_max) {
+            self.refused = "Too many distinct property keys";
+            return Error.OutOfMemory;
+        }
+        const gop = try self.map.getOrPut(gpa, key);
+        assert(!gop.found_existing);
         const owned = gpa.dupe(u8, key) catch |err| {
             _ = self.map.remove(key);
             return err;
@@ -37,6 +52,7 @@ pub const AtomTable = struct {
         };
         gop.key_ptr.* = owned;
         gop.value_ptr.* = @intCast(self.names.items.len - 1);
+        self.bytes += owned.len;
         // One name per atom and one map entry per atom: the two stay in lockstep.
         assert(self.names.items.len == self.map.count());
         return gop.value_ptr.*;
@@ -88,4 +104,35 @@ test "atom: a key with an owned copy survives the caller's buffer being freed" {
     ta.free(scratch); // the borrowed source is gone; the atom's name is its own copy
     try std.testing.expectEqualStrings("temp_key", atoms.name(a));
     try std.testing.expectEqual(@as(?u32, a), atoms.lookup("temp_key"));
+}
+
+test "atom: a key past its length bound, or past the table's byte bound, is refused with a message" {
+    const ta = std.testing.allocator;
+    var t: AtomTable = .{};
+    defer t.deinit(ta);
+    const long = try ta.alloc(u8, limits.atom_key_bytes_max + 1);
+    defer ta.free(long);
+    @memset(long, 'k');
+    try std.testing.expectError(Error.OutOfMemory, t.intern(ta, long));
+    try std.testing.expectEqualStrings("Property key too long", t.refused.?);
+    t.refused = null;
+    // Exactly at the bound is fine, and counts toward the table's bytes.
+    _ = try t.intern(ta, long[0..limits.atom_key_bytes_max]);
+    try std.testing.expectEqual(@as(u64, limits.atom_key_bytes_max), t.bytes);
+    try std.testing.expect(t.refused == null);
+    // Fill the byte bound with distinct max-length keys until refused.
+    var n: u32 = 0;
+    while (n < limits.atom_bytes_max / limits.atom_key_bytes_max + 2) : (n += 1) {
+        long[0] = @intCast(n % 200);
+        long[1] = @intCast(n / 200);
+        _ = t.intern(ta, long[0..limits.atom_key_bytes_max]) catch break;
+    }
+    try std.testing.expectEqualStrings("Too many distinct property keys", t.refused.?);
+    try std.testing.expect(t.bytes <= limits.atom_bytes_max);
+    // An existing key is still found (the first one the loop interned).
+    t.refused = null;
+    long[0] = 0;
+    long[1] = 0;
+    _ = try t.intern(ta, long[0..limits.atom_key_bytes_max]);
+    try std.testing.expect(t.refused == null);
 }

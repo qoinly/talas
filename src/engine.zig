@@ -1630,6 +1630,13 @@ pub const Engine = struct {
         return self.heap.bytes_allocated;
     }
 
+    /// How full the engine's property-key table is: atoms are never freed, so an embedder running
+    /// untrusted scripts on one engine can recycle it as these near limits.atom_count_max and
+    /// limits.atom_bytes_max (past them a new key is a RangeError).
+    pub fn atom_usage(self: *const Engine) struct { count: usize, bytes: u64 } {
+        return .{ .count = self.heap.atoms.names.items.len, .bytes = self.heap.atoms.bytes };
+    }
+
     /// The most bytes the heap has held at once since the engine started.
     pub fn heap_bytes_peak(self: *const Engine) u64 {
         return self.heap.bytes_allocated_peak;
@@ -9261,6 +9268,42 @@ test "a host's own stack bounds (a fiber's) set where native recursion stops" {
                 depths[k] = try std.fmt.parseInt(u32, line[5..], 10);
             }
             try std.testing.expect(depths[0] < depths[1]);
+        }
+    }
+}
+
+test "a property key past its bound, an object count past its bound and a store past the budget are catchable RangeErrors, never dropped writes" {
+    const ta = std.testing.allocator;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            e.set_heap_bytes_max(32 << 20);
+            const src =
+                \\var big = 'k'.repeat(1 << 17), o = {};
+                \\try { o[big] = 1; console.log('no'); } catch (e) { console.log('long', e instanceof RangeError, e.message, Object.keys(o).length); }
+                \\o['k'.repeat(1000)] = 2; console.log('ok', o['k'.repeat(1000)]);
+                \\var keep = [], n = 0;
+                \\try { for (var j = 0; j < 40; j++) { keep.push('a,'.repeat(60000).split(',')); n++; } } catch (e) { console.log('objects', e instanceof RangeError, n > 0); }
+                \\keep = null;
+                \\var ms = [], q = 0;
+                \\try { for (q = 0; q < 70000; q++) { if (q % 1000 === 0) ms.push({}); ms[ms.length - 1]['key' + q] = q; } } catch (e) { console.log('store', e instanceof RangeError); }
+                \\var last = ms.pop(); ms = null; var has = 0; for (var k in last) has++; console.log('kept', has === q % 1000);
+            ;
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            const want = [_][]const u8{ "long true Property key too long 0", "ok 2", "objects true true", "store true", "kept true" };
+            try std.testing.expectEqual(want.len, e.console.items.len);
+            for (want, e.console.items) |w, g| try std.testing.expectEqualStrings(w, g);
+            const u = e.atom_usage();
+            try std.testing.expect(u.count > 0 and u.bytes > 0);
+            // At the default budget the object count is the bound a split loop meets.
+            var d = try Engine.init(ta);
+            defer d.deinit();
+            try register_std(&d);
+            const objs = "var keep = [], n = 0; try { for (var j = 0; j < 40; j++) { keep.push('a,'.repeat(60000).split(',')); n++; } } catch (e) { console.log(e instanceof RangeError, e.message, n); }";
+            if (reg) try d.run_register(objs) else try d.run_script(objs);
+            try std.testing.expectEqualStrings("true Too many objects 17", d.console.items[0]);
         }
     }
 }

@@ -82,6 +82,13 @@ pub const switch_case_max: u32 = 1024;
 /// atom table without bound.
 pub const atom_count_max: u32 = 1 << 16;
 
+/// The longest property key the engine interns (bytes), and the most key text the atom table
+/// holds in all: past either, the key is refused as a catchable RangeError. Atoms are never
+/// freed, so these keep a script's computed keys from growing the process for good (an embedder
+/// can watch Engine.atom_usage and recycle the engine as the table fills).
+pub const atom_key_bytes_max: usize = 64 << 10;
+pub const atom_bytes_max: u64 = 16 << 20;
+
 /// Fail-fast ceiling on distinct SYMBOL property keys. Like atoms they are
 /// engine-durable (the table pins each keyed symbol), so a loop minting fresh
 /// symbol keys hits this instead of growing the table without bound.

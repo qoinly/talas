@@ -336,9 +336,14 @@ pub fn define_computed(host: *Host, target: Value, key: Value, v: Value) void {
 /// the property-building builtins route their cap failure here instead of
 /// silently no-oping (other failures keep each site's standing degrade).
 pub fn throw_if_property_flood(host: *Host, err: anyerror) void {
-    if (err != error.PropertyCountExceeded) return;
     if (host.pending_set) return;
-    host.throw_error(.range_error, "too many properties on one object");
+    // A store that could not happen is the script's RangeError, never a dropped write.
+    const msg: []const u8 = switch (err) {
+        error.PropertyCountExceeded => "too many properties on one object",
+        error.TooManyShapes => "Too many object shapes",
+        else => host.take_limit_message() orelse "Out of memory",
+    };
+    host.throw_error(.range_error, msg);
 }
 
 /// Wire a derived class onto its parent: C.prototype.[[Prototype]] becomes
@@ -757,7 +762,7 @@ fn store_array_index(host: *Host, arr: *value.Array, idx: u32, v: Value) void {
 fn computed_key_id(host: *Host, key: Value) ?u32 {
     if (key.is(.string)) {
         const bytes = key.as(value.String).bytes;
-        const id = host.heap.atoms.intern(host.heap.gpa, bytes) catch return null;
+        const id = host.heap.atoms.intern(host.heap.gpa, bytes) catch return key_refused(host);
         assert(id & value.symbol_key_bit == 0); // a string key stays in the atom half
         return id;
     }
@@ -768,7 +773,7 @@ fn computed_key_id(host: *Host, key: Value) ?u32 {
         return id;
     }
     const s = value.to_string(host.arena, key) catch return null;
-    const id = host.heap.atoms.intern(host.heap.gpa, s) catch return null;
+    const id = host.heap.atoms.intern(host.heap.gpa, s) catch return key_refused(host);
     assert(id & value.symbol_key_bit == 0);
     return id;
 }
@@ -790,6 +795,15 @@ fn store_primitive_keyed(host: *Host, target: Value, key: Value, v: Value) void 
         value.object_proto_lookup(host.heap, proto, key_id) orelse return;
     if (hit.flags & value.attr_accessor == 0) return;
     dispatch_setter(host, hit.holder.slots[hit.slot], target, v);
+}
+
+// A key the atom table refused (too long, or the table full) is the script's RangeError, staged
+// here so the store reports it instead of silently not happening.
+fn key_refused(host: *Host) ?u32 {
+    if (host.take_limit_message()) |msg| {
+        if (!host.pending_set) host.throw_error(.range_error, msg);
+    }
+    return null;
 }
 
 fn store_native_keyed(host: *Host, fn_ptr: value.NativeFn, key_id: u32, v: Value) void {

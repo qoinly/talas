@@ -436,6 +436,7 @@ pub const Shape = struct {
     slot_index: u32 = 0, // the slot this shape's key occupies
     prop_count: u32 = 0, // own-property count (== parent-chain depth in the add-only subset)
     hashed: ?std.AutoHashMapUnmanaged(u32, u32) = null, // lazy atom->slot, built past a threshold
+    hashed_bytes: u32 = 0, // what `hashed` is charged to the heap's byte total
 
     /// The slot for `key`, or null if absent. Consults the lazy table if built, else
     /// walks the parent chain. Pure + allocator-free, so Object.get stays const. The lazy
@@ -541,7 +542,7 @@ pub const Object = struct {
         self.shape = child;
         assert(self.slots.len >= self.shape.prop_count);
         if (child.prop_count >= limits.shape_hashed_threshold and child.hashed == null) {
-            build_hashed(heap.gpa, child); // best-effort: on OOM find_slot still walks
+            build_hashed(heap, child); // best-effort: on OOM or the budget find_slot still walks
         }
     }
 
@@ -590,6 +591,7 @@ fn get_or_create_child(heap: *gc.Heap, parent: *Shape, key: u32, flags: u8) gc.E
     child.slot_index = parent.prop_count;
     child.prop_count = parent.prop_count + 1;
     child.hashed = null;
+    child.hashed_bytes = 0;
     heap.next_shape_id += 1;
     gc.dup(Value.ref(parent)); // the child owns its parent (acyclic tree edge)
     if (parent.proto) |pr| gc.dup(Value.ref(pr)); // and the inherited proto edge
@@ -600,11 +602,18 @@ fn get_or_create_child(heap: *gc.Heap, parent: *Shape, key: u32, flags: u8) gc.E
     return child;
 }
 
-/// Builds the lazy atom->slot table by walking the chain once. Best-effort: on OOM the
-/// partial map is freed and the shape keeps a null table (find_slot falls back to the
-/// linear walk), so this never propagates an error.
-fn build_hashed(gpa: std.mem.Allocator, shape: *Shape) void {
+/// Builds the lazy atom->slot table by walking the chain once. Best-effort: on OOM, or when the
+/// heap budget has no room for it (a deep shape lineage keeps one table per shape, quadratic
+/// bytes), the map is freed and the shape keeps a null table (find_slot falls back to the
+/// linear walk), so this never propagates an error. A kept table is charged to the heap.
+fn build_hashed(heap: *gc.Heap, shape: *Shape) void {
+    const gpa = heap.gpa;
+    // Check the table's size before building it: a map at its 80% load for prop_count keys.
+    const est_cap = std.math.ceilPowerOfTwo(u64, @as(u64, shape.prop_count) * 5 / 4 + 1) catch return;
+    if (!heap.fits(est_cap * (@sizeOf(u32) * 2 + 1))) return;
     var map: std.AutoHashMapUnmanaged(u32, u32) = .{};
+    // One allocation at its final size: growing by rehash would hold old and new arrays at once.
+    map.ensureTotalCapacity(gpa, shape.prop_count) catch return;
     var cur: ?*Shape = shape;
     var depth: u32 = 0;
     while (cur) |s| : (cur = s.parent) {
@@ -617,6 +626,14 @@ fn build_hashed(gpa: std.mem.Allocator, shape: *Shape) void {
             return;
         };
     }
+    // The map's capacity in keys, values and metadata bytes.
+    const bytes: u64 = @as(u64, map.capacity()) * (@sizeOf(u32) * 2 + 1);
+    if (!heap.fits(bytes)) {
+        map.deinit(gpa);
+        return;
+    }
+    heap.account_alloc(bytes);
+    shape.hashed_bytes = @intCast(bytes);
     shape.hashed = map;
 }
 
@@ -1455,6 +1472,7 @@ fn proto_root(heap: *gc.Heap, proto: ?*Object) gc.Error!*Shape {
     shape.slot_index = 0;
     shape.prop_count = 0;
     shape.hashed = null;
+    shape.hashed_bytes = 0;
     heap.next_shape_id += 1;
     if (proto) |p| gc.dup(Value.ref(p)); // the shape owns its proto edge
     assert(shape.header.ref_count == 1); // create returns a fresh, solely-owned cell
@@ -1780,7 +1798,7 @@ pub fn define(heap: *gc.Heap, obj: *Object, key: u32, v: Value, flags: u8) gc.Er
     obj.shape = child;
     assert(obj.slots.len >= obj.shape.prop_count);
     if (child.prop_count >= limits.shape_hashed_threshold and child.hashed == null) {
-        build_hashed(heap.gpa, child); // best-effort: on OOM find_slot still walks
+        build_hashed(heap, child); // best-effort: on OOM or the budget find_slot still walks
     }
 }
 
