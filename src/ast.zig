@@ -234,6 +234,8 @@ pub const Expr = union(enum) {
         length: ?u32 = null,
         // The `name` a default (`n = () => 0`) gives it: no binding inside the body.
         inferred_name: ?[]const u8 = null,
+        // See Func.param_start.
+        param_start: []const u32 = &.{},
 
         /// The hidden binding an arrow with a rest parameter keeps its own arguments in (the
         /// leading space keeps any script name from reaching it).
@@ -263,6 +265,10 @@ pub const Expr = union(enum) {
         length: ?u32 = null,
         // A class method's `name` (its key): unlike `name`, no binding inside the body.
         inferred_name: ?[]const u8 = null,
+        // Behind a parameter prologue: for each parameter, the prologue statement its own
+        // initialization starts at. Until then it is in its TDZ (`(a = b, b = 1) => a` reads b
+        // before its turn: a ReferenceError). Empty without a prologue.
+        param_start: []const u32 = &.{},
     };
     pub const Assign = struct { name: []const u8, value: *Expr };
     pub const Unary = struct { op: UnaryOp, operand: *Expr };

@@ -221,6 +221,10 @@ const BoxScan = struct {
             },
             .switch_ => |sw| {
                 try self.walk_expr(sw.disc, d + 1);
+                // A case may jump past a declaration's initializer, so one a closure captures
+                // must be a live cell (born holding the hole), like a loop's: count it as late.
+                self.loop_depth += 1;
+                defer self.loop_depth -= 1;
                 for (sw.cases) |case| {
                     if (case.test_) |t| try self.walk_expr(t, d + 1);
                     try self.walk_level(case.body, d + 1);
@@ -1145,6 +1149,9 @@ const Compiler = struct {
     // Parallel to `locals`: the slot's cell was born holding the TDZ hole (a boxed let/const
     // celled at its scope's entry), so a capture of it reads and writes through checked ops.
     local_hole: std.ArrayList(bool) = .empty,
+    // Parallel to `locals`: a switch's let/const, whose line a case can jump past, so it may
+    // still hold the hole after its line: reads and writes there check (check_hole).
+    local_maybe_hole: std.ArrayList(bool) = .empty,
     scope_depth: u32 = 0,
     // Parallel to `locals`: whether each slot was declared `const` (rejects a later
     // store_local to it). Top-level `const` names live in const_globals on the root
@@ -1238,6 +1245,18 @@ const Compiler = struct {
     labels: std.ArrayList(LabelRegion) = .empty,
     // See set_name_hint.
     name_hint: ?[]const u8 = null,
+    // A script's top-level let/const names whose declaration line has not compiled yet: a use
+    // of one that reaches the global lookup before its line is the TDZ ReferenceError
+    // (`typeof topLet; let topLet = 1`). The root only.
+    pending_lexicals: std.StringHashMapUnmanaged(void) = .{},
+    // How many of the open lexical scopes (scope_depth) are switches: a function declaration
+    // directly in a case keeps the function-level hoist (Annex B), only one in a block
+    // re-binds at its line.
+    switch_scopes: u32 = 0,
+    // Behind a parameter prologue (ast.Expr.Func.param_start): while its statement
+    // `prologue_stmt` compiles, a parameter whose own initialization starts later is in its TDZ.
+    param_start: []const u32 = &.{},
+    prologue_stmt: ?u32 = null,
     // The top-level `var` names of this program, collected before the body
     // compiles: a LOAD of one selects load_global_or_undef, so a read before
     // the binding's line yields undefined (the spec's hoist) with ZERO runtime
@@ -1350,6 +1369,7 @@ const Compiler = struct {
         try self.local_dead.append(self.arena, false);
         try self.local_tdz.append(self.arena, false);
         try self.local_hole.append(self.arena, false);
+        try self.local_maybe_hole.append(self.arena, false);
         try self.local_import.append(self.arena, false);
         try self.local_visible.append(self.arena, true);
         assert(self.local_const.items.len == self.locals.items.len);
@@ -1468,7 +1488,8 @@ const Compiler = struct {
                 if (t.catch_block) |cb| try self.predeclare_fn_lexicals(cb, depth + 1, in_block);
                 if (t.finally_block) |fb| try self.predeclare_fn_lexicals(fb, depth + 1, in_block);
             },
-            .switch_ => |sw| for (sw.cases) |case| try self.predeclare_fn_lexicals(case.body, depth + 1, in_block),
+            // The cases are one lexical scope (compile_switch declares their lets).
+            .switch_ => |sw| for (sw.cases) |case| try self.predeclare_fn_lexicals(case.body, depth + 1, true),
             .label => |l| try self.predeclare_fn_lexical(l.body.*, depth + 1, in_block),
             .import_decl, .export_decl, .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
         }
@@ -1676,6 +1697,8 @@ const Compiler = struct {
                 return .{ .tdz = i };
             }
             if (!self.local_visible.items[i]) continue;
+            // A parameter read before its turn in the prologue: `(a = b, b = 1) => a`.
+            if (self.prologue_stmt) |k| if (i < self.param_start.len and self.param_start[i] > k) return .{ .tdz = i };
             return .{ .local = i };
         }
         return .none;
@@ -1694,6 +1717,7 @@ const Compiler = struct {
         // shadow it) but before any enclosing scope, and loads the running closure.
         if (self.self_name) |sn| if (std.mem.eql(u8, sn, name)) return .self;
         if (try self.capture_upvalue(name)) |index| return .{ .capture = index };
+        if (self.pending_lexicals.contains(name)) return .{ .tdz = 0 };
         return .global;
     }
 
@@ -1751,6 +1775,19 @@ const Compiler = struct {
 
     // A use of a let/const before its line in its own function: the ReferenceError, raised
     // where the use executes (an unreached one costs nothing).
+    // A switch's let past a case jump: the ReferenceError when the top value is the hole.
+    fn emit_check_hole(self: *Compiler, name: []const u8) Error!void {
+        try self.emit(.check_hole, try self.add_constant(.{ .bytes = name }));
+    }
+
+    // Before a write to (or an update of) `slot`: a switch's let still holding the hole throws.
+    fn check_slot_hole(self: *Compiler, slot: u32, name: []const u8) Error!void {
+        if (!self.local_maybe_hole.items[slot]) return;
+        try self.emit(if (self.local_boxed.items[slot]) .load_cell else .load_local, slot);
+        try self.emit_check_hole(name);
+        try self.emit(.pop, 0);
+    }
+
     fn emit_throw_tdz(self: *Compiler, name: []const u8) Error!void {
         try self.emit(.throw_tdz, try self.add_constant(.{ .bytes = name }));
     }
@@ -1828,6 +1865,10 @@ const Compiler = struct {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
             .var_decl => |decl| {
+                // A top-level let/const leaves its TDZ once its initializer has compiled.
+                defer if (!decl.is_var and self.scope_depth == 0) {
+                    _ = self.pending_lexicals.remove(decl.name);
+                };
                 if (decl.value) |v| self.set_name_hint(v, decl.name);
                 const top_local = self.enclosing == null and self.top_level_locals;
                 const top_global = self.enclosing == null and
@@ -1987,7 +2028,7 @@ const Compiler = struct {
             // block's let/const (forward calls within a block are a
             // documented divergence).
             .fn_decl => |func| {
-                if (self.scope_depth > 0) try self.emit_fn_decl(func.*, depth);
+                if (self.scope_depth > self.switch_scopes) try self.emit_fn_decl(func.*, depth);
             },
             .throw_ => |operand| {
                 // Evaluate the value, then throw it: the op pops it and unwinds.
@@ -2161,6 +2202,22 @@ const Compiler = struct {
     // byte-identical by construction.
     fn compile_switch(self: *Compiler, sw: ast.Stmt.Switch, depth: u32) Error!void {
         assert(sw.cases.len <= limits.switch_case_max);
+        // The cases share one lexical scope: its lets are declared here, holding the hole, since
+        // a case may jump past a let's line and still read it (the ReferenceError).
+        const sc = LexScope{ .base = @intCast(self.locals.items.len) };
+        self.scope_depth += 1;
+        self.switch_scopes += 1;
+        defer self.switch_scopes -= 1;
+        for (sw.cases) |case| try self.scope_prescan(case.body, 0);
+        var slot = sc.base;
+        while (slot < self.locals.items.len) : (slot += 1) {
+            self.local_maybe_hole.items[slot] = true;
+            if (!self.local_boxed.items[slot]) {
+                try self.emit(.push_hole, 0);
+                try self.emit(.store_local, slot);
+            }
+        }
+        defer self.exit_scope(sc);
         try self.compile_expr(sw.disc, depth + 1);
         // A case WITH a test gets a dispatch entry (its jump to the body is patched once the
         // body ip is known); a default clause has none - the default_jump after the chain
@@ -2564,6 +2621,7 @@ const Compiler = struct {
             .local => |slot| {
                 if (self.local_import.items[slot]) return error.AssignToImport;
                 if (self.local_const.items[slot]) return error.AssignToConst;
+                try self.check_slot_hole(slot, u.target);
                 const boxed = self.local_boxed.items[slot];
                 try self.emit(if (boxed) .load_cell else .load_local, slot);
                 try self.emit_postfix_old(u);
@@ -2654,6 +2712,7 @@ const Compiler = struct {
             .local => |slot| {
                 if (self.local_import.items[slot]) return error.AssignToImport;
                 if (self.local_const.items[slot]) return error.AssignToConst;
+                try self.check_slot_hole(slot, a.name);
                 if (keep) try self.emit(.dup, 0);
                 // A boxed local mutates its shared cell in place; a plain local stores directly.
                 const op: bc.Op = if (self.local_boxed.items[slot]) .store_cell else .store_local;
@@ -2798,10 +2857,10 @@ const Compiler = struct {
             .null_ => try self.emit(.push_null, 0),
             .undefined_ => try self.emit(.push_undef, 0),
             .ident => |name| switch (try self.resolve(name)) {
-                .local => |slot| try self.emit(
-                    if (self.local_boxed.items[slot]) .load_cell else .load_local,
-                    slot,
-                ),
+                .local => |slot| {
+                    try self.emit(if (self.local_boxed.items[slot]) .load_cell else .load_local, slot);
+                    if (self.local_maybe_hole.items[slot]) try self.emit_check_hole(name);
+                },
                 .capture => |index| if (self.capture_is_cell(index))
                     try self.emit_load_capture_cell(index, name)
                 else
@@ -3229,6 +3288,17 @@ const Compiler = struct {
     // The name an anonymous function or arrow takes from where it is first put (NamedEvaluation:
     // `var f = function () {}`, `f = () => 0`, `{ f: function () {} }`): set just before that
     // value compiles, taken (and cleared) by the function it names.
+    // The script's own top-level let/const (through the parser's unscoped wrappers), in their
+    // TDZ until their line (pending_lexicals).
+    fn collect_pending_lexicals(self: *Compiler, stmts: []const ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |s| switch (s) {
+            .var_decl => |d| if (!d.is_var and !d.is_synthetic) try self.pending_lexicals.put(self.arena, d.name, {}),
+            .block => |b| if (!b.scoped) try self.collect_pending_lexicals(b.stmts, depth + 1),
+            else => {},
+        };
+    }
+
     fn set_name_hint(self: *Compiler, v: *const ast.Expr, name: []const u8) void {
         const anonymous = switch (v.*) {
             .func => |f| f.name == null,
@@ -3266,6 +3336,7 @@ const Compiler = struct {
         sub.hoist_names = boxing.hoist_shared;
         sub.forward_names = boxing.forward_shared;
         sub.param_exprs = arrow.param_exprs;
+        sub.param_start = arrow.param_start;
         for (arrow.params) |param| _ = try sub.declare_local(param, false);
         // A rest parameter reads the arrow's own arguments, kept in a hidden slot after the params.
         const args_slot: u32 = if (arrow.has_rest)
@@ -3285,6 +3356,7 @@ const Compiler = struct {
                 sub.in_hoist = false;
                 for (stmts, 0..) |stmt, i| {
                     if (i == arrow.prologue_len) sub.show_locals(body_vars);
+                    sub.prologue_stmt = if (i < arrow.prologue_len) @intCast(i) else null;
                     try sub.compile_stmt(stmt, depth + 1);
                 }
                 try sub.emit(.push_undef, 0); // falling off the end returns undefined
@@ -3337,6 +3409,7 @@ const Compiler = struct {
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
         const boxing = try analyze_boxed_fn(self.arena, func.params, func.body);
         sub.param_exprs = func.param_exprs;
+        sub.param_start = func.param_start;
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
         sub.forward_names = boxing.forward_shared;
@@ -3360,6 +3433,7 @@ const Compiler = struct {
         sub.in_hoist = false;
         for (func.body, 0..) |stmt, i| {
             if (i == func.prologue_len) sub.show_locals(body_vars);
+            sub.prologue_stmt = if (i < func.prologue_len) @intCast(i) else null;
             try sub.compile_stmt(stmt, depth + 1);
         }
         // Falling off the end returns undefined.
@@ -3523,6 +3597,7 @@ pub fn compile(
     } else {
         if (top_level_locals) try compiler.predeclare_vars(program, 0);
         if (!top_level_locals) try compiler.collect_global_vars(program, 0);
+        try compiler.collect_pending_lexicals(program, 0);
         // Hoist top-level function declarations to globals before the body runs, so a call
         // before the declaration's line resolves (the prologue defines its helpers this way).
         compiler.in_hoist = true;

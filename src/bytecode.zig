@@ -29,7 +29,8 @@ pub const Op = enum(u8) {
     load_capture_cell, // operand: capture index -> push dup(captures[operand].cell.value)
     store_capture_cell, // operand: capture index -> v = pop; drop+set captures[operand].cell.value
     // TDZ (a let/const a closure can reach before its line): its cell is born holding the hole.
-    push_hole, // push the TDZ hole (only ever init_cell'd into a lexical's entry cell)
+    push_hole, // push the TDZ hole (a lexical's entry cell, or a switch's let slot)
+    check_hole, // operand: name const -> the ReferenceError when the top value is the hole (kept)
     load_capture_cell_tdz, // operand: name const << 16 | capture -> as load_capture_cell; a hole is the ReferenceError
     store_capture_cell_tdz, // operand: name const << 16 | capture -> as store_capture_cell; a hole is the ReferenceError
     throw_tdz, // operand: name const -> the ReferenceError of a use before the declaration's line
@@ -162,7 +163,8 @@ pub const ROp = enum(u8) {
     r_store_cell, // reg[dst].cell.value = dup(reg[a])    (write a boxed local; dst holds the cell)
     r_load_capture_cell, // reg[dst] = dup(captures[a].cell.value)   (read a boxed capture)
     r_store_capture_cell, // captures[a].cell.value = dup(reg[b])    (write a boxed capture)
-    r_hole, // reg[dst] = the TDZ hole (only ever r_init_cell'd into a lexical's entry cell)
+    r_hole, // reg[dst] = the TDZ hole (a lexical's entry cell, or a switch's let slot)
+    r_check_hole, // a = reg, b = name const: the ReferenceError when reg[a] is the hole
     r_load_capture_cell_tdz, // as r_load_capture_cell, b = name const; a hole is the ReferenceError
     r_store_capture_cell_tdz, // as r_store_capture_cell, dst = name const; a hole is the ReferenceError
     r_throw_tdz, // a = name const: the ReferenceError of a use before the declaration's line

@@ -630,6 +630,14 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            // A switch's let read or written after its line, which a case may have jumped past.
+            .r_check_hole => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                if (self.reg[base + i.a].is_hole()) return self.tdz_error(frame.chunk, i.b);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             .r_hole => {
                 const i = code[ip];
                 self.fuel -|= 1;

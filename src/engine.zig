@@ -6430,15 +6430,15 @@ test "judge sweep: literals, bindings, labels, and native reflection hold" {
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
 
-test "judge sweep: redeclaring a const binding rejects at compile on both backends" {
+test "judge sweep: redeclaring a const binding with var is an early SyntaxError on both backends" {
     const ta = std.testing.allocator;
     const src = "const c = 1; var c; c = 2;";
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
-    try std.testing.expectError(error.AssignToConst, oracle.run_script(src));
+    try std.testing.expectError(error.UnexpectedToken, oracle.run_script(src));
     var reg = try Engine.init(ta);
     defer reg.deinit();
-    try std.testing.expectError(error.AssignToConst, reg.run_register(src));
+    try std.testing.expectError(error.UnexpectedToken, reg.run_register(src));
 }
 
 test "finally runs on every exit path on both backends" {
@@ -6843,6 +6843,57 @@ test "data keys past the atom bound are a catchable RangeError, and the next run
             try run(&e, "var p = {}; for (var i = 0; i < 1000; i++) p['v' + i] = i; console.log(Object.keys(p).length, p.v999, keep.held_1, keep.stays, Object.keys(keep).join());");
             try std.testing.expectEqualStrings("1000 999 2 1 stays,held_1", e.console.items[0]);
         }
+    }
+}
+
+test "a let in a switch, a parameter before its turn, and a top-level let are in their TDZ; a let and a var of one name in a scope is a SyntaxError" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function t(f) { try { return String(f()); } catch (e) { return e.name; } }
+        \\function f(k) { switch (k) { case 0: let a = 1; return a; case 1: return typeof a; case 2: a = 5; return 'w'; case 3: a++; return 'u'; default: return a + 1; } }
+        \\console.log(t(() => f(0)), t(() => f(1)), t(() => f(2)), t(() => f(3)), t(() => f(9)));
+        \\{ switch (1) { case 1: let z = 2; console.log(z); } }
+        \\for (var i = 0; i < 2; i++) { switch (i) { case 0: let q = 'x' + i; console.log(q); break; case 1: console.log('one'); } }
+        \\function g(k) { var fs = []; switch (k) { case 0: let c = 'c0'; fs.push(() => c); case 1: fs.push(() => c); } return fs.map((h) => t(h)).join(); }
+        \\console.log(g(0), g(1));
+        \\var outer = 'o'; function h(k) { switch (k) { case 1: return outer; case 2: let outer = 'in'; return outer; } } console.log(t(() => h(1)), h(2));
+    , &.{ "1 ReferenceError ReferenceError ReferenceError ReferenceError", "2", "x0", "one", "c0,c0 ReferenceError", "ReferenceError in" });
+    try expect_logged(ta,
+        \\function t(f) { try { return String(f()); } catch (e) { return e.name; } }
+        \\var f1 = (a = b, b = 1) => a; function f2(a = b, b = 1) { return a; } function f3(a = typeof b, b) { return a; }
+        \\function f4(a = () => b, b = 5) { return a(); } function f5(a, b = a + 1) { return b; } function f6(a = 1, b = a * 2, c = b + a) { return c; }
+        \\var f7 = ({ x } = { x: y }, y = 2) => x;
+        \\console.log(t(f1), t(() => f1(7)), t(f2), t(() => f2(undefined, 3)), t(f3), t(f4), t(() => f5(1)), t(f6), t(f7));
+        \\var a = 'outer'; { try { console.log(typeof a); } catch (e) { console.log(e.name); } let a = 1; }
+        \\var x = 10; { try { console.log(x + 1); } catch (e) { console.log(e.name); } let x = 1; }
+    , &.{ "ReferenceError 7 ReferenceError ReferenceError ReferenceError 5 2 3 ReferenceError", "ReferenceError", "ReferenceError" });
+    try expect_logged(ta,
+        \\try { console.log(typeof topLet); } catch (e) { console.log('typeof', e.name); }
+        \\try { topLet; } catch (e) { console.log('read', e.name); }
+        \\try { topConst = 3; } catch (e) { console.log('write', e.name); }
+        \\{ let shadow = 1; } try { shadow; } catch (e) { console.log('block', e.name); }
+        \\let topLet = 1; const topConst = 2; let shadow = 'top';
+        \\function later() { return topLet + topConst; }
+        \\console.log(later(), shadow, typeof topLet);
+    , &.{ "typeof ReferenceError", "read ReferenceError", "write ReferenceError", "block ReferenceError", "3 top number" });
+    // A function declaration directly in a case keeps its function-level hoist (Annex B): an
+    // outer let of its name is not overwritten.
+    try expect_logged(ta,
+        \\var init, after;
+        \\(function () { let f = 123; init = f; switch (1) { case 1: function f() {} } after = f; }());
+        \\console.log(init, after);
+        \\let g = 5; switch (1) { case 1: function g() {} } console.log(g);
+    , &.{ "123 123", "5" });
+    for ([_][]const u8{
+        "{ var f; const f = 0; }",
+        "{ { var f; } const f = 0; }",
+        "let x; var x;",
+        "function h() { let y; { var y; } }",
+        "switch (1) { case 0: let q; case 1: var q; }",
+    }) |src| {
+        var e = try Engine.init(ta);
+        defer e.deinit();
+        try std.testing.expectError(error.UnexpectedToken, e.run(src));
     }
 }
 
@@ -9013,7 +9064,7 @@ test "var x without an initializer assigns nothing: a parameter or an earlier va
         \\function boxed(x) { var x; var f = function () { x = x + 1; }; f(); return x; }
         \\console.log(g(7), k(), a(2), cap(3)(), boxed(4));
     , &.{"7 1 2 3 5"});
-    // Redeclaring a const with an initializer-less var stays an early error.
+    // Redeclaring a const with an initializer-less var stays an early (Syntax) error.
     inline for (.{ false, true }) |reg| {
         if (!reg or build_options.register_vm) {
             for ([_][]const u8{ "function x() { { const f = 0; var f; } }", "function y() { const f = 0; var f; }" }) |src| {
@@ -9021,7 +9072,7 @@ test "var x without an initializer assigns nothing: a parameter or an earlier va
                 defer e.deinit();
                 try register_std(&e);
                 const r = if (reg) e.run_register(src) else e.run_script(src);
-                try std.testing.expectError(error.AssignToConst, r);
+                try std.testing.expectError(error.UnexpectedToken, r);
             }
         }
     }

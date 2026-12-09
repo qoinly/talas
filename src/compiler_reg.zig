@@ -187,6 +187,7 @@ fn b_is_reg(op: ROp) bool {
     return switch (op) {
         .r_get_prop, .r_init_prop, .r_set_prop, .r_make_array => false,
         .r_load_capture_cell_tdz => false, // b is the name constant
+        .r_check_hole => false, // b is the name constant
         .r_call, .r_call_method, .r_new => false,
         .r_call_spread, .r_call_method_spread => false,
         .r_jump_if_false, .r_jump_if_true, .r_jump_if_not_nullish, .r_jump_if_nullish => false,
@@ -278,6 +279,9 @@ const RegCompiler = struct {
     // Parallel to `locals`: the slot's cell was born holding the TDZ hole (a boxed let/const
     // celled at its scope's entry), so a capture of it reads and writes through checked ops.
     local_hole: std.ArrayList(bool) = .empty,
+    // Parallel to `locals`: a switch's let/const, whose line a case can jump past, so it may
+    // still hold the hole after its line: reads and writes there check (r_check_hole).
+    local_maybe_hole: std.ArrayList(bool) = .empty,
     scope_depth: u32 = 0,
     // Top-level `const` names (a global has no slot); a later store to one is rejected. Held
     // on the root compiler; a nested scope reaches it through root().
@@ -342,6 +346,18 @@ const RegCompiler = struct {
     labels: std.ArrayList(LabelRegion) = .empty,
     // See set_name_hint.
     name_hint: ?[]const u8 = null,
+    // A script's top-level let/const names whose declaration line has not compiled yet: a use
+    // of one that reaches the global lookup before its line is the TDZ ReferenceError
+    // (`typeof topLet; let topLet = 1`). The root only.
+    pending_lexicals: std.StringHashMapUnmanaged(void) = .{},
+    // How many of the open lexical scopes (scope_depth) are switches: a function declaration
+    // directly in a case keeps the function-level hoist (Annex B), only one in a block
+    // re-binds at its line.
+    switch_scopes: u32 = 0,
+    // Behind a parameter prologue (ast.Expr.Func.param_start): while its statement
+    // `prologue_stmt` compiles, a parameter whose own initialization starts later is in its TDZ.
+    param_start: []const u32 = &.{},
+    prologue_stmt: ?u32 = null,
     // The slot each named catch binding pre-reserved (keyed by its try statement): its own
     // binding, dead until its catch entry and again after its catch block.
     catch_slots: std.AutoHashMapUnmanaged(*const ast.Stmt.Try, u32) = .{},
@@ -514,6 +530,22 @@ const RegCompiler = struct {
         try self.emit(.r_store_capture_cell_tdz, try self.add_constant(.{ .bytes = name }), idx, src);
     }
 
+    // A switch's let past a case jump: the ReferenceError when `r` holds the hole.
+    fn emit_check_hole(self: *RegCompiler, r: u32, name: []const u8) Error!void {
+        try self.emit(.r_check_hole, 0, r, try self.add_constant(.{ .bytes = name }));
+    }
+
+    // Before a write to (or an update of) `slot`: a switch's let still holding the hole throws.
+    fn check_slot_hole(self: *RegCompiler, slot: u32, name: []const u8) Error!void {
+        if (!self.local_maybe_hole.items[slot]) return;
+        if (!self.local_boxed.items[slot]) return self.emit_check_hole(slot, name);
+        const save = self.free_reg;
+        const t = try self.reserve_reg();
+        try self.emit(.r_load_cell, t, slot, 0);
+        try self.emit_check_hole(t, name);
+        self.free_to(save);
+    }
+
     fn capture_is_cell(self: *const RegCompiler, index: u32) bool {
         return self.captures.items[index].is_cell;
     }
@@ -609,6 +641,7 @@ const RegCompiler = struct {
         try self.local_dead.append(self.arena, false);
         try self.local_tdz.append(self.arena, false);
         try self.local_hole.append(self.arena, false);
+        try self.local_maybe_hole.append(self.arena, false);
         try self.local_import.append(self.arena, false);
         assert(self.local_const.items.len == self.locals.items.len);
         assert(self.local_visible.items.len == self.locals.items.len);
@@ -652,6 +685,8 @@ const RegCompiler = struct {
                 return .{ .tdz = i };
             }
             if (!self.local_visible.items[i]) continue;
+            // A parameter read before its turn in the prologue: `(a = b, b = 1) => a`.
+            if (self.prologue_stmt) |k| if (i < self.param_start.len and self.param_start[i] > k) return .{ .tdz = i };
             return .{ .local = i };
         }
         return .none;
@@ -812,8 +847,9 @@ const RegCompiler = struct {
                     try self.prescan_vars_in(fb, depth + 1, in_block);
                 }
             },
+            // The cases are one lexical scope (compile_switch declares their lets).
             .switch_ => |sw| for (sw.cases) |case| {
-                try self.prescan_vars_in(case.body, depth + 1, in_block);
+                try self.prescan_vars_in(case.body, depth + 1, true);
             },
             .label => |l| try self.prescan_stmt(l.body.*, depth + 1, in_block),
             .import_decl => {},
@@ -986,6 +1022,7 @@ const RegCompiler = struct {
         // shadow it) but before any enclosing scope, and loads the running closure.
         if (self.self_name) |sn| if (std.mem.eql(u8, sn, name)) return .self;
         if (try self.capture_upvalue(name)) |index| return .{ .capture = index };
+        if (self.pending_lexicals.contains(name)) return .{ .tdz = 0 };
         return .global;
     }
 
@@ -1086,10 +1123,15 @@ const RegCompiler = struct {
         depth: u32,
     ) Error!u32 {
         if (e.* == .ident) {
-            if (self.resolve_local(e.ident)) |slot| {
-                // A boxed local's register holds a cell, not the value: never borrow it; fall
-                // through to materialize the deref'd value into a fresh temp.
-                if (!self.local_boxed.items[slot]) {
+            // Only a live local borrows: a name in its TDZ (or none here) compiles in full.
+            const found: ?u32 = switch (try self.lookup_local(e.ident)) {
+                .local => |slot| slot,
+                .tdz, .none => null,
+            };
+            if (found) |slot| {
+                // A boxed local's register holds a cell, not the value, and a switch's let may
+                // hold the hole: never borrow either; fall through to the checked full read.
+                if (!self.local_boxed.items[slot] and !self.local_maybe_hole.items[slot]) {
                     if (protect) |p| {
                         if (self.may_write_local(p, slot, 0)) {
                             const t = try self.reserve_reg();
@@ -1176,10 +1218,13 @@ const RegCompiler = struct {
             .ident => |name| switch (try self.resolve(name)) {
                 // A boxed local derefs its cell; a plain local is a register move (a self-mov,
                 // dst == slot, is a no-op DUP, so it is skipped).
-                .local => |slot| if (self.local_boxed.items[slot])
-                    try self.emit(.r_load_cell, dst, slot, 0)
-                else if (slot != dst)
-                    try self.emit(.r_mov, dst, slot, 0),
+                .local => |slot| {
+                    if (self.local_boxed.items[slot])
+                        try self.emit(.r_load_cell, dst, slot, 0)
+                    else if (slot != dst)
+                        try self.emit(.r_mov, dst, slot, 0);
+                    if (self.local_maybe_hole.items[slot]) try self.emit_check_hole(dst, name);
+                },
                 .capture => |idx| if (self.captures.items[idx].tdz)
                     try self.emit_load_capture_tdz(dst, idx, name)
                 else
@@ -1831,6 +1876,7 @@ const RegCompiler = struct {
             .local => |slot| {
                 if (self.local_import.items[slot]) return error.AssignToImport;
                 if (self.local_const.items[slot]) return error.AssignToConst;
+                try self.check_slot_hole(slot, a.name);
                 if (self.local_boxed.items[slot]) {
                     // A boxed local mutates its shared cell: compute the value into a temp, store
                     // it into the cell, and leave it in dst as the expression's result.
@@ -1944,6 +1990,7 @@ const RegCompiler = struct {
             .local => |slot| {
                 if (self.local_import.items[slot]) return error.AssignToImport;
                 if (self.local_const.items[slot]) return error.AssignToConst;
+                try self.check_slot_hole(slot, u.target);
                 if (self.local_boxed.items[slot]) {
                     // A boxed local: deref the cell into a scratch, step it, and store it back.
                     const save = self.free_reg;
@@ -2186,6 +2233,17 @@ const RegCompiler = struct {
     // The name an anonymous function or arrow takes from where it is first put (NamedEvaluation:
     // `var f = function () {}`, `f = () => 0`, `{ f: function () {} }`): set just before that
     // value compiles, taken (and cleared) by the function it names.
+    // The script's own top-level let/const (through the parser's unscoped wrappers), in their
+    // TDZ until their line (pending_lexicals).
+    fn collect_pending_lexicals(self: *RegCompiler, stmts: []const ast.Stmt, depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |s| switch (s) {
+            .var_decl => |d| if (!d.is_var and !d.is_synthetic) try self.pending_lexicals.put(self.arena, d.name, {}),
+            .block => |b| if (!b.scoped) try self.collect_pending_lexicals(b.stmts, depth + 1),
+            else => {},
+        };
+    }
+
     fn set_name_hint(self: *RegCompiler, v: *const ast.Expr, name: []const u8) void {
         const anonymous = switch (v.*) {
             .func => |f| f.name == null,
@@ -2222,6 +2280,7 @@ const RegCompiler = struct {
             .block => |stmts| try box_pass.analyze_boxed(self.arena, arrow.params, stmts, null),
         };
         sub.param_exprs = arrow.param_exprs;
+        sub.param_start = arrow.param_start;
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
         sub.forward_names = boxing.forward_shared;
@@ -2251,6 +2310,7 @@ const RegCompiler = struct {
                 sub.in_hoist = false;
                 for (stmts, 0..) |stmt, i| {
                     if (i == arrow.prologue_len) sub.show_hidden_vars();
+                    sub.prologue_stmt = if (i < arrow.prologue_len) @intCast(i) else null;
                     try sub.compile_stmt(stmt, depth + 1);
                 }
                 // Falling off the end returns undefined.
@@ -2306,6 +2366,7 @@ const RegCompiler = struct {
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
         const boxing = try box_pass.analyze_boxed_fn(self.arena, func.params, func.body);
         sub.param_exprs = func.param_exprs;
+        sub.param_start = func.param_start;
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
         sub.forward_names = boxing.forward_shared;
@@ -2330,6 +2391,7 @@ const RegCompiler = struct {
         sub.in_hoist = false;
         for (func.body, 0..) |stmt, i| {
             if (i == func.prologue_len) sub.show_hidden_vars();
+            sub.prologue_stmt = if (i < func.prologue_len) @intCast(i) else null;
             try sub.compile_stmt(stmt, depth + 1);
         }
         // Falling off the end returns undefined.
@@ -2596,7 +2658,7 @@ const RegCompiler = struct {
             // lexical BLOCK it binds here, at its statement position (forward
             // calls within a block are a documented divergence).
             .fn_decl => |func| {
-                if (self.scope_depth > 0) try self.emit_fn_decl(func.*, depth);
+                if (self.scope_depth > self.switch_scopes) try self.emit_fn_decl(func.*, depth);
             },
             .throw_ => |operand| {
                 // Materialize the value into a temp, then throw it: the op unwinds.
@@ -2778,6 +2840,20 @@ const RegCompiler = struct {
     fn compile_switch(self: *RegCompiler, sw: ast.Stmt.Switch, depth: u32) Error!void {
         assert(sw.cases.len <= limits.switch_case_max);
         assert(self.free_reg == self.local_count()); // stmt_reset pinned the watermark
+        // The cases share one lexical scope: its lets are declared here, holding the hole, since
+        // a case may jump past a let's line and still read it (the ReferenceError).
+        const sc = LexScope{ .base = @intCast(self.locals.items.len) };
+        self.scope_depth += 1;
+        self.switch_scopes += 1;
+        defer self.switch_scopes -= 1;
+        for (sw.cases) |case| try self.scope_prescan(case.body, 0);
+        var slot = sc.base;
+        while (slot < self.locals.items.len) : (slot += 1) {
+            self.local_maybe_hole.items[slot] = true;
+            if (!self.local_boxed.items[slot]) try self.emit(.r_hole, slot, 0, 0);
+        }
+        if (self.free_reg < self.local_count()) self.free_reg = self.local_count();
+        defer self.exit_scope(sc);
         const d = try self.reserve_reg();
         try self.compile_expr_to(sw.disc, d, depth + 1);
         const save = self.free_reg; // each test's temps free back to here; d stays pinned below
@@ -2925,6 +3001,10 @@ const RegCompiler = struct {
     }
 
     fn compile_var_decl(self: *RegCompiler, decl: ast.Stmt.VarDecl, depth: u32) Error!void {
+        // A top-level let/const leaves its TDZ once its initializer has compiled.
+        defer if (!decl.is_var and self.scope_depth == 0) {
+            _ = self.pending_lexicals.remove(decl.name);
+        };
         if (decl.value) |v| self.set_name_hint(v, decl.name);
         // A block-scoped let/const claims the fresh slot its block prescanned
         // (enter_scope); the initializer compiles while the slot is still in
@@ -3354,6 +3434,7 @@ pub fn compile(
         compiler.hoist_names = boxing.hoist_shared;
         compiler.forward_names = boxing.forward_shared;
     }
+    try compiler.collect_pending_lexicals(program, 0);
     // All but the last statement run for effect; the last leaves its completion value in a
     // register for r_halt (an empty program leaves undefined).
     if (program.len == 0) {

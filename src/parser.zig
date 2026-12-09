@@ -166,6 +166,8 @@ const Parser = struct {
     params_length: ?u32 = null,
     // Whether that list ended in a rest parameter (a name or a pattern).
     params_rest: bool = false,
+    // For each parameter of that list, the prologue statement its initialization starts at.
+    params_start: []const u32 = &.{},
     // Parenthesized assignments (`(a = 1)`): no destructuring element with a default
     // (`[(a = 1)] = []` is a SyntaxError; `[a = 1] = []` is not).
     paren_assigns: std.ArrayList(*const ast.Expr) = .empty,
@@ -1521,6 +1523,7 @@ const Parser = struct {
             .body = body.items,
             .name = base.name,
             .length = base.length,
+            .param_start = if (derived) base.param_start else try self.shift_starts(base.param_start, @intCast(field_inits.items.len)),
             .is_generator = base.is_generator,
             .is_async = base.is_async,
             .is_derived_ctor = derived,
@@ -1785,6 +1788,65 @@ const Parser = struct {
         return out.items;
     }
 
+    // A statement list's early error (Block, a function body, a switch's cases, a script): a
+    // name the list declares lexically (let, const, class, through the parser's unscoped
+    // wrappers) and that a `var` anywhere inside it also declares (nested blocks and
+    // statements, never a nested function) is a SyntaxError: `{ var f; const f = 0; }`.
+    fn check_lexical_var(self: *Parser, lists: []const []const ast.Stmt) Error!void {
+        var lex: std.StringHashMapUnmanaged(void) = .{};
+        for (lists) |l| try self.collect_lexical(l, &lex, 0);
+        if (lex.count() == 0) return;
+        for (lists) |l| try self.find_var_clash(l, &lex, 0);
+    }
+
+    fn collect_lexical(self: *Parser, stmts: []const ast.Stmt, lex: *std.StringHashMapUnmanaged(void), depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |s| switch (s) {
+            .var_decl => |d| if (!d.is_var and !d.is_synthetic) try lex.put(self.arena, d.name, {}),
+            .block => |b| if (!b.scoped) try self.collect_lexical(b.stmts, lex, depth + 1),
+            else => {},
+        };
+    }
+
+    fn find_var_clash(self: *Parser, stmts: []const ast.Stmt, lex: *const std.StringHashMapUnmanaged(void), depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |s| try self.var_clash_stmt(s, lex, depth);
+    }
+
+    fn var_clash_stmt(self: *Parser, s: ast.Stmt, lex: *const std.StringHashMapUnmanaged(void), depth: u32) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (s) {
+            .var_decl => |d| if (d.is_var and !d.is_synthetic and lex.contains(d.name)) return self.early_error(),
+            .block => |b| try self.find_var_clash(b.stmts, lex, depth + 1),
+            .while_ => |w| try self.var_clash_stmt(w.body.*, lex, depth + 1),
+            .do_while => |dw| try self.var_clash_stmt(dw.body.*, lex, depth + 1),
+            .for_ => |f| {
+                if (f.init) |i| try self.var_clash_stmt(i.*, lex, depth + 1);
+                try self.var_clash_stmt(f.body.*, lex, depth + 1);
+            },
+            .if_ => |i| {
+                try self.var_clash_stmt(i.then.*, lex, depth + 1);
+                if (i.else_) |e| try self.var_clash_stmt(e.*, lex, depth + 1);
+            },
+            .try_ => |t| {
+                try self.find_var_clash(t.block, lex, depth + 1);
+                if (t.catch_block) |cb| try self.find_var_clash(cb, lex, depth + 1);
+                if (t.finally_block) |fb| try self.find_var_clash(fb, lex, depth + 1);
+            },
+            .switch_ => |sw| for (sw.cases) |case| try self.find_var_clash(case.body, lex, depth + 1),
+            .label => |l| try self.var_clash_stmt(l.body.*, lex, depth + 1),
+            else => {},
+        }
+    }
+
+    // Parameter starts moved past `by` statements put ahead of the prologue.
+    fn shift_starts(self: *Parser, starts: []const u32, by: u32) Error![]const u32 {
+        if (by == 0 or starts.len == 0) return starts;
+        const out = try self.arena.alloc(u32, starts.len);
+        for (starts, out) |st, *o| o.* = st + by;
+        return out;
+    }
+
     fn parse_block(self: *Parser) Error!ast.Stmt {
         _ = try self.expect(.lbrace);
         var stmts: std.ArrayList(ast.Stmt) = .empty;
@@ -1792,6 +1854,7 @@ const Parser = struct {
             try stmts.append(self.arena, try self.parse_stmt());
         }
         _ = try self.expect(.rbrace);
+        try self.check_lexical_var(&.{stmts.items});
         return .{ .block = .{ .stmts = stmts.items, .scoped = true } };
     }
 
@@ -2820,6 +2883,7 @@ const Parser = struct {
         var prologue: std.ArrayList(ast.Stmt) = .empty;
         const params = try self.parse_params(&prologue, "arguments", is_generator, is_async);
         const length = self.params_length;
+        const param_start = self.params_start;
         const block = try self.parse_block();
         try self.check_non_simple_params(params, prologue.items, block.block.stmts);
         const body = try self.prepend_prologue(prologue, block.block.stmts);
@@ -2828,6 +2892,7 @@ const Parser = struct {
             .params = params,
             .body = body,
             .length = length,
+            .param_start = if (prologue.items.len > 0) param_start else &.{},
             .name = null,
             .is_generator = is_generator,
             .is_async = is_async,
@@ -2894,9 +2959,11 @@ const Parser = struct {
         // ExpectedArgumentCount: the parameters before the first default or the rest.
         var length: ?u32 = null;
         var has_rest = false;
+        var starts: std.ArrayList(u32) = .empty;
         defer {
             self.params_length = length;
             self.params_rest = has_rest;
+            self.params_start = starts.items;
         }
         if (self.peek().kind != .rparen) {
             while (true) {
@@ -2908,6 +2975,7 @@ const Parser = struct {
                     break; // rest is the last parameter; a trailing comma is an error
                 }
                 const before: u32 = @intCast(params.items.len);
+                try starts.append(self.arena, @intCast(prologue.items.len));
                 if (try self.parse_one_param(&params, prologue) and length == null) length = before;
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
@@ -3010,6 +3078,7 @@ const Parser = struct {
         const params = try self.parse_params(&prologue, ast.Expr.Arrow.arrow_args_name, false, is_async);
         const length = self.params_length;
         const has_rest = self.params_rest;
+        const param_start = self.params_start;
         _ = try self.expect(.arrow);
         const arrow = try self.arena.create(ast.Expr.Arrow);
         if (self.peek().kind == .lbrace) {
@@ -3017,7 +3086,7 @@ const Parser = struct {
             try self.check_arrow_params(params, blk.block.stmts, is_async);
             try self.check_non_simple_params(params, prologue.items, blk.block.stmts);
             const body = try self.prepend_prologue(prologue, blk.block.stmts);
-            arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async, .param_exprs = prologue.items.len > 0, .prologue_len = @intCast(prologue.items.len), .has_rest = has_rest, .length = length };
+            arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async, .param_exprs = prologue.items.len > 0, .prologue_len = @intCast(prologue.items.len), .has_rest = has_rest, .length = length, .param_start = param_start };
         } else {
             try self.check_arrow_params(params, &.{}, is_async);
             try self.check_non_simple_params(params, prologue.items, &.{});
@@ -3028,7 +3097,7 @@ const Parser = struct {
                 // Defaults or patterns: the expression body becomes `{ prologue; return value; }`.
                 const ret = [_]ast.Stmt{.{ .return_ = value }};
                 const body = try self.prepend_prologue(prologue, &ret);
-                arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async, .param_exprs = true, .prologue_len = @intCast(prologue.items.len), .has_rest = has_rest, .length = length };
+                arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async, .param_exprs = true, .prologue_len = @intCast(prologue.items.len), .has_rest = has_rest, .length = length, .param_start = param_start };
             }
         }
         return self.new_expr(.{ .arrow = arrow });
@@ -3212,6 +3281,10 @@ const Parser = struct {
             try cases.append(self.arena, .{ .test_ = test_, .body = body.items });
         }
         _ = try self.expect(.rbrace);
+        // The cases share one scope.
+        const lists = try self.arena.alloc([]const ast.Stmt, cases.items.len);
+        for (cases.items, lists) |c, *l| l.* = c.body;
+        try self.check_lexical_var(lists);
         return .{ .switch_ = .{
             .disc = disc,
             .cases = cases.items,
@@ -3273,6 +3346,7 @@ const Parser = struct {
         var prologue: std.ArrayList(ast.Stmt) = .empty;
         const params = try self.parse_params(&prologue, "arguments", is_generator, is_async);
         const length = self.params_length;
+        const param_start = self.params_start;
         const block = try self.parse_block();
         try self.check_non_simple_params(params, prologue.items, block.block.stmts);
         const body = try self.prepend_prologue(prologue, block.block.stmts);
@@ -3281,6 +3355,7 @@ const Parser = struct {
             .params = params,
             .body = body,
             .length = length,
+            .param_start = if (prologue.items.len > 0) param_start else &.{},
             .name = name,
             .is_generator = is_generator,
             .is_async = is_async,
@@ -3549,6 +3624,10 @@ fn parse_with(
         };
         try stmts.append(arena, stmt);
     }
+    parser.check_lexical_var(&.{stmts.items}) catch |err| {
+        diag.pos = parser.err_pos orelse parser.peek().pos;
+        return err;
+    };
     diag.has_functions = parser.has_functions;
     return stmts.items;
 }

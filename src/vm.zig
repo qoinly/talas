@@ -597,6 +597,13 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            // A switch's let read or written after its line, which a case may have jumped past.
+            .check_hole => {
+                assert(self.sp > 0);
+                if (self.stack[self.sp - 1].is_hole()) return self.tdz_error(frame.chunk, inst.operand);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             .push_hole => {
                 self.push(Value.hole);
                 inst = self.step(frame);
