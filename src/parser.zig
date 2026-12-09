@@ -158,6 +158,9 @@ const Parser = struct {
     paren_logicals: std.ArrayList(*ast.Expr) = .empty,
     // Parenthesized object/array literals: `({}) = 1` assigns to no pattern (a SyntaxError).
     paren_literals: std.ArrayList(*ast.Expr) = .empty,
+    // The `length` of the parameter list parse_params last finished (see Func.length): read it
+    // right after the call, before a nested function's list replaces it.
+    params_length: ?u32 = null,
     // Parenthesized assignments (`(a = 1)`): no destructuring element with a default
     // (`[(a = 1)] = []` is a SyntaxError; `[a = 1] = []` is not).
     paren_assigns: std.ArrayList(*const ast.Expr) = .empty,
@@ -857,7 +860,10 @@ const Parser = struct {
                         try self.desugar_bind(out, kind, elem.target.?, rest_expr, depth);
                     } else {
                         var v = try self.mk_dstr_elem(mat_ref, idx);
-                        if (elem.default) |d| v = try self.mk_default(v, d);
+                        if (elem.default) |d| {
+                            if (elem.target.? == .ident) name_anonymous(d, elem.target.?.ident);
+                            v = try self.mk_default(v, d);
+                        }
                         try self.desugar_bind(out, kind, elem.target.?, v, depth);
                     }
                 }
@@ -871,7 +877,10 @@ const Parser = struct {
                         try self.mk_index(source, idx)
                     else
                         try self.mk_member(source, prop.key);
-                    if (prop.default) |d| v = try self.mk_default(v, d);
+                    if (prop.default) |d| {
+                        if (prop.target == .ident) name_anonymous(d, prop.target.ident);
+                        v = try self.mk_default(v, d);
+                    }
                     try self.desugar_bind(out, kind, prop.target, v, depth);
                 }
                 if (op.rest) |rest_target| {
@@ -1165,6 +1174,10 @@ const Parser = struct {
             // A derived class's own (non-static) constructor may call super().
             const ctor = !self.member_static and computed == null and std.mem.eql(u8, key, "constructor");
             const m = try self.parse_method_value_super(is_async, is_generator, ctor and self.class_derived);
+            // A method is named by its plain key (a computed or private one is left unnamed).
+            if (computed == null and !(key.len > 0 and key[0] == 0)) {
+                if (m.* == .func) @constCast(m.func).inferred_name = key;
+            }
             return .{ .key = key, .computed = computed, .kind = .method, .value = m };
         }
         if (is_async or is_generator) return error.UnexpectedToken;
@@ -1502,6 +1515,7 @@ const Parser = struct {
             .params = base.params,
             .body = body.items,
             .name = base.name,
+            .length = base.length,
             .is_generator = base.is_generator,
             .is_async = base.is_async,
             .is_derived_ctor = derived,
@@ -1688,6 +1702,21 @@ const Parser = struct {
 
     // `value === undefined ? default : value` - the default applies only when the read is
     // undefined, and `default` is evaluated only on that branch (the ternary short-circuits).
+    // A default that is an anonymous function or arrow is named by its binding
+    // (`function (n = () => 0)`, `{ a = function () {} } = o`): the ternary a default lowers to
+    // would hide it from the compilers' name hint.
+    fn name_anonymous(e: *ast.Expr, name: []const u8) void {
+        switch (e.*) {
+            .func => |f| if (f.name == null and f.inferred_name == null) {
+                @constCast(f).inferred_name = name;
+            },
+            .arrow => |a| if (a.inferred_name == null) {
+                @constCast(a).inferred_name = name;
+            },
+            else => {},
+        }
+    }
+
     fn mk_default(self: *Parser, value: *ast.Expr, default: *ast.Expr) Error!*ast.Expr {
         const undef = try self.new_expr(.undefined_);
         const cond = try self.new_expr(.{
@@ -2778,6 +2807,7 @@ const Parser = struct {
         defer self.field_init_depth = field_init_save;
         var prologue: std.ArrayList(ast.Stmt) = .empty;
         const params = try self.parse_params(&prologue, "arguments");
+        const length = self.params_length;
         const block = try self.parse_block();
         try self.check_non_simple_params(params, prologue.items, block.block.stmts);
         const body = try self.prepend_prologue(prologue, block.block.stmts);
@@ -2785,6 +2815,7 @@ const Parser = struct {
         func.* = .{
             .params = params,
             .body = body,
+            .length = length,
             .name = null,
             .is_generator = is_generator,
             .is_async = is_async,
@@ -2836,14 +2867,19 @@ const Parser = struct {
         rest_source: []const u8,
     ) Error![]const []const u8 {
         var params: std.ArrayList([]const u8) = .empty;
+        // ExpectedArgumentCount: the parameters before the first default or the rest.
+        var length: ?u32 = null;
+        defer self.params_length = length;
         if (self.peek().kind != .rparen) {
             while (true) {
                 if (params.items.len >= limits.call_args_max) return error.TooManyArgs;
                 if (self.peek().kind == .dotdotdot) {
+                    if (length == null) length = @intCast(params.items.len);
                     try self.parse_rest_param(&params, prologue, rest_source);
                     break; // rest is the last parameter; a trailing comma is an error
                 }
-                try self.parse_one_param(&params, prologue);
+                const before: u32 = @intCast(params.items.len);
+                if (try self.parse_one_param(&params, prologue) and length == null) length = before;
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
                 if (self.peek().kind == .rparen) break;
@@ -2876,18 +2912,20 @@ const Parser = struct {
         } });
     }
 
+    // Returns whether the parameter has a default.
     fn parse_one_param(
         self: *Parser,
         params: *std.ArrayList([]const u8),
         prologue: *std.ArrayList(ast.Stmt),
-    ) Error!void {
+    ) Error!bool {
         if (self.peek().kind == .lbracket or self.peek().kind == .lbrace) {
             // A pattern parameter: the synthetic slot holds the raw argument; the body prologue
             // destructures it (after a default fixup when the parameter has one).
             const pattern = try self.parse_pattern(0);
             const synth = try self.synth_name();
             try params.append(self.arena, synth);
-            if (self.peek().kind == .assign) {
+            const has_default = self.peek().kind == .assign;
+            if (has_default) {
                 _ = self.advance();
                 const def = try self.parse_expr(0);
                 try prologue.append(self.arena, try self.mk_param_default(synth, def));
@@ -2897,21 +2935,22 @@ const Parser = struct {
                 .is_const = false,
                 .is_var = true,
             } }, pattern, synth_ref, 0);
-            return;
+            return has_default;
         }
         const name = (try self.expect(.ident)).text;
         try params.append(self.arena, name);
-        if (self.peek().kind == .assign) {
-            _ = self.advance();
-            const def = try self.parse_expr(0);
-            try prologue.append(self.arena, try self.mk_param_default(name, def));
-        }
+        if (self.peek().kind != .assign) return false;
+        _ = self.advance();
+        const def = try self.parse_expr(0);
+        try prologue.append(self.arena, try self.mk_param_default(name, def));
+        return true;
     }
 
     // `name = (name === undefined ? def : name)` - a default-parameter fixup statement, run at
     // the top of the body so a later parameter's default sees the earlier ones already set.
     fn mk_param_default(self: *Parser, name: []const u8, def: *ast.Expr) Error!ast.Stmt {
         const cur = try self.mk_ident(name);
+        name_anonymous(def, name);
         const fixed = try self.mk_default(cur, def);
         return .{ .expr = try self.mk_assign(name, fixed) };
     }
@@ -2924,6 +2963,7 @@ const Parser = struct {
         self.has_functions = true;
         var prologue: std.ArrayList(ast.Stmt) = .empty;
         const params = try self.parse_params(&prologue, ast.Expr.Arrow.arrow_args_name);
+        const length = self.params_length;
         // The list ended `...name)`: a rest parameter.
         const has_rest = self.pos >= 3 and self.tokens[self.pos - 3].kind == .dotdotdot;
         _ = try self.expect(.arrow);
@@ -2933,18 +2973,18 @@ const Parser = struct {
             try self.check_arrow_params(params, blk.block.stmts, is_async);
             try self.check_non_simple_params(params, prologue.items, blk.block.stmts);
             const body = try self.prepend_prologue(prologue, blk.block.stmts);
-            arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async, .param_exprs = prologue.items.len > 0, .prologue_len = @intCast(prologue.items.len), .has_rest = has_rest };
+            arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async, .param_exprs = prologue.items.len > 0, .prologue_len = @intCast(prologue.items.len), .has_rest = has_rest, .length = length };
         } else {
             try self.check_arrow_params(params, &.{}, is_async);
             try self.check_non_simple_params(params, prologue.items, &.{});
             const value = try self.parse_expr(depth + 1);
             if (prologue.items.len == 0) {
-                arrow.* = .{ .params = params, .body = .{ .expr = value }, .is_async = is_async };
+                arrow.* = .{ .params = params, .body = .{ .expr = value }, .is_async = is_async, .length = length };
             } else {
                 // Defaults or patterns: the expression body becomes `{ prologue; return value; }`.
                 const ret = [_]ast.Stmt{.{ .return_ = value }};
                 const body = try self.prepend_prologue(prologue, &ret);
-                arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async, .param_exprs = true, .prologue_len = @intCast(prologue.items.len), .has_rest = has_rest };
+                arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async, .param_exprs = true, .prologue_len = @intCast(prologue.items.len), .has_rest = has_rest, .length = length };
             }
         }
         return self.new_expr(.{ .arrow = arrow });
@@ -3182,6 +3222,7 @@ const Parser = struct {
         }
         var prologue: std.ArrayList(ast.Stmt) = .empty;
         const params = try self.parse_params(&prologue, "arguments");
+        const length = self.params_length;
         const block = try self.parse_block();
         try self.check_non_simple_params(params, prologue.items, block.block.stmts);
         const body = try self.prepend_prologue(prologue, block.block.stmts);
@@ -3189,6 +3230,7 @@ const Parser = struct {
         func.* = .{
             .params = params,
             .body = body,
+            .length = length,
             .name = name,
             .is_generator = is_generator,
             .is_async = is_async,

@@ -3185,6 +3185,10 @@ pub const VmReg = struct {
                         return dup_value(props.slots[sf.slot]);
                     }
                 }
+                // The function's own length and name (ExpectedArgumentCount, the declared or
+                // inferred name), under any own property of the same key.
+                if (self.is_length(atom)) return Value.num(@floatFromInt(clo.proto.length));
+                if (self.is_named(atom, "name")) return Value.ref(try value.new_string(self.heap, clo.proto.name));
                 if (self.proto_lookup(.closure, atom)) |hit| return self.proto_get(hit, obj);
                 return Value.undef;
             },
@@ -3350,7 +3354,9 @@ pub const VmReg = struct {
                         return dup_value(props.slots[sf.slot]);
                     }
                 }
-                // An own-static miss falls through to Function.prototype (call/apply/bind).
+                // The function's own length and name, then Function.prototype (call/apply/bind).
+                if (self.is_length(ic.atom)) return Value.num(@floatFromInt(clo.proto.length));
+                if (self.is_named(ic.atom, "name")) return Value.ref(try value.new_string(self.heap, clo.proto.name));
                 if (self.proto_lookup(.closure, ic.atom)) |hit| {
                     return self.proto_get(hit, obj);
                 }
@@ -3468,6 +3474,8 @@ pub const VmReg = struct {
                     if (sf.flags & value.attr_accessor != 0) {
                         return self.accessor_set(props.slots[sf.slot].as(value.Accessor), obj, v);
                     }
+                } else if (self.is_length(ic.atom) or self.is_named(ic.atom, "name")) {
+                    return; // the function's own length and name are read-only: a sloppy write drops
                 }
                 gc.dup(v);
                 props.set(self.heap, ic.atom, v) catch |e| {

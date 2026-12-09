@@ -6565,6 +6565,27 @@ test "a catch binding is its own binding in its block: a var of its name inside 
     , &.{ "undefined,2 outer 1 0,1 9 5", "2 2" });
 }
 
+test "a user function has its length and its declared or inferred name, read-only to a sloppy write" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function f(a, b) {} var g = function (a, b = 1, c) {}; var h = (x, ...r) => 0; class C { m(p) {} static s() {} }
+        \\console.log(f.length, f.name, g.length, g.name, h.length, h.name, C.name, new C().m.length, new C().m.name, C.s.name, (function () {}).name === '', Math.max.length, Math.max.name);
+        \\var o = { a: function () {}, b: () => {}, c() {}, d: function named() {} }; var x; x = function () {};
+        \\let l = async () => {}; const k = function* () {};
+        \\console.log(o.a.name, o.b.name, o.c.name, o.d.name, x.name, l.name, k.name, (function (a, [b], {c}) {}).length, ((...a) => 0).length, (function (a, b = 2) {}).length);
+        \\function deco(n = function () {}) { return n.name; } console.log(deco(), [function () {}][0].name === '');
+        \\var [p = () => 0] = []; var { q = function () {} } = {}; console.log(p.name, q.name)
+        \\function fw(a) {} fw.name = "x"; fw.length = 9; console.log(fw.name, fw.length); Object.defineProperty(fw, "name", { value: "z" }); console.log(fw.name, Object.keys(fw).length)
+    , &.{
+        "2 f 1 g 1 h C 1 m s true 2 max",
+        "a b c named x l k 3 0 1",
+        "n true",
+        "p q",
+        "fw 1",
+        "z 0",
+    });
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{

@@ -398,6 +398,11 @@ pub const FnProto = struct {
     // An arrow function: it has no `this` of its own, so its closure keeps the `this` of the
     // frame that made it and every call enters with that one, whatever the call passes.
     is_arrow: bool = false,
+    // The function's own `name` (declared, or inferred from the binding or key an anonymous
+    // function is first given to) and `length` (ExpectedArgumentCount); the name's bytes live
+    // in the program arena.
+    name: []const u8 = "",
+    length: u32 = 0,
 };
 
 /// A compiled program: the durable home of one run's bytecode. The whole chunk

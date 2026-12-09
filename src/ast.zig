@@ -229,6 +229,11 @@ pub const Expr = union(enum) {
         // A rest parameter: its prologue reads the arrow's own hidden arguments slot
         // (arrow_args_name), since an arrow's `arguments` is the enclosing function's.
         has_rest: bool = false,
+        // The function's `length` when a default or rest parameter ends the count early
+        // (ExpectedArgumentCount); null means every parameter counts.
+        length: ?u32 = null,
+        // The `name` a default (`n = () => 0`) gives it: no binding inside the body.
+        inferred_name: ?[]const u8 = null,
 
         /// The hidden binding an arrow with a rest parameter keeps its own arguments in (the
         /// leading space keeps any script name from reaching it).
@@ -253,6 +258,11 @@ pub const Expr = union(enum) {
         // A default, pattern or rest parameter was lowered into a body prologue (see Arrow).
         param_exprs: bool = false,
         prologue_len: u32 = 0,
+        // The function's `length` when a default or rest parameter ends the count early
+        // (ExpectedArgumentCount); null means every parameter counts.
+        length: ?u32 = null,
+        // A class method's `name` (its key): unlike `name`, no binding inside the body.
+        inferred_name: ?[]const u8 = null,
     };
     pub const Assign = struct { name: []const u8, value: *Expr };
     pub const Unary = struct { op: UnaryOp, operand: *Expr };

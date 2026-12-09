@@ -340,6 +340,8 @@ const RegCompiler = struct {
     // jump to; find_label stops here.
     label_floor: usize = 0,
     labels: std.ArrayList(LabelRegion) = .empty,
+    // See set_name_hint.
+    name_hint: ?[]const u8 = null,
     // The slot each named catch binding pre-reserved (keyed by its try statement): its own
     // binding, dead until its catch entry and again after its catch block.
     catch_slots: std.AutoHashMapUnmanaged(*const ast.Stmt.Try, u32) = .{},
@@ -1644,6 +1646,7 @@ const RegCompiler = struct {
                 continue;
             }
             const v = try self.reserve_reg();
+            self.set_name_hint(p.value, p.key);
             try self.compile_expr_to(p.value, v, depth + 1);
             // r_init_prop DUPs reg[v] into the object, so the value survives in reg[v] and
             // is lazily released when the slot is reused or the window unwinds.
@@ -1823,6 +1826,7 @@ const RegCompiler = struct {
     // value form is at most one extra dup.
     fn compile_assign(self: *RegCompiler, a: ast.Expr.Assign, dst: ?u32, depth: u32) Error!void {
         assert(a.name.len > 0);
+        self.set_name_hint(a.value, a.name);
         switch (try self.resolve(a.name)) {
             .local => |slot| {
                 if (self.local_import.items[slot]) return error.AssignToImport;
@@ -2175,7 +2179,26 @@ const RegCompiler = struct {
         while (self.free_reg < arr + limits.call_args_max) _ = try self.reserve_reg();
     }
 
+    // The name an anonymous function or arrow takes from where it is first put (NamedEvaluation:
+    // `var f = function () {}`, `f = () => 0`, `{ f: function () {} }`): set just before that
+    // value compiles, taken (and cleared) by the function it names.
+    fn set_name_hint(self: *RegCompiler, v: *const ast.Expr, name: []const u8) void {
+        const anonymous = switch (v.*) {
+            .func => |f| f.name == null,
+            .arrow => true,
+            else => false,
+        };
+        if (anonymous) self.name_hint = name;
+    }
+
+    fn take_name_hint(self: *RegCompiler, own: ?[]const u8) Error![]const u8 {
+        defer self.name_hint = null;
+        const name = own orelse self.name_hint orelse return "";
+        return self.arena.dupe(u8, name);
+    }
+
     fn compile_arrow(self: *RegCompiler, arrow: ast.Expr.Arrow, dst: u32, depth: u32) Error!void {
+        const fn_name = try self.take_name_hint(arrow.inferred_name);
         var sub = RegCompiler{
             .arena = self.arena,
             .atoms = self.atoms,
@@ -2242,6 +2265,8 @@ const RegCompiler = struct {
             false,
             true,
             dst,
+            fn_name,
+            arrow.length orelse @intCast(arrow.params.len),
         );
     }
 
@@ -2250,6 +2275,7 @@ const RegCompiler = struct {
     // name; a generator/async is a coroutine (its CALL path is the coroutine backend's;
     // make_closure builds the value here). Async takes precedence over the generator flag.
     fn compile_func(self: *RegCompiler, func: ast.Expr.Func, dst: u32, depth: u32) Error!void {
+        const fn_name = try self.take_name_hint(func.name orelse func.inferred_name);
         assert(func.params.len <= limits.call_args_max);
         const is_gen = func.is_generator and !func.is_async;
         var sub = RegCompiler{
@@ -2319,6 +2345,8 @@ const RegCompiler = struct {
             func.is_derived_ctor,
             false,
             dst,
+            fn_name,
+            func.length orelse @intCast(func.params.len),
         );
     }
 
@@ -2438,8 +2466,12 @@ const RegCompiler = struct {
         is_derived_ctor: bool,
         is_arrow: bool,
         dst: u32,
+        name: []const u8,
+        length: u32,
     ) Error!void {
         const proto = bc.FnProto{
+            .name = name,
+            .length = length,
             .chunk = try sub.finish(),
             .param_count = param_count,
             .capture_count = @intCast(sub.captures.items.len),
@@ -2889,6 +2921,7 @@ const RegCompiler = struct {
     }
 
     fn compile_var_decl(self: *RegCompiler, decl: ast.Stmt.VarDecl, depth: u32) Error!void {
+        if (decl.value) |v| self.set_name_hint(v, decl.name);
         // A block-scoped let/const claims the fresh slot its block prescanned
         // (enter_scope); the initializer compiles while the slot is still in
         // its TDZ, so `let z = z` is the spec's error. Mirrors compiler.zig.

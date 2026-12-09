@@ -1236,6 +1236,8 @@ const Compiler = struct {
     // jump to; find_label stops here.
     label_floor: usize = 0,
     labels: std.ArrayList(LabelRegion) = .empty,
+    // See set_name_hint.
+    name_hint: ?[]const u8 = null,
     // The top-level `var` names of this program, collected before the body
     // compiles: a LOAD of one selects load_global_or_undef, so a read before
     // the binding's line yields undefined (the spec's hoist) with ZERO runtime
@@ -1826,6 +1828,7 @@ const Compiler = struct {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
             .var_decl => |decl| {
+                if (decl.value) |v| self.set_name_hint(v, decl.name);
                 const top_local = self.enclosing == null and self.top_level_locals;
                 const top_global = self.enclosing == null and
                     !self.top_level_locals and
@@ -2640,6 +2643,7 @@ const Compiler = struct {
     // stores WITHOUT the dead dup the value-form needs - and the caller emits no pop, so a
     // statement assignment is one store instead of dup+store+pop. A `const` rejects the store.
     fn compile_assign(self: *Compiler, a: ast.Expr.Assign, depth: u32, keep: bool) Error!void {
+        self.set_name_hint(a.value, a.name);
         assert(a.name.len > 0); // a resolvable target: the lexer never yields an empty identifier
         try self.compile_expr(a.value, depth + 1);
         switch (try self.resolve(a.name)) {
@@ -2939,6 +2943,7 @@ const Compiler = struct {
                         try self.compile_expr(p.value, depth + 1);
                         try self.emit(.define_index, 0);
                     } else {
+                        self.set_name_hint(p.value, p.key);
                         try self.compile_expr(p.value, depth + 1);
                         try self.emit(.init_prop, try self.intern_atom(p.key));
                     }
@@ -3217,7 +3222,26 @@ const Compiler = struct {
         };
     }
 
+    // The name an anonymous function or arrow takes from where it is first put (NamedEvaluation:
+    // `var f = function () {}`, `f = () => 0`, `{ f: function () {} }`): set just before that
+    // value compiles, taken (and cleared) by the function it names.
+    fn set_name_hint(self: *Compiler, v: *const ast.Expr, name: []const u8) void {
+        const anonymous = switch (v.*) {
+            .func => |f| f.name == null,
+            .arrow => true,
+            else => false,
+        };
+        if (anonymous) self.name_hint = name;
+    }
+
+    fn take_name_hint(self: *Compiler, own: ?[]const u8) Error![]const u8 {
+        defer self.name_hint = null;
+        const name = own orelse self.name_hint orelse return "";
+        return self.arena.dupe(u8, name);
+    }
+
     fn compile_arrow(self: *Compiler, arrow: ast.Expr.Arrow, depth: u32) Error!void {
+        const fn_name = try self.take_name_hint(arrow.inferred_name);
         var sub = Compiler{
             .arena = self.arena,
             .atoms = self.atoms,
@@ -3264,6 +3288,8 @@ const Compiler = struct {
         }
         try sub.emit(.return_, 0);
         const proto = bc.FnProto{
+            .name = fn_name,
+            .length = arrow.length orelse @intCast(arrow.params.len),
             .chunk = try sub.finish(),
             .param_count = @intCast(arrow.params.len),
             .capture_count = @intCast(sub.captures.items.len),
@@ -3283,6 +3309,7 @@ const Compiler = struct {
     // generator/async is a coroutine. The closure pushes onto the stack (the caller binds
     // or discards it). Async takes precedence over the generator flag.
     fn compile_func(self: *Compiler, func: ast.Expr.Func, depth: u32) Error!void {
+        const fn_name = try self.take_name_hint(func.name orelse func.inferred_name);
         assert(func.params.len <= limits.call_args_max);
         const is_gen = func.is_generator and !func.is_async;
         var sub = Compiler{
@@ -3335,6 +3362,8 @@ const Compiler = struct {
         try sub.emit(.push_undef, 0);
         try sub.emit(.return_, 0);
         const proto = bc.FnProto{
+            .name = fn_name,
+            .length = func.length orelse @intCast(func.params.len),
             .chunk = try sub.finish(),
             .param_count = @intCast(func.params.len),
             .capture_count = @intCast(sub.captures.items.len),
