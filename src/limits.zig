@@ -76,16 +76,24 @@ pub const proto_max: u32 = 256;
 /// this many clauses is rejected at parse instead of emitting an unbounded dispatch chain.
 pub const switch_case_max: u32 = 1024;
 
-/// Fail-fast ceiling on interned property-key atoms. Atoms are engine-durable and
-/// never reused, so this bounds total distinct property keys over the engine's life -
-/// a flood of distinct keys (e.g. adversarial JSON) hits this instead of growing the
-/// atom table without bound.
-pub const atom_count_max: u32 = 1 << 16;
+/// Fail-fast ceiling on live interned property-key atoms. A pinned atom lives for the
+/// engine; a data atom (a computed or JSON key) is freed between runs once no live object
+/// carries it (Heap.collect_atoms), so a warm engine parsing many responses keyed by id
+/// recovers its table instead of filling it for good. A flood of distinct keys within one
+/// run hits this (as a catchable RangeError) instead of growing the table without bound.
+pub const atom_count_max: u32 = 1 << 21;
+/// The atoms kept back from data keys (AtomTable.intern_data): room for the engine's own
+/// names once data has filled the table, so a refusal can still mint its RangeError.
+pub const atom_reserve: u32 = 4096;
+/// The live data atoms at which a run's start sweeps the table (Heap.collect_atoms); after a
+/// sweep the next comes at twice what survived, so a sweep's walk of the heap stays amortized.
+pub const atom_sweep_min: u32 = 1 << 15;
 
 /// The longest property key the engine interns (bytes), and the most key text the atom table
-/// holds in all: past either, the key is refused as a catchable RangeError. Atoms are never
-/// freed, so these keep a script's computed keys from growing the process for good (an embedder
-/// can watch Engine.atom_usage and recycle the engine as the table fills).
+/// holds in all: past either, the key is refused as a catchable RangeError. Pinned atoms are
+/// never freed (data atoms are, between runs), so these keep a script's keys from growing the
+/// process for good (an embedder can watch Engine.atom_usage and recycle the engine as the
+/// pinned part fills).
 pub const atom_key_bytes_max: usize = 64 << 10;
 pub const atom_bytes_max: u64 = 16 << 20;
 

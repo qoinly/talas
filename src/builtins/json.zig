@@ -113,6 +113,12 @@ pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
 // undefined as if nothing happened (unless a throw is already staged).
 fn throw_out_of_memory(host: *Host, what: []const u8) void {
     if (host.pending_set) return;
+    // A bound the engine refused at (a key too long, the key table, the heap budget, the
+    // object count) names itself; only a real allocation failure is "out of memory".
+    if (host.heap.take_refusal()) |reason| {
+        host.throw_error(.range_error, reason);
+        return;
+    }
     host.throw_error(.range_error, if (std.mem.eql(u8, what, "JSON.parse"))
         "JSON.parse: out of memory"
     else
@@ -607,7 +613,7 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
             return Value.undef;
         },
         error.TooManyObjects, error.TooManyAtoms, error.TooManyShapes, error.TooManySymbolKeys => {
-            host.throw_error(.range_error, "JSON.parse: text exceeds the engine's object bounds");
+            host.throw_error(.range_error, host.heap.take_refusal() orelse "JSON.parse: text exceeds the engine's object bounds");
             return Value.undef;
         },
     };

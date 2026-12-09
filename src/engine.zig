@@ -245,6 +245,12 @@ pub const Engine = struct {
         self.fba.reset();
         self.scratch_exhausted = false;
         self.heap.clear_refusals();
+        // Between runs no data atom is held but by a live shape: free the ones nothing holds,
+        // once many have piled up or the table is three-quarters full.
+        const atoms = &self.heap.atoms;
+        if (atoms.data_count >= self.heap.atom_sweep_at or
+            (atoms.data_count > 0 and atoms.count() >= atoms.count_max - atoms.count_max / 4))
+            self.heap.collect_atoms();
     }
 
     // After a run (or a job drain) that otherwise succeeded: an exhausted scratch arena means
@@ -1630,11 +1636,26 @@ pub const Engine = struct {
         return self.heap.bytes_allocated;
     }
 
-    /// How full the engine's property-key table is: atoms are never freed, so an embedder running
-    /// untrusted scripts on one engine can recycle it as these near limits.atom_count_max and
-    /// limits.atom_bytes_max (past them a new key is a RangeError).
-    pub fn atom_usage(self: *const Engine) struct { count: usize, bytes: u64 } {
-        return .{ .count = self.heap.atoms.names.items.len, .bytes = self.heap.atoms.bytes };
+    /// How full the engine's property-key table is: `count` live atoms of limits.atom_count_max,
+    /// `bytes` of key text of limits.atom_bytes_max (past them a new key is a RangeError), of
+    /// which `data` came from data (computed and JSON keys) and are freed between runs once no
+    /// live object carries them. An embedder can recycle the engine when the pinned rest
+    /// (count - data) nears the bound.
+    pub fn atom_usage(self: *const Engine) struct { count: usize, bytes: u64, data: usize } {
+        return .{ .count = self.heap.atoms.count(), .bytes = self.heap.atoms.bytes, .data = self.heap.atoms.data_count };
+    }
+
+    /// The most live property-key atoms the engine holds (default limits.atom_count_max, 2M):
+    /// past it a new key is a RangeError, data keys stopping limits.atom_reserve short of it
+    /// so the engine's own names still fit. Not below the atoms already live.
+    pub fn set_atom_count_max(self: *Engine, n: u32) void {
+        self.heap.atoms.count_max = @max(n, self.heap.atoms.count());
+    }
+
+    /// Free the data atoms no live object carries. Call it between runs only; it also runs on
+    /// its own at a run's start once many have piled up.
+    pub fn collect_atoms(self: *Engine) void {
+        self.heap.collect_atoms();
     }
 
     /// The most bytes the heap has held at once since the engine started.
@@ -6793,6 +6814,38 @@ test "an object past shape_props_max keys moves to dictionary mode: many keys, o
     }
 }
 
+test "data keys past the atom bound are a catchable RangeError, and the next run gets their atoms back" {
+    const ta = std.testing.allocator;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            const run = struct {
+                fn f(en: *Engine, src: []const u8) !void {
+                    if (reg) try en.run_register(src) else try en.run_script(src);
+                }
+            }.f;
+            try run(&e, "keep = { stays: 1 }; keep['held_' + 1] = 2; console.log('warm');");
+            e.set_atom_count_max(@intCast(e.atom_usage().count + 3000));
+            // A flood of computed keys meets the bound as a RangeError, and an Error can still be made.
+            try run(&e, "var o = {}, n = 0; try { for (n = 0; n < 10000; n++) o['u' + n] = 1; } catch (x) { console.log(x.name, x.message, n < 10000, typeof new Error('y').stack); } o = null;");
+            try std.testing.expectEqualStrings("RangeError Too many distinct property keys true string", e.console.items[0]);
+            // So does JSON with fresh keys; nothing keeps the parsed objects.
+            try run(&e, "var t = '{'; for (var i = 0; i < 10000; i++) t += (i ? ',' : '') + '\"j' + i + '\":1'; t += '}'; try { JSON.parse(t); } catch (x) { console.log('json', x.name); } t = null;");
+            try std.testing.expectEqualStrings("json RangeError", e.console.items[0]);
+            const before = e.atom_usage();
+            e.collect_atoms();
+            const after = e.atom_usage();
+            try std.testing.expect(after.data < before.data);
+            try std.testing.expect(after.count < before.count);
+            // The freed atoms are minted again for new keys, and the held keys kept theirs.
+            try run(&e, "var p = {}; for (var i = 0; i < 1000; i++) p['v' + i] = i; console.log(Object.keys(p).length, p.v999, keep.held_1, keep.stays, Object.keys(keep).join());");
+            try std.testing.expectEqualStrings("1000 999 2 1 stays,held_1", e.console.items[0]);
+        }
+    }
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{
@@ -9328,6 +9381,8 @@ test "a property key past its bound, an object count past its bound and a store 
             defer e.deinit();
             try register_std(&e);
             e.set_heap_bytes_max(32 << 20);
+            // A key table bound the 70,000 distinct keys below meet (the default holds 2M).
+            e.set_atom_count_max(@intCast(e.atom_usage().count + 30000));
             const src =
                 \\var big = 'k'.repeat(1 << 17), o = {};
                 \\try { o[big] = 1; console.log('no'); } catch (e) { console.log('long', e instanceof RangeError, e.message, Object.keys(o).length); }

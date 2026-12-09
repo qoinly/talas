@@ -108,7 +108,7 @@ const Parser = struct {
             self.skip_ws();
             if (self.peek() != '"') return error.InvalidJson;
             // The key is interned before the value is read: the value's strings reuse the buffer.
-            const key = try self.heap.atoms.intern(self.heap.gpa, try self.parse_string());
+            const key = try self.heap.atoms.intern_data(self.heap.gpa, try self.parse_string());
             self.skip_ws();
             if (self.peek() != ':') return error.InvalidJson;
             self.pos += 1;

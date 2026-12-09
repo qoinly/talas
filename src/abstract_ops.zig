@@ -603,7 +603,7 @@ pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
         var buf: [24]u8 = undefined;
         for (arr.items, 0..) |element, i| {
             const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return;
-            const key_id = host.heap.atoms.intern(host.heap.gpa, name) catch return;
+            const key_id = host.heap.atoms.intern_data(host.heap.gpa, name) catch return;
             gc.dup(element);
             value.define(host.heap, out, key_id, element, value.attr_default) catch |err| {
                 gc.drop(host.heap, element);
@@ -623,7 +623,7 @@ pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
         var buf: [24]u8 = undefined;
         for (0..bytes.len) |i| {
             const name = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return;
-            const key_id = host.heap.atoms.intern(host.heap.gpa, name) catch return;
+            const key_id = host.heap.atoms.intern_data(host.heap.gpa, name) catch return;
             const ch = value.new_string(host.heap, bytes[i .. i + 1]) catch return;
             value.define(host.heap, out, key_id, Value.ref(ch), value.attr_default) catch |err| {
                 gc.drop(host.heap, Value.ref(ch));
@@ -762,7 +762,7 @@ fn store_array_index(host: *Host, arr: *value.Array, idx: u32, v: Value) void {
 fn computed_key_id(host: *Host, key: Value) ?u32 {
     if (key.is(.string)) {
         const bytes = key.as(value.String).bytes;
-        const id = host.heap.atoms.intern(host.heap.gpa, bytes) catch return key_refused(host);
+        const id = host.heap.atoms.intern_data(host.heap.gpa, bytes) catch return key_refused(host);
         assert(id & value.symbol_key_bit == 0); // a string key stays in the atom half
         return id;
     }
@@ -773,7 +773,7 @@ fn computed_key_id(host: *Host, key: Value) ?u32 {
         return id;
     }
     const s = value.to_string(host.arena, key) catch return null;
-    const id = host.heap.atoms.intern(host.heap.gpa, s) catch return key_refused(host);
+    const id = host.heap.atoms.intern_data(host.heap.gpa, s) catch return key_refused(host);
     assert(id & value.symbol_key_bit == 0);
     return id;
 }

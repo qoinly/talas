@@ -89,7 +89,7 @@ fn coerced_key_id(host: *Host, key: CoercedKey, mint: bool) !?u32 {
     switch (key) {
         .id => |id| return id,
         .name => |name| {
-            if (mint) return try host.heap.atoms.intern(host.heap.gpa, name);
+            if (mint) return try host.heap.atoms.intern_data(host.heap.gpa, name);
             return host.heap.atoms.lookup(name);
         },
     }

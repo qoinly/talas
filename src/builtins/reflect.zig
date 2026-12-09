@@ -51,7 +51,7 @@ fn write_key(host: *Host, key_val: Value) ?u32 {
     };
     defer gc.drop(host.heap, key);
     if (!key.is(.string)) return null; // a symbol property key has no string atom here
-    return host.heap.atoms.intern(host.heap.gpa, key.as(value.String).bytes) catch return null;
+    return host.heap.atoms.intern_data(host.heap.gpa, key.as(value.String).bytes) catch return null;
 }
 
 // Reflect.get(target, key): the ordinary [[Get]] - own property, else the prototype chain,

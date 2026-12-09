@@ -157,6 +157,8 @@ pub const Heap = struct {
     // heap because the heap is already threaded to every object-creating site; freed
     // wholesale at deinit, after the leak asserts (its bytes are not GC-charged).
     atoms: atom.AtomTable = .{},
+    // collect_atoms runs at a run's start once this many data atoms are live.
+    atom_sweep_at: u32 = limits.atom_sweep_min,
     // The engine-durable string-literal pool: bytes -> the one interned heap String for
     // that literal (the pool owns one ref each). A repeated literal reuses it instead of
     // rebuilding a String per execution. Keyed by the String's own bytes; freed at
@@ -383,6 +385,32 @@ pub const Heap = struct {
     }
 
     /// Start a run or a job with no refusal mark left from an earlier one.
+    /// Free the data atoms no live shape carries (atom.AtomTable.Kind.data): walk every
+    /// live shape, mark the atoms it holds (its added key, or a dictionary's every key), and
+    /// sweep the rest. Only between runs, when a data atom can sit nowhere but a shape (an
+    /// unreachable object not yet collected keeps its keys a run longer, harmlessly).
+    /// Best-effort: without memory for the marks nothing is freed.
+    pub fn collect_atoms(self: *Heap) void {
+        if (self.atoms.data_count == 0) return;
+        self.atoms.sweep_room(self.gpa) catch return;
+        const live = self.gpa.alloc(bool, self.atoms.names.items.len) catch return;
+        defer self.gpa.free(live);
+        @memset(live, false);
+        var cur = self.list;
+        while (cur) |h| : (cur = h.next) {
+            if (h.flags.kind != .shape) continue;
+            const s = parent_of(value.Shape, h);
+            if (s.dict) |dk| {
+                for (dk.keys.items) |k| if (!value.is_symbol_key(k)) {
+                    live[k] = true;
+                };
+            } else if (s.parent != null and !value.is_symbol_key(s.key_atom)) live[s.key_atom] = true;
+        }
+        _ = self.atoms.sweep(self.gpa, live);
+        // The next sweep once the data atoms double again (at least atom_sweep_min).
+        self.atom_sweep_at = @max(limits.atom_sweep_min, self.atoms.data_count * 2);
+    }
+
     pub fn clear_refusals(self: *Heap) void {
         self.string_refused = false;
         self.budget_refused = false;
