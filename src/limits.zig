@@ -99,18 +99,16 @@ pub const symbol_key_max: u32 = 1 << 12;
 /// uncached String is built (graceful - no error, just no dedup).
 pub const string_pool_max: u32 = 1 << 14;
 
-/// Object model (hidden classes). property_count_max bounds own properties on one
-/// object; in the add-only subset that equals the shape-chain depth, so shape_depth_max
-/// (the parent-walk assert backstop) is kept >= it and never fires as an error here.
-/// shape_count_max bounds total LIVE shape cells; shapes are deduplicated by transition,
-/// so distinct layouts hit this instead of growing without bound.
-/// Exceeding it is a REAL thrown RangeError on every reachable add path -
-/// never a silently dropped write. The value itself must stay small: every
-/// add past shape_hashed_threshold rebuilds that shape's atom->slot table
-/// (quadratic work), and each lineage shape retains its own table
-/// (quadratic bytes) - growing this cap first needs a table policy that
-/// scales. Never above shape_depth_max (the comptime check holds the pair).
-pub const property_count_max: u32 = 1024;
+/// Object model (hidden classes). An object keeps a shared shape (the transition tree, its
+/// keys' depth) for its first shape_props_max own keys, then moves to dictionary mode: its own
+/// shape holding every key in one hash plus their order, grown in place (value.zig,
+/// to_dictionary). property_count_max bounds own properties on one object in either mode; past
+/// it an add is a thrown RangeError, never a dropped write, and the heap budget usually ends
+/// growth well before it. shape_depth_max (the parent-walk assert backstop) stays >= the shared
+/// shapes' depth. shape_count_max bounds total LIVE shape cells; shapes are deduplicated by
+/// transition, so distinct layouts hit this instead of growing without bound.
+pub const shape_props_max: u32 = 128;
+pub const property_count_max: u32 = 1 << 24;
 pub const shape_depth_max: u32 = 1024;
 pub const shape_count_max: u32 = 1 << 16;
 /// A shape past this many properties builds a lazy atom->slot table so lookup stays
@@ -235,8 +233,7 @@ pub const inspect_nodes_max: u32 = 2 * inspect_bytes_max;
 comptime {
     if (value_stack_max < parse_depth_max) @compileError("value_stack_max too small");
     if (locals_total_max < local_slot_max) @compileError("locals_total_max too small");
-    if (shape_depth_max < property_count_max) @compileError("shape walk under the key cap");
-    if (atom_count_max <= property_count_max) @compileError("atom table under the key cap");
+    if (shape_depth_max < shape_props_max) @compileError("shape walk under the shared-shape depth");
     if (const_pool_max > 1 << 16) @compileError("const index escapes the u16 operand");
     if (ic_poly_ways < 2) @compileError("ic_poly_ways must be polymorphic (>= 2)");
     if (ic_poly_ways > 8) @compileError("ic_poly_ways too wide for an unrolled hit scan");

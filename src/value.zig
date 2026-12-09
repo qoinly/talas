@@ -409,10 +409,10 @@ pub const attr_default: u8 = attr_writable | attr_enumerable | attr_configurable
 /// dispatches the getter and a write the setter instead of touching the slot as a data value.
 pub const attr_accessor: u8 = 8;
 
-// The lazy atom->slot hash packs the slot in the low bits and the key_flags above it, so a
-// hashed shape answers find_slot_flags without a chain walk. property_count_max is 1024, so a
-// slot needs 11 bits; 16 leaves ample room and keeps the unpack a pair of constant shifts.
-const hashed_slot_bits: u5 = 16;
+// The atom->slot hash packs the slot in the low bits and the key_flags (4 bits: writable,
+// enumerable, configurable, accessor) above it, so a hashed shape answers find_slot_flags
+// without a chain walk. A dictionary-mode object's slot reaches property_count_max (2^24).
+const hashed_slot_bits: u5 = 28;
 const hashed_slot_mask: u32 = (1 << hashed_slot_bits) - 1;
 
 /// The transition-table key: the parent shape's stable id, the atom of the property
@@ -436,7 +436,11 @@ pub const Shape = struct {
     slot_index: u32 = 0, // the slot this shape's key occupies
     prop_count: u32 = 0, // own-property count (== parent-chain depth in the add-only subset)
     hashed: ?std.AutoHashMapUnmanaged(u32, u32) = null, // lazy atom->slot, built past a threshold
-    hashed_bytes: u32 = 0, // what `hashed` is charged to the heap's byte total
+    hashed_bytes: u32 = 0, // what `hashed` (and `dict`) is charged to the heap's byte total
+    // Dictionary mode (to_dictionary): a shape owned by ONE object past shape_props_max keys,
+    // holding every key in `hashed` and their insertion order here, mutated in place (each
+    // mutation takes a fresh id, so no inline cache survives it). Null for a shared shape.
+    dict: ?*DictKeys = null,
 
     /// The slot for `key`, or null if absent. Consults the lazy table if built, else
     /// walks the parent chain. Pure + allocator-free, so Object.get stays const. The lazy
@@ -473,6 +477,15 @@ pub const Shape = struct {
         }
         return null;
     }
+};
+
+/// A dictionary-mode shape's key order: slot i holds `keys[i]` with attribute `flags[i]`.
+pub const DictKeys = struct {
+    keys: std.ArrayListUnmanaged(u32) = .empty,
+    flags: std.ArrayListUnmanaged(u8) = .empty,
+    // With `proto` null, whether the object still inherits the intrinsic Object.prototype (an
+    // ordinary object) or nothing (Object.create(null)): what the root of its old lineage said.
+    intrinsic_proto: bool,
 };
 
 /// A resolved property location: its slot index and attribute flags. The value-carrying half
@@ -519,8 +532,8 @@ pub const Object = struct {
             return;
         }
         const n = self.shape.prop_count;
-        if (n >= limits.property_count_max) return error.PropertyCountExceeded;
         // A plain assignment / object-literal key is writable + enumerable + configurable.
+        if (self.shape.dict != null or n >= limits.shape_props_max) return dict_add(heap, self, key, v, attr_default);
         const child = try get_or_create_child(heap, self.shape, key, attr_default);
         // Fill reserved presize capacity in place; otherwise grow by one slot. The
         // reserved slot holds undef (a no-GC immediate), so it needs no drop.
@@ -592,6 +605,7 @@ fn get_or_create_child(heap: *gc.Heap, parent: *Shape, key: u32, flags: u8) gc.E
     child.prop_count = parent.prop_count + 1;
     child.hashed = null;
     child.hashed_bytes = 0;
+    child.dict = null;
     heap.next_shape_id += 1;
     gc.dup(Value.ref(parent)); // the child owns its parent (acyclic tree edge)
     if (parent.proto) |pr| gc.dup(Value.ref(pr)); // and the inherited proto edge
@@ -635,6 +649,156 @@ fn build_hashed(heap: *gc.Heap, shape: *Shape) void {
     heap.account_alloc(bytes);
     shape.hashed_bytes = @intCast(bytes);
     shape.hashed = map;
+}
+
+
+// ---- dictionary mode ----
+// Past shape_props_max own keys an object leaves the shared-shape tree: a deep lineage would
+// cost a table per shape (quadratic bytes). Its own shape then keeps every key in one hash
+// (atom -> slot | flags) plus the insertion order, and grows, reflags and shrinks in place;
+// each change takes a fresh shape id, so an inline cache keyed on the old id misses. Bounded
+// by property_count_max and the heap budget.
+
+/// The bytes a dictionary shape's tables hold: the hash's keys, values and metadata, the
+/// key-order arrays and their header.
+fn dict_bytes(s: *const Shape) u64 {
+    const dk = s.dict.?;
+    const map_cap: u64 = if (s.hashed) |h| h.capacity() else 0;
+    return map_cap * (@sizeOf(u32) * 2 + 1) + dk.keys.capacity * @sizeOf(u32) + dk.flags.capacity + @sizeOf(DictKeys);
+}
+
+/// Bring the heap's byte total in line with a dictionary shape's tables after they changed.
+fn dict_recharge(heap: *gc.Heap, s: *Shape) void {
+    const now = dict_bytes(s);
+    const was: u64 = s.hashed_bytes;
+    if (now > was) heap.account_alloc(now - was) else {
+        assert(heap.bytes_allocated >= was - now);
+        heap.bytes_allocated -= was - now;
+    }
+    s.hashed_bytes = @intCast(now);
+}
+
+/// A fresh shape id for a dictionary shape that changed in place: no inline cache keyed on
+/// the old id may answer for the new layout.
+fn dict_touch(heap: *gc.Heap, s: *Shape) void {
+    assert(s.dict != null);
+    s.id = heap.next_shape_id;
+    heap.next_shape_id += 1;
+}
+
+fn pack_slot(slot: u32, flags: u8) u32 {
+    assert(slot <= hashed_slot_mask);
+    return slot | (@as(u32, flags) << hashed_slot_bits);
+}
+
+/// Move `obj` onto a dictionary shape of its own carrying its keys, flags and prototype. On
+/// error `obj` is left exactly as it was.
+fn to_dictionary(heap: *gc.Heap, obj: *Object) gc.Error!void {
+    const old = obj.shape;
+    assert(old.dict == null);
+    const n = old.prop_count;
+    if (heap.shape_count >= limits.shape_count_max) return error.TooManyShapes;
+    // The tables at twice the keys, so the next adds do not rehash at once.
+    const room: u32 = @max(n * 2, 16);
+    try heap.admit(@as(u64, room) * (@sizeOf(u32) * 2 + 1) * 2 + @as(u64, room) * 5 + @sizeOf(DictKeys));
+    const gpa = heap.gpa;
+    const dk = try gpa.create(DictKeys);
+    dk.* = .{ .intrinsic_proto = old.proto == null and object_prototype(heap, obj) != null };
+    errdefer {
+        dk.keys.deinit(gpa);
+        dk.flags.deinit(gpa);
+        gpa.destroy(dk);
+    }
+    try dk.keys.ensureTotalCapacity(gpa, room);
+    try dk.flags.ensureTotalCapacity(gpa, room);
+    dk.keys.items.len = n;
+    dk.flags.items.len = n;
+    _ = own_atoms_flags(obj, dk.keys.items, dk.flags.items);
+    var map: std.AutoHashMapUnmanaged(u32, u32) = .{};
+    errdefer map.deinit(gpa);
+    try map.ensureTotalCapacity(gpa, room);
+    for (dk.keys.items, dk.flags.items, 0..) |k, f, i| map.putAssumeCapacity(k, pack_slot(@intCast(i), f));
+    const s = try heap.create(Shape, .shape);
+    heap.shape_count += 1;
+    s.id = heap.next_shape_id;
+    heap.next_shape_id += 1;
+    s.parent = null; // never in the transition tree (nor the shape hash)
+    s.parent_id = 0;
+    s.key_atom = 0;
+    s.key_flags = 0;
+    s.proto = old.proto;
+    if (old.proto) |p| gc.dup(Value.ref(p)); // the shape owns its proto edge
+    s.slot_index = 0;
+    s.prop_count = n;
+    s.hashed = map;
+    s.hashed_bytes = 0;
+    s.dict = dk;
+    dict_recharge(heap, s);
+    gc.drop(heap, Value.ref(old)); // release the old (possibly shared) shape
+    obj.shape = s;
+    assert(obj.slots.len >= obj.shape.prop_count);
+}
+
+/// Add the NEW key `key` with `flags` and value `v` to `obj` in dictionary mode (moving it
+/// there first when it is still on a shared shape). The caller still owns `v` on error.
+fn dict_add(heap: *gc.Heap, obj: *Object, key: u32, v: Value, flags: u8) gc.Error!void {
+    if (obj.shape.dict == null) try to_dictionary(heap, obj);
+    const s = obj.shape;
+    const dk = s.dict.?;
+    const n = s.prop_count;
+    assert(s.find_slot(key) == null);
+    if (n >= limits.property_count_max) return error.PropertyCountExceeded;
+    const gpa = heap.gpa;
+    // The slot buffer grows by half again, so a long run of adds copies it O(log n) times.
+    if (obj.slots.len <= n) {
+        const cap: usize = @max(@as(usize, n) + 1, @as(usize, n) + n / 2);
+        const old_len = obj.slots.len;
+        try heap.admit((cap - old_len) * @sizeOf(Value));
+        obj.slots = try gpa.realloc(obj.slots, cap);
+        @memset(obj.slots[old_len..], Value.undef);
+        heap.account_alloc((cap - old_len) * @sizeOf(Value));
+    }
+    // The tables grow amortized; admit an add's share before they do.
+    try heap.admit(32);
+    try dk.keys.ensureUnusedCapacity(gpa, 1);
+    try dk.flags.ensureUnusedCapacity(gpa, 1);
+    try s.hashed.?.put(gpa, key, pack_slot(n, flags));
+    dk.keys.appendAssumeCapacity(key);
+    dk.flags.appendAssumeCapacity(flags);
+    obj.slots[n] = v;
+    s.prop_count = n + 1;
+    dict_touch(heap, s);
+    dict_recharge(heap, s);
+}
+
+/// Give the own key `key` of dictionary-mode `obj` the attribute `flags`, in place.
+fn dict_reflag(heap: *gc.Heap, obj: *Object, key: u32, flags: u8) void {
+    const s = obj.shape;
+    const dk = s.dict.?;
+    const p = s.hashed.?.getPtr(key).?;
+    const slot = p.* & hashed_slot_mask;
+    p.* = pack_slot(slot, flags);
+    dk.flags.items[slot] = flags;
+    dict_touch(heap, s);
+}
+
+/// Remove the own key at `slot` from dictionary-mode `obj`, keeping the others in insertion
+/// order (the later slots shift down one). Drops the removed value's ref.
+fn dict_remove(heap: *gc.Heap, obj: *Object, slot: u32) void {
+    const s = obj.shape;
+    const dk = s.dict.?;
+    const n = s.prop_count;
+    assert(slot < n);
+    gc.drop(heap, obj.slots[slot]);
+    std.mem.copyForwards(Value, obj.slots[slot .. n - 1], obj.slots[slot + 1 .. n]);
+    obj.slots[n - 1] = Value.undef;
+    _ = s.hashed.?.remove(dk.keys.items[slot]);
+    _ = dk.keys.orderedRemove(slot);
+    _ = dk.flags.orderedRemove(slot);
+    var i: u32 = slot;
+    while (i < n - 1) : (i += 1) s.hashed.?.getPtr(dk.keys.items[i]).?.* = pack_slot(i, dk.flags.items[i]);
+    s.prop_count = n - 1;
+    dict_touch(heap, s);
 }
 
 pub const Array = struct {
@@ -1473,6 +1637,7 @@ fn proto_root(heap: *gc.Heap, proto: ?*Object) gc.Error!*Shape {
     shape.prop_count = 0;
     shape.hashed = null;
     shape.hashed_bytes = 0;
+    shape.dict = null;
     heap.next_shape_id += 1;
     if (proto) |p| gc.dup(Value.ref(p)); // the shape owns its proto edge
     assert(shape.header.ref_count == 1); // create returns a fresh, solely-owned cell
@@ -1505,6 +1670,10 @@ pub fn construct_object(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
 pub fn own_atoms(obj: *const Object, out: []u32) u32 {
     const n = obj.shape.prop_count;
     assert(out.len >= n);
+    if (obj.shape.dict) |dk| {
+        @memcpy(out[0..n], dk.keys.items);
+        return n;
+    }
     var cur: ?*const Shape = obj.shape;
     var depth: u32 = 0;
     while (cur) |s| : (cur = s.parent) {
@@ -1524,6 +1693,11 @@ pub fn own_atoms_flags(obj: *const Object, out_keys: []u32, out_flags: []u8) u32
     const n = obj.shape.prop_count;
     assert(out_keys.len >= n);
     assert(out_flags.len >= n);
+    if (obj.shape.dict) |dk| {
+        @memcpy(out_keys[0..n], dk.keys.items);
+        @memcpy(out_flags[0..n], dk.flags.items);
+        return n;
+    }
     var cur: ?*const Shape = obj.shape;
     var depth: u32 = 0;
     while (cur) |s| : (cur = s.parent) {
@@ -1544,6 +1718,15 @@ pub fn own_atoms_flags(obj: *const Object, out_keys: []u32, out_flags: []u8) u32
 pub fn own_enum_atoms(obj: *const Object, out: []u32) u32 {
     const n = obj.shape.prop_count;
     assert(out.len >= n);
+    if (obj.shape.dict) |dk| {
+        var c: u32 = 0;
+        for (dk.keys.items, dk.flags.items) |k, f| {
+            if (f & attr_enumerable == 0) continue;
+            out[c] = k;
+            c += 1;
+        }
+        return c;
+    }
     var cur: ?*const Shape = obj.shape;
     var depth: u32 = 0;
     var w: u32 = n; // fill downward from the top of the used region
@@ -1567,6 +1750,15 @@ pub fn own_enum_atoms(obj: *const Object, out: []u32) u32 {
 /// Only the prototype link changes; the slot layout is identical. For Object.setPrototypeOf
 /// and Object.create. On error `obj` is left exactly as it was.
 pub fn set_proto(heap: *gc.Heap, obj: *Object, new_proto: ?*Object) gc.Error!void {
+    if (obj.shape.dict) |dk| {
+        const s = obj.shape;
+        if (new_proto) |p| gc.dup(Value.ref(p));
+        if (s.proto) |old| gc.drop(heap, Value.ref(old));
+        s.proto = new_proto;
+        dk.intrinsic_proto = false; // an explicit prototype, or explicitly none
+        dict_touch(heap, s);
+        return;
+    }
     const n = obj.shape.prop_count;
     assert(obj.slots.len >= n);
     var tip = try proto_root(heap, new_proto); // ref 1, owns its proto edge
@@ -1592,6 +1784,7 @@ pub fn set_proto(heap: *gc.Heap, obj: *Object, new_proto: ?*Object) gc.Error!voi
 
 pub fn object_prototype(heap: *const gc.Heap, obj: *const Object) ?*Object {
     if (obj.shape.proto) |p| return p;
+    if (obj.shape.dict) |dk| return if (dk.intrinsic_proto) heap.kind_proto[@intFromEnum(Kind.object)] else null;
     if (heap.root_shape) |root| {
         var shape = obj.shape;
         var depth: u32 = 0;
@@ -1686,6 +1879,10 @@ pub fn has_property(heap: *gc.Heap, o: *const Object, key: u32) bool {
 pub fn delete_key(heap: *gc.Heap, obj: *Object, key: u32) gc.Error!bool {
     const sf = obj.shape.find_slot_flags(key) orelse return true; // absent: nothing to remove
     if (sf.flags & attr_configurable == 0) return false; // non-configurable: the key stays
+    if (obj.shape.dict != null) {
+        dict_remove(heap, obj, sf.slot);
+        return true;
+    }
     const old_slot = sf.slot;
     const n = obj.shape.prop_count;
     assert(n > 0);
@@ -1739,6 +1936,7 @@ pub fn delete_key(heap: *gc.Heap, obj: *Object, key: u32) gc.Error!bool {
 /// only the shape's attribute bits move. The single failure point is the chain rebuild, which
 /// leaves `obj` untouched on error. The caller guarantees `target_key` is an own key.
 fn reshape_one(heap: *gc.Heap, obj: *Object, target_key: u32, target_flags: u8) gc.Error!void {
+    if (obj.shape.dict != null) return dict_reflag(heap, obj, target_key, target_flags);
     const n = obj.shape.prop_count;
     assert(n > 0);
     const keys = try heap.gpa.alloc(u32, n);
@@ -1778,7 +1976,7 @@ pub fn define(heap: *gc.Heap, obj: *Object, key: u32, v: Value, flags: u8) gc.Er
         return;
     }
     const n = obj.shape.prop_count;
-    if (n >= limits.property_count_max) return error.PropertyCountExceeded;
+    if (obj.shape.dict != null or n >= limits.shape_props_max) return dict_add(heap, obj, key, v, flags);
     const child = try get_or_create_child(heap, obj.shape, key, flags);
     if (obj.slots.len <= n) {
         heap.admit(@sizeOf(Value)) catch |e| {
@@ -1810,6 +2008,15 @@ pub fn define(heap: *gc.Heap, obj: *Object, key: u32, v: Value, flags: u8) gc.Er
 pub fn clear_attrs(heap: *gc.Heap, obj: *Object, mask: u8) gc.Error!void {
     const n = obj.shape.prop_count;
     if (n == 0) return;
+    if (obj.shape.dict) |dk| {
+        for (dk.keys.items, 0..) |k, i| {
+            const f = dk.flags.items[i] & ~mask;
+            dk.flags.items[i] = f;
+            obj.shape.hashed.?.getPtr(k).?.* = pack_slot(@intCast(i), f);
+        }
+        dict_touch(heap, obj.shape);
+        return;
+    }
     const keys = try heap.gpa.alloc(u32, n);
     defer heap.gpa.free(keys);
     const flags = try heap.gpa.alloc(u8, n);

@@ -6745,6 +6745,54 @@ test "++ and -- respect a frozen or non-writable property, and a sloppy write to
     , &.{ "1 1 2", "10", "5", "3", "undefined", "undefined", "setter string 7", "TypeError", "TypeError", "abc", "w 9", "abc undefined" });
 }
 
+test "an object past shape_props_max keys moves to dictionary mode: many keys, order, delete, attributes, prototype, caches" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var src = '{'; for (var i = 0; i < 5000; i++) src += (i ? ',' : '') + '"id' + i + '":' + i; src += '}';
+        \\var o = JSON.parse(src);
+        \\console.log(Object.keys(o).length, o.id0, o.id4999, Object.keys(o)[4999], JSON.stringify(o) === src);
+        \\delete o.id10; console.log(Object.keys(o).length, o.id10, o.id11, Object.keys(o)[10], 'id10' in o);
+        \\o.id10 = 'back'; console.log(Object.keys(o)[4999], o.id10);
+        \\var b = {}; for (var i = 0; i < 300; i++) b['k' + i] = i;
+        \\Object.defineProperty(b, 'k5', { enumerable: false }); console.log(Object.keys(b).length, b.k5, b.hasOwnProperty('k5'));
+        \\Object.defineProperty(b, 'g', { get: function () { return this.k7 * 2; }, configurable: true }); console.log(b.g);
+        \\Object.freeze(b); b.k1 = 99; b.znew = 1; console.log(b.k1, b.znew, Object.isFrozen(b), delete b.k2, b.k2);
+        \\var c = Object.create(null); for (var i = 0; i < 200; i++) c['x' + i] = i; console.log(Object.getPrototypeOf(c), c.x199);
+        \\var d = {}; for (var i = 0; i < 200; i++) d['y' + i] = i; console.log(Object.getPrototypeOf(d) === Object.prototype, d instanceof Object);
+        \\Object.setPrototypeOf(d, { inherited: 7 }); var cnt = 0; for (var k in d) cnt++; console.log(d.inherited, d.y0, cnt);
+        \\var e = { 2: 'b', 1: 'a' }; for (var i = 0; i < 200; i++) e['z' + i] = i; console.log(Object.keys(e).slice(0, 3).join());
+        \\function rd(x) { return x.w; } var f = {}; for (var i = 0; i < 150; i++) f['f' + i] = i; f.w = 1;
+        \\var seen = []; for (var r = 0; r < 4; r++) { seen.push(rd(f)); if (r == 1) { delete f.f0; delete f.w; } if (r == 2) f.w = 3; } console.log(seen.join());
+        \\var big = {}; var n = 0; try { for (n = 0; n < 50000; n++) big['q' + n] = 'value-' + n; } catch (x) { console.log('stop', x.name); } console.log(n, Object.keys(big).length === n);
+    , &.{
+        "5000 0 4999 id4999 true",
+        "4999 undefined 11 id11 false",
+        "id10 back",
+        "299 5 true",
+        "14",
+        "1 undefined true false 2",
+        "null 199",
+        "true true",
+        "7 0 201",
+        "1,2,z0",
+        "1,1,,3",
+        "50000 true",
+    });
+    // A dictionary's growth is charged to the heap budget: past it the add is a RangeError.
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            e.set_heap_bytes_max(1 << 20);
+            // Number values: only the dictionary's own slots and tables spend the budget.
+            const src = "var o = {}, n = 0; try { for (n = 0; n < 200000; n++) o['k' + n] = n; } catch (x) { console.log(x.name, n > 200, n < 200000); }";
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            try std.testing.expectEqualStrings("RangeError true true", e.console.items[0]);
+        }
+    }
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{
@@ -7602,13 +7650,13 @@ test "module cache: a global survives invalidation across reruns" {
     try expect_completion_str(&reg, "2");
 }
 
-test "a property flood past the cap throws a catchable RangeError" {
+test "an object takes keys past the old 1,024 cap (dictionary mode), bounded only by the budget" {
     const ta = std.testing.allocator;
-    const src = "var o = {}; var i = 0; var caught = '';" ++
-        " try { while (i < 1100) { o['k' + i] = i; i = i + 1; } }" ++
+    const src = "var o = {}; var i = 0; var caught = 'none';" ++
+        " try { while (i < 3000) { o['k' + i] = i; i = i + 1; } }" ++
         " catch (e) { caught = e.name + ':' + i; }" ++
-        " caught + ':' + String(o.k1023)";
-    try expect_str_method(ta, src, "RangeError:1024:1023");
+        " caught + ':' + String(o.k1023) + ':' + String(o.k2999) + ':' + Object.keys(o).length";
+    try expect_str_method(ta, src, "none:1023:2999:3000");
 }
 
 test "argument overflow throws one RangeError shape on every call path" {

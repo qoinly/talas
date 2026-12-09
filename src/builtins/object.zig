@@ -703,12 +703,18 @@ fn object_order_keys(host: *Host, atoms: []u32) void {
     assert(n <= limits.property_count_max);
     if (n < 2) return;
     const IdxKey = struct { val: u32, atom: u32 };
-    // Bounded by property_count_max, so the sort space is on the stack: a hot Object.keys or
-    // JSON.stringify loop must not spend the run's scratch arena.
-    var idx_buf: [limits.property_count_max]IdxKey = undefined;
-    var rest_buf: [limits.property_count_max]u32 = undefined;
-    const idx = idx_buf[0..n];
-    const rest = rest_buf[0..n];
+    // A shared-shape object's keys sort on the stack (a hot Object.keys or JSON.stringify loop
+    // must not spend the run's scratch arena); a dictionary-mode object's sort space is
+    // allocated, and a failed allocation leaves insertion order.
+    const stack_max = 1024;
+    var idx_buf: [stack_max]IdxKey = undefined;
+    var rest_buf: [stack_max]u32 = undefined;
+    const gpa = host.heap.gpa;
+    const big = n > stack_max;
+    const idx = if (big) gpa.alloc(IdxKey, n) catch return else idx_buf[0..n];
+    defer if (big) gpa.free(idx);
+    const rest = if (big) gpa.alloc(u32, n) catch return else rest_buf[0..n];
+    defer if (big) gpa.free(rest);
     var n_idx: u32 = 0;
     var n_rest: u32 = 0;
     for (atoms) |a| {
@@ -2020,6 +2026,13 @@ fn object_freeze(ctx: *anyopaque, _: Value, args: []const Value) Value {
 // per-key half of TestIntegrityLevel, an alloc-free walk of the shape chain. Vacuously true for
 // an object with no own keys.
 fn all_keys_locked(o: *const Object, also_non_writable: bool) bool {
+    if (o.shape.dict) |dk| {
+        for (dk.flags.items) |f| {
+            if (f & value.attr_configurable != 0) return false;
+            if (also_non_writable and f & value.attr_writable != 0) return false;
+        }
+        return true;
+    }
     var cur: ?*const value.Shape = o.shape;
     var depth: u32 = 0;
     while (cur) |s| : (cur = s.parent) {

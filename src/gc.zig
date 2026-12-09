@@ -475,6 +475,7 @@ pub const Heap = struct {
         r.prop_count = 0;
         r.hashed = null;
         r.hashed_bytes = 0;
+        r.dict = null;
         self.next_shape_id += 1;
         self.root_shape = r;
         return r;
@@ -680,6 +681,11 @@ pub const Heap = struct {
                     .flags = shp.key_flags,
                 });
                 if (shp.hashed) |*h| h.deinit(self.gpa);
+                if (shp.dict) |dk| {
+                    dk.keys.deinit(self.gpa);
+                    dk.flags.deinit(self.gpa);
+                    self.gpa.destroy(dk);
+                }
                 assert(self.shape_count > 0);
                 self.shape_count -= 1;
                 assert(self.bytes_allocated >= @sizeOf(value.Shape) + shp.hashed_bytes);
@@ -1498,23 +1504,38 @@ test "set fails fast at the shape-count ceiling, leaving the object unchanged" {
     heap.shape_count = saved; // the failed transition minted nothing, so the count is unchanged
 }
 
-test "an object holds property_count_max keys then fails fast on one more" {
+test "an object past shape_props_max keys keeps every key in a dictionary shape of its own" {
     var heap = Heap.init(std.testing.allocator);
     defer heap.deinit();
     const o = try value.new_object(&heap);
     defer drop(&heap, Value.ref(o));
+    const n = limits.shape_props_max * 4;
     var i: u32 = 0;
-    while (i < limits.property_count_max) : (i += 1) {
+    while (i < n) : (i += 1) {
         var buf: [16]u8 = undefined;
         const name = std.fmt.bufPrint(&buf, "p{d}", .{i}) catch unreachable;
         const key = try heap.atoms.intern(heap.gpa, name);
         try o.set(&heap, key, Value.num(@floatFromInt(i)));
     }
-    // Well past shape_hashed_threshold, so this read goes through the lazy hashed table.
-    const mid = heap.atoms.lookup("p500").?;
-    try std.testing.expectEqual(@as(f64, 500), o.get(mid).as_number());
-    const overflow = try heap.atoms.intern(heap.gpa, "overflow");
-    try std.testing.expectError(error.PropertyCountExceeded, o.set(&heap, overflow, Value.num(0)));
+    try std.testing.expect(o.shape.dict != null);
+    try std.testing.expectEqual(n, o.shape.prop_count);
+    i = 0;
+    while (i < n) : (i += 1) {
+        var buf: [16]u8 = undefined;
+        const name = std.fmt.bufPrint(&buf, "p{d}", .{i}) catch unreachable;
+        try std.testing.expectEqual(@as(f64, @floatFromInt(i)), o.get(heap.atoms.lookup(name).?).as_number());
+    }
+    // A delete shifts the later keys down and keeps their order.
+    try std.testing.expect(try value.delete_key(&heap, o, heap.atoms.lookup("p7").?));
+    try std.testing.expectEqual(@as(f64, 8), o.slots[7].as_number());
+    try std.testing.expect(o.shape.find_slot(heap.atoms.lookup("p7").?) == null);
+    try std.testing.expectEqual(@as(u32, 7), o.shape.find_slot(heap.atoms.lookup("p8").?).?);
+    // Clearing an attribute from every key reflags the dictionary in place.
+    try value.clear_attrs(&heap, o, value.attr_writable);
+    try std.testing.expect(o.shape.dict != null);
+    const sf = o.shape.find_slot_flags(heap.atoms.lookup("p9").?).?;
+    try std.testing.expectEqual(@as(u8, 0), sf.flags & value.attr_writable);
+    try std.testing.expect(sf.flags & value.attr_enumerable != 0);
 }
 
 test "collect_cycles reclaims nothing when nothing is cyclic" {
