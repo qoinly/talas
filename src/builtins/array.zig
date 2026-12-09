@@ -310,6 +310,10 @@ fn arg_to_string(host: *Host, v: Value) ?[]const u8 {
 const IntegrityOp = enum { add, remove, write };
 fn integrity_allows(host: *Host, arr: *const Array, op: IntegrityOp, changes: bool) bool {
     if (!changes) return true;
+    if (arr.length_locked and op != .write) {
+        host.throw_error(.type_error, "Cannot change the length of an array whose length is not writable");
+        return false;
+    }
     const ok = switch (arr.integrity) {
         .none => true,
         .no_ext => op != .add,

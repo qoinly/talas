@@ -6980,6 +6980,21 @@ test "a promise, a generator object and a function answer in, delete, freeze, se
     });
 }
 
+test "an array whose length is not writable keeps it, and a frozen array's descriptors say so" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function t(f) { try { return String(f()); } catch (e) { return e.name; } }
+        \\var a = [1, 2, 3]; Object.defineProperty(a, 'length', { writable: false });
+        \\a[5] = 9; a[0] = 7; a.length = 10;
+        \\console.log(a.join(), a.length, t(() => a.push(4)), t(() => a.pop()), Object.getOwnPropertyDescriptor(a, 'length').writable, a.join());
+        \\var b = [1, 2]; Object.defineProperty(b, 'length', { value: 1 }); console.log(b.join(), b.length);
+        \\var f = Object.freeze([1]); var d0 = Object.getOwnPropertyDescriptor(f, '0'); console.log(d0.writable, d0.configurable, Object.getOwnPropertyDescriptor(f, 'length').writable);
+        \\console.log(t(() => { 'use strict'; Object.defineProperty(a, 'length', { value: 0 }); }), a.length);
+        \\var n = 0, bad = { valueOf() { n++; throw new SyntaxError('v'); } };
+        \\console.log(t(() => Object.defineProperty(a, 'length', { value: -1, writable: true })), t(() => Object.defineProperty(a, 'length', { value: bad, writable: true })), n, a.length);
+    , &.{ "7,2,3 3 TypeError TypeError false 7,2,3", "1 1", "false false false", "TypeError 3", "RangeError SyntaxError 1 3" });
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{

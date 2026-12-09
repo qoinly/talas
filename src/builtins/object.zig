@@ -1446,9 +1446,18 @@ fn array_define_property(
     };
     if (std.mem.eql(u8, name, "length")) {
         if (common.descriptor_is_accessor(dd)) return false;
-        if (!dd.has_value) return true;
-        const n = try array_descriptor_length(host, dd.value);
-        try value.resize_array(host.heap, arr, n);
+        // The new value converts first (ArraySetLength), so a bad one is its RangeError or its
+        // valueOf's throw even when the length is locked.
+        const new_len: ?usize = if (dd.has_value) try array_descriptor_length(host, dd.value) else null;
+        const fixed = arr.length_locked or arr.integrity == .frozen;
+        // A locked length takes no new value and cannot be made writable again.
+        if (fixed and dd.present & value.attr_writable != 0 and dd.flags & value.attr_writable != 0) return false;
+        if (new_len) |n| {
+            if (fixed and n != arr.items.len) return false;
+            if (!value.array_length_writable(arr, n)) return false;
+            try value.resize_array(host.heap, arr, n);
+        }
+        if (dd.present & value.attr_writable != 0 and dd.flags & value.attr_writable == 0) arr.length_locked = true;
         return true;
     }
     if (canonical_index(name)) |idx| {
@@ -1659,15 +1668,22 @@ fn array_descriptor_of(host: *Host, arr: *value.Array, key: CoercedKey) gc.Error
         .name => |n| n,
     };
     if (std.mem.eql(u8, name, "length")) {
+        const locked = arr.length_locked or arr.integrity == .frozen;
         return try object_descriptor_of(
             host,
             Value.num(@floatFromInt(arr.items.len)),
-            value.attr_writable,
+            if (locked) 0 else value.attr_writable,
         );
     }
     if (canonical_index(name)) |idx| {
         if (idx >= arr.items.len) return null;
-        return try object_descriptor_of(host, arr.items[idx], value.attr_default);
+        // A sealed element is no longer configurable, a frozen one no longer writable.
+        const flags: u8 = switch (arr.integrity) {
+            .none, .no_ext => value.attr_default,
+            .sealed => value.attr_writable | value.attr_enumerable,
+            .frozen => value.attr_enumerable,
+        };
+        return try object_descriptor_of(host, arr.items[idx], flags);
     }
     const props = arr.props orelse return null;
     const atom = host.heap.atoms.lookup(name) orelse return null;

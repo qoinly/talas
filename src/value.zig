@@ -817,6 +817,7 @@ pub const Integrity = enum(u8) {
 /// Whether a write may land in element `idx` of `arr`: a frozen array's are read-only, and one
 /// that takes no new element keeps its length.
 pub fn array_index_writable(arr: *const Array, idx: usize) bool {
+    if (arr.length_locked and idx >= arr.items.len) return false;
     return switch (arr.integrity) {
         .none => true,
         .no_ext, .sealed => idx < arr.items.len,
@@ -827,6 +828,7 @@ pub fn array_index_writable(arr: *const Array, idx: usize) bool {
 /// Whether `arr.length = new_len` may land: a frozen array's length is read-only, and a sealed
 /// one's elements cannot be deleted, so it cannot shrink.
 pub fn array_length_writable(arr: *const Array, new_len: usize) bool {
+    if (arr.length_locked) return new_len == arr.items.len;
     return switch (arr.integrity) {
         .none, .no_ext => true,
         .sealed => new_len >= arr.items.len,
@@ -840,6 +842,8 @@ pub const Array = struct {
     props: ?*Object = null,
     // Object.preventExtensions / seal / freeze on the array (its elements and length).
     integrity: Integrity = .none,
+    // defineProperty(arr, 'length', { writable: false }): the length stays (no element past it).
+    length_locked: bool = false,
     // The element slots charged to the heap's byte total (recharge_items keeps it at
     // items.len; freeing the array releases exactly this many).
     charged: u32 = 0,
@@ -1078,6 +1082,7 @@ pub fn new_array(heap: *gc.Heap, items: []Value) gc.Error!*Array {
     arr.items = items;
     arr.props = null;
     arr.integrity = .none;
+    arr.length_locked = false;
     arr.charged = 0;
     admit_items(heap, arr, items.len) catch |err| {
         // The caller still owns `items` on failure: give them back before freeing the cell.
