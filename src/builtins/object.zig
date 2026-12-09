@@ -33,6 +33,14 @@ fn reflect_object(v: Value) ?*Object {
     };
 }
 
+// reflect_object for a reflection static: a function's own-property object is made first (it
+// carries the function's own length and name keys), so a function with none yet still reports
+// them.
+fn reflect_object_v(host: *Host, v: Value) ?*Object {
+    if (v.is(.closure)) return value.closure_props(host.heap, v.as(value.Closure)) catch null;
+    return reflect_object(v);
+}
+
 fn array_has_own_key(host: *Host, arr: *const value.Array, key: CoercedKey) bool {
     switch (key) {
         .name => |name| {
@@ -115,7 +123,7 @@ fn object_has_own(ctx: *anyopaque, this: Value, args: []const Value) Value {
     if (this.is(.array)) {
         return Value.from_bool(array_has_own_key(host, this.as(value.Array), ck));
     }
-    const obj = reflect_object(this) orelse return Value.from_bool(false);
+    const obj = reflect_object_v(host, this) orelse return Value.from_bool(false);
     const key = (coerced_key_id(host, ck, false) catch
         return Value.from_bool(false)) orelse return Value.from_bool(false);
     return Value.from_bool(abstract_ops.has_own_property(obj, key)); // sec.7.3.13
@@ -256,7 +264,7 @@ fn object_property_is_enumerable(ctx: *anyopaque, this: Value, args: []const Val
             return Value.from_bool(false);
         return Value.from_bool(own.flags & value.attr_enumerable != 0);
     }
-    const obj = reflect_object(this) orelse return Value.from_bool(false);
+    const obj = reflect_object_v(host, this) orelse return Value.from_bool(false);
     const ck = (to_property_key(host, common.arg_at(args, 0), false) catch
         return Value.from_bool(false)) orelse return Value.from_bool(false);
     const key = (coerced_key_id(host, ck, false) catch
@@ -283,7 +291,7 @@ fn annex_define_accessor(
     const obj = if (this.is(.closure))
         value.closure_props(host.heap, this.as(value.Closure)) catch return Value.undef
     else
-        reflect_object(this) orelse return Value.undef;
+        reflect_object_v(host, this) orelse return Value.undef;
     const ck = (to_property_key(host, key_v, true) catch return Value.undef) orelse
         return Value.undef;
     const key = ((coerced_key_id(host, ck, true) catch return Value.undef) orelse
@@ -403,7 +411,7 @@ fn annex_lookup_accessor(
             want_getter,
         );
     }
-    const obj = reflect_object(this) orelse return Value.undef;
+    const obj = reflect_object_v(host, this) orelse return Value.undef;
     if (obj.shape.find_slot_flags(key)) |sf| {
         const hit = value.ProtoHit{ .holder = obj, .slot = sf.slot, .flags = sf.flags };
         return lookup_accessor_in_hit(hit, want_getter);
@@ -777,7 +785,7 @@ pub fn enumerable_own_keys(host: *Host, gpa: std.mem.Allocator, obj: *const Obje
 }
 
 fn object_own_keys(host: *Host, arg: Value, enumerable_only: bool) Value {
-    const obj = reflect_object(arg) orelse return object_empty_array(host.heap);
+    const obj = reflect_object_v(host, arg) orelse return object_empty_array(host.heap);
     const n = obj.shape.prop_count;
     if (n == 0) return object_empty_array(host.heap);
     assert(n <= limits.property_count_max);
@@ -808,7 +816,7 @@ fn object_own_keys(host: *Host, arg: Value, enumerable_only: bool) Value {
 fn object_string_keys(host: *Host, arg: Value, with_length: bool) Value {
     // getOwnPropertyNames (with_length) reports every own key; keys reports enumerable only. A
     // plain object or a function (its own-property object) takes the named-key path.
-    if (reflect_object(arg) != null) return object_own_keys(host, arg, !with_length);
+    if (reflect_object_v(host, arg) != null) return object_own_keys(host, arg, !with_length);
     if (arg.is(.native)) {
         if (with_length) return native_virtual_names(host, arg.as_native());
         return native_enum_names(host, arg.as_native());
@@ -868,7 +876,7 @@ fn object_values(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Object.values called on null or undefined");
         return Value.undef;
     }
-    const obj = reflect_object(arg) orelse {
+    const obj = reflect_object_v(host, arg) orelse {
         if (arg.is(.native)) return native_enum_values(host, arg.as_native());
         const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
         if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
@@ -961,7 +969,7 @@ fn object_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Object.entries called on null or undefined");
         return Value.undef;
     }
-    const obj = reflect_object(arg) orelse {
+    const obj = reflect_object_v(host, arg) orelse {
         if (arg.is(.native)) return native_enum_entries(host, arg.as_native());
         const indexed = object_indexed_len(arg) orelse return object_empty_array(host.heap);
         if (indexed > limits.property_count_max) return Value.undef; // bound the enumeration
@@ -1852,7 +1860,7 @@ fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Val
     }
     // ToObject for the read: a plain object reads its own slots, a function its own-property
     // object; a primitive (or undefined top-level `this`) has no readable own data property here.
-    const obj = reflect_object(o) orelse return Value.undef;
+    const obj = reflect_object_v(host, o) orelse return Value.undef;
     const key = (coerced_key_id(host, ck, false) catch return Value.undef) orelse
         return Value.undef;
     const sf = obj.shape.find_slot_flags(key) orelse return Value.undef;
@@ -1930,7 +1938,7 @@ fn object_has_own_static(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.from_bool(false)) orelse return Value.from_bool(false);
     if (o.is(.array)) return Value.from_bool(array_has_own_key(host, o.as(value.Array), ck));
     if (o.is(.native)) return Value.from_bool(native_virtual_key(host, o.as_native(), ck));
-    const obj = reflect_object(o) orelse return Value.from_bool(false);
+    const obj = reflect_object_v(host, o) orelse return Value.from_bool(false);
     const key = (coerced_key_id(host, ck, false) catch
         return Value.from_bool(false)) orelse return Value.from_bool(false);
     return Value.from_bool(obj.shape.find_slot(key) != null);

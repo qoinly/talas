@@ -1242,6 +1242,7 @@ const Parser = struct {
         const arity = m.func.params.len;
         if (kind == .get and arity != 0) return error.UnexpectedToken;
         if (kind == .set and arity != 1) return error.UnexpectedToken;
+        try self.name_accessor(m, kind == .get, computed, key);
         return .{ .key = key, .computed = computed, .kind = kind, .value = m };
     }
 
@@ -2848,7 +2849,16 @@ const Parser = struct {
         const arity = m.func.params.len;
         if (kind == .get and arity != 0) return error.UnexpectedToken;
         if (kind == .set and arity != 1) return error.UnexpectedToken;
+        try self.name_accessor(m, kind == .get, computed, key);
         return .{ .key = key, .value = m, .kind = kind, .computed = computed };
+    }
+
+    // A getter's or setter's `name`: "get k" / "set k" for a plain key (a computed or private key
+    // leaves it unnamed).
+    fn name_accessor(self: *Parser, m: *ast.Expr, is_get: bool, computed: ?*ast.Expr, key: []const u8) Error!void {
+        if (computed != null or (key.len > 0 and key[0] == 0) or m.* != .func) return;
+        const name = try std.fmt.allocPrint(self.arena, "{s} {s}", .{ if (is_get) "get" else "set", key });
+        @constCast(m.func).inferred_name = name;
     }
 
     // The function value of a method-shorthand entry: `(params) { body }` with

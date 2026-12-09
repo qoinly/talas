@@ -597,6 +597,12 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .name_fn => {
+                assert(self.sp >= 2);
+                try value.name_from_key(self.heap, self.arena, self.stack[self.sp - 1], self.stack[self.sp - 2]);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
             // A switch's let read or written after its line, which a case may have jumped past.
             .check_hole => {
                 assert(self.sp > 0);
@@ -1469,8 +1475,10 @@ pub const Vm = struct {
                     }
                 }
                 // The function's own length and name, then Function.prototype (call/apply/bind).
-                if (self.is_length(ic.atom)) return self.push(Value.num(@floatFromInt(clo.proto.length)));
-                if (self.is_named(ic.atom, "name")) return self.push(Value.ref(try value.new_string(self.heap, clo.proto.name)));
+                if (clo.props == null) {
+                    if (self.is_length(ic.atom)) return self.push(Value.num(@floatFromInt(clo.proto.length)));
+                    if (self.is_named(ic.atom, "name")) return self.push(Value.ref(try value.new_string(self.heap, clo.proto.name)));
+                }
                 if (self.proto_lookup(.closure, ic.atom)) |hit| {
                     return self.push(try self.proto_get(hit, obj));
                 }
@@ -1603,7 +1611,7 @@ pub const Vm = struct {
         }
         if (obj.is(.closure)) {
             if (self.is_named(atom, "prototype")) return true;
-            if (self.is_length(atom) or self.is_named(atom, "name")) return true;
+            if (obj.as(value.Closure).props == null and (self.is_length(atom) or self.is_named(atom, "name"))) return true;
         }
         return self.proto_lookup(obj.kind(), atom) != null;
     }
@@ -1949,7 +1957,8 @@ pub const Vm = struct {
                     }
                     if (sf.flags & value.attr_writable == 0) return self.push(v); // sloppy: read-only
                 } else if (self.is_length(ic.atom) or self.is_named(ic.atom, "name")) {
-                    // The function's own length and name are read-only: a sloppy write drops.
+                    // Deleted, the function's length and name still inherit a read-only one from
+                    // Function.prototype: a sloppy write drops.
                     return self.push(v);
                 } else if (!props.extensible) {
                     return self.push(v); // sloppy: no new key on a non-extensible function
@@ -2251,8 +2260,10 @@ pub const Vm = struct {
                 }
                 // The function's own length and name (ExpectedArgumentCount, the declared or
                 // inferred name), under any own property of the same key.
-                if (self.is_length(atom)) return Value.num(@floatFromInt(clo.proto.length));
-                if (self.is_named(atom, "name")) return Value.ref(try value.new_string(self.heap, clo.proto.name));
+                if (clo.props == null) {
+                    if (self.is_length(atom)) return Value.num(@floatFromInt(clo.proto.length));
+                    if (self.is_named(atom, "name")) return Value.ref(try value.new_string(self.heap, clo.proto.name));
+                }
                 if (self.proto_lookup(.closure, atom)) |hit| return self.proto_get(hit, obj);
                 return Value.undef;
             },

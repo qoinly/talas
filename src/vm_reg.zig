@@ -630,6 +630,13 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_name_fn => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                try value.name_from_key(self.heap, self.arena, self.reg[base + i.a], self.reg[base + i.b]);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
             // A switch's let read or written after its line, which a case may have jumped past.
             .r_check_hole => {
                 const i = code[ip];
@@ -3068,7 +3075,7 @@ pub const VmReg = struct {
         }
         if (obj.is(.closure)) {
             if (self.is_named(atom, "prototype")) return true;
-            if (self.is_length(atom) or self.is_named(atom, "name")) return true;
+            if (obj.as(value.Closure).props == null and (self.is_length(atom) or self.is_named(atom, "name"))) return true;
         }
         return self.proto_lookup(obj.kind(), atom) != null;
     }
@@ -3241,8 +3248,10 @@ pub const VmReg = struct {
                 }
                 // The function's own length and name (ExpectedArgumentCount, the declared or
                 // inferred name), under any own property of the same key.
-                if (self.is_length(atom)) return Value.num(@floatFromInt(clo.proto.length));
-                if (self.is_named(atom, "name")) return Value.ref(try value.new_string(self.heap, clo.proto.name));
+                if (clo.props == null) {
+                    if (self.is_length(atom)) return Value.num(@floatFromInt(clo.proto.length));
+                    if (self.is_named(atom, "name")) return Value.ref(try value.new_string(self.heap, clo.proto.name));
+                }
                 if (self.proto_lookup(.closure, atom)) |hit| return self.proto_get(hit, obj);
                 return Value.undef;
             },
@@ -3419,8 +3428,10 @@ pub const VmReg = struct {
                     }
                 }
                 // The function's own length and name, then Function.prototype (call/apply/bind).
-                if (self.is_length(ic.atom)) return Value.num(@floatFromInt(clo.proto.length));
-                if (self.is_named(ic.atom, "name")) return Value.ref(try value.new_string(self.heap, clo.proto.name));
+                if (clo.props == null) {
+                    if (self.is_length(ic.atom)) return Value.num(@floatFromInt(clo.proto.length));
+                    if (self.is_named(ic.atom, "name")) return Value.ref(try value.new_string(self.heap, clo.proto.name));
+                }
                 if (self.proto_lookup(.closure, ic.atom)) |hit| {
                     return self.proto_get(hit, obj);
                 }
@@ -3545,7 +3556,9 @@ pub const VmReg = struct {
                     }
                     if (sf.flags & value.attr_writable == 0) return; // sloppy: a read-only static stays
                 } else if (self.is_length(ic.atom) or self.is_named(ic.atom, "name")) {
-                    return; // the function's own length and name are read-only: a sloppy write drops
+                    // Deleted, the function's length and name still inherit a read-only one from
+                    // Function.prototype: a sloppy write drops.
+                    return;
                 } else if (!props.extensible) {
                     return; // sloppy: no new key on a non-extensible function
                 }

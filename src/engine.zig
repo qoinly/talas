@@ -6962,9 +6962,10 @@ test "a promise, a generator object and a function answer in, delete, freeze, se
         \\var pe = function () {}; Object.preventExtensions(pe); pe.q = 1; console.log(pe.q, Object.isExtensible(pe), Object.isSealed(pe));
         \\var r = Promise.resolve(1); r.k = 1; r.j = 'z'; var ff = function () {}; ff.m = 1;
         \\console.log(JSON.stringify(Object.assign({}, r)), JSON.stringify(r), JSON.stringify({ ...r }), JSON.stringify(Object.assign({}, ff)), JSON.stringify({ ...ff }));
-        \\var tg = Object.assign(function () {}, { k: 1 }); console.log(tg.k);
+        \\var tg = Object.assign(function () {}, { k: 1 }); console.log(tg.k, t(() => Object.assign(function n() {}, { name: 'z' })));
         \\var cyc = Promise.resolve(); cyc.self = cyc; var ri = g(); ri.x = 1;
         \\console.log(t(() => JSON.stringify(cyc)), JSON.stringify({ it: ri, p: Promise.resolve() }));
+        \\function dl() {} console.log(delete dl.length, delete dl.name, Object.getOwnPropertyNames(dl).indexOf('length'), Object.getOwnPropertyNames(dl).indexOf('name'));
         \\var pd = Promise.resolve(); Object.defineProperty(pd, 'k', { value: 1 }); var ck = g(); ck.c = 1; function up() {}
         \\console.log(Object.isFrozen(pd), Object.isSealed(pd), Object.isExtensible(pd), delete ck['c'], 'c' in ck, delete up.prototype, typeof up.prototype, delete up['prototype']);
     , &.{
@@ -6974,8 +6975,9 @@ test "a promise, a generator object and a function answer in, delete, freeze, se
         "2 undefined true false false false true false",
         "undefined false false",
         "{\"k\":1,\"j\":\"z\"} {\"k\":1,\"j\":\"z\"} {\"k\":1,\"j\":\"z\"} {\"m\":1} {\"m\":1}",
-        "1",
+        "1 TypeError:Cannot assign to read only property",
         "TypeError:Converting circular structure to JSON {\"it\":{\"x\":1},\"p\":{}}",
+        "true true -1 -1",
         "false false true true false false object false",
     });
 }
@@ -6993,6 +6995,20 @@ test "an array whose length is not writable keeps it, and a frozen array's descr
         \\var n = 0, bad = { valueOf() { n++; throw new SyntaxError('v'); } };
         \\console.log(t(() => Object.defineProperty(a, 'length', { value: -1, writable: true })), t(() => Object.defineProperty(a, 'length', { value: bad, writable: true })), n, a.length);
     , &.{ "7,2,3 3 TypeError TypeError false 7,2,3", "1 1", "false false false", "TypeError 3", "RangeError SyntaxError 1 3" });
+}
+
+test "accessor, computed-key and bound functions are named, and a function's own length and name are reflected" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var o = { get g() { return 1; }, set g(v) {}, ['c' + 1]: function () {}, [Symbol('s')]: () => 0 };
+        \\var d = Object.getOwnPropertyDescriptor(o, 'g'); var sk = Object.getOwnPropertySymbols ? Object.getOwnPropertySymbols(o)[0] : null;
+        \\console.log(d.get.name, d.set.name, o.c1.name, sk ? o[sk].name : 'nosym');
+        \\function decl(a, b, c) {} var bound = decl.bind(null, 1);
+        \\console.log(bound.name, bound.length, (function () {}).bind().name);
+        \\function f(x, y) {} console.log(f.hasOwnProperty('name'), f.hasOwnProperty('length'), Object.getOwnPropertyNames(f).sort().join(), JSON.stringify(Object.getOwnPropertyDescriptor(f, 'length')));
+        \\class K { static m() {} get p() { return 0; } } console.log(Object.getOwnPropertyDescriptor(K.prototype, 'p').get.name);
+        \\var s = Symbol("sy"); var o = { ["c" + 1]: function () {}, [s]: () => 0, [2]: function () {}, ["n"]: function named() {} }; console.log(o.c1.name, o[s].name, o[2].name, o.n.name);
+    , &.{ "get g set g c1 nosym", "bound decl 2 bound ", "true true length,name {\"value\":2,\"writable\":false,\"enumerable\":false,\"configurable\":true}", "get p", "c1 [sy] 2 named" });
 }
 
 test "arrays grow to app scale and overflow loudly on both backends" {

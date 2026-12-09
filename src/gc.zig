@@ -1465,7 +1465,7 @@ test "collect_cycles frees a closure-prototype cycle and returns to the rooted b
     const inst = try value.construct_object(&heap, clo);
     drop(&heap, Value.ref(inst));
     drop(&heap, Value.ref(clo)); // now held only through P.constructor
-    try std.testing.expectEqual(@as(u32, 3), heap.user_live_count()); // clo, props, P
+    try std.testing.expectEqual(@as(u32, 4), heap.user_live_count()); // clo, props (with its name string), P
     collect_cycles(&heap);
     try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
     try std.testing.expectEqual(@as(u32, 1), heap.live_count); // only the rooted shape remains

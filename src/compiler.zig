@@ -1093,6 +1093,15 @@ fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
 // global.
 // `tdz`: a let/const of this function whose declaration line has not run here (a use before
 // it), the ReferenceError wherever it executes.
+// An anonymous function or arrow: one a computed key names at runtime (name_fn).
+fn is_anonymous_fn(e: *const ast.Expr) bool {
+    return switch (e.*) {
+        .func => |f| f.name == null and f.inferred_name == null,
+        .arrow => |a| a.inferred_name == null,
+        else => false,
+    };
+}
+
 const Resolution = union(enum) { local: u32, capture: u32, self, global, tdz: u32 };
 
 // What a capture reads from the enclosing function: one of its LOCAL slots, or one of its own
@@ -3004,6 +3013,7 @@ const Compiler = struct {
                     } else if (p.computed) |key_expr| {
                         try self.compile_expr(key_expr, depth + 1);
                         try self.compile_expr(p.value, depth + 1);
+                        if (is_anonymous_fn(p.value)) try self.emit(.name_fn, 0);
                         try self.emit(.define_index, 0);
                     } else {
                         self.set_name_hint(p.value, p.key);

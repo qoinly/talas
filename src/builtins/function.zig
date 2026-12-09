@@ -16,10 +16,9 @@
 //! A bound function is callable but not constructable (`new boundF()` does not route to the
 //! target's construct path). It DOES carry the two derived own slots the spec mandates: a
 //! `length` of max(0, targetLength - boundArgsCount) and a `name` of "bound " ++ targetName.
-//! These are plain own slots (this subset does not model their non-enumerable descriptor), and
-//! a bare native target reports length 0 / name "" (it has no per-native arity or name), so a
-//! native's bound function is length 0, name "bound "; binding another bound function reads
-//! that bound function's own length/name slots and chains them.
+//! These are plain own slots (this subset does not model their non-enumerable descriptor). The
+//! target's length and name are read as properties, so a closure, a native (its registered
+//! arity and name) and another bound function (its own slots, chaining) all report theirs.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -127,22 +126,21 @@ fn bound_call(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // function's `length`. A bare native has no per-native arity, so it reads 0; a callable object
 // (a nested bound function) carries its own numeric `length` slot. Anything else is 0.
 fn target_length(host: *Host, target: Value) f64 {
-    if (target.is(.object)) {
-        const v = target.as(Object).get_named(&host.heap.atoms, "length");
-        if (v.is(.number)) return v.as_number();
-    }
-    return 0;
+    const key = host.heap.atoms.intern(host.heap.gpa, "length") catch return 0;
+    const v = host.get_property(target, key) catch return 0;
+    defer gc.drop(host.heap, v);
+    return if (v.is(.number)) v.as_number() else 0;
 }
 
-// The target function's own `name` bytes, used to derive a bound function's "bound X" name. A
-// bare native has no per-native name, so it reads "" (yielding "bound "); a callable object (a
-// nested bound function) carries its own string `name` slot. Anything else is "".
+// The target function's `name` (any callable: a closure's own or inferred name, a native's, a
+// nested bound function's "bound X"), copied into the run arena, used to derive "bound X". A
+// non-string name reads "".
 fn target_name(host: *Host, target: Value) []const u8 {
-    if (target.is(.object)) {
-        const v = target.as(Object).get_named(&host.heap.atoms, "name");
-        if (v.is(.string)) return v.as(value.String).bytes;
-    }
-    return "";
+    const key = host.heap.atoms.intern(host.heap.gpa, "name") catch return "";
+    const v = host.get_property(target, key) catch return "";
+    defer gc.drop(host.heap, v);
+    if (!v.is(.string)) return "";
+    return host.arena.dupe(u8, v.as(value.String).bytes) catch "";
 }
 
 // Build the bound-function object (ref 1): a callable object whose reserved slots own `target`,
@@ -384,14 +382,14 @@ test "Function.prototype.bind derives the name and length own slots on both back
     // A bound function carries the spec-derived `name` ("bound " ++ targetName) and `length`
     // (max(0, targetLength - boundArgsCount)) as own slots. The targets here are NATIVES (no
     // closure is allocated), so each script is function-free and the heap returns to baseline -
-    // expect_str_method's gc oracle holds. A bare native reports name "" and length 0, so its
-    // bound function is "bound " / 0; binding the bound function again reads ITS slots and
-    // chains the name to "bound bound ". Both backends must agree byte-for-byte.
+    // expect_str_method's gc oracle holds. A native reports its registered name and arity
+    // (Math.max: "max", 2), so its bound function is "bound max" / 2; binding the bound function
+    // again reads ITS slots and chains the name. Both backends must agree byte-for-byte.
     const cases = [_][2][]const u8{
-        .{ "Math.max.bind(null).name", "bound " }, // native target name "" -> "bound "
-        .{ "String(Math.max.bind(null).length)", "0" }, // native length 0 -> max(0, 0) = 0
+        .{ "Math.max.bind(null).name", "bound max" }, // a native's own name
+        .{ "String(Math.max.bind(null).length)", "2" }, // a native's own length: max(0, 2 - 0)
         .{ "String(Math.max.bind(null, 1, 2).length)", "0" }, // max(0, 0 - 2) = 0
-        .{ "Math.max.bind(null).bind(null).name", "bound bound " }, // chained through the slot
+        .{ "Math.max.bind(null).bind(null).name", "bound bound max" }, // chained through the slot
         .{ "String(typeof Math.max.bind(null).name)", "string" },
         .{ "String(typeof Math.max.bind(null).length)", "number" },
     };

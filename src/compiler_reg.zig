@@ -82,6 +82,15 @@ pub const Error = error{
 // expression's own name, loaded via r_load_self), or a global. Mirrors compiler.zig's Resolution.
 // `tdz`: a let/const of this function whose declaration line has not run here (a use before
 // it), the ReferenceError wherever it executes.
+// An anonymous function or arrow: one a computed key names at runtime (r_name_fn).
+fn is_anonymous_fn(e: *const ast.Expr) bool {
+    return switch (e.*) {
+        .func => |f| f.name == null and f.inferred_name == null,
+        .arrow => |a| a.inferred_name == null,
+        else => false,
+    };
+}
+
 const Resolution = union(enum) { local: u32, capture: u32, self, global, tdz: u32 };
 
 // What a capture reads from the enclosing function: one of its LOCAL registers, or one of its
@@ -1686,6 +1695,7 @@ const RegCompiler = struct {
                 try self.compile_expr_to(key_expr, k, depth + 1);
                 const v = try self.reserve_reg();
                 try self.compile_expr_to(p.value, v, depth + 1);
+                if (is_anonymous_fn(p.value)) try self.emit(.r_name_fn, 0, v, k);
                 try self.emit(.r_define_index, obj, k, v);
                 self.free_to(vsave);
                 continue;

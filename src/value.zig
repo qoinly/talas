@@ -1692,9 +1692,41 @@ pub const ProtoHit = struct { holder: *Object, slot: u32, flags: u8 };
 /// The closure's own-property object, created on first use and reused after. The
 /// closure OWNS the one ref (transferred here from new_object), so the GC children-walk
 /// drops it; both VMs route every function-static write/read through this one helper.
+/// SetFunctionName for a computed key (`{ [k]: function () {} }`): an anonymous closure (no
+/// declared or inferred name) takes the key's string form, a Symbol key "[desc]". The name is an
+/// own key of the closure, like the one closure_props records.
+pub fn name_from_key(heap: *gc.Heap, arena: std.mem.Allocator, f: Value, key: Value) gc.Error!void {
+    if (!f.is(.closure)) return;
+    const clo = f.as(Closure);
+    if (clo.proto.name.len != 0 or clo.props != null) return;
+    const text: []const u8 = if (key.is(.symbol))
+        try std.fmt.allocPrint(arena, "[{s}]", .{key.as(Symbol).desc orelse ""})
+    else
+        try to_string(arena, key);
+    const props = try closure_props(heap, clo);
+    const name_key = try heap.atoms.intern(heap.gpa, "name");
+    const s = try new_string(heap, text);
+    define(heap, props, name_key, Value.ref(s), attr_configurable) catch |e| {
+        gc.drop(heap, Value.ref(s));
+        return e;
+    };
+}
+
 pub fn closure_props(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
     if (clo.props) |p| return p;
     const p = try new_object(heap); // ref 1, transferred to the closure
+    errdefer gc.drop(heap, Value.ref(p));
+    // The function's own length and name become real keys here (until now the VMs answered
+    // them from the proto): non-writable, non-enumerable, configurable, so reflection sees them
+    // and a delete removes them.
+    const len_key = try heap.atoms.intern(heap.gpa, "length");
+    try define(heap, p, len_key, Value.num(@floatFromInt(clo.proto.length)), attr_configurable);
+    const name_key = try heap.atoms.intern(heap.gpa, "name");
+    const name = try new_string(heap, clo.proto.name);
+    define(heap, p, name_key, Value.ref(name), attr_configurable) catch |e| {
+        gc.drop(heap, Value.ref(name));
+        return e;
+    };
     clo.props = p;
     return p;
 }
