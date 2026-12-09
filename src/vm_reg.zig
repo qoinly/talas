@@ -422,9 +422,10 @@ pub const VmReg = struct {
     fn charge_throw(self: *VmReg) Error!void {
         assert(self.hp > 0);
         const frames = self.fp - self.handlers[self.hp - 1].fp;
-        self.fuel -|= limits.fuel_per_throw + @as(u64, frames) * limits.fuel_per_unwound_frame;
+        self.fuel -|= self.host.catch_fuel +| @as(u64, frames) *| self.host.catch_frame_fuel;
         if (self.fuel == 0) {
-            self.err_message = null; // the budget, not the fault, ends the run
+            // The budget, not the fault, ends the run - spent on catching errors.
+            self.err_message = "instruction budget exhausted: too many caught errors";
             return error.FuelExhausted;
         }
     }
@@ -3621,6 +3622,8 @@ test "vm_reg: r_add with dst aliasing a source increments i correctly (R3)" {
     var chunk = reg_chunk(&code, &consts, 4);
     var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
     no_host.scratch = null;
+    no_host.catch_fuel = limits.fuel_per_throw;
+    no_host.catch_frame_fuel = limits.fuel_per_unwound_frame;
     var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expectEqual(@as(f64, 5), r.as_number());
@@ -3648,6 +3651,8 @@ test "vm_reg: numeric ops match IEEE semantics (div/mod/sub/mul)" {
         var chunk = reg_chunk(&code, &consts, 3);
         var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
         no_host.scratch = null;
+    no_host.catch_fuel = limits.fuel_per_throw;
+    no_host.catch_frame_fuel = limits.fuel_per_unwound_frame;
         var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
         const r = try vr.run();
         try testing.expectEqual(c.want, r.as_number());
@@ -3673,6 +3678,8 @@ test "vm_reg: string concat with dst == a == b materializes before the drop (R3 
     chunk.string_ic = &string_ic;
     var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
     no_host.scratch = null;
+    no_host.catch_fuel = limits.fuel_per_throw;
+    no_host.catch_frame_fuel = limits.fuel_per_unwound_frame;
     var vr = VmReg{ .host = &no_host, .heap = &heap, .arena = fba.allocator(), .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expect(r.is(.string));
@@ -3692,6 +3699,8 @@ test "vm_reg: r_mov self-move on a GC object nets the refcount unchanged (R4)" {
     var chunk = reg_chunk(&code, &.{}, 1);
     var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
     no_host.scratch = null;
+    no_host.catch_fuel = limits.fuel_per_throw;
+    no_host.catch_frame_fuel = limits.fuel_per_unwound_frame;
     var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expect(r.is(.object));
@@ -3711,6 +3720,8 @@ test "vm_reg: r_make_array moves its sources and nulls them (R8), dst == base" {
     var chunk = reg_chunk(&code, &.{}, 2);
     var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
     no_host.scratch = null;
+    no_host.catch_fuel = limits.fuel_per_throw;
+    no_host.catch_frame_fuel = limits.fuel_per_unwound_frame;
     var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expect(r.is(.array));
@@ -3736,6 +3747,8 @@ test "vm_reg: make_object + init_prop + get_prop round-trips a property (R4 borr
     chunk.prop_ic = &prop_ic;
     var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
     no_host.scratch = null;
+    no_host.catch_fuel = limits.fuel_per_throw;
+    no_host.catch_frame_fuel = limits.fuel_per_unwound_frame;
     var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expectEqual(@as(f64, 42), r.as_number());
@@ -3775,6 +3788,8 @@ test "vm_reg: overwriting a string-valued property frees the old string exactly 
     chunk.string_ic = &string_ic;
     var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
     no_host.scratch = null;
+    no_host.catch_fuel = limits.fuel_per_throw;
+    no_host.catch_frame_fuel = limits.fuel_per_unwound_frame;
     var vr = VmReg{ .host = &no_host, .heap = &heap, .arena = fba.allocator(), .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expect(r.is(.string));
@@ -3835,6 +3850,8 @@ test "vm_reg: make_closure + call + return delivers the result through the windo
     };
     var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
     no_host.scratch = null;
+    no_host.catch_fuel = limits.fuel_per_throw;
+    no_host.catch_frame_fuel = limits.fuel_per_unwound_frame;
     var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expectEqual(@as(f64, 11), r.as_number());
@@ -3858,6 +3875,8 @@ test "vm_reg: a thrown GC value survives the window unwind and reaches the catch
     var chunk = reg_chunk(&code, &.{}, 2);
     var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
     no_host.scratch = null;
+    no_host.catch_fuel = limits.fuel_per_throw;
+    no_host.catch_frame_fuel = limits.fuel_per_unwound_frame;
     var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expect(r.is(.object)); // the thrown object reached the catch
@@ -3883,6 +3902,8 @@ test "vm_reg: a return through a try region trims the handler so the return is n
     var chunk = reg_chunk(&code, &consts, 2);
     var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
     no_host.scratch = null;
+    no_host.catch_fuel = limits.fuel_per_throw;
+    no_host.catch_frame_fuel = limits.fuel_per_unwound_frame;
     var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expectEqual(@as(f64, 5), r.as_number()); // the halt was not diverted to the catch
@@ -4107,6 +4128,8 @@ test "vm_reg: call_value re-enters a script closure and returns its result" {
     var dummy = reg_chunk(&halt, &.{}, 1);
     var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
     no_host.scratch = null;
+    no_host.catch_fuel = limits.fuel_per_throw;
+    no_host.catch_frame_fuel = limits.fuel_per_unwound_frame;
     var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &dummy };
     const r = try vr.call_value(Value.ref(clo), &.{Value.num(41)});
     try testing.expectEqual(@as(f64, 42), r.as_number());
@@ -4140,6 +4163,8 @@ test "vm_reg: a yield drops the dead operand sub-temps above it (no leak)" {
     var dummy = reg_chunk(&halt, &.{}, 1);
     var no_host: Host = undefined; // a unit VM with no engine: no scratch arena
     no_host.scratch = null;
+    no_host.catch_fuel = limits.fuel_per_throw;
+    no_host.catch_frame_fuel = limits.fuel_per_unwound_frame;
     var vr = VmReg{ .host = &no_host, .heap = &heap, .arena = fba.allocator(), .entry_chunk = &dummy };
 
     var r = try vr.resume_coroutine(coro, Value.undef);

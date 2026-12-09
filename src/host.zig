@@ -149,6 +149,9 @@ pub const Host = struct {
     // host) and how far below it native recursion may go.
     stack_base: usize = 0,
     stack_max: usize = limits.native_stack_bytes_max,
+    // The fuel a caught throw costs, and each frame its unwind pops (Engine.set_catch_fuel).
+    catch_fuel: u64 = limits.fuel_per_throw,
+    catch_frame_fuel: u64 = limits.fuel_per_unwound_frame,
 
     /// Whether native recursion went past the run's stack bound (the stack grows down).
     pub inline fn stack_exceeded(self: *const Host) bool {

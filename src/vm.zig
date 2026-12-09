@@ -388,9 +388,10 @@ pub const Vm = struct {
     fn charge_throw(self: *Vm) Error!void {
         assert(self.hp > 0);
         const frames = self.fp - self.handlers[self.hp - 1].fp;
-        self.fuel -|= limits.fuel_per_throw + @as(u64, frames) * limits.fuel_per_unwound_frame;
+        self.fuel -|= self.host.catch_fuel +| @as(u64, frames) *| self.host.catch_frame_fuel;
         if (self.fuel == 0) {
-            self.err_message = null; // the budget, not the fault, ends the run
+            // The budget, not the fault, ends the run - spent on catching errors.
+            self.err_message = "instruction budget exhausted: too many caught errors";
             return error.FuelExhausted;
         }
     }

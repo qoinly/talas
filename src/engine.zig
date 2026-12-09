@@ -95,6 +95,9 @@ pub const Engine = struct {
     console_budget: host_mod.ConsoleBudget = .{},
     // How deep native recursion may go below a run's entry (see limits.native_stack_bytes_max).
     native_stack_bytes_max: usize = limits.native_stack_bytes_max,
+    // What a caught throw costs in fuel (see set_catch_fuel).
+    catch_fuel: u64 = limits.fuel_per_throw,
+    catch_frame_fuel: u64 = limits.fuel_per_unwound_frame,
     /// What went wrong in the last failed run, call or job, or null. LIFETIME: the bytes are a
     /// static string or live in the run scratch arena, which is reset only when the next run
     /// starts (run, run_script, run_register, run_module*, call) - and that start also sets
@@ -295,6 +298,8 @@ pub const Engine = struct {
             // The run enters here: native recursion is measured from this frame down.
             .stack_base = @frameAddress(),
             .stack_max = self.native_stack_bytes_max,
+            .catch_fuel = self.catch_fuel,
+            .catch_frame_fuel = self.catch_frame_fuel,
             .time_ms = self.time_ms,
             .random_prng = &self.random_prng,
             .random_seeded = self.random_seeded,
@@ -1559,6 +1564,16 @@ pub const Engine = struct {
     /// limits.native_stack_bytes_max (512 KiB); raise it only on a thread with a bigger stack.
     pub fn set_native_stack_bytes_max(self: *Engine, n: usize) void {
         self.native_stack_bytes_max = n;
+    }
+
+    /// The instruction fuel a throw that a handler catches costs: `per_catch` for the error,
+    /// plus `per_frame` for each frame its unwind pops. Defaults limits.fuel_per_throw (256) and
+    /// limits.fuel_per_unwound_frame (16); a host whose scripts use exceptions for control flow
+    /// may lower them, one that wants a throw-and-catch loop stopped sooner may raise them.
+    /// When these charges spend the budget, the run's error says caught errors were the cause.
+    pub fn set_catch_fuel(self: *Engine, per_catch: u64, per_frame: u64) void {
+        self.catch_fuel = per_catch;
+        self.catch_frame_fuel = per_frame;
     }
 
     /// Console capture bounds: `run_bytes` of lines per run (then one marker line), and
@@ -6596,6 +6611,45 @@ test "a malformed URI escape or UTF-8 sequence, and a lone surrogate to encode, 
         "URIError URIError URIError URIError URIError AB URIError URIError function",
         "\u{20ac}\u{1f600} %3B%2F\u{20ac} %E2%82%AC URIError URIError URIError URIError",
     });
+}
+
+test "Engine.set_catch_fuel prices a caught throw, and a budget it spends names caught errors" {
+    const ta = std.testing.allocator;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            // Free catches: a loop past the default's reach finishes.
+            {
+                var e = try Engine.init(ta);
+                defer e.deinit();
+                try register_std(&e);
+                e.set_catch_fuel(0, 0);
+                const src = "var n = 0; for (var i = 0; i < 60000; i++) { try { throw 1; } catch (x) { n++; } } console.log(n);";
+                if (reg) try e.run_register(src) else try e.run_script(src);
+                try std.testing.expectEqualStrings("60000", e.console.items[0]);
+            }
+            // Dear catches: a short loop spends the budget, and the error says why.
+            {
+                var e = try Engine.init(ta);
+                defer e.deinit();
+                try register_std(&e);
+                e.set_catch_fuel(limits.instruction_budget / 100, 0);
+                const src = "for (var i = 0; i < 1000; i++) { try { null.x; } catch (x) {} }";
+                const r = if (reg) e.run_register(src) else e.run_script(src);
+                try std.testing.expectError(error.FuelExhausted, r);
+                try std.testing.expect(std.mem.indexOf(u8, e.err_message.?, "too many caught errors") != null);
+            }
+            // A plain loop's exhaustion keeps the plain message.
+            {
+                var e = try Engine.init(ta);
+                defer e.deinit();
+                e.budget = 100_000;
+                e.tick_fuel = 100_000;
+                const r = if (reg) e.run_register("for (;;) {}") else e.run_script("for (;;) {}");
+                try std.testing.expectError(error.FuelExhausted, r);
+                try std.testing.expect(std.mem.indexOf(u8, e.err_message.?, "caught") == null);
+            }
+        }
+    }
 }
 
 test "arrays grow to app scale and overflow loudly on both backends" {
