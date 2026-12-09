@@ -527,8 +527,29 @@ pub fn analyze_boxed(
     body: []const ast.Stmt,
     body_expr: ?*const ast.Expr,
 ) Error!Boxing {
+    return analyze_boxed_owning(arena, params, body, body_expr, false);
+}
+
+/// analyze_boxed for a non-arrow function, which owns an `arguments` binding: an arrow inside
+/// that captures it and a write to it (`arguments = [9]`) box it like any local.
+pub fn analyze_boxed_fn(
+    arena: std.mem.Allocator,
+    params: []const []const u8,
+    body: []const ast.Stmt,
+) Error!Boxing {
+    return analyze_boxed_owning(arena, params, body, null, true);
+}
+
+fn analyze_boxed_owning(
+    arena: std.mem.Allocator,
+    params: []const []const u8,
+    body: []const ast.Stmt,
+    body_expr: ?*const ast.Expr,
+    owns_arguments: bool,
+) Error!Boxing {
     var scan = BoxScan{ .arena = arena };
     for (params) |p| try scan.own.add(arena, p);
+    if (owns_arguments and !scan.own.has("arguments")) try scan.own.add(arena, "arguments");
     try collect_own(arena, body, &scan.own, 0);
     try scan.walk_stmts(body, 0);
     if (body_expr) |e| try scan.walk_expr(e, 0);
@@ -2976,6 +2997,11 @@ const Compiler = struct {
         sub.forward_names = boxing.forward_shared;
         sub.param_exprs = arrow.param_exprs;
         for (arrow.params) |param| _ = try sub.declare_local(param, false);
+        // A rest parameter reads the arrow's own arguments, kept in a hidden slot after the params.
+        const args_slot: u32 = if (arrow.has_rest)
+            try sub.declare_local(ast.Expr.Arrow.arrow_args_name, false)
+        else
+            std.math.maxInt(u32);
         try sub.box_params_prologue(@intCast(arrow.params.len)); // box captured params at entry
         switch (arrow.body) {
             .expr => |e| try sub.compile_expr(e, depth + 1),
@@ -3000,6 +3026,7 @@ const Compiler = struct {
             .capture_count = @intCast(sub.captures.items.len),
             .is_arrow = true,
             .is_async = arrow.is_async,
+            .arguments_slot = args_slot,
         };
         const proto_index = try self.add_proto(proto);
         // The enclosing function pushes each capture source; make_closure then pops them into
@@ -3034,13 +3061,13 @@ const Compiler = struct {
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
-        const boxing = try analyze_boxed(self.arena, func.params, func.body, null);
+        const boxing = try analyze_boxed_fn(self.arena, func.params, func.body);
         sub.param_exprs = func.param_exprs;
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
         sub.forward_names = boxing.forward_shared;
         for (func.params) |param| _ = try sub.declare_local(param, false);
-        const arguments_slot = if (!is_gen and !func.is_async and
+        const arguments_slot = if (
             !names_contain_arguments(func.params) and
             try references_arguments_stmts(func.body, 0))
             try sub.declare_local("arguments", false)

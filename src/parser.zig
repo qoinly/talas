@@ -2753,8 +2753,9 @@ const Parser = struct {
         self.field_init_depth = 0;
         defer self.field_init_depth = field_init_save;
         var prologue: std.ArrayList(ast.Stmt) = .empty;
-        const params = try self.parse_params(&prologue, true);
+        const params = try self.parse_params(&prologue, "arguments");
         const block = try self.parse_block();
+        try self.check_non_simple_params(params, prologue.items, block.block.stmts);
         const body = try self.prepend_prologue(prologue, block.block.stmts);
         const func = try self.arena.create(ast.Expr.Func);
         func.* = .{
@@ -2777,42 +2778,45 @@ const Parser = struct {
     // Decides whether a `(` opens an arrow parameter list or a grouped
     // expression by scanning ahead, without consuming, for `(idents) =>`.
     fn arrow_ahead(self: *const Parser) bool {
+        // Just past a `(`: scan to its matching `)` (parameters may hold defaults and patterns,
+        // with their own brackets); only an arrow's parameter list is followed by `=>`.
         var p = self.pos;
-        if (self.tokens[p].kind == .rparen) return self.tokens[p + 1].kind == .arrow;
-        while (true) {
-            if (self.tokens[p].kind != .ident) return false;
-            p += 1;
+        var nest: u32 = 0;
+        while (p < self.tokens.len) : (p += 1) {
             switch (self.tokens[p].kind) {
-                .comma => {
-                    p += 1;
-                    if (self.tokens[p].kind == .rparen) {
-                        return self.tokens[p + 1].kind == .arrow;
-                    }
+                .lparen, .lbracket, .lbrace => nest += 1,
+                .rbracket, .rbrace => {
+                    if (nest == 0) return false;
+                    nest -= 1;
                 },
-                .rparen => return self.tokens[p + 1].kind == .arrow,
-                else => return false,
+                .rparen => {
+                    if (nest == 0) return p + 1 < self.tokens.len and self.tokens[p + 1].kind == .arrow;
+                    nest -= 1;
+                },
+                .eof => return false,
+                else => {},
             }
         }
+        return false;
     }
 
     // Parses a parameter list up to and including the closing `)`. Each parameter occupies one
     // name slot; a pattern parameter (`[a, b]` / `{x}`) takes a synthetic slot and appends its
     // destructuring to `prologue`, and a default (`x = e`) appends a fixup - so `prologue` holds
     // the statements the caller prepends to the function body, in left-to-right order.
+    // A rest parameter reads the actual arguments from `rest_source`: `arguments` in a function,
+    // an arrow's hidden own slot (ast.Expr.Arrow.arrow_args_name).
     fn parse_params(
         self: *Parser,
         prologue: *std.ArrayList(ast.Stmt),
-        allow_rest: bool,
+        rest_source: []const u8,
     ) Error![]const []const u8 {
         var params: std.ArrayList([]const u8) = .empty;
         if (self.peek().kind != .rparen) {
             while (true) {
                 if (params.items.len >= limits.call_args_max) return error.TooManyArgs;
                 if (self.peek().kind == .dotdotdot) {
-                    // An arrow's own frame has no arguments object (the binding is
-                    // lexical there), so its rest form is unsupported - a loud reject.
-                    if (!allow_rest) return error.UnexpectedToken;
-                    try self.parse_rest_param(&params, prologue);
+                    try self.parse_rest_param(&params, prologue, rest_source);
                     break; // rest is the last parameter; a trailing comma is an error
                 }
                 try self.parse_one_param(&params, prologue);
@@ -2832,13 +2836,14 @@ const Parser = struct {
         self: *Parser,
         params: *std.ArrayList([]const u8),
         prologue: *std.ArrayList(ast.Stmt),
+        source: []const u8,
     ) Error!void {
         assert(self.peek().kind == .dotdotdot);
         _ = self.advance();
         const name = (try self.expect(.ident)).text;
         const ar = try self.arena.create(ast.Expr.ArrayRest);
         ar.* = .{
-            .source = try self.mk_ident("arguments"),
+            .source = try self.mk_ident(source),
             .start = @intCast(params.items.len),
         };
         try prologue.append(self.arena, .{ .var_decl = .{
@@ -2894,18 +2899,29 @@ const Parser = struct {
         defer self.await_banned = await_save;
         self.has_functions = true;
         var prologue: std.ArrayList(ast.Stmt) = .empty;
-        const params = try self.parse_params(&prologue, false);
+        const params = try self.parse_params(&prologue, ast.Expr.Arrow.arrow_args_name);
+        // The list ended `...name)`: a rest parameter.
+        const has_rest = self.pos >= 3 and self.tokens[self.pos - 3].kind == .dotdotdot;
         _ = try self.expect(.arrow);
         const arrow = try self.arena.create(ast.Expr.Arrow);
         if (self.peek().kind == .lbrace) {
             const blk = try self.parse_block();
             try self.check_arrow_params(params, blk.block.stmts, is_async);
+            try self.check_non_simple_params(params, prologue.items, blk.block.stmts);
             const body = try self.prepend_prologue(prologue, blk.block.stmts);
-            arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async, .param_exprs = prologue.items.len > 0, .prologue_len = @intCast(prologue.items.len) };
+            arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async, .param_exprs = prologue.items.len > 0, .prologue_len = @intCast(prologue.items.len), .has_rest = has_rest };
         } else {
-            // arrow_ahead admits only identifier parameters, so the prologue is empty here.
             try self.check_arrow_params(params, &.{}, is_async);
-            arrow.* = .{ .params = params, .body = .{ .expr = try self.parse_expr(depth + 1) }, .is_async = is_async };
+            try self.check_non_simple_params(params, prologue.items, &.{});
+            const value = try self.parse_expr(depth + 1);
+            if (prologue.items.len == 0) {
+                arrow.* = .{ .params = params, .body = .{ .expr = value }, .is_async = is_async };
+            } else {
+                // Defaults or patterns: the expression body becomes `{ prologue; return value; }`.
+                const ret = [_]ast.Stmt{.{ .return_ = value }};
+                const body = try self.prepend_prologue(prologue, &ret);
+                arrow.* = .{ .params = params, .body = .{ .block = body }, .is_async = is_async, .param_exprs = true, .prologue_len = @intCast(prologue.items.len), .has_rest = has_rest };
+            }
         }
         return self.new_expr(.{ .arrow = arrow });
     }
@@ -2931,6 +2947,42 @@ const Parser = struct {
     fn early_error_here(self: *Parser) Error {
         self.err_pos = self.peek().pos;
         return error.UnexpectedToken;
+    }
+
+    // With non-simple parameters (a default, pattern or rest - a non-empty prologue): every name
+    // the list binds must be unique, the pattern and rest names (the prologue's declarations)
+    // included, and the body may not open with a "use strict" directive.
+    fn check_non_simple_params(
+        self: *Parser,
+        params: []const []const u8,
+        prologue: []const ast.Stmt,
+        body: []const ast.Stmt,
+    ) Error!void {
+        if (prologue.len == 0) return;
+        var names: std.ArrayList([]const u8) = .empty;
+        for (params) |p| if (p.len > 0 and p[0] != ' ') try names.append(self.arena, p);
+        try collect_decl_names(self.arena, prologue, &names, 0);
+        for (names.items, 0..) |n, i| for (names.items[0..i]) |m| {
+            if (std.mem.eql(u8, n, m)) return self.early_error();
+        };
+        for (body) |st| switch (st) {
+            .expr => |e| switch (e.*) {
+                .string => |text| if (std.mem.eql(u8, text, "use strict")) return self.early_error() else continue,
+                else => break,
+            },
+            else => break,
+        };
+    }
+
+    fn collect_decl_names(arena: std.mem.Allocator, stmts: []const ast.Stmt, out: *std.ArrayList([]const u8), d: u32) Error!void {
+        if (d >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |st| switch (st) {
+            .var_decl => |decl| if (!decl.is_synthetic and (decl.name.len == 0 or decl.name[0] != ' ')) {
+                try out.append(arena, decl.name);
+            },
+            .block => |b| if (!b.scoped) try collect_decl_names(arena, b.stmts, out, d + 1),
+            else => {},
+        };
     }
 
     fn early_error(self: *Parser) Error {
@@ -3105,8 +3157,9 @@ const Parser = struct {
             self.super_call_ok = call_save;
         }
         var prologue: std.ArrayList(ast.Stmt) = .empty;
-        const params = try self.parse_params(&prologue, true);
+        const params = try self.parse_params(&prologue, "arguments");
         const block = try self.parse_block();
+        try self.check_non_simple_params(params, prologue.items, block.block.stmts);
         const body = try self.prepend_prologue(prologue, block.block.stmts);
         const func = try self.arena.create(ast.Expr.Func);
         func.* = .{

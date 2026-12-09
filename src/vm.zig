@@ -2970,7 +2970,17 @@ pub const Vm = struct {
         assert(clo.proto.param_count <= clo.proto.chunk.local_count);
         assert(args.len <= limits.call_args_max);
         const local_count = clo.proto.chunk.local_count;
+        // A frame with its own arguments object (an arrow's rest parameter reads it) gets it in
+        // its slot from the start.
+        const arguments_obj = if (clo.proto.arguments_slot != std.math.maxInt(u32))
+            Value.ref(value.new_arguments_object(self.heap, args) catch |err| {
+                self.drop_slice(args);
+                return err;
+            })
+        else
+            Value.undef;
         const saved_locals = self.heap.gpa.alloc(Value, local_count) catch {
+            gc.drop(self.heap, arguments_obj);
             self.drop_slice(args);
             return error.OutOfMemory;
         };
@@ -2978,6 +2988,10 @@ pub const Vm = struct {
         while (i < local_count) : (i += 1) {
             const is_param = i < clo.proto.param_count and i < args.len;
             saved_locals[i] = if (is_param) args[i] else Value.undef;
+        }
+        if (clo.proto.arguments_slot != std.math.maxInt(u32)) {
+            assert(clo.proto.arguments_slot < local_count);
+            saved_locals[clo.proto.arguments_slot] = arguments_obj;
         }
         var j: u32 = clo.proto.param_count;
         while (j < args.len) : (j += 1) gc.drop(self.heap, args[j]);

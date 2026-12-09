@@ -6658,14 +6658,12 @@ test "rest parameters bind the argument tail as a real array on both backends" {
         },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
-    // An arrow's own frame has no arguments object: its rest form is a loud
-    // reject, never a silent mis-bind.
-    var oracle = try Engine.init(ta);
-    defer oracle.deinit();
-    try std.testing.expectError(error.UnexpectedToken, oracle.run("var g = (...xs) => xs;"));
-    var reg = try Engine.init(ta);
-    defer reg.deinit();
-    try std.testing.expectError(error.UnexpectedToken, reg.run_register("var g = (...xs) => xs;"));
+    // An arrow's rest binds the arrow's own arguments (a hidden slot), never the enclosing
+    // function's `arguments`.
+    try expect_logged(ta,
+        \\function outer() { var g = (...xs) => xs.length + ':' + arguments.length; return g(1, 2, 3); }
+        \\console.log(outer('o'));
+    , &.{"3:1"});
 }
 
 test "call spread expands argument arrays through the ordinary call on both backends" {
@@ -8747,4 +8745,49 @@ test "a closure sees the binding it is assigned to, a forward or recursive let o
         \\function t() { var x = 1; var read = () => x; x = 5; return read(); }
         \\console.log(p(), q(), r(), s(), t());
     , &.{ "function 120 55 false late 2 2,2,2 0,1,2 2 5,5", "blk 3:0,3:1,3:2 42 2 5" });
+}
+
+test "arrow parameters take defaults, patterns and a rest parameter, and generators and async functions have their own arguments" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var a = (x = 1) => x, b = (x, y = x * 2) => x + y, c = ({ p, q = 5 }) => p + q, d = ([m, n = 7]) => m * n;
+        \\var e = ({ k: { z } }, [w] = [9]) => z + w, f = (x = () => 3) => x(), g = (o = {}) => typeof o;
+        \\var h = async (x = 4) => x * 10, i = ({ v } = { v: 'dflt' }) => v;
+        \\var j = (s = 'a', t = `${s}b`) => t;
+        \\console.log(a(), a(2), b(3), c({ p: 1 }), d([2]), e({ k: { z: 1 } }), f(), g(), i(), i({ v: 'given' }), j());
+        \\h().then(function (v) { console.log('async', v); });
+        \\var arr = [1, 2, 3].map((x, idx = 0) => x + idx); console.log(arr.join());
+        \\var grp = (1, 2); var cmp = (a) => a; console.log(grp, cmp(5), ((x) => x * 3)(2));
+    , &.{ "1 2 9 6 14 10 3 object dflt given ab", "1,3,5", "2 5 6", "async 40" });
+    try expect_logged(ta,
+        \\var r1 = (...xs) => xs, r2 = (a, ...xs) => a + ':' + xs.join('|'), r3 = (a = 1, ...xs) => xs.length + a;
+        \\var r4 = async (...xs) => xs.length, r5 = ({ k }, ...more) => k + more.length;
+        \\function outer() { var inner = (...xs) => xs.length + ':' + arguments.length; return inner(1, 2, 3); }
+        \\var cap = (...xs) => () => xs.join();
+        \\console.log(JSON.stringify(r1(1, 2)), r2(1, 2, 3), r3(), r3(5, 6), r5({ k: 'k' }, 1, 2), outer('o'), cap(4, 5)(), JSON.stringify(r1()));
+        \\r4(1, 2, 3).then(function (n) { console.log('async', n); });
+        \\[[1, 2], [3]].forEach((...ps) => console.log(ps.length));
+    , &.{ "[1,2] 1:2|3 1 6 k2 3:1 4,5 []", "3", "3", "async 3" });
+    try expect_logged(ta,
+        \\function* g() { yield arguments.length; var f = () => arguments[0]; yield f(); yield [].slice.call(arguments).join(); }
+        \\var it = g(7, 8); console.log(it.next().value, it.next().value, it.next().value);
+        \\async function a() { await null; return arguments.length + ':' + arguments[1]; }
+        \\a(1, 'b').then(function (v) { console.log('async', v); });
+        \\function* rg(...xs) { yield xs.length; } console.log(rg(1, 2, 3).next().value);
+        \\async function ra(x, ...ys) { return x + ys.length; } ra(10, 1, 1).then(function (v) { console.log('rest', v); });
+        \\function plain() { var f = () => arguments; arguments = [9]; return f()[0]; } console.log(plain(1));
+    , &.{ "2 7 7,8", "3", "9", "rest 12", "async 2:b" });
+    // Non-simple parameters: every bound name unique, and no "use strict" body.
+    for ([_][]const u8{ "function f(a = 1) { 'use strict'; }", "function f(a, [a]) {}", "var g = (a = 1) => { 'use strict'; };", "var af = (x, [x]) => 1;", "var r = ({ x }, ...x) => 1;", "var d = ({ a, b: a }) => 1;" }) |src| {
+        var e = try Engine.init(ta);
+        defer e.deinit();
+        try register_std(&e);
+        std.testing.expectError(error.UnexpectedToken, e.run_script(src)) catch |x| {
+            std.debug.print("accepted: {s}\n", .{src});
+            return x;
+        };
+    }
+    try expect_logged(ta,
+        \\function ok(a, b = 1) { 'not strict'; return a + b; } var k = ([p], { q }) => p + q; console.log(ok(1), k([1], { q: 2 }));
+    , &.{"2 3"});
 }

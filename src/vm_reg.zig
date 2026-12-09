@@ -2044,6 +2044,26 @@ pub const VmReg = struct {
         const pc = clo.proto.param_count;
         assert(pc <= clo.proto.chunk.reg_count);
         assert(win + 1 + @as(u32, argc) <= self.locals_top); // the call window stays in-frame
+        // A frame with its own arguments object (an arrow's rest parameter reads it) gets it
+        // in the slot just above the params, which the first resume fills from saved_stack.
+        var initial_stack: []Value = &.{};
+        if (clo.proto.arguments_slot != std.math.maxInt(u32)) {
+            assert(clo.proto.arguments_slot == pc);
+            const obj = value.new_arguments_object(self.heap, self.reg[win + 1 ..][0..argc]) catch |err| {
+                self.reclaim_window(win, 1 + @as(u32, argc));
+                return err;
+            };
+            initial_stack = self.heap.gpa.alloc(Value, 1) catch {
+                gc.drop(self.heap, Value.ref(obj));
+                self.reclaim_window(win, 1 + @as(u32, argc));
+                return error.OutOfMemory;
+            };
+            initial_stack[0] = Value.ref(obj);
+        }
+        errdefer if (initial_stack.len > 0) {
+            gc.drop(self.heap, initial_stack[0]);
+            self.heap.gpa.free(initial_stack);
+        };
         const saved_locals = self.heap.gpa.alloc(Value, pc) catch {
             // Nothing moved yet: drop the callee + args and blank the window.
             self.reclaim_window(win, 1 + @as(u32, argc));
@@ -2071,6 +2091,7 @@ pub const VmReg = struct {
             // The callee stays owned in reg[win]; the unwind drops it once.
             return err;
         };
+        coro.saved_stack = initial_stack; // the coroutine owns the arguments object now
         self.reg[win] = Value.undef; // the coroutine now owns the callee ref (moved out)
         return coro;
     }

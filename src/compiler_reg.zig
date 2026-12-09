@@ -2046,6 +2046,12 @@ const RegCompiler = struct {
             _ = try sub.declare_local(param, false, true);
             _ = try sub.reserve_reg();
         }
+        // A rest parameter reads the arrow's own arguments, kept in a hidden slot after the params.
+        const args_slot = if (arrow.has_rest) blk: {
+            const slot = try sub.declare_local(ast.Expr.Arrow.arrow_args_name, false, true);
+            _ = try sub.reserve_reg();
+            break :blk slot;
+        } else std.math.maxInt(u32);
         try sub.box_params_prologue(@intCast(arrow.params.len)); // box captured params at entry
         switch (arrow.body) {
             .expr => |e| {
@@ -2073,7 +2079,7 @@ const RegCompiler = struct {
         try self.make_closure_for(
             &sub,
             @intCast(arrow.params.len),
-            std.math.maxInt(u32),
+            args_slot,
             false,
             arrow.is_async,
             false,
@@ -2111,7 +2117,7 @@ const RegCompiler = struct {
         };
         try sub.code.ensureTotalCapacityPrecise(self.arena, 16);
         try sub.constants.ensureTotalCapacityPrecise(self.arena, 8);
-        const boxing = try box_pass.analyze_boxed(self.arena, func.params, func.body, null);
+        const boxing = try box_pass.analyze_boxed_fn(self.arena, func.params, func.body);
         sub.param_exprs = func.param_exprs;
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
@@ -2120,7 +2126,7 @@ const RegCompiler = struct {
             _ = try sub.declare_local(param, false, true);
             _ = try sub.reserve_reg();
         }
-        const arguments_slot = if (!is_gen and !func.is_async and
+        const arguments_slot = if (
             !box_pass.names_contain_arguments(func.params) and
             try box_pass.references_arguments_stmts(func.body, 0))
             try sub.declare_local("arguments", false, true)

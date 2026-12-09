@@ -221,6 +221,13 @@ pub const Expr = union(enum) {
         is_async: bool = false,
         param_exprs: bool = false,
         prologue_len: u32 = 0,
+        // A rest parameter: its prologue reads the arrow's own hidden arguments slot
+        // (arrow_args_name), since an arrow's `arguments` is the enclosing function's.
+        has_rest: bool = false,
+
+        /// The hidden binding an arrow with a rest parameter keeps its own arguments in (the
+        /// leading space keeps any script name from reaching it).
+        pub const arrow_args_name = " args";
     };
     pub const Body = union(enum) { expr: *Expr, block: []const Stmt };
     // Any `function` form. A PLAIN function (neither flag) is a named or anonymous
