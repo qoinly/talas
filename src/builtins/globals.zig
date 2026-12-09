@@ -66,15 +66,17 @@ fn hex_value(c: u8) i16 {
 
 // Encode `text` into `out`: keep a byte that is in the unescaped set (plus the reserved set
 // when `full_uri`), else emit "%XY" in uppercase. A byte >= 0x80 is always escaped, which
-// percent-encodes the UTF-8 of the original code point exactly as the spec requires.
+// percent-encodes the UTF-8 of the original code point exactly as the spec requires. A lone
+// surrogate (stored as its WTF-8 ED A0..BF xx) has no UTF-8: false, the URIError.
 fn encode_into(
     out: *std.ArrayList(u8),
     arena: std.mem.Allocator,
     text: []const u8,
     full_uri: bool,
-) std.mem.Allocator.Error!void {
+) std.mem.Allocator.Error!bool {
     assert(out.items.len == 0);
-    for (text) |c| {
+    for (text, 0..) |c, i| {
+        if (c == 0xED and i + 1 < text.len and text[i + 1] >= 0xA0 and text[i + 1] <= 0xBF) return false;
         const keep = is_always_unescaped(c) or (full_uri and is_uri_reserved(c));
         if (keep) {
             try out.append(arena, c);
@@ -85,6 +87,7 @@ fn encode_into(
         }
     }
     assert(out.items.len >= text.len);
+    return true;
 }
 
 // Shared encoder body: ToString(arg 0) via the shared sec.7.1.17 abstract op (so an object
@@ -102,15 +105,20 @@ fn do_encode(ctx: *anyopaque, args: []const Value, full_uri: bool) Value {
     };
     defer gc.drop(host.heap, str); // the owned coercion string; its bytes copy into `out` below
     var out: std.ArrayList(u8) = .empty;
-    encode_into(&out, host.arena, str.as(value.String).bytes, full_uri) catch return Value.undef;
+    const ok = encode_into(&out, host.arena, str.as(value.String).bytes, full_uri) catch return Value.undef;
+    if (!ok) {
+        host.throw_error(.uri_error, "URI malformed");
+        return Value.undef;
+    }
     const s = value.new_string(host.heap, out.items) catch return Value.undef;
     return Value.ref(s);
 }
 
 // Decode `text` into `out`: pass a literal byte through, and for "%XY" decode the byte. When
 // `keep_reserved`, a decoded byte in the reserved set is re-emitted as its original escape so
-// decodeURI does not split a reserved delimiter. A malformed escape returns false (the caller
-// maps that to undefined - the spec's URIError, which a native cannot throw here).
+// decodeURI does not split a reserved delimiter. A byte >= 0x80 must lead a whole UTF-8
+// sequence of escapes (its continuation bytes each a "%XY"), and the code point must be valid:
+// not overlong, no surrogate, at most U+10FFFF. Anything malformed returns false, the URIError.
 fn decode_into(
     out: *std.ArrayList(u8),
     arena: std.mem.Allocator,
@@ -133,7 +141,25 @@ fn decode_into(
         assert(hi >= 0 and hi <= 15);
         assert(lo >= 0 and lo <= 15);
         const b: u8 = @intCast(hi * 16 + lo);
-        if (keep_reserved and b < 0x80 and is_uri_reserved(b)) {
+        if (b >= 0x80) {
+            const n: usize = std.unicode.utf8ByteSequenceLength(b) catch return false;
+            var seq: [4]u8 = undefined;
+            seq[0] = b;
+            var k: usize = 1;
+            while (k < n) : (k += 1) {
+                const at = i + 3 * k;
+                if (at + 3 > text.len or text[at] != '%') return false;
+                const h = hex_value(text[at + 1]);
+                const l = hex_value(text[at + 2]);
+                if (h < 0 or l < 0) return false;
+                seq[k] = @intCast(h * 16 + l); // utf8Decode below rejects a non-continuation byte
+            }
+            _ = std.unicode.utf8Decode(seq[0..n]) catch return false; // overlong, surrogate, range
+            try out.appendSlice(arena, seq[0..n]);
+            i += 3 * n;
+            continue;
+        }
+        if (keep_reserved and is_uri_reserved(b)) {
             try out.appendSlice(arena, text[i .. i + 3]); // keep the escape verbatim
         } else {
             try out.append(arena, b);
@@ -145,7 +171,7 @@ fn decode_into(
 
 // Shared decoder body: ToString(arg 0) via the shared sec.7.1.17 abstract op (an object runs its
 // user toString/valueOf in spec order, a throwing one propagates), decode, mint a String. A
-// malformed escape -> undefined (a URIError in the spec a native cannot throw here).
+// malformed escape or sequence is the URIError.
 fn do_decode(ctx: *anyopaque, args: []const Value, keep_reserved: bool) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const str = abstract_ops.to_string(host, arg_at(args, 0)) catch |e| {
@@ -159,7 +185,10 @@ fn do_decode(ctx: *anyopaque, args: []const Value, keep_reserved: bool) Value {
     var out: std.ArrayList(u8) = .empty;
     const ok = decode_into(&out, host.arena, str.as(value.String).bytes, keep_reserved) catch
         return Value.undef;
-    if (!ok) return Value.undef; // a URIError in the spec; a native cannot throw here
+    if (!ok) {
+        host.throw_error(.uri_error, "URI malformed");
+        return Value.undef;
+    }
     const s = value.new_string(host.heap, out.items) catch return Value.undef;
     return Value.ref(s);
 }
@@ -206,10 +235,10 @@ test "globals: the URI encode/decode battery matches the stack oracle on both ba
         .{ "decodeURI(\"a%20b\")", "a b" }, // space is not reserved: decoded
         // Round-trips through the component pair.
         .{ "decodeURIComponent(encodeURIComponent(\"x y/z?#\"))", "x y/z?#" },
-        // A malformed escape yields undefined here (a URIError in the spec).
-        .{ "String(decodeURIComponent(\"%\"))", "undefined" },
-        .{ "String(decodeURIComponent(\"%zz\"))", "undefined" },
-        .{ "String(decodeURIComponent(\"%2\"))", "undefined" },
+        // A malformed escape is the URIError.
+        .{ "(function () { try { decodeURIComponent(\"%\"); } catch (e) { return e.name; } })()", "URIError" },
+        .{ "(function () { try { decodeURIComponent(\"%zz\"); } catch (e) { return e.name; } })()", "URIError" },
+        .{ "(function () { try { decodeURIComponent(\"%2\"); } catch (e) { return e.name; } })()", "URIError" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }

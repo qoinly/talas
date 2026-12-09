@@ -6586,6 +6586,18 @@ test "a user function has its length and its declared or inferred name, read-onl
     });
 }
 
+test "a malformed URI escape or UTF-8 sequence, and a lone surrogate to encode, is a URIError" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function t(f) { try { return String(f()); } catch (e) { return e.constructor.name; } }
+        \\console.log(t(() => decodeURIComponent('%')), t(() => decodeURIComponent('%zz')), t(() => decodeURIComponent('%E0%A4%A')), t(() => decodeURIComponent('%C0%80')), t(() => decodeURI('%')), t(() => decodeURIComponent('%41%42')), t(() => encodeURIComponent('\uD800')), t(() => decodeURIComponent('%ED%A0%80')), typeof URIError);
+        \\console.log(decodeURIComponent('%E2%82%AC%F0%9F%98%80'), decodeURI('%3B%2F%E2%82%AC'), encodeURIComponent('€'), t(() => decodeURIComponent('%F4%90%80%80')), t(() => decodeURIComponent('%E2%82')), t(() => decodeURIComponent('%E2%82%41')), t(() => decodeURIComponent('%E2x82%AC')));
+    , &.{
+        "URIError URIError URIError URIError URIError AB URIError URIError function",
+        "\u{20ac}\u{1f600} %3B%2F\u{20ac} %E2%82%AC URIError URIError URIError URIError",
+    });
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{

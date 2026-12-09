@@ -198,6 +198,7 @@ pub const Host = struct {
         type_error,
         range_error,
         reference_error,
+        uri_error,
 
         /// The registered global constructor name minting consults.
         pub fn global_name(self: ErrorKind) []const u8 {
@@ -206,6 +207,7 @@ pub const Host = struct {
                 .type_error => "TypeError",
                 .range_error => "RangeError",
                 .reference_error => "ReferenceError",
+                .uri_error => "URIError",
             };
         }
 
@@ -216,6 +218,7 @@ pub const Host = struct {
                 .type_error => "type error",
                 .range_error => "range error",
                 .reference_error => "reference error",
+                .uri_error => "URI malformed",
             };
         }
     };
