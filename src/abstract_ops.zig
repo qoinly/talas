@@ -747,6 +747,7 @@ fn array_index_overflows(key: Value) bool {
 
 fn store_array_index(host: *Host, arr: *value.Array, idx: u32, v: Value) void {
     assert(idx < limits.array_len_max);
+    if (!value.array_index_writable(arr, idx)) return; // sloppy: a frozen element stays
     if (idx >= arr.items.len) {
         value.resize_array(host.heap, arr, idx + 1) catch {
             host.throw_error(.range_error, "array allocation failed");
@@ -877,7 +878,7 @@ fn store_props_keyed(
             return;
         }
         if (sf.flags & value.attr_writable == 0) return;
-    }
+    } else if (!props.extensible) return; // sloppy: no new key on a non-extensible target
     gc.dup(v);
     props.set(host.heap, key_id, v) catch |err| {
         gc.drop(host.heap, v);

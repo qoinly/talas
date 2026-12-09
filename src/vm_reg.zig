@@ -3435,6 +3435,7 @@ pub const VmReg = struct {
                 const arr = obj.as(value.Array);
                 if (self.is_length(ic.atom)) {
                     const n = try self.array_length_value(v);
+                    if (!value.array_length_writable(arr, n)) return; // sloppy: dropped
                     try value.resize_array(self.heap, arr, n);
                     return;
                 }
@@ -3447,6 +3448,9 @@ pub const VmReg = struct {
                                 v,
                             );
                         }
+                        if (sf.flags & value.attr_writable == 0) return; // sloppy: dropped
+                    } else if (!props.extensible) {
+                        return; // sloppy: no new key on a non-extensible array
                     } else if (self.proto_lookup(.array, ic.atom)) |hit| {
                         if (hit.flags & value.attr_accessor != 0) {
                             return self.accessor_set(
@@ -3474,6 +3478,7 @@ pub const VmReg = struct {
                     }
                     if (hit.flags & value.attr_writable == 0) return;
                 }
+                if (arr.integrity != .none) return; // sloppy: no new key on a non-extensible array
                 const props = try value.array_props(self.heap, arr);
                 gc.dup(v);
                 props.set(self.heap, ic.atom, v) catch |e| {

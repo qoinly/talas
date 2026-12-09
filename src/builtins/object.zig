@@ -1911,9 +1911,31 @@ fn object_has_own_static(ctx: *anyopaque, _: Value, args: []const Value) Value {
 /// Object.preventExtensions(o): mark `o` non-extensible so its set_prop add path rejects every
 /// NEW key (existing keys still update), then return o. A non-object passes through unchanged.
 fn object_prevent_extensions(ctx: *anyopaque, _: Value, args: []const Value) Value {
-    _ = ctx;
+    const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len >= 1 and args[0].is(.object)) args[0].as(Object).extensible = false;
+    if (args.len >= 1 and args[0].is(.array)) _ = lock_array(host, args[0].as(value.Array), .no_ext);
     return object_return_self(args);
+}
+
+// Raise an array's integrity level (never lower it), its named keys with it. False (with the
+// error staged) when locking the named keys failed.
+fn lock_array(host: *Host, arr: *value.Array, level: value.Integrity) bool {
+    if (!arr.integrity.at_least(level)) arr.integrity = level;
+    if (arr.props) |props| {
+        props.extensible = false;
+        if (level != .no_ext) {
+            const ok = set_integrity_level(host, props, level == .frozen) catch return false;
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+// TestIntegrityLevel for an array: its own level, and its named keys locked to match.
+fn array_at_level(arr: *const value.Array, level: value.Integrity) bool {
+    if (!arr.integrity.at_least(level)) return false;
+    const props = arr.props orelse return true;
+    return level == .no_ext or all_keys_locked(props, level == .frozen);
 }
 
 /// Object.isExtensible(o): the object's extensible bit. A non-object is not extensible (false),
@@ -1921,7 +1943,7 @@ fn object_prevent_extensions(ctx: *anyopaque, _: Value, args: []const Value) Val
 fn object_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
     const a = common.arg_at(args, 0);
-    if (a.is(.array)) return Value.from_bool(true); // arrays carry no extensible bit here
+    if (a.is(.array)) return Value.from_bool(a.as(value.Array).integrity == .none);
     // A function carries no extensible bit either (preventExtensions cannot mark it), so it reads
     // as extensible - its default state.
     if (a.is(.closure)) return Value.from_bool(true);
@@ -2004,6 +2026,10 @@ fn object_seal(ctx: *anyopaque, _: Value, args: []const Value) Value {
             return Value.undef;
         }
     }
+    if (args.len >= 1 and args[0].is(.array) and !lock_array(host, args[0].as(value.Array), .sealed)) {
+        if (!host.pending_set) host.throw_error(.type_error, "Cannot seal object");
+        return Value.undef;
+    }
     return object_return_self(args);
 }
 
@@ -2018,6 +2044,10 @@ fn object_freeze(ctx: *anyopaque, _: Value, args: []const Value) Value {
             host.throw_error(.type_error, "Cannot freeze object");
             return Value.undef;
         }
+    }
+    if (args.len >= 1 and args[0].is(.array) and !lock_array(host, args[0].as(value.Array), .frozen)) {
+        if (!host.pending_set) host.throw_error(.type_error, "Cannot freeze object");
+        return Value.undef;
     }
     return object_return_self(args);
 }
@@ -2051,7 +2081,7 @@ fn all_keys_locked(o: *const Object, also_non_writable: bool) bool {
 fn object_is_sealed(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
     const a = common.arg_at(args, 0);
-    if (a.is(.array)) return Value.from_bool(false); // an array stays extensible in this model
+    if (a.is(.array)) return Value.from_bool(array_at_level(a.as(value.Array), .sealed));
     if (!a.is(.object)) return Value.from_bool(true);
     const o = a.as(Object);
     return Value.from_bool(!o.extensible and all_keys_locked(o, false));
@@ -2063,7 +2093,7 @@ fn object_is_sealed(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn object_is_frozen(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
     const a = common.arg_at(args, 0);
-    if (a.is(.array)) return Value.from_bool(false); // an array stays extensible in this model
+    if (a.is(.array)) return Value.from_bool(array_at_level(a.as(value.Array), .frozen));
     if (!a.is(.object)) return Value.from_bool(true);
     const o = a.as(Object);
     return Value.from_bool(!o.extensible and all_keys_locked(o, true));

@@ -1837,6 +1837,7 @@ pub const Vm = struct {
                         gc.drop(self.heap, v);
                         return e;
                     };
+                    if (!value.array_length_writable(arr, n)) return self.push(v); // sloppy: dropped
                     value.resize_array(self.heap, arr, n) catch |e| {
                         gc.drop(self.heap, v);
                         return e;
@@ -1856,6 +1857,9 @@ pub const Vm = struct {
                             };
                             return self.push(v);
                         }
+                        if (sf.flags & value.attr_writable == 0) return self.push(v); // sloppy: dropped
+                    } else if (!props.extensible) {
+                        return self.push(v); // sloppy: no new key on a non-extensible array
                     } else if (self.proto_lookup(.array, ic.atom)) |hit| {
                         if (hit.flags & value.attr_accessor != 0) {
                             self.accessor_set(
@@ -1891,6 +1895,7 @@ pub const Vm = struct {
                     }
                     if (hit.flags & value.attr_writable == 0) return self.push(v);
                 }
+                if (arr.integrity != .none) return self.push(v); // sloppy: no new key here
                 const props = value.array_props(self.heap, arr) catch |e| {
                     gc.drop(self.heap, v);
                     return e;

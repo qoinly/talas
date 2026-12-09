@@ -6919,6 +6919,18 @@ test "an array length set to a Symbol or a throwing valueOf throws its one error
     , &.{ "c1 true Cannot convert a Symbol value to a number", "c2 true boom", "c3 7", "c4 TypeError", "after 13 3" });
 }
 
+test "a frozen, sealed or non-extensible array keeps its elements, length and keys, and its mutating methods throw" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function t(f) { try { return String(f()); } catch (e) { return e.name; } }
+        \\var a = Object.freeze([1, 2, 3]);
+        \\a[0] = 9; a[5] = 1; a.length = 1; a.x = 1;
+        \\console.log(a.join(), a.length, a.x, Object.isFrozen(a), t(() => a.push(4)), t(() => a.pop()), t(() => a.sort()), a.join());
+        \\var s = Object.seal([1, 2]); s[0] = 5; s[2] = 3; console.log(s.join(), Object.isSealed(s), t(() => s.push(1)));
+        \\var p = Object.preventExtensions([1]); p[0] = 2; p[1] = 3; console.log(p.join(), Object.isExtensible(p));
+    , &.{ "1,2,3 3 undefined true TypeError TypeError TypeError 1,2,3", "5,2 true TypeError", "2 false" });
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{

@@ -304,6 +304,26 @@ fn arg_to_string(host: *Host, v: Value) ?[]const u8 {
 
 // ---- mutators (push/pop and friends) ----
 
+// A mutating built-in on a non-extensible, sealed or frozen array (when the call would change
+// something): the TypeError the spec's throwing Set/Delete raise. `.add` grows the array, `.remove`
+// shrinks it, `.write` rewrites elements in place; a splice counts as an add.
+const IntegrityOp = enum { add, remove, write };
+fn integrity_allows(host: *Host, arr: *const Array, op: IntegrityOp, changes: bool) bool {
+    if (!changes) return true;
+    const ok = switch (arr.integrity) {
+        .none => true,
+        .no_ext => op != .add,
+        .sealed => op == .write,
+        .frozen => false,
+    };
+    if (!ok) host.throw_error(.type_error, switch (arr.integrity) {
+        .frozen => "Cannot modify a frozen array",
+        .sealed => "Cannot add or remove elements of a sealed array",
+        else => "Cannot add elements to a non-extensible array",
+    });
+    return ok;
+}
+
 fn array_push(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!this.is(.array)) {
@@ -335,6 +355,7 @@ fn array_push(ctx: *anyopaque, this: Value, args: []const Value) Value {
         return Value.undef;
     }
     const arr = this.as(Array);
+    if (!integrity_allows(host, arr, .add, args.len > 0)) return Value.undef;
     const old = arr.items.len;
     if (old + args.len > limits.array_len_max) {
         host.throw_error(.range_error, "array length exceeds the implementation limit");
@@ -393,6 +414,7 @@ fn array_pop(ctx: *anyopaque, this: Value, _: []const Value) Value {
         return Value.undef;
     }
     const arr = this.as(Array);
+    if (!integrity_allows(host, arr, .remove, arr.items.len > 0)) return Value.undef;
     if (arr.items.len == 0) return Value.undef;
     const n = arr.items.len - 1;
     const last = arr.items[n]; // its ref transfers out to the caller
@@ -485,6 +507,7 @@ fn array_shift(ctx: *anyopaque, this: Value, _: []const Value) Value {
         return Value.undef;
     }
     const arr = this.as(Array);
+    if (!integrity_allows(host, arr, .remove, arr.items.len > 0)) return Value.undef;
     const len = arr.items.len;
     if (len == 0) return Value.undef;
     const first = arr.items[0]; // its ref transfers out
@@ -562,6 +585,7 @@ fn array_unshift(ctx: *anyopaque, this: Value, args: []const Value) Value {
         return Value.undef;
     }
     const arr = this.as(Array);
+    if (!integrity_allows(host, arr, .add, args.len > 0)) return Value.undef;
     const len = arr.items.len;
     const n = args.len;
     if (n == 0) return Value.num(@floatFromInt(len));
@@ -591,6 +615,7 @@ fn array_reverse(ctx: *anyopaque, this: Value, _: []const Value) Value {
         return Value.undef;
     }
     const arr = this.as(Array);
+    if (!integrity_allows(host, arr, .write, arr.items.len > 1)) return Value.undef;
     const n = arr.items.len;
     var i: usize = 0;
     while (i < n / 2) : (i += 1) {
@@ -612,6 +637,7 @@ fn array_fill(ctx: *anyopaque, this: Value, args: []const Value) Value {
         return Value.undef;
     }
     const arr = this.as(Array);
+    if (!integrity_allows(host, arr, .write, arr.items.len > 0)) return Value.undef;
     const v = common.arg_at(args, 0);
     // Coerce both indices BEFORE reading length: a user valueOf may re-enter and mutate the array.
     // An ABSENT or explicitly `undefined` end is the spec's `len` (relativeEnd default), NOT
@@ -692,6 +718,7 @@ fn array_splice(ctx: *anyopaque, this: Value, args: []const Value) Value {
         return Value.undef;
     }
     const arr = this.as(Array);
+    if (!integrity_allows(host, arr, .add, args.len > 0)) return Value.undef;
     // Coerce start + deleteCount BEFORE reading length (a user valueOf may re-enter and mutate).
     const sa = splice_args(host, args) orelse return Value.undef;
     const len = arr.items.len;
@@ -1751,6 +1778,7 @@ fn array_copy_within(ctx: *anyopaque, this: Value, args: []const Value) Value {
         return Value.undef;
     }
     const arr = this.as(Array);
+    if (!integrity_allows(host, arr, .write, arr.items.len > 0)) return Value.undef;
     // Coerce all indices BEFORE reading length (a user valueOf may re-enter and mutate the array).
     const have_end = args.len >= 3 and !args[2].is(.undef);
     const to_n = arg_to_integer(host, common.arg_at(args, 0)) orelse return Value.undef;
@@ -1931,6 +1959,7 @@ fn array_sort(ctx: *anyopaque, this: Value, args: []const Value) Value {
         return Value.undef;
     }
     const arr = this.as(Array);
+    if (!integrity_allows(host, arr, .write, arr.items.len > 1)) return Value.undef;
     const len = arr.items.len;
     host.charge_work(@as(u64, len) * limits.native_work_per_element);
     if (len <= 1) {
