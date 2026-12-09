@@ -68,13 +68,15 @@ fn index_of(arr: *const Array, key: Value) ?usize {
     return null;
 }
 
-// Append `v` (dup'd into its new slot) to `arr`, growing the gpa-owned backing store by one. The
-// items are not GC-charged (new_array bills only the cell), so the realloc must not account.
+// Append `v` (dup'd into its new slot) to `arr`, growing the gpa-owned backing store by one (the
+// growth is charged to the heap's byte total, admitted against its budget first).
 fn arr_push(heap: *gc.Heap, arr: *Array, v: Value) gc.Error!void {
     const old = arr.items.len;
     if (old + 1 > limits.array_len_max) return error.OutOfMemory;
+    try value.admit_items(heap, arr, old + 1);
     const grown = try heap.gpa.realloc(arr.items, old + 1);
     arr.items = grown;
+    value.recharge_items(heap, arr);
     gc.dup(v); // the new slot owns its own ref
     grown[old] = v;
 }
@@ -91,6 +93,7 @@ fn arr_remove(heap: *gc.Heap, arr: *Array, i: usize) void {
         arr.items = shrunk
     else |_|
         arr.items[len - 1] = Value.undef;
+    value.recharge_items(heap, arr);
 }
 
 // WeakSet.prototype.add(value): a non-object value is the invariant violation (TypeError);

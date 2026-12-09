@@ -2,7 +2,8 @@
 //! Darwin asks pthread_get_stackaddr_np/pthread_get_stacksize_np (libSystem is always linked),
 //! Windows GetCurrentThreadStackLimits, Linux and Android pthread_getattr_np when libc is linked
 //! (as an embedder like dover links it); anywhere else the bound is unknown and the caller falls
-//! back to a fixed depth below its entry.
+//! back to a fixed depth below its entry. A fiber or other host-made stack is not the thread's:
+//! its host passes its bounds itself (Engine.set_stack_bounds).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -26,7 +27,14 @@ fn query() ?usize {
     if (comptime os.isDarwin()) {
         const self = std.c.pthread_self();
         const top = @intFromPtr(pthread_get_stackaddr_np(self));
-        const size = pthread_get_stacksize_np(self);
+        var size = pthread_get_stacksize_np(self);
+        // The main thread's reported size can exceed what it may really use (it is the
+        // RLIMIT_STACK ceiling that holds; an iOS app's main thread has 1 MiB): take the smaller.
+        if (pthread_main_np() != 0) {
+            if (std.posix.getrlimit(.STACK)) |rl| {
+                if (rl.cur != std.posix.RLIM.INFINITY and rl.cur < size) size = @intCast(rl.cur);
+            } else |_| {}
+        }
         if (top == 0 or size == 0 or size > top) return null;
         return top - size;
     } else if (comptime os == .windows) {
@@ -50,6 +58,7 @@ fn query() ?usize {
 
 extern "c" fn pthread_get_stackaddr_np(thread: std.c.pthread_t) ?*anyopaque;
 extern "c" fn pthread_get_stacksize_np(thread: std.c.pthread_t) usize;
+extern "c" fn pthread_main_np() c_int;
 extern "c" fn pthread_getattr_np(thread: std.c.pthread_t, attr: *std.c.pthread_attr_t) c_int;
 extern "c" fn pthread_attr_getstack(attr: *const std.c.pthread_attr_t, addr: *?*anyopaque, size: *usize) c_int;
 extern "kernel32" fn GetCurrentThreadStackLimits(low: *usize, high: *usize) callconv(.winapi) void;
@@ -57,4 +66,19 @@ extern "kernel32" fn GetCurrentThreadStackLimits(low: *usize, high: *usize) call
 test "the stack bound, when known, lies below the current frame" {
     const low = thread_stack_low() orelse return;
     try std.testing.expect(low < @frameAddress());
+}
+
+test "on a spawned thread the bound is that thread's own stack" {
+    const T = struct {
+        fn run(low: *?usize, here: *usize) void {
+            low.* = thread_stack_low();
+            here.* = @frameAddress();
+        }
+    };
+    var low: ?usize = null;
+    var here: usize = 0;
+    const t = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, T.run, .{ &low, &here });
+    t.join();
+    const l = low orelse return; // unknown here (no libc on Linux): the caller's fallback holds
+    try std.testing.expect(l < here and here - l <= 2 << 20);
 }

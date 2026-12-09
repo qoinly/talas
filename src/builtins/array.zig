@@ -340,10 +340,10 @@ fn array_push(ctx: *anyopaque, this: Value, args: []const Value) Value {
         host.throw_error(.range_error, "array length exceeds the implementation limit");
         return Value.undef;
     }
-    // Array items are not GC-charged (new_array/free_cell bill only the cell), so the
-    // realloc must not account either.
+    value.admit_items(host.heap, arr, old + args.len) catch return Value.undef;
     const grown = host.heap.gpa.realloc(arr.items, old + args.len) catch return Value.undef;
     arr.items = grown;
+    value.recharge_items(host.heap, arr);
     for (args, 0..) |a, i| {
         gc.dup(a); // the array's new slot owns its own ref
         grown[old + i] = a;
@@ -401,6 +401,7 @@ fn array_pop(ctx: *anyopaque, this: Value, _: []const Value) Value {
     // allocator declines - which std allocators never do for a shrink - the array keeps
     // its length with a trailing undef, which is memory-safe (the popped ref is out).
     if (host.heap.gpa.realloc(arr.items, n)) |shrunk| arr.items = shrunk else |_| {}
+    value.recharge_items(host.heap, arr);
     return last;
 }
 
@@ -494,6 +495,7 @@ fn array_shift(ctx: *anyopaque, this: Value, _: []const Value) Value {
         arr.items = shrunk
     else |_|
         arr.items[len - 1] = Value.undef;
+    value.recharge_items(host.heap, arr);
     return first;
 }
 
@@ -567,8 +569,10 @@ fn array_unshift(ctx: *anyopaque, this: Value, args: []const Value) Value {
         host.throw_error(.range_error, "array length exceeds the implementation limit");
         return Value.undef;
     }
+    value.admit_items(host.heap, arr, len + n) catch return Value.undef;
     const grown = host.heap.gpa.realloc(arr.items, len + n) catch return Value.undef;
     arr.items = grown;
+    value.recharge_items(host.heap, arr);
     // dst (n..n+len) overlaps src (0..len) with dst > src: copy high-to-low.
     std.mem.copyBackwards(Value, grown[n .. n + len], grown[0..len]);
     for (args, 0..) |a, i| {
@@ -698,6 +702,9 @@ fn array_splice(ctx: *anyopaque, this: Value, args: []const Value) Value {
         host.throw_error(.range_error, "array length exceeds the implementation limit");
         return Value.undef;
     }
+    // The removed elements make a new array, and the array may grow: both must fit the budget.
+    host.heap.admit(@as(u64, span.count) * @sizeOf(Value)) catch return Value.undef;
+    value.admit_items(host.heap, arr, new_len) catch return Value.undef;
     const removed = host.heap.gpa.alloc(Value, span.count) catch return Value.undef;
     for (0..span.count) |j| removed[j] = arr.items[span.start + j]; // refs transfer to `removed`
     const buf = host.heap.gpa.alloc(Value, new_len) catch {
@@ -722,6 +729,7 @@ fn array_splice(ctx: *anyopaque, this: Value, args: []const Value) Value {
     assert(idx == new_len);
     host.heap.gpa.free(arr.items); // every element ref already transferred out; free the old store
     arr.items = buf;
+    value.recharge_items(host.heap, arr);
     return array_of(host.heap, removed);
 }
 
@@ -1914,6 +1922,7 @@ fn array_sort(ctx: *anyopaque, this: Value, args: []const Value) Value {
     for (cur) |v| gc.drop(host.heap, v);
     host.heap.gpa.free(cur);
     arr.items = buf; // the snapshot's owned refs transfer into the array
+    value.recharge_items(host.heap, arr);
     gc.dup(this);
     return this;
 }

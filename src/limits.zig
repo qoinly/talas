@@ -28,10 +28,10 @@ pub const string_bytes_max: usize = 64 << 20;
 /// RangeError. A host may change it (Engine.set_json_text_bytes_max).
 pub const json_text_bytes_max: usize = 16 << 20;
 
-/// The most bytes an engine's heap allocator holds live at once, by default: everything the heap
-/// allocates (strings, arrays, objects, closures, collections, its durable tables) counts. An
-/// allocation past it is refused and the script sees a catchable RangeError, so many strings each
-/// under string_bytes_max cannot together grow the process without bound. A host may change it
+/// The most bytes an engine's heap holds at once, by default: its objects, strings and their
+/// payloads, object slots, array elements and buffers count. An allocation past it is refused
+/// and the script sees a catchable RangeError, so many strings each under string_bytes_max
+/// cannot together grow the process without bound. A host may change it
 /// (Engine.set_heap_bytes_max).
 pub const heap_bytes_max: u64 = 256 << 20;
 

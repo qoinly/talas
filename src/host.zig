@@ -253,12 +253,9 @@ pub const Host = struct {
     pub fn make_error(self: *Host, kind: ErrorKind, msg: []const u8) ?Value {
         // The error is built even at the heap budget (within its grace): it is often the report
         // of that very budget.
-        const budget = self.heap.budget;
-        const was = if (budget) |b| b.grace else false;
-        if (budget) |b| b.grace = true;
-        defer if (budget) |b| {
-            b.grace = was;
-        };
+        const was = self.heap.budget_grace;
+        self.heap.budget_grace = true;
+        defer self.heap.budget_grace = was;
         const ctor = self.globals.get(kind.global_name()) orelse return null;
         if (!ctor.is(.object)) return null;
         const handler = value.object_call_handler(ctor.as(Object), &self.heap.atoms) orelse
@@ -532,13 +529,13 @@ pub const Host = struct {
 // ---- the built-in registration surface ----
 // A built-in registrar takes only the narrow pieces it needs - the global registry and the
 // GC heap - never the whole Engine, so a built-in file never imports engine.zig (the engine
-// imports the built-ins, so the reverse edge would be an import cycle). heap.persist is the
+// imports the built-ins, so the reverse edge would be an import cycle). heap.gpa is the
 // engine's persistent allocator, which owns the duped global name.
 
 /// Bind `name` to `v` in the global registry (the value's ref transfers in; a prior binding
 /// is dropped, and `v` is dropped on the allocation-failure path).
 pub fn define_global(globals: *Globals, heap: *gc.Heap, name: []const u8, v: Value) !void {
-    try globals.set(heap.persist, heap, name, v);
+    try globals.set(heap.gpa, heap, name, v);
 }
 
 /// Bind `name` to a native-function global.

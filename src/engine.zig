@@ -100,6 +100,9 @@ pub const Engine = struct {
     // What a caught throw costs in fuel (see set_catch_fuel).
     catch_fuel: u64 = limits.fuel_per_throw,
     catch_frame_fuel: u64 = limits.fuel_per_unwound_frame,
+    // The host's own bounds of the stack the engine runs on (a fiber or custom stack the OS
+    // cannot report): [low, high). Null: the thread's, from the OS.
+    stack_bounds: ?[2]usize = null,
     /// What went wrong in the last failed run, call or job, or null. LIFETIME: the bytes are a
     /// static string or live in the run scratch arena, which is reset only when the next run
     /// starts (run, run_script, run_register, run_module*, call) - and that start also sets
@@ -141,18 +144,12 @@ pub const Engine = struct {
         const scratch = try base.alloc(u8, limits.arena_bytes);
         errdefer base.free(scratch);
         assert(scratch.len == limits.arena_bytes);
-        // The heap allocates through the byte budget (a stable address: the Engine moves).
-        const budget = try base.create(gc.Budget);
-        errdefer base.destroy(budget);
-        budget.* = .{ .child = base };
-        var engine = Engine{
+        const engine = Engine{
             .base = base,
             .scratch = scratch,
             .fba = std.heap.FixedBufferAllocator.init(scratch),
-            .heap = gc.Heap.init(budget.allocator()),
+            .heap = gc.Heap.init(base),
         };
-        engine.heap.budget = budget;
-        engine.heap.persist = base;
         // A fresh engine builds NO host globals: every host global (console, Math, ...)
         // is opt-in via a registrar, so the base GC heap is empty and a sandboxed host
         // exposes only what it chooses.
@@ -184,11 +181,7 @@ pub const Engine = struct {
         // unreachable cycle (e.g. an async coroutine suspended on a promise it
         // transitively keeps alive) that refcounting alone cannot free.
         gc.collect(&self.heap);
-        const budget = self.heap.budget.?;
         self.heap.deinit();
-        // Everything the heap allocated went back through its budget.
-        assert(budget.live == 0);
-        self.base.destroy(budget);
 
         for (self.console.items) |line| self.base.free(line);
         self.console.deinit(self.base);
@@ -1591,12 +1584,22 @@ pub const Engine = struct {
         self.catch_frame_fuel = per_frame;
     }
 
+    /// The bounds [low, high) of the stack the engine runs on, for a host that runs it on a stack
+    /// the OS cannot report (a fiber, a custom-allocated stack): native recursion stops
+    /// limits.native_stack_reserve_bytes above `low`. A run entered outside them falls back to the
+    /// thread's bounds. Pass null to drop them.
+    pub fn set_stack_bounds(self: *Engine, bounds: ?[2]usize) void {
+        if (bounds) |b| assert(b[0] < b[1]);
+        self.stack_bounds = bounds;
+    }
+
     // The lowest frame address a run entered at `entry` lets native recursion reach: the
     // thread stack's low end plus the reserve, no deeper than the host's cap below the entry.
     // Where that end is unknown the host's cap alone bounds it, or else the fallback depth.
     fn stack_floor(self: *const Engine, entry: usize) usize {
         const below = self.native_stack_bytes_max orelse limits.native_stack_fallback_bytes;
-        const low = stack_bounds.thread_stack_low() orelse return entry -| below;
+        const host_low: ?usize = if (self.stack_bounds) |b| (if (entry >= b[0] and entry < b[1]) b[0] else null) else null;
+        const low = host_low orelse stack_bounds.thread_stack_low() orelse return entry -| below;
         const real = low +| limits.native_stack_reserve_bytes;
         const cap = if (self.native_stack_bytes_max) |n| entry -| n else 0;
         return @max(real, cap);
@@ -1619,17 +1622,17 @@ pub const Engine = struct {
     /// The most bytes the heap holds live at once (everything allocated through it counts); an
     /// allocation past it is a catchable RangeError. Default limits.heap_bytes_max (256 MiB).
     pub fn set_heap_bytes_max(self: *Engine, n: u64) void {
-        self.heap.budget.?.max = n;
+        self.heap.bytes_max = n;
     }
 
-    /// The live bytes the heap holds now (what set_heap_bytes_max bounds).
+    /// The bytes the heap holds now (what set_heap_bytes_max bounds).
     pub fn heap_bytes_live(self: *const Engine) u64 {
-        return self.heap.budget.?.live;
+        return self.heap.bytes_allocated;
     }
 
-    /// The most bytes the heap has held live at once since the engine started.
+    /// The most bytes the heap has held at once since the engine started.
     pub fn heap_bytes_peak(self: *const Engine) u64 {
-        return self.heap.budget.?.peak;
+        return self.heap.bytes_allocated_peak;
     }
 
     /// The longest text JSON.stringify writes (bytes); past it the call throws a RangeError.
@@ -9159,12 +9162,12 @@ test "the heap's byte budget bounds the total of many strings each under the len
     }
     var d = try Engine.init(ta);
     defer d.deinit();
-    try std.testing.expectEqual(limits.heap_bytes_max, d.heap.budget.?.max);
+    try std.testing.expectEqual(limits.heap_bytes_max, d.heap.bytes_max);
     // A refusal mark nobody took (and the grace it granted) does not reach the next job.
     try register_std(&d);
     try d.run_script("Promise.resolve().then(function () { console.log([1, 2].join('-')); });");
     d.heap.string_refused = true;
-    d.heap.budget.?.refused = true;
+    d.heap.budget_refused = true;
     try d.run_pending_jobs();
     try std.testing.expectEqualStrings("1-2", d.console.items[0]);
 }
@@ -9207,4 +9210,57 @@ test "getters, setters and valueOf the VM runs re-entrantly meet the native stac
             }
         }
     }.run);
+}
+
+test "at the heap budget, cycles still collect and a refused concatenation is a catchable RangeError on both backends" {
+    const ta = std.testing.allocator;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            e.set_heap_bytes_max(16 << 20);
+            const run = struct {
+                fn f(en: *Engine, src: []const u8) !void {
+                    return if (reg) en.run_register(src) else en.run_script(src);
+                }
+            }.f;
+            // Cyclic garbage up to the budget: refcounting cannot free it, the collector must.
+            try run(&e, "try { for (var i = 0; ; i++) { var a = { s: 'x' + i }, b = { a: a }; a.b = b; } } catch (e) { console.log(e instanceof RangeError); }");
+            try std.testing.expectEqualStrings("true", e.console.items[0]);
+            e.collect();
+            try std.testing.expect(e.heap_bytes_live() < (4 << 20));
+            // A concatenation the budget refuses mid-loop is catchable, on the register VM too.
+            try run(&e, "var keep = []; try { for (var n = 0; ; n++) keep.push('y'.repeat(500) + n); } catch (e) { console.log(e instanceof RangeError, keep.length > 1000); } keep = null; console.log('on');");
+            try std.testing.expectEqualStrings("true true", e.console.items[0]);
+            try std.testing.expectEqualStrings("on", e.console.items[1]);
+        }
+    }
+}
+
+test "a host's own stack bounds (a fiber's) set where native recursion stops" {
+    const ta = std.testing.allocator;
+    const src =
+        \\var d = 0; function rec(n) { d = n; return [1].map(function () { return rec(n + 1); })[0]; }
+        \\try { rec(0); console.log('no'); } catch (e) { console.log(e instanceof RangeError, d); }
+    ;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var depths: [2]u32 = undefined;
+            for (0..2) |k| {
+                var e = try Engine.init(ta);
+                defer e.deinit();
+                try register_std(&e);
+                // Tight bounds around this frame: the run enters inside them, and the reserve
+                // leaves at most ~72 KiB for native recursion.
+                const here = @frameAddress();
+                if (k == 0) e.set_stack_bounds(.{ here - (200 << 10), here + (1 << 20) });
+                if (reg) try e.run_register(src) else try e.run_script(src);
+                const line = e.console.items[0];
+                try std.testing.expect(std.mem.startsWith(u8, line, "true "));
+                depths[k] = try std.fmt.parseInt(u32, line[5..], 10);
+            }
+            try std.testing.expect(depths[0] < depths[1]);
+        }
+    }
 }

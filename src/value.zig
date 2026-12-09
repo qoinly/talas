@@ -524,6 +524,10 @@ pub const Object = struct {
         // Fill reserved presize capacity in place; otherwise grow by one slot. The
         // reserved slot holds undef (a no-GC immediate), so it needs no drop.
         if (self.slots.len <= n) {
+            heap.admit(@sizeOf(Value)) catch |e| {
+                gc.drop(heap, Value.ref(child));
+                return e;
+            };
             const new_slots = heap.gpa.realloc(self.slots, n + 1) catch |e| {
                 gc.drop(heap, Value.ref(child));
                 return e;
@@ -620,7 +624,30 @@ pub const Array = struct {
     header: gc.GCHeader align(header_align),
     items: []Value = &.{},
     props: ?*Object = null,
+    // The element slots charged to the heap's byte total (recharge_items keeps it at
+    // items.len; freeing the array releases exactly this many).
+    charged: u32 = 0,
 };
+
+/// Before `arr` grows to `new_len` elements: whether the heap budget admits the growth.
+pub fn admit_items(heap: *gc.Heap, arr: *const Array, new_len: usize) gc.Error!void {
+    if (new_len <= arr.charged) return;
+    try heap.admit(@as(u64, new_len - arr.charged) * @sizeOf(Value));
+}
+
+/// After `arr.items` changed length: settle the heap's byte total to it, so the heap budget sees
+/// array elements (growth was admitted first, admit_items).
+pub fn recharge_items(heap: *gc.Heap, arr: *Array) void {
+    const now: u32 = @intCast(arr.items.len);
+    if (now > arr.charged) {
+        heap.account_alloc(@as(u64, now - arr.charged) * @sizeOf(Value));
+    } else {
+        const less = @as(u64, arr.charged - now) * @sizeOf(Value);
+        assert(heap.bytes_allocated >= less);
+        heap.bytes_allocated -= less;
+    }
+    arr.charged = now;
+}
 
 pub const ByteBuffer = struct {
     header: gc.GCHeader align(header_align),
@@ -818,6 +845,7 @@ pub fn new_object_sized(heap: *gc.Heap, n: u32) gc.Error!*Object {
     const obj = try new_object(heap);
     if (n == 0) return obj;
     errdefer gc.drop(heap, Value.ref(obj));
+    try heap.admit(@as(u64, n) * @sizeOf(Value));
     const slots = try heap.gpa.alloc(Value, n);
     @memset(slots, Value.undef); // reserved slots are a no-GC immediate until a key fills them
     heap.account_alloc(@as(u64, n) * @sizeOf(Value));
@@ -829,6 +857,14 @@ pub fn new_array(heap: *gc.Heap, items: []Value) gc.Error!*Array {
     const arr = try heap.create(Array, .array);
     arr.items = items;
     arr.props = null;
+    arr.charged = 0;
+    admit_items(heap, arr, items.len) catch |err| {
+        // The caller still owns `items` on failure: give them back before freeing the cell.
+        arr.items = &.{};
+        gc.drop(heap, Value.ref(arr));
+        return err;
+    };
+    recharge_items(heap, arr);
     assert(arr.header.ref_count == 1);
     return arr;
 }
@@ -849,11 +885,14 @@ pub fn resize_array(heap: *gc.Heap, arr: *Array, new_len: usize) gc.Error!void {
             slot.* = Value.undef;
         }
         if (heap.gpa.realloc(arr.items, new_len)) |shrunk| arr.items = shrunk else |_| {}
+        recharge_items(heap, arr);
         return;
     }
+    try admit_items(heap, arr, new_len);
     const grown = try heap.gpa.realloc(arr.items, new_len);
     @memset(grown[old_len..new_len], Value.undef);
     arr.items = grown;
+    recharge_items(heap, arr);
 }
 
 fn object_set_dup(heap: *gc.Heap, obj: *Object, key: u32, v: Value, flags: u8) gc.Error!void {
@@ -951,6 +990,7 @@ pub fn clone_enumerable(heap: *gc.Heap, src: *const Object) gc.Error!*Object {
 /// freed afterwards; the String keeps its own gpa-owned copy.
 pub fn new_string(heap: *gc.Heap, bytes: []const u8) gc.Error!*String {
     if (bytes.len > heap.string_bytes_max) return refuse_string(heap);
+    try heap.admit(bytes.len + @sizeOf(String));
     const owned = try heap.gpa.dupe(u8, bytes);
     errdefer heap.gpa.free(owned);
     const s = try heap.create(String, .string);
@@ -966,6 +1006,7 @@ pub fn new_string(heap: *gc.Heap, bytes: []const u8) gc.Error!*String {
 /// of the joined text). A result longer than heap.string_bytes_max is refused like new_string.
 pub fn new_string_concat(heap: *gc.Heap, a: []const u8, b: []const u8) gc.Error!*String {
     if (a.len + b.len > heap.string_bytes_max) return refuse_string(heap);
+    try heap.admit(a.len + b.len + @sizeOf(String));
     const owned = try heap.gpa.alloc(u8, a.len + b.len);
     errdefer heap.gpa.free(owned);
     @memcpy(owned[0..a.len], a);
@@ -985,6 +1026,10 @@ pub fn new_string_adopt(heap: *gc.Heap, owned: []u8) gc.Error!*String {
         heap.gpa.free(owned);
         return refuse_string(heap);
     }
+    heap.admit(owned.len + @sizeOf(String)) catch |err| {
+        heap.gpa.free(owned);
+        return err;
+    };
     const s = heap.create(String, .string) catch |err| {
         heap.gpa.free(owned);
         return err;
@@ -1018,6 +1063,7 @@ pub fn new_symbol(heap: *gc.Heap, desc: ?[]const u8) gc.Error!*Symbol {
 /// A compact mutable byte buffer used by ArrayBuffer. The payload is charged like String bytes,
 /// but stores raw u8 values so byte-addressed APIs do not allocate one Value per byte.
 pub fn new_byte_buffer(heap: *gc.Heap, len: usize) gc.Error!*ByteBuffer {
+    try heap.admit(len + @sizeOf(ByteBuffer));
     const bytes = try heap.gpa.alloc(u8, len);
     errdefer heap.gpa.free(bytes);
     @memset(bytes, 0);
@@ -1215,6 +1261,11 @@ pub fn pooled_string(heap: *gc.Heap, bytes: []const u8) gc.Error!?*String {
         return s;
     }
     if (heap.string_pool.count() >= limits.string_pool_max) return null;
+    // A source literal is pooled even at the heap budget (within its grace): the pool is bounded
+    // by the program's text, and a catch handler at the budget must still be able to run.
+    const was = heap.budget_grace;
+    heap.budget_grace = true;
+    defer heap.budget_grace = was;
     const s = try new_string(heap, bytes); // ref_count 1 = the pool's ref
     // Key on the String's own bytes (no extra copy). On a put OOM the pool must hold no
     // half-inserted ref, so free this one and report uncached (the caller builds its own).
@@ -1712,6 +1763,10 @@ pub fn define(heap: *gc.Heap, obj: *Object, key: u32, v: Value, flags: u8) gc.Er
     if (n >= limits.property_count_max) return error.PropertyCountExceeded;
     const child = try get_or_create_child(heap, obj.shape, key, flags);
     if (obj.slots.len <= n) {
+        heap.admit(@sizeOf(Value)) catch |e| {
+            gc.drop(heap, Value.ref(child));
+            return e;
+        };
         const new_slots = heap.gpa.realloc(obj.slots, n + 1) catch |e| {
             gc.drop(heap, Value.ref(child));
             return e;
@@ -2561,4 +2616,36 @@ test "object set changes an accessor property back to data flags" {
     gc.drop(&heap, Value.ref(o));
     gc.collect_cycles(&heap);
     try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
+}
+
+test "the heap budget refuses each charged allocation before it is made" {
+    var heap = gc.Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const big_bytes: [100]u8 = @splat('x');
+    const big: []const u8 = &big_bytes;
+    heap.bytes_max = 64;
+    // A string payload, a concatenation and an adopted buffer past the budget.
+    try std.testing.expectError(error.OutOfMemory, new_string(&heap, big));
+    try std.testing.expect(heap.take_refusal() != null);
+    try std.testing.expectError(error.OutOfMemory, new_string_concat(&heap, big[0..40], big[0..40]));
+    try std.testing.expect(heap.take_refusal() != null);
+    const owned = try heap.gpa.dupe(u8, big);
+    try std.testing.expectError(error.OutOfMemory, new_string_adopt(&heap, owned));
+    try std.testing.expect(heap.take_refusal() != null);
+    // A bare cell.
+    heap.bytes_max = 0;
+    try std.testing.expectError(error.OutOfMemory, new_object(&heap));
+    try std.testing.expect(heap.take_refusal() != null);
+    // Array growth, and the array's elements counted and released.
+    heap.bytes_max = 1 << 20;
+    const arr = try new_array(&heap, &.{});
+    defer gc.drop(&heap, Value.ref(arr));
+    try resize_array(&heap, arr, 4);
+    try std.testing.expectEqual(@as(u32, 4), arr.charged);
+    heap.bytes_max = heap.bytes_allocated;
+    try std.testing.expectError(error.OutOfMemory, resize_array(&heap, arr, 8));
+    try std.testing.expect(heap.take_refusal() != null);
+    try resize_array(&heap, arr, 1);
+    try std.testing.expectEqual(@as(u32, 1), arr.charged);
+    try std.testing.expect(heap.take_refusal() == null);
 }
