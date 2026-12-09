@@ -1924,11 +1924,15 @@ const RegCompiler = struct {
             break :blk r;
         } else null;
         const cur = try self.reserve_reg();
+        // The read and the write each get their own cache site: a site a read warmed would let
+        // the write's cached fast path skip the writability check (a frozen `o.v++` must not
+        // write).
         const site: u32 = if (k == null) try self.add_prop_site(u.name) else 0;
+        const set_site: u32 = if (k == null) try self.add_prop_site(u.name) else 0;
         if (k) |kr| try self.emit(.r_get_index, cur, o, kr) else try self.emit(.r_get_prop, cur, o, site);
         const t = try self.reserve_reg();
         try self.emit_step(cur, t, delta, if (u.prefix) null else dst);
-        if (k) |kr| try self.emit(.r_set_index, o, kr, cur) else try self.emit(.r_set_prop, o, cur, site);
+        if (k) |kr| try self.emit(.r_set_index, o, kr, cur) else try self.emit(.r_set_prop, o, cur, set_site);
         if (u.prefix) try self.emit(.r_mov, dst, cur, 0);
         self.free_to(save);
     }

@@ -2532,7 +2532,11 @@ const Compiler = struct {
         if (t_key) |t| try self.emit(.store_local, t);
         const t_obj = try self.update_temp(" upd.obj");
         try self.emit(.store_local, t_obj);
+        // The read and the write each get their own cache site: a site a read warmed would let
+        // the write's cached fast path skip the writability check (a frozen `o.v++` must not
+        // write).
         const site: u32 = if (u.key == null) try self.add_prop_site(u.name) else 0;
+        const set_site: u32 = if (u.key == null) try self.add_prop_site(u.name) else 0;
         try self.emit(.load_local, t_obj);
         if (t_key) |t| {
             try self.emit(.load_local, t);
@@ -2547,7 +2551,7 @@ const Compiler = struct {
         try self.emit(.load_local, t_old);
         try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
         try self.emit(.sub, 0);
-        if (t_key != null) try self.emit(.set_index, 0) else try self.emit(.set_prop, site);
+        if (t_key != null) try self.emit(.set_index, 0) else try self.emit(.set_prop, set_site);
         if (!u.prefix) {
             try self.emit(.pop, 0);
             try self.emit(.load_local, t_old);

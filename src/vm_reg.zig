@@ -3509,6 +3509,16 @@ pub const VmReg = struct {
                     return;
                 }
             }
+            // A primitive's property write (sloppy) lands on a throwaway wrapper: an inherited
+            // setter runs with the primitive as this, anything else is dropped. null and
+            // undefined have no wrapper: the TypeError.
+            if (is_wrappable(obj)) {
+                if (self.proto_lookup(obj.kind(), ic.atom)) |hit| {
+                    if (hit.flags & value.attr_accessor != 0)
+                        return self.accessor_set(hit.holder.slots[hit.slot].as(value.Accessor), obj, v);
+                }
+                return;
+            }
             self.err_message = std.fmt.allocPrint(
                 self.arena,
                 "cannot set '{s}' of {s}",
@@ -3573,6 +3583,14 @@ pub const VmReg = struct {
 // both via ToNumber and orders numerically; a NaN operand yields null, which reads as false
 // (matching the stack VM's exec_compare).
 const Cmp = enum { lt, gt, le, ge };
+
+// A primitive a property write wraps (sloppy ToObject): a string, number, boolean or symbol.
+fn is_wrappable(v: Value) bool {
+    return switch (v.kind()) {
+        .string, .number, .boolean, .symbol => true,
+        else => false,
+    };
+}
 
 // Increment a borrowed value's refcount and hand it back as an owned reference - the
 // borrow-result helper for the IC reads (R4): the source slot keeps its ref, the returned

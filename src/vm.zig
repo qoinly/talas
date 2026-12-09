@@ -1944,6 +1944,24 @@ pub const Vm = struct {
                     return self.push(v);
                 }
             }
+            // A primitive's property write (sloppy) lands on a throwaway wrapper: an inherited
+            // setter runs with the primitive as this, anything else is dropped. null and
+            // undefined have no wrapper: the TypeError.
+            switch (obj.kind()) {
+                .string, .number, .boolean, .symbol => {
+                    if (self.proto_lookup(obj.kind(), ic.atom)) |hit| {
+                        if (hit.flags & value.attr_accessor != 0) {
+                            const acc = hit.holder.slots[hit.slot].as(value.Accessor);
+                            self.accessor_set(acc, obj, v) catch |e| {
+                                gc.drop(self.heap, v);
+                                return e;
+                            };
+                        }
+                    }
+                    return self.push(v);
+                },
+                else => {},
+            }
             gc.drop(self.heap, v);
             self.err_message = std.fmt.allocPrint(
                 self.arena,

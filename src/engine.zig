@@ -2582,10 +2582,12 @@ test "engine: object literals, property read, and property write" {
     // Sibling objects share a shape but keep independent slots.
     try engine.run("var a = {x: 1}; var b = {x: 2}; b.x = 7; a.x + b.x;");
     try std.testing.expectEqual(@as(f64, 8), engine.completion().as_number());
-    // A missing property reads undefined; setting on a non-object is a TypeError.
+    // A missing property reads undefined; setting on a primitive is dropped (sloppy), on
+    // null a TypeError.
     try engine.run("({a: 1}).z;");
     try std.testing.expect(engine.completion().is(.undef));
-    try std.testing.expectError(error.TypeError, engine.run("var n = 3; n.x = 1;"));
+    try engine.run("var n = 3; n.x = 1;");
+    try std.testing.expectError(error.TypeError, engine.run("var u = null; u.x = 1;"));
 }
 
 test "engine: the property inline cache warms, hits, and re-resolves across shapes" {
@@ -5630,10 +5632,10 @@ test "exceptions: engine semantic faults and native throws are catchable JS Erro
         "var r=false; try { ({}) instanceof 5 } catch(e){ r = e instanceof TypeError } r",
         t,
     );
-    // a set on a primitive receiver is a catchable TypeError
+    // a set on a null receiver is a catchable TypeError
     try expect_dual_throws(
         ta,
-        "var r=false; try { var n=5; n.p=1 } catch(e){ r = e instanceof TypeError } r",
+        "var r=false; try { var n=null; n.p=1 } catch(e){ r = e instanceof TypeError } r",
         t,
     );
     // a native that throws via the host channel is caught with the right class
@@ -6674,6 +6676,21 @@ test "a rest parameter may be a pattern, and await or yield in an async or gener
         defer e.deinit();
         try std.testing.expectError(error.UnexpectedToken, e.run(src));
     }
+}
+
+test "++ and -- respect a frozen or non-writable property, and a sloppy write to a primitive's property is dropped" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var fz = Object.freeze({ f: 1 }); var r1 = fz.f++; var r2 = ++fz.f; fz.f += 5; console.log(fz.f, r1, r2);
+        \\var ro = {}; Object.defineProperty(ro, 'x', { value: 10, writable: false }); ro.x++; ro.x--; console.log(ro.x);
+        \\var g = { get v() { return 5; } }; g.v++; console.log(g.v);
+        \\var s = 'hey'; s.length++; console.log(s.length);
+        \\var n = 5; n.foo = 1; console.log(n.foo); var b = true; b.x = 2; console.log(b.x);
+        \\Object.defineProperty(String.prototype, 'tag', { set: function (v) { console.log('setter', typeof this, v); }, configurable: true }); 'abc'.tag = 7;
+        \\try { null.x = 1; } catch (e) { console.log(e.name); } try { undefined.x = 1; } catch (e) { console.log(e.name); }
+        \\var str = 'abc'; try { str[0] = 'z'; console.log(str); } catch (e) { console.log('idx', e.name); }
+        \\var str = 'abc'; str[0] = 'z'; str[Symbol.iterator] = 1; var n = 4; n['x'] = 1; Object.defineProperty(Number.prototype, 'w', { set: function (v) { console.log('w', v); }, configurable: true }); n['w'] = 9; console.log(str, n.x);
+    , &.{ "1 1 2", "10", "5", "3", "undefined", "undefined", "setter string 7", "TypeError", "TypeError", "abc", "w 9", "abc undefined" });
 }
 
 test "arrays grow to app scale and overflow loudly on both backends" {

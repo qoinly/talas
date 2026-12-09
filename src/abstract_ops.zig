@@ -298,6 +298,10 @@ pub fn set_computed(host: *Host, target: Value, key: Value, v: Value) void {
             return;
         }
     }
+    switch (target.kind()) {
+        .string, .number, .boolean, .symbol => return store_primitive_keyed(host, target, key, v),
+        else => {},
+    }
     const key_id = computed_key_id(host, key) orelse return;
     switch (target.kind()) {
         .object => store_object_keyed(host, target, key_id, v),
@@ -767,6 +771,25 @@ fn computed_key_id(host: *Host, key: Value) ?u32 {
     const id = host.heap.atoms.intern(host.heap.gpa, s) catch return null;
     assert(id & value.symbol_key_bit == 0);
     return id;
+}
+
+// A primitive's computed write (sloppy) lands on a throwaway wrapper: an inherited setter runs
+// with the primitive as this, anything else is dropped ('abc'[0] = 'z' leaves 'abc'). The key
+// is only looked up: a key no atom names has no setter, so nothing is minted for it.
+fn store_primitive_keyed(host: *Host, target: Value, key: Value, v: Value) void {
+    const key_id: u32 = blk: {
+        if (key.is(.symbol)) break :blk host.heap.symbol_keys.lookup(key.as(value.Symbol)) orelse return;
+        if (key.is(.string)) break :blk host.heap.atoms.lookup(key.as(value.String).bytes) orelse return;
+        const s = value.to_string(host.arena, key) catch return;
+        break :blk host.heap.atoms.lookup(s) orelse return;
+    };
+    const proto = host.heap.kind_proto[@intFromEnum(target.kind())] orelse return;
+    const hit: value.ProtoHit = if (proto.shape.find_slot_flags(key_id)) |sf|
+        .{ .holder = proto, .slot = sf.slot, .flags = sf.flags }
+    else
+        value.object_proto_lookup(host.heap, proto, key_id) orelse return;
+    if (hit.flags & value.attr_accessor == 0) return;
+    dispatch_setter(host, hit.holder.slots[hit.slot], target, v);
 }
 
 fn store_native_keyed(host: *Host, fn_ptr: value.NativeFn, key_id: u32, v: Value) void {
