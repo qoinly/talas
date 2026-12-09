@@ -134,6 +134,62 @@ fn native_key(fn_ptr: value.NativeFn) usize {
     return @intFromPtr(fn_ptr);
 }
 
+// A fresh heap cell of type T: `header` as given, every other field its declared default, else
+// zero; a field neither can fill (a non-null pointer) is left for the constructor, which must set it.
+fn blank(comptime T: type, header: GCHeader) T {
+    const info = @typeInfo(T).@"struct";
+    var out: T = undefined;
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, ty, attr| {
+        if (attr.@"comptime") continue;
+        if (comptime std.mem.eql(u8, name, "header")) {
+            out.header = header;
+        } else if (attr.defaultValue(ty)) |d| {
+            @field(out, name) = d;
+        } else if (comptime !zero_enums_valid(ty)) {
+            @compileError(@typeName(T) ++ "." ++ name ++ " has no default and holds an enum with no 0 tag: zero would be no valid value, so give it a default");
+        } else if (comptime zeroable(ty)) {
+            @field(out, name) = std.mem.zeroes(ty);
+        }
+    }
+    return out;
+}
+
+// Whether every enum a zeroed T holds (directly, in a struct field or an array) zeroes to a valid
+// tag: one of its tags is 0, or it is non-exhaustive.
+fn zero_enums_valid(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"enum" => |e| blk: {
+            if (e.mode != .exhaustive) break :blk true;
+            for (e.field_values) |v| if (v == 0) break :blk true;
+            break :blk false;
+        },
+        .@"struct" => |st| blk: {
+            for (st.field_types) |ft| if (!zero_enums_valid(ft)) break :blk false;
+            break :blk true;
+        },
+        .array => |a| zero_enums_valid(a.child),
+        else => true,
+    };
+}
+
+// Whether std.mem.zeroes can make a T: not a non-null single or many pointer, at any depth.
+fn zeroable(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| switch (p.size) {
+            .slice => p.sentinel() == null or p.child == u8,
+            .c => true,
+            .one, .many => p.attrs.@"allowzero",
+        },
+        .@"struct" => |st| blk: {
+            for (st.field_types) |ft| if (!zeroable(ft)) break :blk false;
+            break :blk true;
+        },
+        .array => |a| zeroable(a.child),
+        .@"union", .@"fn", .@"opaque", .frame, .@"anyframe", .type, .comptime_int, .comptime_float, .enum_literal, .noreturn, .undefined, .null => false,
+        else => true,
+    };
+}
+
 pub const Heap = struct {
     gpa: std.mem.Allocator,
     // The string-length bound (value.new_string refuses longer, as error.OutOfMemory) and the
@@ -521,12 +577,14 @@ pub const Heap = struct {
         }
         try self.admit(@sizeOf(T));
         const obj = try self.gpa.create(T);
-        obj.header = .{
+        // The whole cell starts defined, so a field its constructor forgets is a default or zero,
+        // never the allocator's leftover bytes.
+        obj.* = blank(T, .{
             .ref_count = 1,
             .flags = .{ .color = .white, .kind = obj_kind },
             .next = self.list,
             .prev = null,
-        };
+        });
         if (self.list) |head| head.prev = &obj.header;
         self.list = &obj.header;
         self.live_count += 1;
@@ -1271,6 +1329,24 @@ test "create threads objects onto the list and tracks counters" {
     heap.destroy(TestObj, a);
     heap.destroy(TestObj, b);
     heap.destroy(TestObj, c);
+}
+
+test "create starts every field at its default or zero, whatever the allocator handed back" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const Cell = struct { header: GCHeader, n: u32, flag: bool = true, tag: u8 = 7, opt: ?*u8, items: []u8, pair: [2]u16, at: *u8 };
+    // Twice, so the second cell may reuse the first one's freed and scribbled bytes.
+    for (0..2) |_| {
+        const c = try heap.create(Cell, .object);
+        try std.testing.expectEqual(@as(u32, 0), c.n);
+        try std.testing.expect(c.flag);
+        try std.testing.expectEqual(@as(u8, 7), c.tag);
+        try std.testing.expectEqual(@as(?*u8, null), c.opt);
+        try std.testing.expectEqual(@as(usize, 0), c.items.len);
+        try std.testing.expectEqual([2]u16{ 0, 0 }, c.pair);
+        c.* = .{ .header = c.header, .n = 0xdead, .flag = false, .tag = 1, .opt = &c.tag, .items = &.{}, .pair = .{ 9, 9 }, .at = &c.tag };
+        heap.destroy(Cell, c);
+    }
 }
 
 test "destroy unlinks the middle node and keeps the list intact" {
