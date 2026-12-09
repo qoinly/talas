@@ -1428,6 +1428,11 @@ pub const Vm = struct {
             // A promise resolves then/catch/finally through its kind prototype (Promise.prototype),
             // like the other non-object kinds; a missing property reads undefined.
             .promise => {
+                if (value.side_props_peek(obj)) |props| if (props.shape.find_slot_flags(ic.atom)) |sf| {
+                    if (sf.flags & value.attr_accessor != 0)
+                        return self.push(try self.accessor_get(props.slots[sf.slot].as(value.Accessor), obj));
+                    return self.push_dup(props.slots[sf.slot]);
+                };
                 if (self.proto_lookup(.promise, ic.atom)) |hit| {
                     return self.push_dup(hit.holder.slots[hit.slot]);
                 }
@@ -1436,6 +1441,11 @@ pub const Vm = struct {
             // A generator object resolves next/return/throw the same way, through
             // its kind prototype.
             .coroutine => {
+                if (value.side_props_peek(obj)) |props| if (props.shape.find_slot_flags(ic.atom)) |sf| {
+                    if (sf.flags & value.attr_accessor != 0)
+                        return self.push(try self.accessor_get(props.slots[sf.slot].as(value.Accessor), obj));
+                    return self.push_dup(props.slots[sf.slot]);
+                };
                 if (self.proto_lookup(.coroutine, ic.atom)) |hit| {
                     return self.push_dup(hit.holder.slots[hit.slot]);
                 }
@@ -1584,6 +1594,19 @@ pub const Vm = struct {
     }
 
     const ProtoHit = value.ProtoHit;
+
+    // HasProperty on a function, promise, generator or other built-in object kind: an own key
+    // (its props), a function's own prototype, length and name, then its kind's prototype chain.
+    fn kind_has_property(self: *Vm, obj: Value, atom: u32) bool {
+        if (value.side_props_peek(obj)) |props| {
+            if (props.shape.find_slot(atom) != null) return true;
+        }
+        if (obj.is(.closure)) {
+            if (self.is_named(atom, "prototype")) return true;
+            if (self.is_length(atom) or self.is_named(atom, "name")) return true;
+        }
+        return self.proto_lookup(obj.kind(), atom) != null;
+    }
 
     // Walks `k`'s prototype chain (kind_proto[k] -> .shape.proto -> ...), then falls through to
     // Object.prototype once, bounded by proto_chain_max. The hit carries the key's flags so the
@@ -1924,9 +1947,12 @@ pub const Vm = struct {
                         };
                         return self.push(v);
                     }
+                    if (sf.flags & value.attr_writable == 0) return self.push(v); // sloppy: read-only
                 } else if (self.is_length(ic.atom) or self.is_named(ic.atom, "name")) {
                     // The function's own length and name are read-only: a sloppy write drops.
                     return self.push(v);
+                } else if (!props.extensible) {
+                    return self.push(v); // sloppy: no new key on a non-extensible function
                 }
                 props.set(self.heap, ic.atom, v) catch |e| {
                     gc.drop(self.heap, v);
@@ -1964,6 +1990,29 @@ pub const Vm = struct {
                     };
                     return self.push(v);
                 }
+            }
+            // A promise or generator object keeps its own named keys in a side object.
+            if (obj.is(.promise) or obj.is(.coroutine)) {
+                const props = (value.side_props(self.heap, obj) catch |e| {
+                    gc.drop(self.heap, v);
+                    return e;
+                }).?;
+                if (props.shape.find_slot_flags(ic.atom)) |sf| {
+                    if (sf.flags & value.attr_accessor != 0) {
+                        self.accessor_set(props.slots[sf.slot].as(value.Accessor), obj, v) catch |e| {
+                            gc.drop(self.heap, v);
+                            return e;
+                        };
+                        return self.push(v);
+                    }
+                    if (sf.flags & value.attr_writable == 0) return self.push(v);
+                } else if (!props.extensible) return self.push(v);
+                props.set(self.heap, ic.atom, v) catch |e| {
+                    gc.drop(self.heap, v);
+                    return e;
+                };
+                gc.dup(v); // the moved ref now lives in props; the result keeps its own
+                return self.push(v);
             }
             // A primitive's property write (sloppy) lands on a throwaway wrapper: an inherited
             // setter runs with the primitive as this, anything else is dropped. null and
@@ -2155,6 +2204,13 @@ pub const Vm = struct {
                 return Value.undef;
             },
             .promise => {
+                if (value.side_props_peek(obj)) |props| if (props.shape.find_slot_flags(atom)) |sf| {
+                    if (sf.flags & value.attr_accessor != 0)
+                        return self.accessor_get(props.slots[sf.slot].as(value.Accessor), obj);
+                    const v = props.slots[sf.slot];
+                    gc.dup(v);
+                    return v;
+                };
                 if (self.proto_lookup(.promise, atom)) |hit| {
                     const v = hit.holder.slots[hit.slot];
                     gc.dup(v);
@@ -2163,6 +2219,13 @@ pub const Vm = struct {
                 return Value.undef;
             },
             .coroutine => {
+                if (value.side_props_peek(obj)) |props| if (props.shape.find_slot_flags(atom)) |sf| {
+                    if (sf.flags & value.attr_accessor != 0)
+                        return self.accessor_get(props.slots[sf.slot].as(value.Accessor), obj);
+                    const v = props.slots[sf.slot];
+                    gc.dup(v);
+                    return v;
+                };
                 if (self.proto_lookup(.coroutine, atom)) |hit| {
                     const v = hit.holder.slots[hit.slot];
                     gc.dup(v);
@@ -2659,6 +2722,13 @@ pub const Vm = struct {
                 try self.native_has_property_key(obj.as_native(), key),
             ));
         }
+        switch (obj.kind()) {
+            .closure, .promise, .coroutine, .combinator, .weak_ref, .finalization_registry => {
+                const a = (try self.key_atom_lookup(key)) orelse return self.push(Value.from_bool(false));
+                return self.push(Value.from_bool(self.kind_has_property(obj, a)));
+            },
+            else => {},
+        }
         if (!obj.is(.object)) {
             self.err_message = "Cannot use 'in' operator on a non-object";
             return error.TypeError;
@@ -2752,6 +2822,8 @@ pub const Vm = struct {
             try value.delete_key(self.heap, obj.as(value.Object), atom_id)
         else if (obj.is(.native))
             try self.delete_native_atom(obj.as_native(), atom_id)
+        else if (value.side_props_kind(obj.kind()))
+            try value.delete_side_key(self.heap, obj, atom_id)
         else
             true;
         self.push(Value.from_bool(ok));
@@ -2772,6 +2844,10 @@ pub const Vm = struct {
             }
         } else if (obj.is(.native)) {
             ok = try self.delete_native_key(obj.as_native(), key);
+        } else if (value.side_props_kind(obj.kind())) {
+            if (try self.key_atom_lookup(key)) |atom_id| {
+                ok = try value.delete_side_key(self.heap, obj, atom_id);
+            }
         }
         self.push(Value.from_bool(ok));
     }

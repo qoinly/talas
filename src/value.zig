@@ -946,6 +946,8 @@ pub const Promise = struct {
     // Set once any reaction is registered. A promise that rejects while still
     // unhandled is reported to the host's unhandled-rejection hook.
     handled: bool = false,
+    // The promise's own named properties (p.tag = 1), vivified on the first write.
+    props: ?*Object = null,
 };
 
 pub const CoroStatus = enum { suspended_start, suspended, running, completed };
@@ -968,6 +970,8 @@ pub const Coroutine = struct {
     // Set by generator.return() before it resumes a generator suspended at a yield: the code after
     // that yield then closes the for-of iterators open there and returns the sent value.
     return_requested: bool = false,
+    // The generator object's own named properties, vivified on the first write.
+    props: ?*Object = null,
 };
 
 pub const CombinatorKind = enum { all, race, all_settled, any };
@@ -1084,6 +1088,63 @@ pub fn new_array(heap: *gc.Heap, items: []Value) gc.Error!*Array {
     recharge_items(heap, arr);
     assert(arr.header.ref_count == 1);
     return arr;
+}
+
+/// The named-property object behind a function, array, promise or generator object (vivified
+/// on first use), or null for a kind with none. Plain objects carry their keys themselves.
+pub fn side_props(heap: *gc.Heap, v: Value) gc.Error!?*Object {
+    return switch (v.kind()) {
+        .array => try array_props(heap, v.as(Array)),
+        .closure => try closure_props(heap, v.as(Closure)),
+        .promise => blk: {
+            const p = v.as(Promise);
+            if (p.props == null) p.props = try new_object(heap);
+            break :blk p.props;
+        },
+        .coroutine => blk: {
+            const c = v.as(Coroutine);
+            if (c.props == null) c.props = try new_object(heap);
+            break :blk c.props;
+        },
+        else => null,
+    };
+}
+
+/// `delete v[key]` on a function, array, promise or generator object's named key: its props hold
+/// the own keys. A function's own length and name move into its props first, so a delete
+/// removes them; its prototype is not configurable (false), nor is an array's length.
+pub fn delete_side_key(heap: *gc.Heap, v: Value, key: u32) gc.Error!bool {
+    if (!is_symbol_key(key)) {
+        const name = heap.atoms.name(key);
+        if (v.is(.array) and std.mem.eql(u8, name, "length")) return false;
+        if (v.is(.closure)) {
+            if (std.mem.eql(u8, name, "prototype")) return false;
+            if (std.mem.eql(u8, name, "length") or std.mem.eql(u8, name, "name")) {
+                _ = try closure_props(heap, v.as(Closure));
+            }
+        }
+    }
+    const props = side_props_peek(v) orelse return true;
+    return delete_key(heap, props, key);
+}
+
+/// Whether a value of this kind keeps its named own keys in a props object (side_props).
+pub fn side_props_kind(k: Kind) bool {
+    return switch (k) {
+        .array, .closure, .promise, .coroutine => true,
+        else => false,
+    };
+}
+
+/// side_props without vivifying: the object if it exists.
+pub fn side_props_peek(v: Value) ?*Object {
+    return switch (v.kind()) {
+        .array => v.as(Array).props,
+        .closure => v.as(Closure).props,
+        .promise => v.as(Promise).props,
+        .coroutine => v.as(Coroutine).props,
+        else => null,
+    };
 }
 
 pub fn array_props(heap: *gc.Heap, arr: *Array) gc.Error!*Object {
@@ -2167,6 +2228,7 @@ pub fn new_promise(heap: *gc.Heap) gc.Error!*Promise {
     p.result = Value.undef;
     p.reactions = .empty;
     p.handled = false;
+    p.props = null;
     assert(p.header.ref_count == 1);
     return p;
 }
@@ -2181,6 +2243,8 @@ pub fn new_coroutine(heap: *gc.Heap, closure: *Closure, saved_locals: []Value) g
     coro.saved_locals = saved_locals;
     coro.saved_stack = &.{};
     coro.result_promise = null;
+    coro.return_requested = false; // heap.create leaves the cell's memory undefined
+    coro.props = null;
     assert(coro.header.ref_count == 1);
     return coro;
 }

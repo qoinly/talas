@@ -6931,6 +6931,55 @@ test "a frozen, sealed or non-extensible array keeps its elements, length and ke
     , &.{ "1,2,3 3 undefined true TypeError TypeError TypeError 1,2,3", "5,2 true TypeError", "2 false" });
 }
 
+test "a promise and a generator object take their own named properties like any object" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function t(f) { try { return String(f()); } catch (e) { return e.name + ':' + e.message; } }
+        \\var p = Promise.resolve(1);
+        \\console.log(t(() => { p.tag = 'x'; return p.tag; }), t(() => { p['k'] = 2; return p.k; }), t(() => Object.keys(p).length));
+        \\console.log(t(() => { p.then = 5; return typeof p.then; }));
+        \\function* g() {} var it = g(); console.log(t(() => { it.label = 'L'; return it.label; }));
+        \\var m = new Map(); m.extra = 3; console.log(m.extra);
+        \\var q = Promise.resolve(2); q.a = 1; Object.defineProperty(q, 'hidden', { value: 2, enumerable: false });
+        \\console.log(Object.keys(q).join(), q.hasOwnProperty('a'), q.hasOwnProperty('hidden'), Object.getOwnPropertyNames(q).join(), q.then === Promise.prototype.then);
+    , &.{ "x 2 2", "number", "L", "3", "a true true a,hidden true" });
+}
+
+test "a promise, a generator object and a function answer in, delete, freeze, seal, Object.assign, spread and JSON from their own keys" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function t(f) { try { return String(f()); } catch (e) { return e.name + ':' + e.message; } }
+        \\var p = Promise.resolve(1); p.tag = 'x';
+        \\console.log(delete p.tag, p.tag, 'tag' in p, 'then' in p, 'x' in p, delete p['nope']);
+        \\function* g() {} var it = g(); it.w = 1; function uf() {} uf.z = 1;
+        \\console.log('w' in it, 'next' in it, 'z' in uf, 'call' in uf, 'q' in uf, 'length' in uf, 'prototype' in uf, delete it.w, 'w' in it, delete uf.z, 'z' in uf);
+        \\var q = Promise.resolve(1); q.a = 1; Object.freeze(q); q.a = 2; q.b = 3;
+        \\var fz = function () {}; fz.a = 1; Object.freeze(fz); fz.a = 2; fz.b = 3;
+        \\var gz = g(); gz.a = 1; Object.freeze(gz); gz.a = 2; gz.b = 3;
+        \\console.log(q.a, q.b, Object.isFrozen(q), fz.a, fz.b, Object.isFrozen(fz), t(() => delete fz.prototype), gz.a, gz.b, Object.isFrozen(gz));
+        \\var ps = Promise.resolve(); ps.a = 1; Object.seal(ps); ps.a = 2; ps.b = 1;
+        \\console.log(ps.a, ps.b, Object.isSealed(ps), Object.isFrozen(ps), delete ps.a, Object.isExtensible(ps), Object.isExtensible(Promise.resolve()), Object.isFrozen(Promise.resolve()));
+        \\var pe = function () {}; Object.preventExtensions(pe); pe.q = 1; console.log(pe.q, Object.isExtensible(pe), Object.isSealed(pe));
+        \\var r = Promise.resolve(1); r.k = 1; r.j = 'z'; var ff = function () {}; ff.m = 1;
+        \\console.log(JSON.stringify(Object.assign({}, r)), JSON.stringify(r), JSON.stringify({ ...r }), JSON.stringify(Object.assign({}, ff)), JSON.stringify({ ...ff }));
+        \\var tg = Object.assign(function () {}, { k: 1 }); console.log(tg.k);
+        \\var cyc = Promise.resolve(); cyc.self = cyc; var ri = g(); ri.x = 1;
+        \\console.log(t(() => JSON.stringify(cyc)), JSON.stringify({ it: ri, p: Promise.resolve() }));
+        \\var pd = Promise.resolve(); Object.defineProperty(pd, 'k', { value: 1 }); var ck = g(); ck.c = 1; function up() {}
+        \\console.log(Object.isFrozen(pd), Object.isSealed(pd), Object.isExtensible(pd), delete ck['c'], 'c' in ck, delete up.prototype, typeof up.prototype, delete up['prototype']);
+    , &.{
+        "true undefined false true false true",
+        "true true true true false true true true false true false",
+        "1 undefined true 1 undefined true false 1 undefined true",
+        "2 undefined true false false false true false",
+        "undefined false false",
+        "{\"k\":1,\"j\":\"z\"} {\"k\":1,\"j\":\"z\"} {\"k\":1,\"j\":\"z\"} {\"m\":1} {\"m\":1}",
+        "1",
+        "TypeError:Converting circular structure to JSON {\"it\":{\"x\":1},\"p\":{}}",
+        "false false true true false false object false",
+    });
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{

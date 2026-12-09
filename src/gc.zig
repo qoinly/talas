@@ -914,6 +914,7 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
         .promise => {
             const p: *value.Promise = parent_of(value.Promise, header);
             decref_child(heap, p.result, pending);
+            if (p.props) |pr| decref_child(heap, Value.ref(pr), pending);
             for (p.reactions.items) |r| {
                 decref_child(heap, r.on_fulfilled, pending);
                 decref_child(heap, r.on_rejected, pending);
@@ -928,6 +929,7 @@ fn drop_children(heap: *Heap, header: *GCHeader, pending: *?*GCHeader) void {
             for (coro.saved_locals) |child| decref_child(heap, child, pending);
             for (coro.saved_stack) |child| decref_child(heap, child, pending);
             if (coro.result_promise) |rp| decref_child(heap, Value.ref(rp), pending);
+            if (coro.props) |pr| decref_child(heap, Value.ref(pr), pending);
         },
         .combinator => {
             const c: *value.CombinatorState = parent_of(value.CombinatorState, header);
@@ -1080,6 +1082,7 @@ fn decref_internal(header: *GCHeader) void {
         .promise => {
             const p: *value.Promise = parent_of(value.Promise, header);
             decref_one(p.result);
+            if (p.props) |pr| decref_one(Value.ref(pr));
             for (p.reactions.items) |r| {
                 decref_one(r.on_fulfilled);
                 decref_one(r.on_rejected);
@@ -1094,6 +1097,7 @@ fn decref_internal(header: *GCHeader) void {
             for (coro.saved_locals) |child| decref_one(child);
             for (coro.saved_stack) |child| decref_one(child);
             if (coro.result_promise) |rp| decref_one(Value.ref(rp));
+            if (coro.props) |pr| decref_one(Value.ref(pr));
         },
         .combinator => {
             const c: *value.CombinatorState = parent_of(value.CombinatorState, header);
@@ -1157,6 +1161,7 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
         .promise => {
             const p: *value.Promise = parent_of(value.Promise, header);
             restore_one(p.result, worklist, top, cap);
+            if (p.props) |pr| restore_one(Value.ref(pr), worklist, top, cap);
             for (p.reactions.items) |r| {
                 restore_one(r.on_fulfilled, worklist, top, cap);
                 restore_one(r.on_rejected, worklist, top, cap);
@@ -1171,6 +1176,7 @@ fn restore_children(header: *GCHeader, worklist: []*GCHeader, top: *u32, cap: u3
             for (coro.saved_locals) |child| restore_one(child, worklist, top, cap);
             for (coro.saved_stack) |child| restore_one(child, worklist, top, cap);
             if (coro.result_promise) |rp| restore_one(Value.ref(rp), worklist, top, cap);
+            if (coro.props) |pr| restore_one(Value.ref(pr), worklist, top, cap);
         },
         .combinator => {
             const c: *value.CombinatorState = parent_of(value.CombinatorState, header);

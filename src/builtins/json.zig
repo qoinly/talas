@@ -241,7 +241,12 @@ const Serializer = struct {
             .object => try s.object(v),
             else => {
                 if (value.is_callable(v, &s.host.heap.atoms) or !value.is_object_like(v.kind())) return false;
-                try s.out.appendSlice(a, "{}"); // an exotic object with no own data to show
+                // A promise or generator object writes the own keys on its props object.
+                if (value.side_props_peek(v)) |props| {
+                    try s.object(Value.ref(props));
+                } else {
+                    try s.out.appendSlice(a, "{}"); // an exotic object with no own data to show
+                }
             },
         }
         try s.check_size(0);

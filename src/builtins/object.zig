@@ -28,7 +28,7 @@ const Globals = host_iface.Globals;
 fn reflect_object(v: Value) ?*Object {
     return switch (v.kind()) {
         .object => v.as(Object),
-        .closure => v.as(value.Closure).props,
+        .closure, .promise, .coroutine => value.side_props_peek(v),
         else => null,
     };
 }
@@ -1230,6 +1230,15 @@ fn object_assign(ctx: *anyopaque, _: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Object.assign target is null or undefined");
         return Value.undef;
     }
+    // A function, promise or generator target takes the keys on its props object.
+    if (is_side_object(t)) {
+        const props = (value.side_props(host.heap, t) catch return Value.undef).?;
+        assign_sources(host, props, args) catch |err| {
+            abstract_ops.throw_if_property_flood(host, err);
+            return Value.undef;
+        };
+        return object_return_self(args);
+    }
     // ToObject(target): a primitive target boxes into its wrapper; assign copies into the box and
     // returns IT (a fresh owned object), not the original primitive.
     if (!t.is(.object)) {
@@ -1259,6 +1268,9 @@ fn assign_sources(host: *Host, target: *Object, args: []const Value) gc.Error!vo
         const src = args[si];
         if (src.is(.object)) {
             try object_copy_into(host, target, src.as(Object));
+        } else if (is_side_object(src)) {
+            // A function's, promise's or generator's own enumerable keys are on its props.
+            if (value.side_props_peek(src)) |props| try object_copy_into(host, target, props);
         } else if (object_indexed_len(src) != null) {
             try object_copy_indexed_into(host, target, src);
         } else if (src.is(.native)) {
@@ -1512,8 +1524,8 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     // subset, so it is a no-op.
     const obj: *Object = if (o.is(.object))
         o.as(Object)
-    else if (o.is(.closure))
-        value.closure_props(host.heap, o.as(value.Closure)) catch return Value.undef
+    else if (o.is(.closure) or o.is(.promise) or o.is(.coroutine))
+        (value.side_props(host.heap, o) catch return Value.undef).?
     else
         return object_return_self(args);
     assert(obj.slots.len >= obj.shape.prop_count);
@@ -1914,7 +1926,47 @@ fn object_prevent_extensions(ctx: *anyopaque, _: Value, args: []const Value) Val
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len >= 1 and args[0].is(.object)) args[0].as(Object).extensible = false;
     if (args.len >= 1 and args[0].is(.array)) _ = lock_array(host, args[0].as(value.Array), .no_ext);
+    if (args.len >= 1 and is_side_object(args[0]) and !lock_side_object(host, args[0], .no_ext, "Cannot prevent extensions")) return Value.undef;
     return object_return_self(args);
+}
+
+// A function, promise or generator: its own keys live in a props object (value.side_props).
+fn is_side_object(v: Value) bool {
+    return v.is(.closure) or v.is(.promise) or v.is(.coroutine);
+}
+
+// The props object a function, promise or generator locks for preventExtensions, seal and
+// freeze, made on demand; a function's carries its length, name and prototype first, so they
+// lock with the rest.
+fn integrity_props(host: *Host, v: Value) gc.Error!*Object {
+    assert(is_side_object(v));
+    if (v.is(.closure)) _ = try value.closure_prototype(host.heap, v.as(value.Closure));
+    return (try value.side_props(host.heap, v)).?;
+}
+
+// Lock a function's, promise's or generator's own keys to `level`; false with the TypeError
+// staged when a key would not lock, or on OOM.
+fn lock_side_object(host: *Host, v: Value, level: value.Integrity, what: []const u8) bool {
+    const props = integrity_props(host, v) catch return false;
+    if (level == .no_ext) {
+        props.extensible = false;
+        return true;
+    }
+    const ok = set_integrity_level(host, props, level == .frozen) catch return false;
+    if (!ok and !host.pending_set) host.throw_error(.type_error, what);
+    return ok;
+}
+
+// TestIntegrityLevel for a function, promise or generator: none of them starts locked, so
+// one with no props object yet is extensible.
+fn side_object_at_level(v: Value, level: value.Integrity) bool {
+    const props = value.side_props_peek(v) orelse return false;
+    if (props.extensible) return false;
+    return switch (level) {
+        .none, .no_ext => true,
+        .sealed => all_keys_locked(props, false),
+        .frozen => all_keys_locked(props, true),
+    };
 }
 
 // Raise an array's integrity level (never lower it), its named keys with it. False (with the
@@ -1944,9 +1996,9 @@ fn object_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
     const a = common.arg_at(args, 0);
     if (a.is(.array)) return Value.from_bool(a.as(value.Array).integrity == .none);
-    // A function carries no extensible bit either (preventExtensions cannot mark it), so it reads
-    // as extensible - its default state.
-    if (a.is(.closure)) return Value.from_bool(true);
+    // A function, promise or generator keeps the bit on its props object (extensible until one
+    // is made and locked).
+    if (is_side_object(a)) return Value.from_bool(!side_object_at_level(a, .no_ext));
     if (!a.is(.object)) return Value.from_bool(false);
     return Value.from_bool(a.as(Object).extensible);
 }
@@ -2030,6 +2082,7 @@ fn object_seal(ctx: *anyopaque, _: Value, args: []const Value) Value {
         if (!host.pending_set) host.throw_error(.type_error, "Cannot seal object");
         return Value.undef;
     }
+    if (args.len >= 1 and is_side_object(args[0]) and !lock_side_object(host, args[0], .sealed, "Cannot seal object")) return Value.undef;
     return object_return_self(args);
 }
 
@@ -2049,6 +2102,7 @@ fn object_freeze(ctx: *anyopaque, _: Value, args: []const Value) Value {
         if (!host.pending_set) host.throw_error(.type_error, "Cannot freeze object");
         return Value.undef;
     }
+    if (args.len >= 1 and is_side_object(args[0]) and !lock_side_object(host, args[0], .frozen, "Cannot freeze object")) return Value.undef;
     return object_return_self(args);
 }
 
@@ -2082,6 +2136,7 @@ fn object_is_sealed(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
     const a = common.arg_at(args, 0);
     if (a.is(.array)) return Value.from_bool(array_at_level(a.as(value.Array), .sealed));
+    if (is_side_object(a)) return Value.from_bool(side_object_at_level(a, .sealed));
     if (!a.is(.object)) return Value.from_bool(true);
     const o = a.as(Object);
     return Value.from_bool(!o.extensible and all_keys_locked(o, false));
@@ -2094,6 +2149,7 @@ fn object_is_frozen(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
     const a = common.arg_at(args, 0);
     if (a.is(.array)) return Value.from_bool(array_at_level(a.as(value.Array), .frozen));
+    if (is_side_object(a)) return Value.from_bool(side_object_at_level(a, .frozen));
     if (!a.is(.object)) return Value.from_bool(true);
     const o = a.as(Object);
     return Value.from_bool(!o.extensible and all_keys_locked(o, true));
@@ -2231,8 +2287,8 @@ fn object_define_properties(ctx: *anyopaque, _: Value, args: []const Value) Valu
         o
     else if (o.is(.array))
         o
-    else if (o.is(.closure))
-        Value.ref(value.closure_props(host.heap, o.as(value.Closure)) catch return Value.undef)
+    else if (o.is(.closure) or o.is(.promise) or o.is(.coroutine))
+        Value.ref((value.side_props(host.heap, o) catch return Value.undef).?)
     else
         return object_return_self(args);
     if (props.is(.object)) {

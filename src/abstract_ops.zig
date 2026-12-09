@@ -311,6 +311,8 @@ pub fn set_computed(host: *Host, target: Value, key: Value, v: Value) void {
         .object => store_object_keyed(host, target, key_id, v),
         .array => store_props_keyed(host, target, value.Kind.array, key_id, v),
         .closure => store_props_keyed(host, target, value.Kind.closure, key_id, v),
+        .promise => store_props_keyed(host, target, value.Kind.promise, key_id, v),
+        .coroutine => store_props_keyed(host, target, value.Kind.coroutine, key_id, v),
         .native => store_native_keyed(host, target.as_native(), key_id, v),
         else => {
             host.throw_error(.type_error, "cannot set a property of this value");
@@ -585,6 +587,14 @@ pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
     if (source.is(.object)) {
         copy_enumerable_slots(host, out, source.as(value.Object), source);
         return;
+    }
+    switch (source.kind()) {
+        // A function's, promise's or generator's own enumerable keys are on its props.
+        .closure, .promise, .coroutine => {
+            if (value.side_props_peek(source)) |props| copy_enumerable_slots(host, out, props, source);
+            return;
+        },
+        else => {},
     }
     if (source.is(.native)) {
         const keys = native_enum_keys(host, source.as_native());
@@ -869,6 +879,7 @@ fn store_props_keyed(
     const props = switch (kind) {
         .array => value.array_props(host.heap, target.as(value.Array)) catch return,
         .closure => value.closure_props(host.heap, target.as(value.Closure)) catch return,
+        .promise, .coroutine => (value.side_props(host.heap, target) catch return).?,
         else => unreachable,
     };
     assert(props.slots.len >= props.shape.prop_count);
