@@ -134,13 +134,85 @@ fn native_key(fn_ptr: value.NativeFn) usize {
     return @intFromPtr(fn_ptr);
 }
 
+/// A byte budget over an allocator: it counts the live bytes allocated through it (alloc, resize,
+/// remap and free report exact sizes) and refuses an allocation that would take them past `max`,
+/// marking `refused` so the caller's out-of-memory is known to be the budget and becomes the
+/// script's catchable RangeError. While the engine builds an Error (Host.make_error sets `grace`)
+/// it may go heap_grace_bytes past `max`, so that error itself can be built; the script never
+/// can. Allocated on the base allocator (a stable address while the engine that owns it moves).
+pub const Budget = struct {
+    child: std.mem.Allocator,
+    live: u64 = 0,
+    // The most `live` has been (a host's sizing signal).
+    peak: u64 = 0,
+    max: u64 = limits.heap_bytes_max,
+    refused: bool = false,
+    grace: bool = false,
+
+    pub fn allocator(self: *Budget) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn admits(self: *Budget, extra: u64) bool {
+        const limit = if (self.grace) self.max +| limits.heap_grace_bytes else self.max;
+        if (self.live + extra <= limit) return true;
+        self.refused = true;
+        return false;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Budget = @ptrCast(@alignCast(ctx));
+        if (!self.admits(len)) return null;
+        const p = self.child.rawAlloc(len, alignment, ra) orelse return null;
+        self.live += len;
+        self.peak = @max(self.peak, self.live);
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *Budget = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and !self.admits(new_len - memory.len)) return false;
+        if (!self.child.rawResize(memory, alignment, new_len, ra)) return false;
+        self.recount(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *Budget = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and !self.admits(new_len - memory.len)) return null;
+        const p = self.child.rawRemap(memory, alignment, new_len, ra) orelse return null;
+        self.recount(memory.len, new_len);
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *Budget = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ra);
+        self.recount(memory.len, 0);
+    }
+
+    fn recount(self: *Budget, old_len: usize, new_len: usize) void {
+        assert(self.live >= old_len); // freed through the budget it was allocated through
+        self.live = self.live - old_len + new_len;
+        self.peak = @max(self.peak, self.live);
+    }
+};
+
 pub const Heap = struct {
     gpa: std.mem.Allocator,
+    // The engine's own allocator, outside the byte budget: what it owns for the engine's life
+    // and frees itself (the globals registry a built-in registrar writes) is allocated here.
+    persist: std.mem.Allocator,
     // The string-length bound (value.new_string refuses longer, as error.OutOfMemory) and the
     // mark it left: set on a refusal, so the out-of-memory is known to be a length refusal and is
     // turned into the script's catchable RangeError (cleared by whoever does).
     string_bytes_max: usize = limits.string_bytes_max,
     string_refused: bool = false,
+    // The engine's byte budget over everything allocated through gpa (null for a bare heap
+    // without one, as the unit tests make). See Budget.
+    budget: ?*Budget = null,
     // The JSON.stringify text bound (builtins/json.zig).
     json_text_bytes_max: usize = limits.json_text_bytes_max,
     // The interned property-key table (engine-durable, NOT GC-managed). Hung off the
@@ -206,7 +278,7 @@ pub const Heap = struct {
     bytes_at_last_collection: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) Heap {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .persist = gpa };
     }
 
     pub fn register_native_meta(
@@ -326,6 +398,27 @@ pub const Heap = struct {
         if (self.bytes_allocated > self.bytes_allocated_peak) {
             self.bytes_allocated_peak = self.bytes_allocated;
         }
+    }
+
+    /// The message of the limit that refused the allocation behind an out-of-memory - a string
+    /// past string_bytes_max or the heap budget - clearing the mark; null when none did (a real
+    /// out-of-memory). Whoever turns the refusal into the script's RangeError takes it.
+    pub fn take_refusal(self: *Heap) ?[]const u8 {
+        if (self.string_refused) {
+            self.string_refused = false;
+            return "Invalid string length";
+        }
+        if (self.budget) |b| if (b.refused) {
+            b.refused = false;
+            return "Out of memory: the heap budget is spent";
+        };
+        return null;
+    }
+
+    /// Start a run or a job with no refusal mark left from an earlier one.
+    pub fn clear_refusals(self: *Heap) void {
+        self.string_refused = false;
+        if (self.budget) |b| b.refused = false;
     }
 
     /// A non-empty list at teardown is a leaked object - a missing drop.

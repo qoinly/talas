@@ -18,7 +18,7 @@ pub const Error = error{
     NestingTooDeep,
     // An array longer than limits.array_len_max.
     ArrayTooLong,
-    // The nesting went past the run's native stack bound (Host.stack_max).
+    // The nesting went past the run's native stack bound (Host.stack_floor).
     StackExhausted,
     TooManyObjects,
     TooManyAtoms,
@@ -51,8 +51,7 @@ const Parser = struct {
     heap: *gc.Heap,
     text: std.ArrayList(u8) = .empty,
     // The native stack bound (see Host.stack_exceeded): 0 = unchecked.
-    stack_base: usize = 0,
-    stack_max: usize = 0,
+    stack_floor: usize = 0,
 
     fn peek(self: *const Parser) u8 {
         if (self.pos >= self.src.len) return 0;
@@ -70,10 +69,7 @@ const Parser = struct {
 
     fn parse_value(self: *Parser, depth: u32) Error!Value {
         if (depth >= limits.json_depth_max) return error.NestingTooDeep;
-        if (self.stack_base != 0) {
-            const here = @frameAddress();
-            if (self.stack_base > here and self.stack_base - here > self.stack_max) return error.StackExhausted;
-        }
+        if (@frameAddress() < self.stack_floor) return error.StackExhausted;
         self.skip_ws();
         return switch (self.peek()) {
             '{' => self.parse_object(depth),
@@ -281,10 +277,10 @@ const Parser = struct {
     }
 };
 
-/// Parse `source` into a heap Value. `stack_base`/`stack_max` bound the native stack the
-/// recursive descent may use (stack_base 0: unchecked).
-pub fn parse(heap: *gc.Heap, source: []const u8, stack_base: usize, stack_max: usize) Error!Value {
-    var parser = Parser{ .src = source, .heap = heap, .stack_base = stack_base, .stack_max = stack_max };
+/// Parse `source` into a heap Value. `stack_floor` is the lowest frame address the recursive
+/// descent may reach (0: unchecked).
+pub fn parse(heap: *gc.Heap, source: []const u8, stack_floor: usize) Error!Value {
+    var parser = Parser{ .src = source, .heap = heap, .stack_floor = stack_floor };
     defer parser.text.deinit(heap.gpa);
     const v = try parser.parse_value(0);
     errdefer gc.drop(heap, v);
@@ -374,7 +370,7 @@ test "json parses a nested object and array" {
     var heap = gc.Heap.init(std.testing.allocator);
     defer heap.deinit();
     const src = "{\"items\":[{\"id\":1,\"name\":\"alice\"}],\"ok\":true}";
-    const v = try parse(&heap, src, 0, 0);
+    const v = try parse(&heap, src, 0);
     defer gc.drop(&heap, v);
     try std.testing.expect(v.is(.object));
     const atoms = &heap.atoms;
@@ -391,13 +387,13 @@ test "json parses a nested object and array" {
 test "json rejects malformed input and leaks nothing" {
     var heap = gc.Heap.init(std.testing.allocator);
     defer heap.deinit();
-    try std.testing.expectError(error.InvalidJson, parse(&heap, "{\"a\":}", 0, 0));
-    try std.testing.expectError(error.InvalidJson, parse(&heap, "[1,2", 0, 0));
-    try std.testing.expectError(error.InvalidJson, parse(&heap, "[{\"a\":1},2", 0, 0));
+    try std.testing.expectError(error.InvalidJson, parse(&heap, "{\"a\":}", 0));
+    try std.testing.expectError(error.InvalidJson, parse(&heap, "[1,2", 0));
+    try std.testing.expectError(error.InvalidJson, parse(&heap, "[{\"a\":1},2", 0));
     // A GC child set into an object, then a bad separator: the child must be
     // dropped exactly once (by the object), never twice.
-    try std.testing.expectError(error.InvalidJson, parse(&heap, "{\"a\":{} 2}", 0, 0));
-    try std.testing.expectError(error.InvalidJson, parse(&heap, "{\"a\":[1] 3}", 0, 0));
+    try std.testing.expectError(error.InvalidJson, parse(&heap, "{\"a\":{} 2}", 0));
+    try std.testing.expectError(error.InvalidJson, parse(&heap, "{\"a\":[1] 3}", 0));
     try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
@@ -414,7 +410,7 @@ test "json enforces a depth cap and leaks nothing" {
     try src.append(a, '1');
     i = 0;
     while (i < depth) : (i += 1) try src.append(a, ']');
-    try std.testing.expectError(error.NestingTooDeep, parse(&heap, src.items, 0, 0));
+    try std.testing.expectError(error.NestingTooDeep, parse(&heap, src.items, 0));
     try std.testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
@@ -422,14 +418,14 @@ test "json parses whitespace, escapes, and deeply nested input" {
     var heap = gc.Heap.init(std.testing.allocator);
     defer heap.deinit();
     // Leading/trailing/interior whitespace around tokens is ignored.
-    const v = try parse(&heap, "  {  \"a\" : [ 1 , 2 ] , \"b\" : null }  ", 0, 0);
+    const v = try parse(&heap, "  {  \"a\" : [ 1 , 2 ] , \"b\" : null }  ", 0);
     defer gc.drop(&heap, v);
     try std.testing.expect(v.is(.object));
     const arr = v.as(Object).get_named(&heap.atoms, "a");
     try std.testing.expectEqual(@as(usize, 2), arr.as(value.Array).items.len);
     try std.testing.expect(v.as(Object).get_named(&heap.atoms, "b").is(.nul));
     // String escapes decode: \n \t \" \\ and a \u escape.
-    const s = try parse(&heap, "\"a\\nb\\t\\\"\\\\\\u0041\"", 0, 0);
+    const s = try parse(&heap, "\"a\\nb\\t\\\"\\\\\\u0041\"", 0);
     defer gc.drop(&heap, s);
     try std.testing.expectEqualStrings("a\nb\t\"\\A", s.as(value.String).bytes);
 }
@@ -443,7 +439,7 @@ test "json frees a partial tree when a heap allocation fails mid-build" {
             .{ .fail_index = fail_index },
         );
         var heap = gc.Heap.init(failing.allocator());
-        if (parse(&heap, src, 0, 0)) |v| {
+        if (parse(&heap, src, 0)) |v| {
             gc.drop(&heap, v);
         } else |err| {
             try std.testing.expect(err == error.OutOfMemory);

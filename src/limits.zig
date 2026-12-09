@@ -28,19 +28,35 @@ pub const string_bytes_max: usize = 64 << 20;
 /// RangeError. A host may change it (Engine.set_json_text_bytes_max).
 pub const json_text_bytes_max: usize = 16 << 20;
 
+/// The most bytes an engine's heap allocator holds live at once, by default: everything the heap
+/// allocates (strings, arrays, objects, closures, collections, its durable tables) counts. An
+/// allocation past it is refused and the script sees a catchable RangeError, so many strings each
+/// under string_bytes_max cannot together grow the process without bound. A host may change it
+/// (Engine.set_heap_bytes_max).
+pub const heap_bytes_max: u64 = 256 << 20;
+
+/// How far past the heap budget the engine may go while it builds an Error object, so the
+/// RangeError reporting the budget can always be made (the script itself never may).
+pub const heap_grace_bytes: u64 = 1 << 20;
+
 /// Captured console output, by default: a run keeps at most console_bytes_max bytes of lines
 /// (then one marker line and nothing more), and a line over console_line_bytes_max keeps its
 /// head and a truncation note. A host may change both (Engine.set_console_limits).
 pub const console_bytes_max: usize = 4 << 20;
 pub const console_line_bytes_max: usize = 64 << 10;
 
-/// How much native stack a run may use below its engine entry (bytes), by default. Native
-/// recursion - JSON nesting, a native calling back into the VM (a callback that calls a native
-/// that calls back...) - past it is a catchable RangeError ("Maximum call stack size
-/// exceeded") instead of a stack overflow. Sized for a 512 KiB-1 MiB thread stack; a host on a
-/// bigger stack may raise it (Engine.set_native_stack_bytes_max). A release build's JSON level
-/// takes ~0.4 KiB, so json_depth_max fits well inside it.
-pub const native_stack_bytes_max: usize = 512 << 10;
+/// Native recursion - JSON nesting, a native calling back into the VM, a getter, setter or
+/// valueOf the VM runs re-entrantly - stops this far above the thread stack's real low end
+/// (bytes), with a catchable RangeError ("Maximum call stack size exceeded") instead of a stack
+/// overflow. The reserve covers the deepest frames between two checks and the error's own work.
+/// The bounds come from the OS (see stack_bounds.zig); a host may also cap the depth below its
+/// entry (Engine.set_native_stack_bytes_max).
+pub const native_stack_reserve_bytes: usize = 128 << 10;
+
+/// Where the thread's stack bounds cannot be known: how much native stack a run may use below
+/// its engine entry (bytes). A release build's JSON level takes ~0.4 KiB, so json_depth_max
+/// fits well inside it.
+pub const native_stack_fallback_bytes: usize = 384 << 10;
 /// Literals are pooled per occurrence (no dedup), so this must cover a dense
 /// legal source's every literal. Bounded above by the register backend's u16
 /// constant operand.

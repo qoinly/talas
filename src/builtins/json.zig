@@ -100,9 +100,8 @@ pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     };
     const str = value.new_string_adopt(host.heap, owned) catch {
-        if (host.heap.string_refused) {
-            host.heap.string_refused = false;
-            host.throw_error(.range_error, "Invalid string length");
+        if (host.take_limit_message()) |msg| {
+            host.throw_error(.range_error, msg);
         } else throw_out_of_memory(host, "JSON.stringify");
         return Value.undef;
     };
@@ -578,7 +577,7 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     defer gc.drop(host.heap, str); // the owned coercion string outlives the parse below
     const text = str.as(value.String).bytes;
-    const parsed = json.parse(host.heap, text, host.stack_base, host.stack_max) catch |err| switch (err) {
+    const parsed = json.parse(host.heap, text, host.stack_floor) catch |err| switch (err) {
         error.StackExhausted => {
             host.throw_error(.range_error, "Maximum call stack size exceeded");
             return Value.undef;

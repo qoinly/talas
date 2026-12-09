@@ -48,6 +48,7 @@ const value = @import("value.zig");
 const gc = @import("gc.zig");
 const job = @import("job.zig");
 const limits = @import("limits.zig");
+const stack_bounds = @import("stack_bounds.zig");
 pub const module = @import("module.zig");
 
 const Value = value.Value;
@@ -93,8 +94,9 @@ pub const Engine = struct {
     console: std.ArrayList([]const u8) = .empty,
     // The bounds on what console.log keeps per run (reset with the console).
     console_budget: host_mod.ConsoleBudget = .{},
-    // How deep native recursion may go below a run's entry (see limits.native_stack_bytes_max).
-    native_stack_bytes_max: usize = limits.native_stack_bytes_max,
+    // A host's cap on how deep native recursion may go below a run's entry, on top of the
+    // thread's real bound (see limits.native_stack_reserve_bytes); null for none.
+    native_stack_bytes_max: ?usize = null,
     // What a caught throw costs in fuel (see set_catch_fuel).
     catch_fuel: u64 = limits.fuel_per_throw,
     catch_frame_fuel: u64 = limits.fuel_per_unwound_frame,
@@ -139,12 +141,18 @@ pub const Engine = struct {
         const scratch = try base.alloc(u8, limits.arena_bytes);
         errdefer base.free(scratch);
         assert(scratch.len == limits.arena_bytes);
-        const engine = Engine{
+        // The heap allocates through the byte budget (a stable address: the Engine moves).
+        const budget = try base.create(gc.Budget);
+        errdefer base.destroy(budget);
+        budget.* = .{ .child = base };
+        var engine = Engine{
             .base = base,
             .scratch = scratch,
             .fba = std.heap.FixedBufferAllocator.init(scratch),
-            .heap = gc.Heap.init(base),
+            .heap = gc.Heap.init(budget.allocator()),
         };
+        engine.heap.budget = budget;
+        engine.heap.persist = base;
         // A fresh engine builds NO host globals: every host global (console, Math, ...)
         // is opt-in via a registrar, so the base GC heap is empty and a sandboxed host
         // exposes only what it chooses.
@@ -156,7 +164,7 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         assert(self.scratch.len == limits.arena_bytes);
         // Drop any undrained jobs (and their promises) before the heap is torn down.
-        self.jobs.deinit(self.base, &self.heap);
+        self.jobs.deinit(self.heap.gpa, &self.heap);
 
         // The globals registry owns every global's ref: any host objects a registrar
         // installed (console, Math) and the GC objects a top-level `var` stores (a
@@ -176,7 +184,11 @@ pub const Engine = struct {
         // unreachable cycle (e.g. an async coroutine suspended on a promise it
         // transitively keeps alive) that refcounting alone cannot free.
         gc.collect(&self.heap);
+        const budget = self.heap.budget.?;
         self.heap.deinit();
+        // Everything the heap allocated went back through its budget.
+        assert(budget.live == 0);
+        self.base.destroy(budget);
 
         for (self.console.items) |line| self.base.free(line);
         self.console.deinit(self.base);
@@ -239,7 +251,7 @@ pub const Engine = struct {
     fn reset_scratch(self: *Engine) void {
         self.fba.reset();
         self.scratch_exhausted = false;
-        self.heap.string_refused = false;
+        self.heap.clear_refusals();
     }
 
     // After a run (or a job drain) that otherwise succeeded: an exhausted scratch arena means
@@ -294,10 +306,9 @@ pub const Engine = struct {
             .persist = self.base,
             .arena = arena,
             .scratch = &self.fba,
+            .scratch_exhausted = &self.scratch_exhausted,
             .console_budget = &self.console_budget,
-            // The run enters here: native recursion is measured from this frame down.
-            .stack_base = @frameAddress(),
-            .stack_max = self.native_stack_bytes_max,
+            .stack_floor = self.stack_floor(@frameAddress()),
             .catch_fuel = self.catch_fuel,
             .catch_frame_fuel = self.catch_frame_fuel,
             .time_ms = self.time_ms,
@@ -426,7 +437,7 @@ pub const Engine = struct {
                 true,
                 false, // a function-bearing run keeps top-level globals (a closure may capture one)
                 &self.heap.atoms,
-                self.base,
+                self.heap.gpa, // atoms the compile interns live with the heap's (and count)
             ) catch |err| {
                 self.err_message = error_what(err);
                 return err;
@@ -439,7 +450,7 @@ pub const Engine = struct {
                 false,
                 script_mode, // no functions -> a SCRIPT run's top-level vars become locals
                 &self.heap.atoms,
-                self.base,
+                self.heap.gpa, // atoms the compile interns live with the heap's (and count)
             ) catch |err| {
                 self.err_message = error_what(err);
                 return err;
@@ -542,7 +553,7 @@ pub const Engine = struct {
                 true, // durable names: a closure may outlive the source
                 false, // top-level vars stay globals (a closure may capture one)
                 &self.heap.atoms,
-                self.base,
+                self.heap.gpa, // atoms the compile interns live with the heap's (and count)
             ) catch |err| {
                 self.err_message = error_what_reg(err);
                 return err;
@@ -556,7 +567,7 @@ pub const Engine = struct {
                 // a one-shot script makes top-level vars frame locals; a REPL keeps globals
                 script_mode,
                 &self.heap.atoms,
-                self.base,
+                self.heap.gpa, // atoms the compile interns live with the heap's (and count)
             ) catch |err| {
                 self.err_message = error_what_reg(err);
                 return err;
@@ -781,9 +792,9 @@ pub const Engine = struct {
         errdefer prog.release();
         const pa = prog.arena.allocator();
         const out = (if (use_reg)
-            compiler_reg.compile_module(pa, stmts, &self.heap.atoms, self.base)
+            compiler_reg.compile_module(pa, stmts, &self.heap.atoms, self.heap.gpa)
         else
-            compiler.compile_module(pa, stmts, &self.heap.atoms, self.base)) catch |err| {
+            compiler.compile_module(pa, stmts, &self.heap.atoms, self.heap.gpa)) catch |err| {
             self.module_error_message(error_what(@errorCast(err)), key);
             return err;
         };
@@ -1362,6 +1373,8 @@ pub const Engine = struct {
         const job_mark = self.fba.end_index;
         defer self.trim_scratch(job_mark);
         self.err_message = null;
+        // A refusal mark (or the budget's grace) from an earlier job or run is no longer news.
+        self.heap.clear_refusals();
         if (j.coro) |c| return self.run_await_job(c, j.argument, j.is_rejection);
         if (j.combinator) |cb| {
             return job.combinator_settle(
@@ -1560,8 +1573,10 @@ pub const Engine = struct {
     }
 
     /// How much native stack a run may use below its engine entry before native recursion
-    /// (JSON nesting, callbacks re-entering the VM) is a RangeError. Default
-    /// limits.native_stack_bytes_max (512 KiB); raise it only on a thread with a bigger stack.
+    /// (JSON nesting, callbacks and getters re-entering the VM) is a RangeError. Where the
+    /// thread's real bounds are known they always hold too (its low end plus
+    /// limits.native_stack_reserve_bytes), and with this unset they alone bound it; where they
+    /// are unknown this is the depth, by default limits.native_stack_fallback_bytes (384 KiB).
     pub fn set_native_stack_bytes_max(self: *Engine, n: usize) void {
         self.native_stack_bytes_max = n;
     }
@@ -1574,6 +1589,17 @@ pub const Engine = struct {
     pub fn set_catch_fuel(self: *Engine, per_catch: u64, per_frame: u64) void {
         self.catch_fuel = per_catch;
         self.catch_frame_fuel = per_frame;
+    }
+
+    // The lowest frame address a run entered at `entry` lets native recursion reach: the
+    // thread stack's low end plus the reserve, no deeper than the host's cap below the entry.
+    // Where that end is unknown the host's cap alone bounds it, or else the fallback depth.
+    fn stack_floor(self: *const Engine, entry: usize) usize {
+        const below = self.native_stack_bytes_max orelse limits.native_stack_fallback_bytes;
+        const low = stack_bounds.thread_stack_low() orelse return entry -| below;
+        const real = low +| limits.native_stack_reserve_bytes;
+        const cap = if (self.native_stack_bytes_max) |n| entry -| n else 0;
+        return @max(real, cap);
     }
 
     /// Console capture bounds: `run_bytes` of lines per run (then one marker line), and
@@ -1590,6 +1616,22 @@ pub const Engine = struct {
         self.heap.string_bytes_max = n;
     }
 
+    /// The most bytes the heap holds live at once (everything allocated through it counts); an
+    /// allocation past it is a catchable RangeError. Default limits.heap_bytes_max (256 MiB).
+    pub fn set_heap_bytes_max(self: *Engine, n: u64) void {
+        self.heap.budget.?.max = n;
+    }
+
+    /// The live bytes the heap holds now (what set_heap_bytes_max bounds).
+    pub fn heap_bytes_live(self: *const Engine) u64 {
+        return self.heap.budget.?.live;
+    }
+
+    /// The most bytes the heap has held live at once since the engine started.
+    pub fn heap_bytes_peak(self: *const Engine) u64 {
+        return self.heap.budget.?.peak;
+    }
+
     /// The longest text JSON.stringify writes (bytes); past it the call throws a RangeError.
     /// Default limits.json_text_bytes_max (16 MiB).
     pub fn set_json_text_bytes_max(self: *Engine, n: usize) void {
@@ -1601,7 +1643,7 @@ pub const Engine = struct {
     /// work is pending: error.PendingJobs). For a host abandoning a script part-way, e.g. after a
     /// failed run whose promises it no longer wants.
     pub fn discard_pending_jobs(self: *Engine) void {
-        self.jobs.deinit(self.base, &self.heap);
+        self.jobs.deinit(self.heap.gpa, &self.heap);
         self.jobs = .{};
         assert(!self.jobs.has_pending() and self.jobs.unhandled.items.len == 0);
     }
@@ -1821,7 +1863,7 @@ fn native_apply(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn native_parse_json(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or !args[0].is(.string)) return Value.undef;
-    return json.parse(host.heap, args[0].as(value.String).bytes, host.stack_base, host.stack_max) catch Value.undef;
+    return json.parse(host.heap, args[0].as(value.String).bytes, host.stack_floor) catch Value.undef;
 }
 
 fn native_array_len(ctx: *anyopaque, _: Value, args: []const Value) Value {
@@ -8269,44 +8311,45 @@ fn native_hog_scratch(ctx: *anyopaque, _: Value, _: []const Value) Value {
     return Value.num(1);
 }
 
-test "a run whose scratch arena ran out ends with an out-of-memory error, never a silent success" {
+test "a native whose scratch arena ran out throws a catchable RangeError at once, never answers quietly" {
     const ta = std.testing.allocator;
+    const msg = "Out of memory: the scratch arena is spent";
     inline for (.{ false, true }) |reg| {
         if (!reg or build_options.register_vm) {
             var e = try Engine.init(ta);
             defer e.deinit();
             try register_std(&e);
             try e.define_native("hog", &native_hog_scratch);
-            // It ran to the end, but a native failed quietly on the way: an error.
-            const quiet = if (reg) e.run_register("hog(); console.log('after');") else e.run_script("hog(); console.log('after');");
-            try std.testing.expectError(error.OutOfMemory, quiet);
-            try std.testing.expect(std.mem.indexOf(u8, e.err_message.?, "scratch arena") != null);
-            // The script tripped over the undefined: the exhaustion is the error, and the
-            // message still quotes what the script saw.
-            const tripped = if (reg) e.run_register("hog().x;") else e.run_script("hog().x;");
-            try std.testing.expectError(error.OutOfMemory, tripped);
-            try std.testing.expect(std.mem.startsWith(u8, e.err_message.?, "out of memory: the run's scratch arena"));
-            try std.testing.expect(std.mem.indexOf(u8, e.err_message.?, "(then: ") != null);
-            const thrown = if (reg) e.run_register("hog(); throw new Error('mine');") else e.run_script("hog(); throw new Error('mine');");
-            try std.testing.expectError(error.OutOfMemory, thrown);
-            try std.testing.expect(std.mem.indexOf(u8, e.err_message.?, "mine") != null);
+            const run = struct {
+                fn f(en: *Engine, src: []const u8) RunError!void {
+                    return if (reg) en.run_register(src) else en.run_script(src);
+                }
+            }.f;
+            // The native answered undefined after its allocation failed: the script sees the
+            // RangeError right there, and can catch it and go on.
+            try run(&e, "var r; try { r = hog(); console.log('no'); } catch (e) { console.log(e instanceof RangeError, e.message, r); } console.log('after');");
+            try std.testing.expectEqual(@as(usize, 2), e.console.items.len);
+            try std.testing.expectEqualStrings("true " ++ msg ++ " undefined", e.console.items[0]);
+            try std.testing.expectEqualStrings("after", e.console.items[1]);
+            // Uncaught, it ends the run as any throw does.
+            try std.testing.expectError(error.Thrown, run(&e, "hog(); console.log('no');"));
+            try std.testing.expect(std.mem.indexOf(u8, e.err_message.?, msg) != null);
+            // Inside a callback it surfaces at the call, before the code after it runs.
+            try run(&e, "try { [1].map(function () { hog(); throw new Error('mine'); }); } catch (e) { console.log(e.message); }");
+            try std.testing.expectEqualStrings(msg, e.console.items[0]);
             // A later run starts with a fresh arena and no mark.
-            if (reg) try e.run_register("console.log('fresh');") else try e.run_script("console.log('fresh');");
+            try run(&e, "console.log('fresh');");
             try std.testing.expectEqualStrings("fresh", e.console.items[0]);
-            // A job that exhausted it fails the drain.
-            if (reg) try e.run_register("Promise.resolve().then(function () { hog(); });") else try e.run_script("Promise.resolve().then(function () { hog(); });");
-            try std.testing.expectError(error.OutOfMemory, e.run_pending_jobs());
+            // Inside a job it rejects the job's promise, catchable there.
+            try run(&e, "Promise.resolve().then(function () { hog(); }).catch(function (e) { console.log('job', e instanceof RangeError); });");
+            try e.run_pending_jobs();
+            try std.testing.expectEqualStrings("job true", e.console.items[0]);
             // A long drain runs in constant scratch: each job gives back what it used.
-            if (reg) try e.run_register("var n = 0; function step(k) { if (k > 0) return Promise.resolve(k).then(function (v) { n += [v, 1.5].join().length; try { undefined['p' + v]; } catch (e) { n++; } return step(v - 1); }); } step(20000).then(function () { console.log('drained', n > 0); });") else try e.run_script("var n = 0; function step(k) { if (k > 0) return Promise.resolve(k).then(function (v) { n += [v, 1.5].join().length; try { undefined['p' + v]; } catch (e) { n++; } return step(v - 1); }); } step(20000).then(function () { console.log('drained', n > 0); });");
+            try run(&e, "var n = 0; function step(k) { if (k > 0) return Promise.resolve(k).then(function (v) { n += [v, 1.5].join().length; try { undefined['p' + v]; } catch (e) { n++; } return step(v - 1); }); } step(20000).then(function () { console.log('drained', n > 0); });");
             const before_drain = e.fba.end_index;
             try e.run_pending_jobs();
             try std.testing.expectEqualStrings("drained true", e.console.items[0]);
             try std.testing.expect(e.fba.end_index - before_drain < 16 * 1024);
-            // A host stepping jobs one at a time gets no drain check; the next run starts clean.
-            if (reg) try e.run_register("Promise.resolve().then(function () { hog(); });") else try e.run_script("Promise.resolve().then(function () { hog(); });");
-            try e.run_one_job();
-            if (reg) try e.run_register("console.log('clean');") else try e.run_script("console.log('clean');");
-            try std.testing.expectEqualStrings("clean", e.console.items[0]);
         }
     }
 }
@@ -8515,7 +8558,7 @@ test "native recursion past the host's stack bound is a catchable RangeError, no
     }
     var d = try Engine.init(ta);
     defer d.deinit();
-    try std.testing.expectEqual(@as(usize, 512 << 10), d.native_stack_bytes_max);
+    try std.testing.expectEqual(@as(?usize, null), d.native_stack_bytes_max);
 }
 
 test "JSON.parse follows the number and escape grammar, joins surrogate pairs, an empty key works, and the root holder is {\"\": v}" {
@@ -8680,13 +8723,17 @@ test "recursion past the call depth or stack bounds is a catchable RangeError an
 // Run `f` on a thread with a big native stack (a host's worker thread), so a test can raise the
 // engine's native stack bound past what the test runner's own stack would allow.
 fn on_big_stack(comptime f: fn () anyerror!void) !void {
+    return on_stack(64 << 20, f);
+}
+
+fn on_stack(size: usize, comptime f: fn () anyerror!void) !void {
     var result: anyerror!void = {};
     const T = struct {
         fn run(out: *anyerror!void) void {
             out.* = f();
         }
     };
-    const t = try std.Thread.spawn(.{ .stack_size = 64 << 20 }, T.run, .{&result});
+    const t = try std.Thread.spawn(.{ .stack_size = size }, T.run, .{&result});
     t.join();
     return result;
 }
@@ -9080,4 +9127,84 @@ test "a for loop's let gets a fresh binding per iteration, so each closure keeps
         \\console.log('l', run(function (fs) { outer: for (let i = 0; i < 2; i++) { for (let j = 0; j < 2; j++) { fs.push(() => i + '' + j); if (j === 0) continue outer; } } }));
         \\console.log('m', run(function (fs) { for (let i = 0, get = () => i; i < 3; i++) { fs.push(get); i++; } }));
     , &.{ "a 0,1,2", "b 0,1,2", "c 0,1,2", "d 0:3,1:3,2:3", "e 1,2,3", "f p,q", "g 1,3", "h 0,1,2", "top ok", "top 0,1", "k 0,1,20", "l 00,10", "m 0,0" });
+}
+
+test "the heap's byte budget bounds the total of many strings each under the length bound, as a catchable RangeError" {
+    const ta = std.testing.allocator;
+    const src =
+        \\var s = 'x'.repeat(65536); while (s.length < 4 * 1024 * 1024) s = s + s;
+        \\var a = [], err = null;
+        \\try { for (var i = 0; i < 40; i++) a.push(s + i); } catch (e) { err = e; }
+        \\console.log(err instanceof RangeError, err && err.message, a.length > 0 && a.length < 40);
+        \\a = null; var b = []; for (var j = 0; j < 3; j++) b.push(s + j); console.log(b.length);
+        \\var o = []; try { while (true) o.push({ k: o.length, t: 'y' + o.length }); } catch (e) { console.log('objects', e instanceof RangeError); }
+        \\o = null; console.log('after', [1, 2, 3].join('-'));
+        \\var l = null, n = 0; try { while (true) { l = [l, n]; n++; } } catch (e) { console.log('literals', e instanceof RangeError, e.message); }
+        \\l = null; console.log('end');
+    ;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            e.set_heap_bytes_max(48 << 20);
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            const want = [_][]const u8{ "true Out of memory: the heap budget is spent true", "3", "objects true", "after 1-2-3", "literals true Out of memory: the heap budget is spent", "end" };
+            try std.testing.expectEqual(want.len, e.console.items.len);
+            for (want, e.console.items) |w, g| try std.testing.expectEqualStrings(w, g);
+            // Nothing ever went past the budget and its grace, and it was nearly reached.
+            try std.testing.expect(e.heap_bytes_peak() <= (48 << 20) + limits.heap_grace_bytes);
+            try std.testing.expect(e.heap_bytes_peak() > (40 << 20));
+        }
+    }
+    var d = try Engine.init(ta);
+    defer d.deinit();
+    try std.testing.expectEqual(limits.heap_bytes_max, d.heap.budget.?.max);
+    // A refusal mark nobody took (and the grace it granted) does not reach the next job.
+    try register_std(&d);
+    try d.run_script("Promise.resolve().then(function () { console.log([1, 2].join('-')); });");
+    d.heap.string_refused = true;
+    d.heap.budget.?.refused = true;
+    try d.run_pending_jobs();
+    try std.testing.expectEqualStrings("1-2", d.console.items[0]);
+}
+
+test "getters, setters and valueOf the VM runs re-entrantly meet the native stack bound on a small thread stack" {
+    // 640 KiB, a small embedder thread: each re-entry nests the VM's native frames, so without
+    // the bound the recursion below overflows the stack long before the call depth bound.
+    try on_stack(640 << 10, struct {
+        fn run() anyerror!void {
+            inline for (.{ false, true }) |reg| {
+                if (!reg or build_options.register_vm) {
+                    var e = try Engine.init(std.testing.allocator);
+                    defer e.deinit();
+                    try register_std(&e);
+                    const src =
+                        \\function mk(n) { var o = {}; Object.defineProperty(o, 'v', { get: function () { return n ? mk(n - 1).v + 1 : 0; } }); return o; }
+                        \\function vo(n) { return { valueOf: function () { return n ? (vo(n - 1) - 0) + 1 : 0; } }; }
+                        \\function st(n) { var o = {}; Object.defineProperty(o, 'v', { set: function (x) { if (n) st(n - 1).v = x; } }); return o; }
+                        \\var r = [];
+                        \\function t(name, f) { try { var v = f(); r.push(name + ':' + v); } catch (e) { r.push(name + ':' + (e instanceof RangeError && e.message === 'Maximum call stack size exceeded')); } }
+                        \\t('getter', function () { return mk(250).v; });
+                        \\t('valueOf', function () { return vo(250) - 0; });
+                        \\t('setter', function () { st(250).v = 1; return 'set'; });
+                        \\console.log(r.join(' '), mk(3).v, vo(3) - 0);
+                    ;
+                    (if (reg) e.run_register(src) else e.run_script(src)) catch |err| {
+                        std.debug.print("small-stack run failed: {s}: {s}\n", .{ @errorName(err), e.err_message orelse "" });
+                        return err;
+                    };
+                    // Each either finishes (a release build's frames are small) or stops with the
+                    // RangeError - never a crash.
+                    const line = e.console.items[0];
+                    for ([_][]const u8{ "getter:", "valueOf:", "setter:" }, [_][]const u8{ "250", "250", "set" }) |name, done| {
+                        const at = std.mem.indexOf(u8, line, name).? + name.len;
+                        const rest = line[at..];
+                        try std.testing.expect(std.mem.startsWith(u8, rest, done) or std.mem.startsWith(u8, rest, "true"));
+                    }
+                    try std.testing.expect(std.mem.endsWith(u8, line, " 3 3"));
+                }
+            }
+        }
+    }.run);
 }

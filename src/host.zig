@@ -143,21 +143,21 @@ pub const Host = struct {
     // The run scratch arena behind `arena`, for call-scoped reclaiming (scratch_mark /
     // scratch_trim); null when the host has no such arena (then both are no-ops).
     scratch: ?*std.heap.FixedBufferAllocator = null,
+    // Set when an allocation from the scratch arena failed (the engine's mark); null on a bare
+    // test host.
+    scratch_exhausted: ?*bool = null,
     // The console output bounds for the run; null keeps every line whole (a bare test host).
     console_budget: ?*ConsoleBudget = null,
-    // The native stack bound: the frame address the run entered at (0 = unchecked, a bare test
-    // host) and how far below it native recursion may go.
-    stack_base: usize = 0,
-    stack_max: usize = limits.native_stack_bytes_max,
+    // The native stack bound: the lowest frame address native recursion may reach (0 =
+    // unchecked, a bare test host). The stack grows down.
+    stack_floor: usize = 0,
     // The fuel a caught throw costs, and each frame its unwind pops (Engine.set_catch_fuel).
     catch_fuel: u64 = limits.fuel_per_throw,
     catch_frame_fuel: u64 = limits.fuel_per_unwound_frame,
 
-    /// Whether native recursion went past the run's stack bound (the stack grows down).
+    /// Whether native recursion went past the run's stack bound.
     pub inline fn stack_exceeded(self: *const Host) bool {
-        if (self.stack_base == 0) return false;
-        const here = @frameAddress();
-        return self.stack_base > here and self.stack_base - here > self.stack_max;
+        return @frameAddress() < self.stack_floor;
     }
 
     /// The stack check a recursive native makes before going deeper: false with the
@@ -187,6 +187,24 @@ pub const Host = struct {
             if (p >= base + mark and p < base + fba.end_index) return;
         }
         fba.end_index = mark;
+    }
+
+    /// The message of the run limit behind an out-of-memory just met - a string past its length
+    /// bound, the heap budget, or a spent scratch arena - clearing its mark; null when no limit
+    /// was met (a real out-of-memory, which stays the run's fault).
+    pub fn take_limit_message(self: *Host) ?[]const u8 {
+        if (self.heap.take_refusal()) |msg| return msg;
+        const ex = self.scratch_exhausted orelse return null;
+        if (!ex.*) return null;
+        ex.* = false;
+        return "Out of memory: the scratch arena is spent";
+    }
+
+    /// After a native returns: a limit it met is the script's RangeError, whatever the native
+    /// answered (unless it staged its own throw).
+    pub fn settle_native_limits(self: *Host) void {
+        const msg = self.take_limit_message() orelse return;
+        if (!self.pending_set) self.throw_error(.range_error, msg);
     }
 
     pub fn global(self: *const Host, name: []const u8) ?Value {
@@ -233,6 +251,14 @@ pub const Host = struct {
     /// (OOM): the caller then keeps the underlying engine error fatal. `msg` is borrowed - the
     /// instance copies it into its own `message` string.
     pub fn make_error(self: *Host, kind: ErrorKind, msg: []const u8) ?Value {
+        // The error is built even at the heap budget (within its grace): it is often the report
+        // of that very budget.
+        const budget = self.heap.budget;
+        const was = if (budget) |b| b.grace else false;
+        if (budget) |b| b.grace = true;
+        defer if (budget) |b| {
+            b.grace = was;
+        };
         const ctor = self.globals.get(kind.global_name()) orelse return null;
         if (!ctor.is(.object)) return null;
         const handler = value.object_call_handler(ctor.as(Object), &self.heap.atoms) orelse
@@ -490,6 +516,11 @@ pub const Host = struct {
                 if (!self.pending_set) self.throw_error(.range_error, "Maximum call stack size exceeded");
                 return;
             },
+            error.OutOfMemory => {
+                // A run limit's refusal is the RangeError a script catches; a real one stays fatal.
+                if (self.take_limit_message()) |m| self.throw_error(.range_error, m);
+                return;
+            },
             else => return,
         };
         // A semantic fault in the callee is the TypeError/ReferenceError a script would catch.
@@ -501,13 +532,13 @@ pub const Host = struct {
 // ---- the built-in registration surface ----
 // A built-in registrar takes only the narrow pieces it needs - the global registry and the
 // GC heap - never the whole Engine, so a built-in file never imports engine.zig (the engine
-// imports the built-ins, so the reverse edge would be an import cycle). heap.gpa is the
+// imports the built-ins, so the reverse edge would be an import cycle). heap.persist is the
 // engine's persistent allocator, which owns the duped global name.
 
 /// Bind `name` to `v` in the global registry (the value's ref transfers in; a prior binding
 /// is dropped, and `v` is dropped on the allocation-failure path).
 pub fn define_global(globals: *Globals, heap: *gc.Heap, name: []const u8, v: Value) !void {
-    try globals.set(heap.gpa, heap, name, v);
+    try globals.set(heap.persist, heap, name, v);
 }
 
 /// Bind `name` to a native-function global.

@@ -153,12 +153,9 @@ pub const Vm = struct {
         const mark = self.host.scratch_mark();
         const r = f(ctx, this, args);
         self.host.scratch_trim(mark, self.err_message);
-        if (self.heap.string_refused) {
-            // A string past the engine's length bound was refused inside the native: whatever it
-            // answered, the script sees the RangeError (unless the native threw its own).
-            self.heap.string_refused = false;
-            if (!self.host.pending_set) self.host.throw_error(.range_error, "Invalid string length");
-        }
+        // A string past its length bound, the heap budget or a spent scratch arena met inside the
+        // native: whatever it answered, the script sees the RangeError (unless it threw its own).
+        self.host.settle_native_limits();
         return r;
     }
 
@@ -416,6 +413,13 @@ pub const Vm = struct {
             error.ReferenceError => self.mint_error(.reference_error),
             // Recursion past a frame, locals, value-stack or handler bound is the RangeError a
             // script can catch (as in V8), not the end of the run.
+            // A run limit's out-of-memory (a string past its bound, the heap budget, a spent
+            // scratch arena) is a catchable RangeError too; a real one stays fatal.
+            error.OutOfMemory => blk: {
+                const msg = self.host.take_limit_message() orelse break :blk null;
+                self.err_message = msg;
+                break :blk self.mint_error(.range_error);
+            },
             error.CallDepthExceeded, error.LocalsOverflow, error.StackOverflow, error.HandlerOverflow => blk: {
                 self.err_message = "Maximum call stack size exceeded";
                 break :blk self.mint_error(.range_error);
@@ -2922,6 +2926,9 @@ pub const Vm = struct {
         args: []const Value,
     ) Error!Value {
         if (self.native_depth >= limits.call_depth_max) return error.CallDepthExceeded;
+        // A getter, setter, valueOf or native callback the VM runs re-entrantly nests native
+        // frames: past the run's stack bound it is the same RangeError as deep script recursion.
+        if (self.host.stack_exceeded()) return error.CallDepthExceeded;
         self.native_depth += 1;
         defer self.native_depth -= 1;
         switch (callee.kind()) {
@@ -3349,9 +3356,8 @@ pub const Vm = struct {
         const bs = value.to_string(self.arena, b) catch return error.OutOfMemory;
         // A string operand's bytes are borrowed; the joined text is built once, on the heap.
         const s = value.new_string_concat(self.heap, as, bs) catch {
-            if (!self.heap.string_refused) return error.OutOfMemory;
-            self.heap.string_refused = false;
-            self.host.throw_error(.range_error, "Invalid string length");
+            const msg = self.host.take_limit_message() orelse return error.OutOfMemory;
+            self.host.throw_error(.range_error, msg);
             return self.raise_pending();
         };
         self.push(Value.ref(s));
