@@ -2565,6 +2565,16 @@ const Compiler = struct {
                 try self.emit_throw_tdz(u.target);
                 try self.emit(.push_undef, 0); // the (unreached) result keeps the stack shape
             },
+            // ++/-- on a named function expression's own name: the value steps, the binding
+            // stays (a sloppy write to it is dropped).
+            .self => {
+                try self.emit(.load_self, 0);
+                try self.emit_postfix_old(u);
+                try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
+                try self.emit(.sub, 0);
+                if (u.prefix) try self.emit(.dup, 0);
+                try self.emit(.pop, 0);
+            },
             .global => {
                 if (self.is_const_global(u.target)) return error.AssignToConst;
                 const target_c = try self.add_constant(.{ .bytes = u.target });
@@ -2575,8 +2585,6 @@ const Compiler = struct {
                 if (u.prefix) try self.emit(.dup, 0);
                 try self.emit(.store_global, try self.add_constant(.{ .bytes = u.target }));
             },
-            // The function's own name is not an assignable target.
-            .self => return error.AssignToNonLocal,
         }
     }
 
@@ -2642,8 +2650,10 @@ const Compiler = struct {
                 if (keep) try self.emit(.dup, 0);
                 try self.emit(.store_global, try self.add_constant(.{ .bytes = a.name }));
             },
-            // The function's own name is not an assignable target.
-            .self => return error.AssignToNonLocal,
+            // A named function expression's own name is immutable: in sloppy code the write is
+            // silently dropped (the value stays the expression's result). Strict code's
+            // TypeError is not modelled (the parser does not track strictness).
+            .self => if (!keep) try self.emit(.pop, 0),
             // A write before the declaration's line: the value is evaluated, then the store is
             // the ReferenceError (PutValue on an uninitialized binding).
             .tdz => {

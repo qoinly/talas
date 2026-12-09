@@ -1847,8 +1847,14 @@ const RegCompiler = struct {
                 try self.emit(.r_store_global, try self.add_constant(.{ .bytes = a.name }), t, 0);
                 if (dst == null) self.shrink_after(t);
             },
-            // The function's own name is not an assignable target.
-            .self => return error.AssignToNonLocal,
+            // A named function expression's own name is immutable: in sloppy code the write is
+            // silently dropped (the value stays the expression's result). Strict code's
+            // TypeError is not modelled (the parser does not track strictness).
+            .self => {
+                const t = dst orelse try self.reserve_reg();
+                try self.compile_expr_to(a.value, t, depth + 1);
+                if (dst == null) self.shrink_after(t);
+            },
             // A write before the declaration's line: the value is evaluated, then the store is
             // the ReferenceError (PutValue on an uninitialized binding).
             .tdz => {
@@ -1975,8 +1981,20 @@ const RegCompiler = struct {
                 try self.emit(.r_store_global, name_c, cur, 0);
                 self.free_to(save);
             },
-            // The function's own name is not an assignable target.
-            .self => return error.AssignToNonLocal,
+            // ++/-- on a named function expression's own name: the value steps, the binding
+            // stays (a sloppy write to it is dropped).
+            .self => {
+                const save = self.free_reg;
+                if (dst) |dd| {
+                    if (dd == self.free_reg) _ = try self.reserve_reg();
+                }
+                const cur = try self.reserve_reg();
+                try self.emit(.r_load_self, cur, 0, 0);
+                const k = try self.reserve_reg();
+                try self.emit_step(cur, k, delta, if (u.prefix) null else dst);
+                if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // NEW value
+                self.free_to(save);
+            },
             // ++/-- before the declaration's line reads the binding first: the ReferenceError.
             .tdz => try self.emit_throw_tdz(u.target),
         }

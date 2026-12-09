@@ -158,6 +158,9 @@ const Parser = struct {
     paren_logicals: std.ArrayList(*ast.Expr) = .empty,
     // Parenthesized object/array literals: `({}) = 1` assigns to no pattern (a SyntaxError).
     paren_literals: std.ArrayList(*ast.Expr) = .empty,
+    // Parenthesized assignments (`(a = 1)`): no destructuring element with a default
+    // (`[(a = 1)] = []` is a SyntaxError; `[a = 1] = []` is not).
+    paren_assigns: std.ArrayList(*const ast.Expr) = .empty,
 
     fn peek(self: *const Parser) Token {
         assert(self.pos < self.tokens.len);
@@ -963,11 +966,9 @@ const Parser = struct {
                 for (elems) |el| {
                     switch (el.*) {
                         .assign => |a| try out.append(self.arena, .{
-                            .target = .{ .ident = a.name },
+                            .target = .{ .ident = try self.default_target(el, a) },
                             .default = a.value,
                         }),
-                        // `[a, ...r] = x`: a literal spread element reads back as
-                        // the pattern's rest target.
                         .spread => |inner| try out.append(self.arena, .{
                             .target = try self.expr_to_target(inner, depth),
                             .is_rest = true,
@@ -985,7 +986,7 @@ const Parser = struct {
                     switch (p.value.*) {
                         .assign => |a| try out.append(self.arena, .{
                             .key = p.key,
-                            .target = .{ .ident = a.name },
+                            .target = .{ .ident = try self.default_target(p.value, a) },
                             .default = a.value,
                         }),
                         else => try out.append(self.arena, .{
@@ -999,6 +1000,13 @@ const Parser = struct {
             else => return error.UnexpectedToken,
         }
         return node;
+    }
+
+    // An element with a default (`a = 1` in `[a = 1] = x`) names its target, unless the
+    // assignment was parenthesized: `(a = 1)` is no pattern element, the SyntaxError.
+    fn default_target(self: *Parser, e: *const ast.Expr, a: ast.Expr.Assign) Error![]const u8 {
+        for (self.paren_assigns.items) |p| if (p == e) return self.early_error();
+        return a.name;
     }
 
     fn expr_to_target(self: *Parser, e: *const ast.Expr, depth: u32) Error!ast.Pattern.Target {
@@ -3266,6 +3274,7 @@ const Parser = struct {
                 try self.paren_logicals.append(self.arena, inner);
             },
             .array, .object => try self.paren_literals.append(self.arena, inner),
+            .assign => try self.paren_assigns.append(self.arena, inner),
             else => {},
         }
         return inner;

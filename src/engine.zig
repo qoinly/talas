@@ -6536,6 +6536,21 @@ test "a Symbol in a numeric, relational or string conversion is a TypeError on b
     , &.{"TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError false TypeError Symbol(q)"});
 }
 
+test "a named function expression's own name ignores a sloppy write, and a parenthesized default is no pattern element" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var f = function g() { var r = (g = 1); g.valueOf = function () { return 5; }; var p = g++; var q = ++g; return typeof g + ' ' + r + ' ' + p + ' ' + q; };
+        \\var h = function k(n) { k = null; return n ? k(n - 1) : 'deep'; };
+        \\console.log(f(), h(3));
+        \\var a, b; [a = 1] = []; [(b)] = [2]; ({ x: a = 3 } = {}); console.log(a, b);
+    , &.{ "function 1 5 6 deep", "3 2" });
+    for ([_][]const u8{ "[(a = 1)] = [];", "({ x: (a = 1) } = {});", "[{ x: (b = 2) }] = [{}];" }) |src| {
+        var e = try Engine.init(ta);
+        defer e.deinit();
+        try std.testing.expectError(error.UnexpectedToken, e.run(src));
+    }
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{
