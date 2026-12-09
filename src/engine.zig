@@ -8576,8 +8576,6 @@ test "an arrow's parameter early errors and an async arrow's own are SyntaxError
     const ta = std.testing.allocator;
     const bad = [_][]const u8{
         "async (a, a) => 1",
-        "async (arguments) => 1",
-        "async (eval) => 1",
         "async (await) => 1",
         "async (x) => { let x; }",
         "async\n(x) => 1",
@@ -8610,7 +8608,9 @@ test "an arrow's parameter early errors and an async arrow's own are SyntaxError
         \\Promise.all([f(1), g(1, 2)]).then(function (r) { console.log(r.join(), h(1, 2)); });
         \\async function k() { class C { x = async () => await 1; } return new C().x(); } k().then(function (v) { console.log('field', v); });
         \\var a, b; [a] = [1]; ({ b } = { b: 2 }); console.log(a, b, ({ c: 3 }).c, ([1, 2]).length);
-    , &.{ "1 2 3 2", "1,3 3", "field 1" });
+        \\var sa = async (arguments) => arguments + 1, se = async (eval) => eval * 2, sp = async arguments => arguments;
+        \\Promise.all([sa(1), se(2), sp(3)]).then(function (r) { console.log('sloppy', r.join()); });
+    , &.{ "1 2 3 2", "1,3 3", "sloppy 2,4,3", "field 1" });
 }
 
 test "var x without an initializer assigns nothing: a parameter or an earlier value stays" {

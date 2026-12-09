@@ -2900,8 +2900,9 @@ const Parser = struct {
         for (params, 0..) |p, i| {
             if (p.len > 0 and p[0] == ' ') continue; // a pattern parameter's synthetic slot
             for (params[0..i]) |q| if (std.mem.eql(u8, p, q)) return self.early_error();
-            if (is_async and (std.mem.eql(u8, p, "arguments") or std.mem.eql(u8, p, "eval") or
-                std.mem.eql(u8, p, "await"))) return self.early_error();
+            // `await` is no binding in an async arrow's parameters. (`arguments` and `eval` are
+            // refused only in strict code, which this parser does not track.)
+            if (is_async and std.mem.eql(u8, p, "await")) return self.early_error();
             for (body) |st| switch (st) {
                 .var_decl => |d| if (!d.is_var and !d.is_synthetic and std.mem.eql(u8, d.name, p))
                     return self.early_error(),
