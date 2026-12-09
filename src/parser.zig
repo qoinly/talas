@@ -135,6 +135,9 @@ const Parser = struct {
     // Class field initializers being parsed, not counting those a nested function or method
     // hides: while non-zero, the identifier `arguments` is an early error.
     field_init_depth: u32 = 0,
+    // Inside a class field initializer and no async body within it: `await` is a SyntaxError
+    // there however async the code around the class is (an initializer is never async).
+    await_banned: bool = false,
     // Where `super` may appear: super.x / super[x] in a method (class or object literal, its
     // getters, setters and constructor) or a class field initializer; super() only in a derived
     // class's constructor. A function resets both; an arrow keeps its maker's.
@@ -153,6 +156,8 @@ const Parser = struct {
     // mixing `??` with `||`/`&&` UNLESS the crossing operand is a parenthesized
     // group; parse_binary consults this list before rejecting a mix.
     paren_logicals: std.ArrayList(*ast.Expr) = .empty,
+    // Parenthesized object/array literals: `({}) = 1` assigns to no pattern (a SyntaxError).
+    paren_literals: std.ArrayList(*ast.Expr) = .empty,
 
     fn peek(self: *const Parser) Token {
         assert(self.pos < self.tokens.len);
@@ -1162,6 +1167,9 @@ const Parser = struct {
             _ = self.advance();
             self.field_init_depth += 1;
             defer self.field_init_depth -= 1;
+            const await_save = self.await_banned;
+            self.await_banned = true;
+            defer self.await_banned = await_save;
             // A field initializer may read super.x (its home is the class), never call super().
             const prop_save = self.super_prop_ok;
             const call_save = self.super_call_ok;
@@ -2168,7 +2176,10 @@ const Parser = struct {
             switch (left.*) {
                 .ident, .member, .index, .private_member => {},
                 // An array/object LHS is a destructuring-assignment pattern, not a plain target.
-                .array, .object => return self.finish_destructure_assign(left, depth),
+                .array, .object => {
+                    for (self.paren_literals.items) |p| if (p == left) return self.early_error();
+                    return self.finish_destructure_assign(left, depth);
+                },
                 else => return error.UnexpectedToken,
             }
             _ = self.advance();
@@ -2307,6 +2318,10 @@ const Parser = struct {
         // await is a unary operator: it binds tighter than every binary operator,
         // so `await a + b` is `(await a) + b`.
         if (self.peek().kind == .kw_await) {
+            if (self.await_banned) {
+                self.err_pos = self.peek().pos;
+                return error.UnexpectedToken;
+            }
             _ = self.advance();
             const operand = try self.parse_unary(depth + 1);
             return self.new_expr(.{ .await_ = operand });
@@ -2701,6 +2716,10 @@ const Parser = struct {
     // A method's body may read super.x; `may_call_super` (a derived class's constructor) lets it
     // call super() too.
     fn parse_method_value_super(self: *Parser, is_async: bool, is_generator: bool, may_call_super: bool) Error!*ast.Expr {
+        // An async body may await, even inside a field initializer.
+        const await_save = self.await_banned;
+        if (is_async) self.await_banned = false;
+        defer self.await_banned = await_save;
         const prop_save = self.super_prop_ok;
         const call_save = self.super_call_ok;
         self.super_prop_ok = true;
@@ -2848,6 +2867,10 @@ const Parser = struct {
     }
 
     fn parse_arrow(self: *Parser, depth: u32, is_async: bool) Error!*ast.Expr {
+        // An async body may await, even inside a field initializer.
+        const await_save = self.await_banned;
+        if (is_async) self.await_banned = false;
+        defer self.await_banned = await_save;
         self.has_functions = true;
         var prologue: std.ArrayList(ast.Stmt) = .empty;
         const params = try self.parse_params(&prologue, false);
@@ -2892,6 +2915,10 @@ const Parser = struct {
     // consumed by parse_primary; the caller has confirmed `=>` is the next token. A single
     // identifier admits no default or pattern, so there is no body prologue to prepend.
     fn parse_parenless_arrow(self: *Parser, name: []const u8, depth: u32, is_async: bool) Error!*ast.Expr {
+        // An async body may await, even inside a field initializer.
+        const await_save = self.await_banned;
+        if (is_async) self.await_banned = false;
+        defer self.await_banned = await_save;
         assert(self.peek().kind == .arrow);
         self.has_functions = true;
         const params = try self.arena.alloc([]const u8, 1);
@@ -3028,6 +3055,10 @@ const Parser = struct {
     // `{block}`. A named function expression's name binds only inside its own body (the
     // compiler's self-recursion binding); a declaration's name is hoisted by the caller.
     fn parse_func_tail(self: *Parser, is_async: bool) Error!*ast.Expr.Func {
+        // An async body may await, even inside a field initializer.
+        const await_save = self.await_banned;
+        if (is_async) self.await_banned = false;
+        defer self.await_banned = await_save;
         const is_generator = self.peek().kind == .star;
         if (is_generator) _ = self.advance();
         var name: ?[]const u8 = null;
@@ -3135,6 +3166,7 @@ const Parser = struct {
             .binary => |b| if (b.op == .or_ or b.op == .and_ or b.op == .nullish) {
                 try self.paren_logicals.append(self.arena, inner);
             },
+            .array, .object => try self.paren_literals.append(self.arena, inner),
             else => {},
         }
         return inner;

@@ -8585,6 +8585,11 @@ test "an arrow's parameter early errors and an async arrow's own are SyntaxError
         "class C extends (x) => x {}",
         "(a, a) => 1",
         "(x) => { const x = 1; }",
+        "async () => ({}) = 1",
+        "({}) = 1",
+        "([a]) = [1]",
+        "async () => class { x = await 1 }",
+        "async function g() { class C { x = await 1 } }",
     };
     for (bad) |src| {
         var e = try Engine.init(ta);
@@ -8603,7 +8608,9 @@ test "an arrow's parameter early errors and an async arrow's own are SyntaxError
     try expect_logged(ta,
         \\var f = async (x) => { var x; return x; }, g = async (a, b) => a + b, h = (a, b) => { let c = a; return c + b; };
         \\Promise.all([f(1), g(1, 2)]).then(function (r) { console.log(r.join(), h(1, 2)); });
-    , &.{"1,3 3"});
+        \\async function k() { class C { x = async () => await 1; } return new C().x(); } k().then(function (v) { console.log('field', v); });
+        \\var a, b; [a] = [1]; ({ b } = { b: 2 }); console.log(a, b, ({ c: 3 }).c, ([1, 2]).length);
+    , &.{ "1 2 3 2", "1,3 3", "field 1" });
 }
 
 test "var x without an initializer assigns nothing: a parameter or an earlier value stays" {
