@@ -417,6 +417,20 @@ pub const Host = struct {
         }
     }
 
+    /// OrdinaryToPrimitive(o, hint) on an object, skipping @@toPrimitive (Date's own
+    /// @@toPrimitive is built on it); the same thrown-value contract as to_primitive.
+    pub fn ordinary_to_primitive(self: *Host, o: Value, hint: value.ToPrimitiveHint) !Value {
+        if (!self.stack_ok()) return error.Thrown;
+        const r = if (self.vm_reg) |vr|
+            vr.ordinary_to_primitive(o, hint)
+        else
+            self.vm.ordinary_to_primitive(o, hint);
+        if (r) |val| return val else |e| {
+            self.stage_thrown(e);
+            return e;
+        }
+    }
+
     /// OrdinaryGet(O, P) routed to the active backend's kind-aware property read: own slot, the
     /// prototype chain, and accessor getters (which re-enter, with a thrown getter value bridged
     /// onto the native channel). `atom` is the resolved property key; the result is OWNED.

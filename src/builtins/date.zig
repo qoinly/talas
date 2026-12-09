@@ -934,6 +934,31 @@ fn js_date_call(ctx: *anyopaque, _: Value, _: []const Value) Value {
     return string_result(host, text);
 }
 
+// Date.prototype[@@toPrimitive](hint): "string" or "default" tries toString first, "number"
+// valueOf first (so `date + ''` is the date's string); any other hint, or a non-object
+// receiver, is the TypeError.
+fn date_to_primitive(ctx: *anyopaque, this: Value, args: []const Value) Value {
+    const host: *Host = @ptrCast(@alignCast(ctx));
+    if (value.is_primitive(this)) {
+        host.throw_error(.type_error, "Date.prototype[Symbol.toPrimitive] called on a non-object");
+        return Value.undef;
+    }
+    const hint_arg = if (args.len > 0) args[0] else Value.undef;
+    const hint: value.ToPrimitiveHint = blk: {
+        if (hint_arg.is(.string)) {
+            const h = hint_arg.as(value.String).bytes;
+            if (std.mem.eql(u8, h, "string") or std.mem.eql(u8, h, "default")) break :blk .string;
+            if (std.mem.eql(u8, h, "number")) break :blk .number;
+        }
+        host.throw_error(.type_error, "Invalid hint for Date.prototype[Symbol.toPrimitive]");
+        return Value.undef;
+    };
+    return host.ordinary_to_primitive(this, hint) catch |e| {
+        stage_coercion_abort(host, e);
+        return Value.undef;
+    };
+}
+
 pub fn build_date_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
@@ -941,6 +966,7 @@ pub fn build_date_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "valueOf", Value.from_native(&date_get_time));
     try p.set_named(heap, "toISOString", Value.from_native(&date_to_iso_string));
     try p.set_named(heap, "toJSON", Value.from_native(&date_to_json));
+    try value.set_well_known(heap, p, .to_primitive, Value.from_native(&date_to_primitive));
     try p.set_named(heap, "getTimezoneOffset", Value.from_native(&date_get_tz_offset));
     try p.set_named(heap, "setTime", Value.from_native(&date_set_time));
     // No local time zone, so each local getter equals its UTC counterpart.
@@ -987,7 +1013,7 @@ pub fn build_date_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "toLocaleString", Value.from_native(&date_to_string));
     try p.set_named(heap, "toLocaleDateString", Value.from_native(&date_to_date_string));
     try p.set_named(heap, "toLocaleTimeString", Value.from_native(&date_to_time_string));
-    assert(p.shape.prop_count == 46);
+    assert(p.shape.prop_count == 47);
     return p;
 }
 

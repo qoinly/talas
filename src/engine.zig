@@ -6483,6 +6483,39 @@ test "a let or const read before its line is a runtime ReferenceError, never a c
     , &.{"ReferenceError 1 5 9 ReferenceError 2 ReferenceError inner 0,1"});
 }
 
+test "Symbol.toPrimitive decides an object's conversions with the hint's name, and Date's keeps date + '' a string" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var log = [];
+        \\var o = { [Symbol.toPrimitive](h) { log.push(h); return h === 'number' ? 42 : 'str'; } };
+        \\console.log(+o, `${o}`, o + 1, o == 'str', o * 2, String(o), [o] + '', o < 50);
+        \\console.log(log.join());
+        \\var d = new Date(0);
+        \\console.log(typeof (d + 1), typeof (d - 1), d - 1);
+        \\var bad = { [Symbol.toPrimitive]: 5 };
+        \\try { +bad; } catch (e) { console.log('bad', e.constructor.name, e.message.indexOf('toPrimitive') >= 0); }
+        \\var obj = { [Symbol.toPrimitive]() { return {}; } };
+        \\try { obj + ''; } catch (e) { console.log('obj', e.constructor.name); }
+        \\var nul = { [Symbol.toPrimitive]: null, valueOf() { return 7; } };
+        \\console.log(nul + 1);
+        \\class P { [Symbol.toPrimitive](h) { return h; } }
+        \\console.log(new P() + '', `${new P()}`, +new P());
+        \\try { Date.prototype[Symbol.toPrimitive].call(d, 'bogus'); } catch (e) { console.log('hint', e.constructor.name); }
+        \\var thrower = { [Symbol.toPrimitive]() { throw new RangeError('x'); } };
+        \\try { thrower + 1; } catch (e) { console.log('throws', e.constructor.name); }
+    , &.{
+        "42 str str1 true 84 str str true",
+        "number,string,default,default,number,string,string,number",
+        "string number -1",
+        "bad TypeError true",
+        "obj TypeError",
+        "8",
+        "default string NaN",
+        "hint TypeError",
+        "throws RangeError",
+    });
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{

@@ -2133,12 +2133,23 @@ pub fn is_coercible_primitive(v: Value) bool {
 /// first. `number` (the default for `+`, `==`, the relational and arithmetic operators) tries
 /// valueOf then toString; `string` tries toString then valueOf. Symbol.toPrimitive is not routed
 /// into this probe yet, so there is no exotic branch.
-pub const ToPrimitiveHint = enum { number, string };
+/// `default` is what `+` and `==` pass: an object's @@toPrimitive sees "default", and
+/// OrdinaryToPrimitive then treats it as number.
+pub const ToPrimitiveHint = enum {
+    number,
+    string,
+    default,
+
+    /// The hint string an @@toPrimitive method receives.
+    pub fn name(hint: ToPrimitiveHint) []const u8 {
+        return @tagName(hint);
+    }
+};
 
 /// The two method names a ToPrimitive probe tries, in order, for `hint`.
 pub fn to_primitive_methods(hint: ToPrimitiveHint) [2][]const u8 {
     return switch (hint) {
-        .number => .{ "valueOf", "toString" },
+        .number, .default => .{ "valueOf", "toString" },
         .string => .{ "toString", "valueOf" },
     };
 }

@@ -2691,6 +2691,21 @@ pub const VmReg = struct {
             gc.dup(v);
             return v;
         }
+        // An object's own or inherited @@toPrimitive decides first (GetMethod: undefined or null
+        // means none; anything else must be callable), called with the hint's name; it must
+        // return a primitive. Nothing can sit under the key before its symbol is minted.
+        if (value.well_known_key_lookup(self.heap, .to_primitive)) |key| {
+            const exotic = try self.get_property(v, key);
+            defer gc.drop(self.heap, exotic);
+            if (!exotic.is(.undef) and !exotic.is(.nul)) return self.call_to_primitive(exotic, v, hint);
+        }
+        return self.ordinary_to_primitive(v, hint);
+    }
+
+    // OrdinaryToPrimitive on an object: the first callable valueOf/toString (in `hint`'s order)
+    // whose result is a primitive wins, else the TypeError. Date's @@toPrimitive ends here too.
+    pub noinline fn ordinary_to_primitive(self: *VmReg, v: Value, hint: value.ToPrimitiveHint) Error!Value {
+        assert(!value.is_primitive(v));
         for (value.to_primitive_methods(hint)) |name| {
             const key = try self.heap.atoms.intern(self.heap.gpa, name);
             const method = try self.get_property(v, key);
@@ -2704,14 +2719,30 @@ pub const VmReg = struct {
         return error.TypeError;
     }
 
-    // The cold `+` path: ToPrimitive(number) any object operand, then the ECMAScript Addition -
+    // Call an object's @@toPrimitive method with the hint's name; a non-callable method or an
+    // object result is the TypeError. The returned primitive is OWNED.
+    noinline fn call_to_primitive(self: *VmReg, method: Value, v: Value, hint: value.ToPrimitiveHint) Error!Value {
+        if (!value.is_callable(method, &self.heap.atoms)) {
+            self.err_message = "Symbol.toPrimitive is not a function";
+            return error.TypeError;
+        }
+        const h = Value.ref(try value.new_string(self.heap, hint.name()));
+        defer gc.drop(self.heap, h);
+        const r = try self.call_with_this(method, v, &.{h});
+        if (value.is_primitive(r)) return r;
+        gc.drop(self.heap, r);
+        self.err_message = "Cannot convert object to primitive value";
+        return error.TypeError;
+    }
+
+    // The cold `+` path: ToPrimitive(default) any object operand, then the ECMAScript Addition -
     // if EITHER coerced operand is a string concatenate, else add numerically. `va`/`vb` are
     // borrowed register reads; each ToPrimitive result is owned and dropped here. The result is
     // OWNED (a fresh concat String or a number immediate).
     noinline fn r_add_slow(self: *VmReg, va: Value, vb: Value) Error!Value {
-        const pa = try self.to_primitive(va, .number);
+        const pa = try self.to_primitive(va, .default);
         defer gc.drop(self.heap, pa);
-        const pb = try self.to_primitive(vb, .number);
+        const pb = try self.to_primitive(vb, .default);
         defer gc.drop(self.heap, pb);
         if (pa.is(.string) or pb.is(.string)) return self.add_concat(pa, pb);
         return Value.num(value.to_number(pa) + value.to_number(pb));
@@ -2808,7 +2839,7 @@ pub const VmReg = struct {
         return order_op(pa, pb, op);
     }
 
-    // `==` / `!=` coercion: an object-vs-primitive pair ToPrimitive(number)s the object then
+    // `==` / `!=` coercion: an object-vs-primitive pair ToPrimitive(default)s the object then
     // compares the primitives; object-vs-object stays reference identity and primitive-vs-
     // primitive uses the shared helper. Mirrors the stack VM's abstract_equal_coerced.
     noinline fn abstract_equal_coerced(self: *VmReg, a: Value, b: Value) Error!bool {
@@ -2816,12 +2847,12 @@ pub const VmReg = struct {
         const scratch_mark = self.host.scratch_mark();
         defer self.host.scratch_trim(scratch_mark, self.err_message);
         if (a.is(.object) and value.is_coercible_primitive(b)) {
-            const pa = try self.to_primitive(a, .number);
+            const pa = try self.to_primitive(a, .default);
             defer gc.drop(self.heap, pa);
             return value.abstract_equal(self.arena, pa, b);
         }
         if (b.is(.object) and value.is_coercible_primitive(a)) {
-            const pb = try self.to_primitive(b, .number);
+            const pb = try self.to_primitive(b, .default);
             defer gc.drop(self.heap, pb);
             return value.abstract_equal(self.arena, a, pb);
         }
