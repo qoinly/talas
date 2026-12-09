@@ -35,6 +35,9 @@ pub const Expr = union(enum) {
     binary: Binary,
     ternary: Ternary,
     update: Update,
+    // `o.p++`, `--o[k]`: ++/-- on a property. The object (and key) evaluate once; the read is
+    // ToNumber'd once, the old (postfix) or new (prefix) number is the value.
+    update_member: *const UpdateMember,
     // Boxed (a function node is several fields, wider than a pointer): any `function`
     // form - a plain function, a generator, or an async function.
     func: *const Func,
@@ -176,6 +179,8 @@ pub const Expr = union(enum) {
     pub const SetProp = struct { object: *Expr, name: []const u8, value: *Expr };
     pub const SetIndex = struct { object: *Expr, key: *Expr, value: *Expr };
     pub const Index = struct { object: *Expr, key: *Expr, optional: bool = false };
+    // key null: the named property `name`; else the computed key.
+    pub const UpdateMember = struct { object: *Expr, key: ?*Expr, name: []const u8, inc: bool, prefix: bool };
     pub const Call = struct { callee: *Expr, args: []const *Expr };
     // `f(a, ...xs)`: the arguments arrive as ONE array expression (spread elements
     // splice through the ordinary array-literal path); the call op re-expands it.

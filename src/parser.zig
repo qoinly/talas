@@ -2349,22 +2349,38 @@ const Parser = struct {
         if (self.peek().kind == .plus_plus or self.peek().kind == .minus_minus) {
             const inc = self.advance().kind == .plus_plus;
             const operand = try self.parse_unary(depth + 1);
-            if (operand.* != .ident) return error.UnexpectedToken;
-            return self.new_expr(.{
-                .update = .{ .inc = inc, .prefix = true, .target = operand.ident },
-            });
+            return self.mk_update(operand, inc, true);
         }
         const expr = try self.parse_postfix(depth);
-        // Postfix ++/-- : only on a bare name (the only assignable target here).
-        if (expr.* == .ident and
-            (self.peek().kind == .plus_plus or self.peek().kind == .minus_minus))
+        // Postfix ++/-- : on a name or a property, on the same line (else ASI ends the statement).
+        if ((self.peek().kind == .plus_plus or self.peek().kind == .minus_minus) and
+            !self.peek().line_before and
+            (expr.* == .ident or expr.* == .member or expr.* == .index))
         {
             const inc = self.advance().kind == .plus_plus;
-            return self.new_expr(.{
-                .update = .{ .inc = inc, .prefix = false, .target = expr.ident },
-            });
+            return self.mk_update(expr, inc, false);
         }
         return expr;
+    }
+
+    // ++/-- on `operand`: a name, or a (non-optional) property - anything else is no target.
+    fn mk_update(self: *Parser, operand: *ast.Expr, inc: bool, prefix: bool) Error!*ast.Expr {
+        switch (operand.*) {
+            .ident => |name| return self.new_expr(.{ .update = .{ .inc = inc, .prefix = prefix, .target = name } }),
+            .member => |m| {
+                assert(!m.optional); // an optional chain arrives wrapped (opt_chain): no target
+                const u = try self.arena.create(ast.Expr.UpdateMember);
+                u.* = .{ .object = m.object, .key = null, .name = m.name, .inc = inc, .prefix = prefix };
+                return self.new_expr(.{ .update_member = u });
+            },
+            .index => |x| {
+                assert(!x.optional); // an optional chain arrives wrapped (opt_chain): no target
+                const u = try self.arena.create(ast.Expr.UpdateMember);
+                u.* = .{ .object = x.object, .key = x.key, .name = "", .inc = inc, .prefix = prefix };
+                return self.new_expr(.{ .update_member = u });
+            },
+            else => return self.early_error(),
+        }
     }
 
     fn parse_postfix(self: *Parser, depth: u32) Error!*ast.Expr {

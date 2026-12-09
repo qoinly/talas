@@ -298,6 +298,10 @@ const BoxScan = struct {
                 try self.walk_expr(t.else_, d + 1);
             },
             .update => |u| try self.on_assign(u.target),
+            .update_member => |u| {
+                try self.walk_expr(u.object, d + 1);
+                if (u.key) |k| try self.walk_expr(k, d + 1);
+            },
             .func => |func| try self.enter_nested(func.params, func.body, null, false, d + 1),
             .yield_ => |e| try self.walk_expr(e, d + 1),
             .await_ => |e| try self.walk_expr(e, d + 1),
@@ -960,6 +964,8 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
         .ident => |name| name_is_arguments(name),
         .number, .string, .boolean, .null_, .undefined_, .this_, .new_target => false,
         .opt_chain => |inner| references_arguments_expr(inner, d + 1),
+        .update_member => |u| (try references_arguments_expr(u.object, d + 1)) or
+            (if (u.key) |k| try references_arguments_expr(k, d + 1) else false),
         .args_rest => |ar| references_arguments_expr(ar.source, d + 1),
         .call_spread => |cs| (try references_arguments_expr(cs.callee, d + 1)) or
             try references_arguments_expr(cs.array, d + 1),
@@ -2335,6 +2341,45 @@ const Compiler = struct {
         try self.emit(.dup, 0);
     }
 
+    // A hidden local the member update keeps its object, key or old value in (the stack VM has
+    // no stack shuffles); its leading space keeps any script name from reaching it.
+    fn update_temp(self: *Compiler, name: []const u8) Error!u32 {
+        return self.resolve_local(name) orelse try self.declare_local(name, false);
+    }
+
+    // `o.p++` / `--o[k]`: the object and key evaluate once (both before any temp is written, so
+    // a nested update in the key finishes first); the read is ToNumber'd once (`- 0`); the
+    // write stores old - delta; the value is the old (postfix) or new (prefix) number.
+    fn compile_update_member(self: *Compiler, u: ast.Expr.UpdateMember, depth: u32) Error!void {
+        const delta: f64 = if (u.inc) -1 else 1;
+        try self.compile_expr(u.object, depth + 1);
+        if (u.key) |k| try self.compile_expr(k, depth + 1);
+        const t_key: ?u32 = if (u.key != null) try self.update_temp(" upd.key") else null;
+        if (t_key) |t| try self.emit(.store_local, t);
+        const t_obj = try self.update_temp(" upd.obj");
+        try self.emit(.store_local, t_obj);
+        const site: u32 = if (u.key == null) try self.add_prop_site(u.name) else 0;
+        try self.emit(.load_local, t_obj);
+        if (t_key) |t| {
+            try self.emit(.load_local, t);
+            try self.emit(.get_index, 0);
+        } else try self.emit(.get_prop, site);
+        try self.emit(.push_const, try self.add_constant(.{ .number = 0 }));
+        try self.emit(.sub, 0);
+        const t_old = try self.update_temp(" upd.old");
+        try self.emit(.store_local, t_old);
+        try self.emit(.load_local, t_obj);
+        if (t_key) |t| try self.emit(.load_local, t);
+        try self.emit(.load_local, t_old);
+        try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
+        try self.emit(.sub, 0);
+        if (t_key != null) try self.emit(.set_index, 0) else try self.emit(.set_prop, site);
+        if (!u.prefix) {
+            try self.emit(.pop, 0);
+            try self.emit(.load_local, t_old);
+        }
+    }
+
     fn compile_update(self: *Compiler, u: ast.Expr.Update) Error!void {
         const delta: f64 = if (u.inc) -1 else 1;
         switch (try self.resolve(u.target)) {
@@ -2934,6 +2979,7 @@ const Compiler = struct {
                 self.patch_jump(end_jump);
             },
             .update => |u| try self.compile_update(u),
+            .update_member => |u| try self.compile_update_member(u.*, depth),
             .sequence => |exprs| {
                 // Evaluate each operand left-to-right; all but the last are discarded, the last
                 // is the sequence's value.

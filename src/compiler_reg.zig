@@ -1336,6 +1336,7 @@ const RegCompiler = struct {
             .ternary => |t| try self.compile_ternary_to(t, dst, depth),
             .assign => |a| try self.compile_assign(a, dst, depth),
             .update => |u| try self.compile_update(u, dst, depth),
+            .update_member => |u| try self.compile_update_member(u.*, dst, depth),
             .call => |c| try self.compile_call_to(c, dst, depth),
             .arrow => |arrow| try self.compile_arrow(arrow.*, dst, depth),
             .func => |func| try self.compile_func(func.*, dst, depth),
@@ -1787,6 +1788,30 @@ const RegCompiler = struct {
             try self.emit(.r_const, k, try self.add_constant(.{ .number = delta }), 0);
             try self.emit(.r_sub, cur, cur, k);
         }
+    }
+
+    // `o.p++` / `--o[k]`: the object and key evaluate once into temps; the read is ToNumber'd
+    // once (emit_step); the write stores the new number; dst gets the old (postfix) or new
+    // (prefix) number.
+    fn compile_update_member(self: *RegCompiler, u: ast.Expr.UpdateMember, dst: u32, depth: u32) Error!void {
+        const delta: f64 = if (u.inc) -1 else 1;
+        const save = self.free_reg;
+        if (dst == self.free_reg) _ = try self.reserve_reg(); // keep dst below the temps
+        const o = try self.reserve_reg();
+        try self.compile_expr_to(u.object, o, depth + 1);
+        const k: ?u32 = if (u.key) |key| blk: {
+            const r = try self.reserve_reg();
+            try self.compile_expr_to(key, r, depth + 1);
+            break :blk r;
+        } else null;
+        const cur = try self.reserve_reg();
+        const site: u32 = if (k == null) try self.add_prop_site(u.name) else 0;
+        if (k) |kr| try self.emit(.r_get_index, cur, o, kr) else try self.emit(.r_get_prop, cur, o, site);
+        const t = try self.reserve_reg();
+        try self.emit_step(cur, t, delta, if (u.prefix) null else dst);
+        if (k) |kr| try self.emit(.r_set_index, o, kr, cur) else try self.emit(.r_set_prop, o, cur, site);
+        if (u.prefix) try self.emit(.r_mov, dst, cur, 0);
+        self.free_to(save);
     }
 
     fn compile_update(self: *RegCompiler, u: ast.Expr.Update, dst: ?u32, depth: u32) Error!void {

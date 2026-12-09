@@ -8791,3 +8791,39 @@ test "arrow parameters take defaults, patterns and a rest parameter, and generat
         \\function ok(a, b = 1) { 'not strict'; return a + b; } var k = ([p], { q }) => p + q; console.log(ok(1), k([1], { q: 2 }));
     , &.{"2 3"});
 }
+
+test "++ and -- on a property or an index evaluate the object and key once and convert the old value once" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var o = { v: 1, s: '5' }, a = [10, 20], counts = {}, log = [];
+        \\var p1 = o.v++, p2 = ++o.v, p3 = a[0]--, p4 = --a[1], p5 = o.s++;
+        \\console.log(p1, p2, o.v, p3, p4, a.join(), p5, typeof p5, o.s);
+        \\['x', 'y', 'x', 'z', 'x'].forEach(function (k) { counts[k] = (counts[k] || 0); counts[k]++; });
+        \\console.log(JSON.stringify(counts));
+        \\function C() { this.n = 0; } C.prototype.tick = function () { return this.n++; };
+        \\var c = new C(); c.tick(); c.tick(); console.log(c.tick(), c.n);
+        \\var calls = 0; function obj() { calls++; return o; } var keyCalls = 0; function key() { keyCalls++; return 'v'; }
+        \\obj()[key()]++; ++obj().v; console.log(calls, keyCalls, o.v);
+        \\var g = { get v() { log.push('get'); return { valueOf: function () { log.push('valueOf'); return 7; } }; }, set v(x) { log.push('set ' + x); } };
+        \\var r = g.v++; console.log(r, log.join());
+        \\var arr = [1, 2]; var i = 0; arr[i++]++; console.log(arr.join(), i);
+        \\var nested = { m: [0, 0] }, idx = { k: 0 }; nested.m[idx.k++]++; console.log(nested.m.join(), idx.k);
+        \\for (var j = 0, t = { c: 0 }; j < 3; j++) t.c++; console.log(t.c);
+        \\var und = {}; und.x++; console.log(und.x, typeof und.x);
+    , &.{ "1 3 3 10 19 9,19 5 number 6", "{\"x\":3,\"y\":1,\"z\":1}", "2 3", "2 1 5", "7 get,valueOf,set 8", "2,2 1", "1,0 1", "3", "NaN number" });
+    for ([_][]const u8{ "o?.v++", "f()++", "++(a + b)", "o?.[0]--" }) |src| {
+        var e = try Engine.init(ta);
+        defer e.deinit();
+        try register_std(&e);
+        e.run_script(src) catch |err| {
+            try std.testing.expect(err == error.UnexpectedToken or err == error.UnexpectedEof);
+            continue;
+        };
+        return error.TestUnexpectedResult;
+    }
+    // A line break before ++ ends the statement (ASI): it applies to the next line's name.
+    try expect_logged(ta,
+        \\var o = { v: 1 }, b = 1; o.v
+        \\++b; console.log(o.v, b);
+    , &.{"1 2"});
+}
