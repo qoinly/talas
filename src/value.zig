@@ -128,6 +128,20 @@ pub const Value = struct {
     else
         .{ .bits = .{ .tag = .nul } };
 
+    /// The TDZ marker: the cell of a let/const that a closure can reach before the
+    /// declaration's line holds this until the line writes it. Only the checked cell ops
+    /// (r_load/store_capture_cell_tdz and their stack twins) look at it, and they throw
+    /// on it, so it never reaches script code; anywhere else it reads as undefined.
+    pub const hole: Value = if (boxed)
+        .{ .bits = box(tag_undef, 1) }
+    else
+        .{ .bits = .{ .tag = .undef, .word = 1 } };
+
+    pub fn is_hole(self: Value) bool {
+        if (boxed) return self.bits == hole.bits;
+        return self.bits.tag == .undef and self.bits.word == 1;
+    }
+
     pub fn num(n: f64) Value {
         if (boxed) {
             const b: u64 = if (std.math.isNan(n)) canonical_nan else @bitCast(n);

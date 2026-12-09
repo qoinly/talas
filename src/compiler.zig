@@ -1087,7 +1087,9 @@ fn binary_op_code(op: ast.Expr.BinaryOp) bc.Op {
 // A name resolves to a frame local, a capture of an enclosing-function local, the
 // running closure (a named function expression's own name, loaded via load_self), or a
 // global.
-const Resolution = union(enum) { local: u32, capture: u32, self, global };
+// `tdz`: a let/const of this function whose declaration line has not run here (a use before
+// it), the ReferenceError wherever it executes.
+const Resolution = union(enum) { local: u32, capture: u32, self, global, tdz: u32 };
 
 // What a capture reads from the enclosing function: one of its LOCAL slots, or one of its own
 // CAPTURES (a transitive capture, so a grandchild closure can reach a grandparent's local). The
@@ -1104,6 +1106,9 @@ const Capture = struct {
     // mutate the exporter's live cell graph-wide with no error.
     from_import: bool = false,
     from_const: bool = false,
+    // The source cell is a let/const's, born holding the TDZ hole: the body reads and writes
+    // it through the checked ops.
+    tdz: bool = false,
 };
 
 const Compiler = struct {
@@ -1137,6 +1142,9 @@ const Compiler = struct {
     // top-level-global behavior.
     local_dead: std.ArrayList(bool) = .empty,
     local_tdz: std.ArrayList(bool) = .empty,
+    // Parallel to `locals`: the slot's cell was born holding the TDZ hole (a boxed let/const
+    // celled at its scope's entry), so a capture of it reads and writes through checked ops.
+    local_hole: std.ArrayList(bool) = .empty,
     scope_depth: u32 = 0,
     // Parallel to `locals`: whether each slot was declared `const` (rejects a later
     // store_local to it). Top-level `const` names live in const_globals on the root
@@ -1339,12 +1347,14 @@ const Compiler = struct {
         try self.local_boxed.append(self.arena, self.is_boxed_name(name));
         try self.local_dead.append(self.arena, false);
         try self.local_tdz.append(self.arena, false);
+        try self.local_hole.append(self.arena, false);
         try self.local_import.append(self.arena, false);
         try self.local_visible.append(self.arena, true);
         assert(self.local_const.items.len == self.locals.items.len);
         assert(self.local_boxed.items.len == self.locals.items.len);
         assert(self.local_dead.items.len == self.locals.items.len);
         assert(self.local_tdz.items.len == self.locals.items.len);
+        assert(self.local_hole.items.len == self.locals.items.len);
         assert(self.local_import.items.len == self.locals.items.len);
         assert(self.local_visible.items.len == self.locals.items.len);
         return slot;
@@ -1356,7 +1366,9 @@ const Compiler = struct {
     // which box_params_prologue cells) is skipped.
     fn hoist_shared_prologue(self: *Compiler) Error!void {
         for (self.hoist_names) |name| {
-            if (self.resolve_local(name) != null) continue;
+            // A param (celled by box_params_prologue) or a let/const already in its TDZ (its
+            // hole cell born by predeclare_fn_lexicals) keeps its one slot.
+            if (self.find_any_local(name) != null) continue;
             const slot = try self.declare_local(name, false);
             assert(self.local_boxed.items[slot]); // hoist-shared names are always boxed
             self.local_visible.items[slot] = false;
@@ -1401,19 +1413,74 @@ const Compiler = struct {
         for (stmts) |s| switch (s) {
             .var_decl => |d| {
                 if (d.is_var or d.is_synthetic) continue;
-                const slot = try self.declare_local(d.name, d.is_const);
-                self.local_tdz.items[slot] = true;
-                // A BOXED binding's cell must exist before the block's
-                // hoisted functions capture it; the declaration later writes
-                // INTO this same cell, never replaces it.
-                if (self.local_boxed.items[slot]) {
-                    try self.emit(.push_undef, 0);
-                    try self.emit(.init_cell, slot);
-                }
+                try self.declare_tdz(d);
             },
             .block => |b| if (!b.scoped) try self.scope_prescan(b.stmts, depth + 1),
             else => {},
         };
+    }
+
+    // Declare a let/const in its TDZ: invisible, claimed by its declaration line. A BOXED one's
+    // cell is born now holding the hole: a closure made before the line binds this cell (and
+    // throws reading it early); the line writes INTO it, never replaces it.
+    fn declare_tdz(self: *Compiler, d: ast.Stmt.VarDecl) Error!void {
+        const slot = try self.declare_local(d.name, d.is_const);
+        self.local_tdz.items[slot] = true;
+        self.local_visible.items[slot] = false;
+        if (self.local_boxed.items[slot]) {
+            try self.emit(.push_hole, 0);
+            try self.emit(.init_cell, slot);
+            self.local_hole.items[slot] = true;
+        }
+    }
+
+    // A function body's own let/const (outside any source block; a for-init's belongs to its
+    // loop) is in its TDZ from the function's entry, like a block's from the block's. Mirrors
+    // compiler_reg.zig's prescan_stmt traversal (in_block: under a source block).
+    fn predeclare_fn_lexicals(self: *Compiler, stmts: []const ast.Stmt, depth: u32, in_block: bool) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        for (stmts) |stmt| try self.predeclare_fn_lexical(stmt, depth, in_block);
+    }
+
+    fn predeclare_fn_lexical(self: *Compiler, stmt: ast.Stmt, depth: u32, in_block: bool) Error!void {
+        if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
+        switch (stmt) {
+            .var_decl => |d| {
+                if (in_block or d.is_var or d.is_synthetic) return;
+                if (self.find_any_local(d.name) != null) return; // one binding per name
+                try self.declare_tdz(d);
+            },
+            .block => |b| try self.predeclare_fn_lexicals(b.stmts, depth + 1, in_block or b.scoped),
+            .while_ => |w| try self.predeclare_fn_lexical(w.body.*, depth + 1, in_block),
+            .do_while => |dw| try self.predeclare_fn_lexical(dw.body.*, depth + 1, in_block),
+            .for_ => |f| {
+                if (f.init) |init_stmt| try self.predeclare_fn_lexical(init_stmt.*, depth + 1, true);
+                try self.predeclare_fn_lexical(f.body.*, depth + 1, in_block);
+            },
+            .if_ => |i| {
+                try self.predeclare_fn_lexical(i.then.*, depth + 1, in_block);
+                if (i.else_) |e| try self.predeclare_fn_lexical(e.*, depth + 1, in_block);
+            },
+            .try_ => |t| {
+                try self.predeclare_fn_lexicals(t.block, depth + 1, in_block);
+                if (t.catch_block) |cb| try self.predeclare_fn_lexicals(cb, depth + 1, in_block);
+                if (t.finally_block) |fb| try self.predeclare_fn_lexicals(fb, depth + 1, in_block);
+            },
+            .switch_ => |sw| for (sw.cases) |case| try self.predeclare_fn_lexicals(case.body, depth + 1, in_block),
+            .label => |l| try self.predeclare_fn_lexical(l.body.*, depth + 1, in_block),
+            .import_decl, .export_decl, .fn_decl, .expr, .return_, .throw_, .break_, .continue_ => {},
+        }
+    }
+
+    // Any live slot named `name`, visible or not.
+    fn find_any_local(self: *const Compiler, name: []const u8) ?u32 {
+        var i: u32 = @intCast(self.locals.items.len);
+        while (i > 0) {
+            i -= 1;
+            if (self.local_dead.items[i]) continue;
+            if (std.mem.eql(u8, self.locals.items[i], name)) return i;
+        }
+        return null;
     }
 
     fn exit_scope(self: *Compiler, sc: LexScope) void {
@@ -1589,22 +1656,38 @@ const Compiler = struct {
         return null;
     }
 
-    // resolve_local plus the TDZ face: reading a block-prescanned let/const
-    // before its declaration line is the compile-time ReferenceError. Capture
-    // resolution stays TDZ-blind (a closure body compiles before the block
-    // runs; its reads happen later - the runtime half is a documented
-    // divergence).
-    fn resolve_local_checked(self: *const Compiler, name: []const u8) Error!?u32 {
-        const slot = self.resolve_local(name) orelse return null;
-        if (self.local_tdz.items[slot]) return error.UseBeforeDeclaration;
-        return slot;
+    // resolve_local plus the TDZ face. The innermost live binding of `name` decides: a let/const
+    // whose declaration line has not compiled yet (block- or function-prescanned) is the use
+    // before its declaration, a runtime ReferenceError where it executes (a module root's
+    // seeded binding, visible from entry, stays the compile-time error); an invisible slot
+    // otherwise (a hoist-shared prologue slot before its line) is passed over.
+    const LocalLookup = union(enum) { none, local: u32, tdz: u32 };
+
+    fn lookup_local(self: *const Compiler, name: []const u8) Error!LocalLookup {
+        var i: u32 = @intCast(self.locals.items.len);
+        while (i > 0) {
+            i -= 1;
+            if (self.local_dead.items[i]) continue;
+            if (!std.mem.eql(u8, self.locals.items[i], name)) continue;
+            if (self.local_tdz.items[i]) {
+                if (self.local_visible.items[i]) return error.UseBeforeDeclaration;
+                return .{ .tdz = i };
+            }
+            if (!self.local_visible.items[i]) continue;
+            return .{ .local = i };
+        }
+        return .none;
     }
 
     // Resolves to a local, a capture of an enclosing local (any number of levels out, via a
     // transitive capture chain), the running closure's self-name, or a global. Capturing records
     // the source so the outer function pushes its value (or its shared cell) at closure creation.
     fn resolve(self: *Compiler, name: []const u8) Error!Resolution {
-        if (try self.resolve_local_checked(name)) |slot| return .{ .local = slot };
+        switch (try self.lookup_local(name)) {
+            .local => |slot| return .{ .local = slot },
+            .tdz => |slot| return .{ .tdz = slot },
+            .none => {},
+        }
         // A named function expression's own name binds AFTER its params/body locals (which
         // shadow it) but before any enclosing scope, and loads the running closure.
         if (self.self_name) |sn| if (std.mem.eql(u8, sn, name)) return .self;
@@ -1625,6 +1708,7 @@ const Compiler = struct {
                 .is_cell = enc.local_boxed.items[slot],
                 .from_import = enc.local_import.items[slot],
                 .from_const = enc.local_const.items[slot],
+                .tdz = enc.local_hole.items[slot],
             });
         }
         if (try enc.capture_upvalue(name)) |enc_cap| {
@@ -1642,10 +1726,52 @@ const Compiler = struct {
     // hoist-shared cells, so the capture observes every later write.
     fn capture_source(self: *const Compiler, name: []const u8) ?u32 {
         assert(name.len > 0);
-        if (self.resolve_local(name)) |slot| return slot;
+        // The innermost live binding of the name: a visible one, or a let/const still in its
+        // TDZ whose hole cell is born (the closure binds it and checks it). An invisible
+        // prologue slot before its line is passed over (the no-hoist rule).
+        var i: u32 = @intCast(self.locals.items.len);
+        while (i > 0) {
+            i -= 1;
+            if (self.local_dead.items[i]) continue;
+            if (!std.mem.eql(u8, self.locals.items[i], name)) continue;
+            if (self.local_tdz.items[i]) {
+                // A module root's seeded binding is visible (its cell is the engine's) from entry.
+                if (self.local_hole.items[i] or self.local_visible.items[i]) return i;
+                break;
+            }
+            if (!self.local_visible.items[i]) continue;
+            return i;
+        }
         // A forward-captured let/const is a cell from entry: a closure binds it before its line.
         if (!self.in_hoist and !names_have(self.forward_names, name)) return null;
         return self.find_hoist_slot(name);
+    }
+
+    // A use of a let/const before its line in its own function: the ReferenceError, raised
+    // where the use executes (an unreached one costs nothing).
+    fn emit_throw_tdz(self: *Compiler, name: []const u8) Error!void {
+        try self.emit(.throw_tdz, try self.add_constant(.{ .bytes = name }));
+    }
+
+    // Read or write a boxed capture; one whose cell was born holding the hole goes through the
+    // checked op, which packs the name constant above the capture index.
+    fn emit_load_capture_cell(self: *Compiler, index: u32, name: []const u8) Error!void {
+        assert(self.captures.items[index].is_cell);
+        if (!self.captures.items[index].tdz) return self.emit(.load_capture_cell, index);
+        try self.emit(.load_capture_cell_tdz, try self.tdz_operand(index, name));
+    }
+
+    fn emit_store_capture_cell(self: *Compiler, index: u32, name: []const u8) Error!void {
+        assert(self.captures.items[index].is_cell);
+        if (!self.captures.items[index].tdz) return self.emit(.store_capture_cell, index);
+        try self.emit(.store_capture_cell_tdz, try self.tdz_operand(index, name));
+    }
+
+    fn tdz_operand(self: *Compiler, index: u32, name: []const u8) Error!u32 {
+        comptime assert(limits.capture_max <= 1 << 16 and limits.const_pool_max <= 1 << 16);
+        assert(index < limits.capture_max);
+        const c = try self.add_constant(.{ .bytes = name });
+        return c << 16 | index;
     }
 
     fn add_capture(self: *Compiler, cap: Capture) Error!u32 {
@@ -1654,6 +1780,7 @@ const Compiler = struct {
                 assert(existing.is_cell == cap.is_cell); // flags are src-deterministic
                 assert(existing.from_import == cap.from_import);
                 assert(existing.from_const == cap.from_const);
+                assert(existing.tdz == cap.tdz);
                 return @intCast(i);
             }
         }
@@ -1717,6 +1844,7 @@ const Compiler = struct {
                             try self.emit(.push_undef, 0);
                         }
                         self.local_tdz.items[slot] = false;
+                        self.local_visible.items[slot] = true;
                         self.local_const.items[slot] = decl.is_const;
                         const op: bc.Op = if (self.local_boxed.items[slot])
                             .store_cell
@@ -2425,12 +2553,17 @@ const Compiler = struct {
                 if (self.captures.items[index].from_import) return error.AssignToImport;
                 if (self.module_env and self.captures.items[index].from_const)
                     return error.AssignToConst;
-                try self.emit(.load_capture_cell, index);
+                try self.emit_load_capture_cell(index, u.target);
                 try self.emit_postfix_old(u);
                 try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
                 try self.emit(.sub, 0);
                 if (u.prefix) try self.emit(.dup, 0);
-                try self.emit(.store_capture_cell, index);
+                try self.emit_store_capture_cell(index, u.target);
+            },
+            // ++/-- before the declaration's line reads the binding first: the ReferenceError.
+            .tdz => {
+                try self.emit_throw_tdz(u.target);
+                try self.emit(.push_undef, 0); // the (unreached) result keeps the stack shape
             },
             .global => {
                 if (self.is_const_global(u.target)) return error.AssignToConst;
@@ -2502,7 +2635,7 @@ const Compiler = struct {
                 // a script capture chain); only modules are stricter.
                 if (self.module_env and cap.from_const) return error.AssignToConst;
                 if (keep) try self.emit(.dup, 0);
-                try self.emit(.store_capture_cell, index);
+                try self.emit_store_capture_cell(index, a.name);
             },
             .global => {
                 if (self.is_const_global(a.name)) return error.AssignToConst;
@@ -2511,6 +2644,12 @@ const Compiler = struct {
             },
             // The function's own name is not an assignable target.
             .self => return error.AssignToNonLocal,
+            // A write before the declaration's line: the value is evaluated, then the store is
+            // the ReferenceError (PutValue on an uninitialized binding).
+            .tdz => {
+                try self.emit_throw_tdz(a.name);
+                if (!keep) try self.emit(.pop, 0); // the (unreached) store's stack shape
+            },
         }
     }
 
@@ -2627,15 +2766,19 @@ const Compiler = struct {
                     if (self.local_boxed.items[slot]) .load_cell else .load_local,
                     slot,
                 ),
-                .capture => |index| try self.emit(
-                    if (self.capture_is_cell(index)) .load_capture_cell else .load_capture,
-                    index,
-                ),
+                .capture => |index| if (self.capture_is_cell(index))
+                    try self.emit_load_capture_cell(index, name)
+                else
+                    try self.emit(.load_capture, index),
                 .self => try self.emit(.load_self, 0),
                 .global => try self.emit(
                     self.load_global_op(name),
                     try self.add_constant(.{ .bytes = name }),
                 ),
+                .tdz => {
+                    try self.emit_throw_tdz(name);
+                    try self.emit(.push_undef, 0); // the (unreached) value keeps the stack shape
+                },
             },
             .array => |elems| {
                 var has_spread = false;
@@ -3077,6 +3220,7 @@ const Compiler = struct {
         switch (arrow.body) {
             .expr => |e| try sub.compile_expr(e, depth + 1),
             .block => |stmts| {
+                if (!sub.param_exprs) try sub.predeclare_fn_lexicals(stmts, depth + 1, false);
                 try sub.hoist_shared_prologue(); // birth hoist-shared cells before any closure
                 const body_vars = try sub.predeclare_body_vars(stmts, arrow.prologue_len, depth + 1);
                 try sub.box_predeclared();
@@ -3148,6 +3292,7 @@ const Compiler = struct {
         // entry; a `var` line naming one then writes through that cell.
         const entry_slots = func.params.len + @intFromBool(arguments_slot != std.math.maxInt(u32));
         try sub.box_params_prologue(@intCast(entry_slots));
+        if (!sub.param_exprs) try sub.predeclare_fn_lexicals(func.body, depth + 1, false);
         try sub.hoist_shared_prologue(); // birth hoist-shared cells before any closure builds
         const body_vars = try sub.predeclare_body_vars(func.body, func.prologue_len, depth + 1);
         try sub.box_predeclared();

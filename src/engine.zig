@@ -6443,20 +6443,44 @@ test "let and const scope to their blocks on both backends" {
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
 
-test "the block TDZ rejects reads before the declaration on both backends" {
+test "a let or const read before its line is a runtime ReferenceError, never a compile error" {
     const ta = std.testing.allocator;
     const srcs = [_][]const u8{
         "{ q; let q = 1; }",
         "{ let z = z; }",
+        "(function () { x; let x = 1; })()",
+        "(function () { x = 2; let x; })()",
+        "(function () { typeof x; const x = 1; })()",
+        "(function () { x++; let x = 1; })()",
+        "(function () { var g = () => x; g(); let x = 1; })()",
+        "(function () { const g = () => { x = 3; }; g(); let x = 1; })()",
+        "(function () { g(); let x = 1; function g() { return x; } })()",
+        "{ let h = () => w; h(); let w = 1; }",
     };
     for (srcs) |src| {
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
-        try std.testing.expectError(error.UseBeforeDeclaration, oracle.run(src));
+        try std.testing.expectError(error.ReferenceError, oracle.run(src));
+        try std.testing.expect(std.mem.indexOf(u8, oracle.err_message.?, "before initialization") != null);
         var reg = try Engine.init(ta);
         defer reg.deinit();
-        try std.testing.expectError(error.UseBeforeDeclaration, reg.run_register(src));
+        try std.testing.expectError(error.ReferenceError, reg.run_register(src));
+        try std.testing.expect(std.mem.indexOf(u8, reg.err_message.?, "before initialization") != null);
     }
+    // An unreached use costs nothing, and once the line runs every closure sees the binding:
+    // a block's let captured before its line (the register backend read a global here), a
+    // function's let or const, a hoisted declaration, a write through the capture, and the
+    // outer binding a TDZ name shadows is never what the early use reads.
+    try expect_logged(ta,
+        \\if (false) { q; } { if (false) w; let w = 1; }
+        \\function a() { var g = () => z; var r = ''; try { g(); } catch (e) { r = e.name; } let z = 1; return r + ' ' + g(); }
+        \\function b() { const g = () => c; let r = g; const c = 5; return r(); }
+        \\function d() { var s = () => { v = 9; }; let v = 1; s(); return v; }
+        \\function h() { let r = f(); let x = 2; return r + ' ' + f(); function f() { try { return x; } catch (e) { return e.name; } } }
+        \\var w = 'outer'; function k() { { let p = () => w; var r; try { r = p(); } catch (e) { r = e.name; } let w = 'inner'; return r + ' ' + p(); } }
+        \\function m() { var fs = []; for (var i = 0; i < 2; i++) { fs.push(() => n); let n = i; } return fs.map(function (f) { return f(); }).join(); }
+        \\console.log(a(), b(), d(), h(), k(), m());
+    , &.{"ReferenceError 1 5 9 ReferenceError 2 ReferenceError inner 0,1"});
 }
 
 test "arrays grow to app scale and overflow loudly on both backends" {

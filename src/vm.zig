@@ -590,6 +590,31 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
+            .push_hole => {
+                self.push(Value.hole);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            // A capture of a let/const a closure can reach before its line: the cell holds the
+            // hole until the line writes it, and reading or writing it then is the ReferenceError.
+            .load_capture_cell_tdz => {
+                const c = frame.captures[inst.operand & 0xffff].as(value.Cell);
+                if (c.value.is_hole()) return self.tdz_error(frame.chunk, inst.operand >> 16);
+                gc.dup(c.value);
+                self.push(c.value);
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .store_capture_cell_tdz => {
+                const c = frame.captures[inst.operand & 0xffff].as(value.Cell);
+                if (c.value.is_hole()) return self.tdz_error(frame.chunk, inst.operand >> 16);
+                const v = self.pop();
+                gc.drop(self.heap, c.value);
+                c.value = v;
+                inst = self.step(frame);
+                continue :dispatch inst.op;
+            },
+            .throw_tdz => return self.tdz_error(frame.chunk, inst.operand),
             .load_self => {
                 // A named function expression's self-name: the running closure. The frame
                 // keeps its closure ref, so the stack copy needs its own dup. Only emitted
@@ -1214,6 +1239,17 @@ pub const Vm = struct {
         const c = chunk.constants[index];
         assert(c == .bytes);
         return c.bytes;
+    }
+
+    // A use of a let/const before its declaration's line ran (its TDZ).
+    noinline fn tdz_error(self: *Vm, chunk: *const bc.Chunk, name_index: u32) Error {
+        const name = const_name(chunk, name_index);
+        self.err_message = std.fmt.allocPrint(
+            self.arena,
+            "Cannot access '{s}' before initialization",
+            .{name},
+        ) catch null;
+        return error.ReferenceError;
     }
 
     // Global access goes through the chunk's per-constant inline cache: the first

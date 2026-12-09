@@ -625,6 +625,41 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
+            .r_hole => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                self.write(base + i.dst, Value.hole);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            // A capture of a let/const a closure can reach before its line: the cell holds the
+            // hole until the line writes it, and reading or writing it then is the ReferenceError.
+            .r_load_capture_cell_tdz => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const c = frame.captures[i.a].as(value.Cell);
+                if (c.value.is_hole()) return self.tdz_error(frame.chunk, i.b);
+                gc.dup(c.value);
+                self.write(base + i.dst, c.value);
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_store_capture_cell_tdz => {
+                const i = code[ip];
+                self.fuel -|= 1;
+                const c = frame.captures[i.a].as(value.Cell);
+                if (c.value.is_hole()) return self.tdz_error(frame.chunk, i.dst);
+                const v = self.reg[base + i.b];
+                gc.dup(v);
+                gc.drop(self.heap, c.value);
+                c.value = v;
+                ip += 1;
+                continue :dispatch code[ip].op;
+            },
+            .r_throw_tdz => {
+                const i = code[ip];
+                return self.tdz_error(frame.chunk, i.a);
+            },
             .r_load_self => {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -2828,6 +2863,17 @@ pub const VmReg = struct {
             return Value.ref(s);
         }
         return Value.ref(try value.new_string(self.heap, c.bytes));
+    }
+
+    // A use of a let/const before its declaration's line ran (its TDZ).
+    noinline fn tdz_error(self: *VmReg, chunk: *const bc.Chunk, name_index: u16) Error {
+        const name = self.const_name(chunk, name_index);
+        self.err_message = std.fmt.allocPrint(
+            self.arena,
+            "Cannot access '{s}' before initialization",
+            .{name},
+        ) catch null;
+        return error.ReferenceError;
     }
 
     // The value of global name-constant `name_index`, as an OWNED (dup'd) reference. The

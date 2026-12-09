@@ -80,7 +80,9 @@ pub const Error = error{
 // A name resolves to a frame local, a capture of an enclosing-function local (any number of
 // levels out, via a transitive capture chain), the running closure (a named function
 // expression's own name, loaded via r_load_self), or a global. Mirrors compiler.zig's Resolution.
-const Resolution = union(enum) { local: u32, capture: u32, self, global };
+// `tdz`: a let/const of this function whose declaration line has not run here (a use before
+// it), the ReferenceError wherever it executes.
+const Resolution = union(enum) { local: u32, capture: u32, self, global, tdz: u32 };
 
 // What a capture reads from the enclosing function: one of its LOCAL registers, or one of its
 // own CAPTURES (a transitive capture). Mirrors compiler.zig's CaptureSrc.
@@ -96,6 +98,9 @@ const Capture = struct {
     // mutate the exporter's live cell graph-wide with no error.
     from_import: bool = false,
     from_const: bool = false,
+    // The source cell is a let/const's, born holding the TDZ hole: the body reads and writes
+    // it through the checked ops.
+    tdz: bool = false,
 };
 
 // The slot-reservation key for a BARE `catch {}` (no binding). The unwind always delivers the
@@ -148,6 +153,8 @@ fn dst_is_reg(op: ROp) bool {
         .r_jump, .r_jump_if_false, .r_jump_if_true => false,
         .r_jump_if_not_nullish, .r_jump_if_nullish => false,
         .r_halt, .r_return, .r_gen_return_check => false,
+        // A checked capture store carries the name constant in dst.
+        .r_store_capture_cell_tdz => false,
         // r_pop_handler/r_throw carry no dst; r_push_handler's dst IS the catch-binding register.
         .r_pop_handler, .r_throw, .r_iter_close => false,
         // The array-append ops mutate reg[a] in place and carry no dst.
@@ -165,6 +172,8 @@ fn a_is_reg(op: ROp) bool {
         .r_make_closure, .r_load_capture => false,
         // The cell-capture ops carry the capture index in `a`, not a register.
         .r_load_capture_cell, .r_store_capture_cell => false,
+        .r_load_capture_cell_tdz, .r_store_capture_cell_tdz => false,
+        .r_throw_tdz => false, // a is the name constant
         // r_push_handler's a is the catch_pc code target; r_throw's a stays the value register.
         .r_push_handler => false,
         else => true,
@@ -177,6 +186,7 @@ fn a_is_reg(op: ROp) bool {
 fn b_is_reg(op: ROp) bool {
     return switch (op) {
         .r_get_prop, .r_init_prop, .r_set_prop, .r_make_array => false,
+        .r_load_capture_cell_tdz => false, // b is the name constant
         .r_call, .r_call_method, .r_new => false,
         .r_call_spread, .r_call_method_spread => false,
         .r_jump_if_false, .r_jump_if_true, .r_jump_if_not_nullish, .r_jump_if_nullish => false,
@@ -265,6 +275,9 @@ const RegCompiler = struct {
     // top-level-global behavior.
     local_dead: std.ArrayList(bool) = .empty,
     local_tdz: std.ArrayList(bool) = .empty,
+    // Parallel to `locals`: the slot's cell was born holding the TDZ hole (a boxed let/const
+    // celled at its scope's entry), so a capture of it reads and writes through checked ops.
+    local_hole: std.ArrayList(bool) = .empty,
     scope_depth: u32 = 0,
     // Top-level `const` names (a global has no slot); a later store to one is rejected. Held
     // on the root compiler; a nested scope reaches it through root().
@@ -467,6 +480,7 @@ const RegCompiler = struct {
                 assert(existing.is_cell == cap.is_cell); // flags are src-deterministic
                 assert(existing.from_import == cap.from_import);
                 assert(existing.from_const == cap.from_const);
+                assert(existing.tdz == cap.tdz);
                 return @intCast(i);
             }
         }
@@ -474,6 +488,25 @@ const RegCompiler = struct {
         const index: u32 = @intCast(self.captures.items.len);
         try self.captures.append(self.arena, cap);
         return index;
+    }
+
+    // A use of a let/const before its line in its own function: the ReferenceError, raised
+    // where the use executes (an unreached one costs nothing).
+    fn emit_throw_tdz(self: *RegCompiler, name: []const u8) Error!void {
+        try self.emit(.r_throw_tdz, 0, try self.add_constant(.{ .bytes = name }), 0);
+    }
+
+    // Read a capture of a hole-born cell: the checked op names the binding for its error.
+    fn emit_load_capture_tdz(self: *RegCompiler, dst: u32, idx: u32, name: []const u8) Error!void {
+        assert(self.captures.items[idx].tdz and self.captures.items[idx].is_cell);
+        try self.emit(.r_load_capture_cell_tdz, dst, idx, try self.add_constant(.{ .bytes = name }));
+    }
+
+    // Write a boxed capture from `src`, checked when its cell was born holding the hole.
+    fn emit_store_capture(self: *RegCompiler, idx: u32, src: u32, name: []const u8) Error!void {
+        assert(self.captures.items[idx].is_cell);
+        if (!self.captures.items[idx].tdz) return self.emit(.r_store_capture_cell, 0, idx, src);
+        try self.emit(.r_store_capture_cell_tdz, try self.add_constant(.{ .bytes = name }), idx, src);
     }
 
     fn capture_is_cell(self: *const RegCompiler, index: u32) bool {
@@ -570,12 +603,14 @@ const RegCompiler = struct {
         try self.local_boxed.append(self.arena, self.is_boxed_name(name));
         try self.local_dead.append(self.arena, false);
         try self.local_tdz.append(self.arena, false);
+        try self.local_hole.append(self.arena, false);
         try self.local_import.append(self.arena, false);
         assert(self.local_const.items.len == self.locals.items.len);
         assert(self.local_visible.items.len == self.locals.items.len);
         assert(self.local_boxed.items.len == self.locals.items.len);
         assert(self.local_dead.items.len == self.locals.items.len);
         assert(self.local_tdz.items.len == self.locals.items.len);
+        assert(self.local_hole.items.len == self.locals.items.len);
         assert(self.local_import.items.len == self.locals.items.len);
         return slot;
     }
@@ -594,21 +629,27 @@ const RegCompiler = struct {
         return null;
     }
 
-    // resolve_local plus the TDZ face: reading a block-prescanned let/const
-    // before its declaration line is the compile-time ReferenceError. Capture
-    // resolution stays TDZ-blind (a closure body compiles before the block
-    // runs; the runtime half is a documented divergence). Mirrors compiler.zig.
-    fn resolve_local_checked(self: *const RegCompiler, name: []const u8) Error!?u32 {
+    // resolve_local plus the TDZ face. The innermost live binding of `name` decides: a let/const
+    // whose declaration line has not compiled yet (block-prescanned, or a function-level one
+    // pre-reserved) is the use-before-declaration, a runtime ReferenceError where it executes
+    // (a module root's seeded binding stays the compile-time error); an invisible var before
+    // its line resolves past it (the no-hoist rule). Mirrors compiler.zig.
+    const LocalLookup = union(enum) { none, local: u32, tdz: u32 };
+
+    fn lookup_local(self: *const RegCompiler, name: []const u8) Error!LocalLookup {
         var i: u32 = @intCast(self.locals.items.len);
         while (i > 0) {
             i -= 1;
             if (self.local_dead.items[i]) continue;
             if (!std.mem.eql(u8, self.locals.items[i], name)) continue;
-            if (self.local_tdz.items[i]) return error.UseBeforeDeclaration;
+            if (self.local_tdz.items[i]) {
+                if (self.local_visible.items[i]) return error.UseBeforeDeclaration;
+                return .{ .tdz = i };
+            }
             if (!self.local_visible.items[i]) continue;
-            return i;
+            return .{ .local = i };
         }
-        return null;
+        return .none;
     }
 
     // One lexical block: entering prescans the block's DIRECT let/const
@@ -640,14 +681,21 @@ const RegCompiler = struct {
                 // A BOXED binding's cell must exist before the block's nested
                 // functions capture it; the declaration later writes INTO this
                 // same cell, never replaces it.
-                if (self.local_boxed.items[slot]) {
-                    try self.emit(.r_undef, slot, 0, 0);
-                    try self.emit(.r_init_cell, slot, slot, 0);
-                }
+                if (self.local_boxed.items[slot]) try self.init_hole_cell(slot);
             },
             .block => |b| if (!b.scoped) try self.scope_prescan(b.stmts, depth + 1),
             else => {},
         };
+    }
+
+    // Birth a boxed let/const's cell at its scope's entry holding the TDZ hole: a closure made
+    // before the declaration's line binds this cell (and throws reading it early); the line
+    // writes INTO it.
+    fn init_hole_cell(self: *RegCompiler, slot: u32) Error!void {
+        assert(self.local_boxed.items[slot]);
+        try self.emit(.r_hole, slot, 0, 0);
+        try self.emit(.r_init_cell, slot, slot, 0);
+        self.local_hole.items[slot] = true;
     }
 
     fn exit_scope(self: *RegCompiler, sc: LexScope) void {
@@ -789,6 +837,14 @@ const RegCompiler = struct {
         if (in_fn_var and self.param_exprs) try self.hidden_vars.append(self.arena, slot);
         const r = try self.reserve_reg();
         assert(r == slot); // a pinned local's declare index IS its register
+        // A function-level let/const is in its TDZ until its line, which claims the slot like a
+        // block's (behind a parameter prologue it stays the old invisible slot: the defaults
+        // must not see it).
+        if (!decl.is_var and !decl.is_synthetic and self.enclosing != null and !self.param_exprs) {
+            self.local_tdz.items[slot] = true;
+            if (self.local_boxed.items[slot]) try self.init_hole_cell(slot);
+            return;
+        }
         try self.init_hoist_cell(slot);
         // A boxed function var gets its one cell at entry too; its line writes through it.
         if (self.is_entry_celled_var(slot, decl) and !self.is_hoist_name(decl.name)) {
@@ -899,7 +955,11 @@ const RegCompiler = struct {
     // function local (one level out, recording the enclosing slot so the outer function dups
     // its value at closure creation), or a global. Mirrors compiler.zig's resolve.
     fn resolve(self: *RegCompiler, name: []const u8) Error!Resolution {
-        if (try self.resolve_local_checked(name)) |slot| return .{ .local = slot };
+        switch (try self.lookup_local(name)) {
+            .local => |slot| return .{ .local = slot },
+            .tdz => |slot| return .{ .tdz = slot },
+            .none => {},
+        }
         // A named function expression's own name binds AFTER its params/body locals (which
         // shadow it) but before any enclosing scope, and loads the running closure.
         if (self.self_name) |sn| if (std.mem.eql(u8, sn, name)) return .self;
@@ -919,6 +979,7 @@ const RegCompiler = struct {
                 .is_cell = enc.local_boxed.items[slot],
                 .from_import = enc.local_import.items[slot],
                 .from_const = enc.local_const.items[slot],
+                .tdz = enc.local_hole.items[slot],
             });
         }
         if (try enc.capture_upvalue(name)) |enc_cap| {
@@ -937,7 +998,22 @@ const RegCompiler = struct {
     // live across the writes that follow.
     fn capture_source(self: *const RegCompiler, name: []const u8) ?u32 {
         assert(name.len > 0);
-        if (self.resolve_local(name)) |slot| return slot;
+        // The innermost live binding of the name: a visible one, or a let/const still in its
+        // TDZ whose hole cell is born (the closure binds it and checks it). An invisible var
+        // before its line is passed over (the no-hoist rule).
+        var i: u32 = @intCast(self.locals.items.len);
+        while (i > 0) {
+            i -= 1;
+            if (self.local_dead.items[i]) continue;
+            if (!std.mem.eql(u8, self.locals.items[i], name)) continue;
+            if (self.local_tdz.items[i]) {
+                // A module root's seeded binding is visible (its cell is the engine's) from entry.
+                if (self.local_hole.items[i] or self.local_visible.items[i]) return i;
+                break;
+            }
+            if (!self.local_visible.items[i]) continue;
+            return i;
+        }
         // A closure inside a let/const's own initializer binds that declaration's cell.
         if (self.init_slot) |slot| if (std.mem.eql(u8, self.locals.items[slot], name)) return slot;
         // A forward-captured let/const is a cell from entry: a closure binds it before its line.
@@ -1082,17 +1158,21 @@ const RegCompiler = struct {
                     try self.emit(.r_load_cell, dst, slot, 0)
                 else if (slot != dst)
                     try self.emit(.r_mov, dst, slot, 0),
-                .capture => |idx| try self.emit(
-                    if (self.capture_is_cell(idx)) .r_load_capture_cell else .r_load_capture,
-                    dst,
-                    idx,
-                    0,
-                ),
+                .capture => |idx| if (self.captures.items[idx].tdz)
+                    try self.emit_load_capture_tdz(dst, idx, name)
+                else
+                    try self.emit(
+                        if (self.capture_is_cell(idx)) .r_load_capture_cell else .r_load_capture,
+                        dst,
+                        idx,
+                        0,
+                    ),
                 .self => try self.emit(.r_load_self, dst, 0, 0),
                 .global => {
                     const c = try self.add_constant(.{ .bytes = name });
                     try self.emit(self.load_global_op(name), dst, c, 0);
                 },
+                .tdz => try self.emit_throw_tdz(name),
             },
             .binary => |b| try self.compile_binary_to(b, dst, depth),
             .unary => |u| {
@@ -1753,7 +1833,7 @@ const RegCompiler = struct {
                 const save = self.free_reg;
                 const t = try self.reserve_reg();
                 try self.compile_expr_to(a.value, t, depth + 1);
-                try self.emit(.r_store_capture_cell, 0, idx, t); // captures[idx] = dup(t)
+                try self.emit_store_capture(idx, t, a.name); // captures[idx] = dup(t)
                 if (dst) |dd| if (dd != t) try self.emit(.r_mov, dd, t, 0);
                 self.free_to(save);
             },
@@ -1769,6 +1849,15 @@ const RegCompiler = struct {
             },
             // The function's own name is not an assignable target.
             .self => return error.AssignToNonLocal,
+            // A write before the declaration's line: the value is evaluated, then the store is
+            // the ReferenceError (PutValue on an uninitialized binding).
+            .tdz => {
+                const save = self.free_reg;
+                const t = try self.reserve_reg();
+                try self.compile_expr_to(a.value, t, depth + 1);
+                try self.emit_throw_tdz(a.name);
+                self.free_to(save);
+            },
         }
     }
 
@@ -1859,10 +1948,13 @@ const RegCompiler = struct {
                     if (dd == self.free_reg) _ = try self.reserve_reg();
                 }
                 const cur = try self.reserve_reg();
-                try self.emit(.r_load_capture_cell, cur, idx, 0);
+                if (self.captures.items[idx].tdz)
+                    try self.emit_load_capture_tdz(cur, idx, u.target)
+                else
+                    try self.emit(.r_load_capture_cell, cur, idx, 0);
                 const k = try self.reserve_reg();
                 try self.emit_step(cur, k, delta, if (u.prefix) null else dst);
-                try self.emit(.r_store_capture_cell, 0, idx, cur);
+                try self.emit_store_capture(idx, cur, u.target);
                 if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // NEW value
                 self.free_to(save);
             },
@@ -1885,6 +1977,8 @@ const RegCompiler = struct {
             },
             // The function's own name is not an assignable target.
             .self => return error.AssignToNonLocal,
+            // ++/-- before the declaration's line reads the binding first: the ReferenceError.
+            .tdz => try self.emit_throw_tdz(u.target),
         }
     }
 
