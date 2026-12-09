@@ -24,10 +24,14 @@ const max_safe_integer: f64 = 9007199254740991.0;
 
 /// 7.1.4 ToNumber(argument): a non-primitive first goes through ToPrimitive(number) - which may
 /// run a user valueOf/toString whose thrown value propagates - then the resulting primitive is
-/// converted. (A Symbol is a spec TypeError; value.to_number yields NaN until Symbols land.)
+/// converted. A Symbol (given, or what a valueOf returned) is the TypeError, staged here.
 pub fn to_number(host: *Host, v: Value) !f64 {
     const prim = try host.to_primitive(v, .number);
     defer gc.drop(host.heap, prim);
+    if (prim.is(.symbol)) {
+        if (!host.pending_set) host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
+        return error.TypeError;
+    }
     return value.to_number(prim);
 }
 

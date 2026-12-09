@@ -6897,6 +6897,28 @@ test "a let in a switch, a parameter before its turn, and a top-level let are in
     }
 }
 
+test "built-ins convert their number arguments with ToNumber: an object's valueOf runs and a Symbol is a TypeError" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function t(f) { try { return String(f()); } catch (e) { return e.name; } }
+        \\var o = { valueOf: function () { return 4; } }, s = Symbol();
+        \\console.log(t(() => isNaN(o)), t(() => isFinite(o)), t(() => Math.abs(o)), t(() => Math.abs(s)), t(() => Math.max(1, o)), t(() => Math.min(s)), t(() => isNaN(s)), t(() => Number(s)), t(() => Math.floor('7.5')), t(() => Math.pow(o, 2)), t(() => (5).toFixed(o)), t(() => String.fromCharCode(o + 61)));
+    , &.{"false true 4 TypeError 4 TypeError TypeError TypeError 7 16 5.0000 A"});
+}
+
+test "an array length set to a Symbol or a throwing valueOf throws its one error into the catch" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var a = [1, 2, 3], n = 0;
+        \\try { a.length = Symbol(); } catch (e) { n++; console.log('c1', e instanceof TypeError, e.message); }
+        \\try { a.length = { valueOf() { throw new Error('boom'); } }; } catch (e) { n++; console.log('c2', e instanceof Error, e.message); }
+        \\try { a.length = { valueOf() { throw 7; } }; } catch (e) { n++; console.log('c3', e); }
+        \\function f() { try { a.length = Symbol(); } finally { n += 10; } }
+        \\try { f(); } catch (e) { console.log('c4', e.name); }
+        \\console.log('after', n, a.length);
+    , &.{ "c1 true Cannot convert a Symbol value to a number", "c2 true boom", "c3 7", "c4 TypeError", "after 13 3" });
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{

@@ -118,13 +118,16 @@ fn number_is_safe_integer(_: *anyopaque, _: Value, args: []const Value) Value {
     return Value.from_bool(std.math.isFinite(n) and @floor(n) == n and @abs(n) <= number_max_safe);
 }
 
-// The bare global isNaN / isFinite coerce their argument through ToNumber first.
-pub fn global_is_nan(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.from_bool(std.math.isNan(value.to_number(arg_at(args, 0))));
+// The bare global isNaN / isFinite coerce their argument through ToNumber first (an object's
+// valueOf runs; a Symbol is the TypeError).
+pub fn global_is_nan(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const n = to_number_arg(@ptrCast(@alignCast(ctx)), arg_at(args, 0)) orelse return Value.undef;
+    return Value.from_bool(std.math.isNan(n));
 }
 
-pub fn global_is_finite(_: *anyopaque, _: Value, args: []const Value) Value {
-    return Value.from_bool(std.math.isFinite(value.to_number(arg_at(args, 0))));
+pub fn global_is_finite(ctx: *anyopaque, _: Value, args: []const Value) Value {
+    const n = to_number_arg(@ptrCast(@alignCast(ctx)), arg_at(args, 0)) orelse return Value.undef;
+    return Value.from_bool(std.math.isFinite(n));
 }
 
 fn digit_value(c: u8) u32 {

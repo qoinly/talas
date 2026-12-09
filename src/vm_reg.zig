@@ -3017,7 +3017,10 @@ pub const VmReg = struct {
     }
 
     fn array_length_value(self: *VmReg, v: Value) Error!usize {
+        // A Symbol's TypeError or a throwing valueOf is staged on the host: raise that one value
+        // (returning the bare error made a second TypeError, or a catch saw undefined).
         const n = abstract_ops.to_number(self.host, v) catch |e| {
+            if (self.host.pending_set) return self.raise_pending();
             return @as(Error, @errorCast(e));
         };
         // The staged Error must ride the pending-exception channel (a bare
