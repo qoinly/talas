@@ -361,6 +361,10 @@ pub const Vm = struct {
             self.run_dispatch(min_fp) catch |err| {
                 if (self.handler_above(min_fp)) {
                     if (self.catch_value(err)) |thrown| {
+                        self.charge_throw() catch |fe| {
+                            gc.drop(self.heap, thrown);
+                            return fe;
+                        };
                         const caught = self.unwind_to_handler(thrown, min_fp);
                         assert(caught); // handler_above proved one is open in this segment
                         self.err_message = null; // a fresh message for the next fault
@@ -378,6 +382,19 @@ pub const Vm = struct {
 
     // Is an exception handler open above `min_fp` (catchable in this run segment)? The exact
     // condition unwind_to_handler accepts, so a true here makes the unwind below succeed.
+    // A throw a handler catches costs fuel for the error it made and the frames its unwind pops,
+    // so a loop that throws and catches meets the budget like one that computes. Only called
+    // with a handler open.
+    fn charge_throw(self: *Vm) Error!void {
+        assert(self.hp > 0);
+        const frames = self.fp - self.handlers[self.hp - 1].fp;
+        self.fuel -|= limits.fuel_per_throw + @as(u64, frames) * limits.fuel_per_unwound_frame;
+        if (self.fuel == 0) {
+            self.err_message = null; // the budget, not the fault, ends the run
+            return error.FuelExhausted;
+        }
+    }
+
     fn handler_above(self: *const Vm, min_fp: u32) bool {
         return self.hp > 0 and self.handlers[self.hp - 1].fp > min_fp;
     }
@@ -1168,6 +1185,10 @@ pub const Vm = struct {
             // or, when uncaught in this segment, into pending_exception for the driver.
             .throw_ => {
                 const v = self.pop();
+                if (self.handler_above(min_fp)) self.charge_throw() catch |fe| {
+                    gc.drop(self.heap, v);
+                    return fe;
+                };
                 if (self.unwind_to_handler(v, min_fp)) {
                     frame = &self.frames[self.fp - 1];
                     inst = self.step(frame);

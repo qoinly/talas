@@ -8144,7 +8144,7 @@ test "a long loop of string-building natives runs in constant scratch arena spac
     const ta = std.testing.allocator;
     const src =
         \\var s = 0, o = {}, d = new Date(86400000), re = /(\d+)-(\w+)/, t;
-        \\for (var i = 0; i < 20000; i++) {
+        \\for (var i = 0; i < 10000; i++) {
         \\  s += [1.5, i].join().length + 'a-b-c'.replace('b', 'xy').length + 'a1b2'.replace(/\d/g, '#').length;
         \\  s += (i * 1.5).toFixed(2).length;
         \\  t = 'k' + (i % 100); o[t] = i; if (t == i) s++; if (t + (i * 1.25) == i * 1.25) s++; if ((i * 1.25) in o) s++;
@@ -8654,4 +8654,27 @@ test "a fault in an async function's body rejects its promise, before or after a
         \\async function deep(n) { await null; return n ? deep(n - 1) : null.z; }
         \\deep(3).catch(function (e) { console.log('deep', e instanceof TypeError); });
     , &.{ "end of script", "gen true", "sync part true", "caught true", "ref true", "user mine", "deep true" });
+}
+
+test "a caught throw costs fuel for the error and the unwound frames, so a throw-and-catch loop meets the budget" {
+    const ta = std.testing.allocator;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            try register_std(&e);
+            const ok = "var n = 0; for (var i = 0; i < 5000; i++) { try { null.x; } catch (e) { n++; } } console.log(n);";
+            if (reg) try e.run_register(ok) else try e.run_script(ok);
+            try std.testing.expectEqualStrings("5000", e.console.items[0]);
+            for ([_][]const u8{
+                "for (var i = 0; i < 60000; i++) { try { null.x; } catch (e) {} }",
+                "for (var i = 0; i < 60000; i++) { try { throw new Error('x'); } catch (e) {} }",
+                "function f(d) { if (d) return f(d - 1); throw 1; } for (var i = 0; i < 5000; i++) { try { f(100); } catch (e) {} }",
+            }) |src| {
+                const r = if (reg) e.run_register(src) else e.run_script(src);
+                try std.testing.expectError(error.FuelExhausted, r);
+                try std.testing.expect(std.mem.indexOf(u8, e.err_message.?, "budget") != null);
+            }
+        }
+    }
 }

@@ -395,6 +395,10 @@ pub const VmReg = struct {
             self.run_dispatch(boundary_fp) catch |err| {
                 if (self.handler_above(boundary_fp)) {
                     if (self.catch_value(err)) |thrown| {
+                        self.charge_throw() catch |fe| {
+                            gc.drop(self.heap, thrown);
+                            return fe;
+                        };
                         const caught = self.unwind_to_handler(thrown, boundary_fp);
                         assert(caught); // handler_above proved one is open in this segment
                         self.err_message = null; // a fresh message for the next fault
@@ -412,6 +416,19 @@ pub const VmReg = struct {
 
     // Is an exception handler open above `boundary_fp` (catchable in this run segment)? The exact
     // condition unwind_to_handler accepts, so a true here makes the unwind below succeed.
+    // A throw a handler catches costs fuel for the error it made and the frames its unwind pops,
+    // so a loop that throws and catches meets the budget like one that computes. Only called
+    // with a handler open.
+    fn charge_throw(self: *VmReg) Error!void {
+        assert(self.hp > 0);
+        const frames = self.fp - self.handlers[self.hp - 1].fp;
+        self.fuel -|= limits.fuel_per_throw + @as(u64, frames) * limits.fuel_per_unwound_frame;
+        if (self.fuel == 0) {
+            self.err_message = null; // the budget, not the fault, ends the run
+            return error.FuelExhausted;
+        }
+    }
+
     fn handler_above(self: *const VmReg, boundary_fp: u32) bool {
         return self.hp > 0 and self.handlers[self.hp - 1].fp > boundary_fp;
     }
@@ -1540,6 +1557,10 @@ pub const VmReg = struct {
                 self.fuel -|= 1;
                 const v = self.reg[base + i.a];
                 gc.dup(v); // own a ref that survives pop_frame freeing the throwing window
+                if (self.handler_above(boundary_fp)) self.charge_throw() catch |fe| {
+                    gc.drop(self.heap, v);
+                    return fe;
+                };
                 if (self.unwind_to_handler(v, boundary_fp)) {
                     frame = &self.frames[self.fp - 1];
                     base = frame.reg_base;

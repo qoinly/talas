@@ -168,6 +168,13 @@ pub const regexp_input_max: u32 = 1 << 20;
 /// seconds-long stall.
 pub const regexp_steps_max: u64 = 1 << 26;
 
+/// The fuel a caught throw costs, and each frame its unwind pops: minting an Error and unwinding
+/// take hundreds of instructions' time, so a loop that faults and catches meets the budget in
+/// wall time comparable to one that only computes (a 10M budget then still allows ~38k caught
+/// throws).
+pub const fuel_per_throw: u64 = 256;
+pub const fuel_per_unwound_frame: u64 = 16;
+
 /// One fuel unit per instruction. A deterministic budget bounds an infinite
 /// loop without a wall clock.
 pub const instruction_budget: u64 = 10_000_000;
