@@ -6652,6 +6652,30 @@ test "Engine.set_catch_fuel prices a caught throw, and a budget it spends names 
     }
 }
 
+test "a rest parameter may be a pattern, and await or yield in an async or generator parameter list is a SyntaxError" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var f = (...[x, y]) => x + y; var g = (a, ...r) => r.length;
+        \\function k(...{ length }) { return length; } function h(a, ...[b, ...c]) { return [a, b, c.length].join(); }
+        \\function* gen(a = function* () { yield 1; }) { yield a().next().value; }
+        \\async function m(a = async () => await 2) { return a(); }
+        \\console.log(f(1, 2), g(1, 2, 3), k(1, 2, 3), h(1, 2, 3, 4), gen().next().value, f.length, k.length);
+        \\m().then(function (v) { console.log('m', v); });
+    , &.{ "3 2 3 1,2,2 1 0 0", "m 2" });
+    for ([_][]const u8{
+        "var f = async (a = await 1) => a;",
+        "function* g(a = yield) {}",
+        "function* g(a = yield* []) {}",
+        "async function k(a = await 1) {}",
+        "({ async m(a = await 1) {} });",
+        "({ *m(a = yield) {} });",
+    }) |src| {
+        var e = try Engine.init(ta);
+        defer e.deinit();
+        try std.testing.expectError(error.UnexpectedToken, e.run(src));
+    }
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{

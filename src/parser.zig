@@ -138,6 +138,9 @@ const Parser = struct {
     // Inside a class field initializer and no async body within it: `await` is a SyntaxError
     // there however async the code around the class is (an initializer is never async).
     await_banned: bool = false,
+    // Set while a generator's parameter list parses: `yield` there is a SyntaxError
+    // (`function* g(a = yield) {}`). Each function form clears it for its own body.
+    yield_banned: bool = false,
     // Where `super` may appear: super.x / super[x] in a method (class or object literal, its
     // getters, setters and constructor) or a class field initializer; super() only in a derived
     // class's constructor. A function resets both; an arrow keeps its maker's.
@@ -161,6 +164,8 @@ const Parser = struct {
     // The `length` of the parameter list parse_params last finished (see Func.length): read it
     // right after the call, before a nested function's list replaces it.
     params_length: ?u32 = null,
+    // Whether that list ended in a rest parameter (a name or a pattern).
+    params_rest: bool = false,
     // Parenthesized assignments (`(a = 1)`): no destructuring element with a default
     // (`[(a = 1)] = []` is a SyntaxError; `[a = 1] = []` is not).
     paren_assigns: std.ArrayList(*const ast.Expr) = .empty,
@@ -2188,6 +2193,10 @@ const Parser = struct {
         // `yield expr` binds loosest, like assignment, and is valid only in a
         // generator (the compiler enforces it). `await` binds tighter (a unary,
         // see parse_unary).
+        if (self.peek().kind == .kw_yield and self.yield_banned) {
+            self.err_pos = self.peek().pos;
+            return error.UnexpectedToken;
+        }
         if (self.peek().kind == .kw_yield and self.peek_next_is_star()) {
             _ = self.advance();
             _ = self.advance();
@@ -2792,6 +2801,9 @@ const Parser = struct {
         const await_save = self.await_banned;
         if (is_async) self.await_banned = false;
         defer self.await_banned = await_save;
+        const yield_ban_save = self.yield_banned;
+        self.yield_banned = false; // a function's own body is never a generator's parameter list
+        defer self.yield_banned = yield_ban_save;
         const prop_save = self.super_prop_ok;
         const call_save = self.super_call_ok;
         self.super_prop_ok = true;
@@ -2806,7 +2818,7 @@ const Parser = struct {
         self.field_init_depth = 0;
         defer self.field_init_depth = field_init_save;
         var prologue: std.ArrayList(ast.Stmt) = .empty;
-        const params = try self.parse_params(&prologue, "arguments");
+        const params = try self.parse_params(&prologue, "arguments", is_generator, is_async);
         const length = self.params_length;
         const block = try self.parse_block();
         try self.check_non_simple_params(params, prologue.items, block.block.stmts);
@@ -2861,20 +2873,37 @@ const Parser = struct {
     // the statements the caller prepends to the function body, in left-to-right order.
     // A rest parameter reads the actual arguments from `rest_source`: `arguments` in a function,
     // an arrow's hidden own slot (ast.Expr.Arrow.arrow_args_name).
+    // `in_generator`/`in_async`: the list belongs to a generator (no yield in it) or an async
+    // function or arrow (no await in it).
     fn parse_params(
         self: *Parser,
         prologue: *std.ArrayList(ast.Stmt),
         rest_source: []const u8,
+        in_generator: bool,
+        in_async: bool,
     ) Error![]const []const u8 {
+        const yield_save = self.yield_banned;
+        const await_save = self.await_banned;
+        self.yield_banned = in_generator;
+        if (in_async) self.await_banned = true;
+        defer {
+            self.yield_banned = yield_save;
+            self.await_banned = await_save;
+        }
         var params: std.ArrayList([]const u8) = .empty;
         // ExpectedArgumentCount: the parameters before the first default or the rest.
         var length: ?u32 = null;
-        defer self.params_length = length;
+        var has_rest = false;
+        defer {
+            self.params_length = length;
+            self.params_rest = has_rest;
+        }
         if (self.peek().kind != .rparen) {
             while (true) {
                 if (params.items.len >= limits.call_args_max) return error.TooManyArgs;
                 if (self.peek().kind == .dotdotdot) {
                     if (length == null) length = @intCast(params.items.len);
+                    has_rest = true;
                     try self.parse_rest_param(&params, prologue, rest_source);
                     break; // rest is the last parameter; a trailing comma is an error
                 }
@@ -2900,7 +2929,13 @@ const Parser = struct {
     ) Error!void {
         assert(self.peek().kind == .dotdotdot);
         _ = self.advance();
-        const name = (try self.expect(.ident)).text;
+        // `...[a, b]` / `...{ length }`: the rest array binds a synthetic name the pattern then
+        // destructures.
+        const pattern: ?*const ast.Pattern = if (self.peek().kind == .lbracket or self.peek().kind == .lbrace)
+            try self.parse_pattern(0)
+        else
+            null;
+        const name = if (pattern != null) try self.synth_name() else (try self.expect(.ident)).text;
         const ar = try self.arena.create(ast.Expr.ArrayRest);
         ar.* = .{
             .source = try self.mk_ident(source),
@@ -2909,7 +2944,14 @@ const Parser = struct {
         try prologue.append(self.arena, .{ .var_decl = .{
             .name = name,
             .value = try self.new_expr(.{ .args_rest = ar }),
+            .is_synthetic = pattern != null,
         } });
+        if (pattern) |pat| {
+            try self.desugar_pattern(prologue, .{ .declare = .{
+                .is_const = false,
+                .is_var = true,
+            } }, pat, try self.mk_ident(name), 0);
+        }
     }
 
     // Returns whether the parameter has a default.
@@ -2960,12 +3002,14 @@ const Parser = struct {
         const await_save = self.await_banned;
         if (is_async) self.await_banned = false;
         defer self.await_banned = await_save;
+        const yield_ban_save = self.yield_banned;
+        self.yield_banned = false; // a function's own body is never a generator's parameter list
+        defer self.yield_banned = yield_ban_save;
         self.has_functions = true;
         var prologue: std.ArrayList(ast.Stmt) = .empty;
-        const params = try self.parse_params(&prologue, ast.Expr.Arrow.arrow_args_name);
+        const params = try self.parse_params(&prologue, ast.Expr.Arrow.arrow_args_name, false, is_async);
         const length = self.params_length;
-        // The list ended `...name)`: a rest parameter.
-        const has_rest = self.pos >= 3 and self.tokens[self.pos - 3].kind == .dotdotdot;
+        const has_rest = self.params_rest;
         _ = try self.expect(.arrow);
         const arrow = try self.arena.create(ast.Expr.Arrow);
         if (self.peek().kind == .lbrace) {
@@ -3063,6 +3107,9 @@ const Parser = struct {
         const await_save = self.await_banned;
         if (is_async) self.await_banned = false;
         defer self.await_banned = await_save;
+        const yield_ban_save = self.yield_banned;
+        self.yield_banned = false; // a function's own body is never a generator's parameter list
+        defer self.yield_banned = yield_ban_save;
         assert(self.peek().kind == .arrow);
         self.has_functions = true;
         const params = try self.arena.alloc([]const u8, 1);
@@ -3203,6 +3250,9 @@ const Parser = struct {
         const await_save = self.await_banned;
         if (is_async) self.await_banned = false;
         defer self.await_banned = await_save;
+        const yield_ban_save = self.yield_banned;
+        self.yield_banned = false; // a function's own body is never a generator's parameter list
+        defer self.yield_banned = yield_ban_save;
         const is_generator = self.peek().kind == .star;
         if (is_generator) _ = self.advance();
         var name: ?[]const u8 = null;
@@ -3221,7 +3271,7 @@ const Parser = struct {
             self.super_call_ok = call_save;
         }
         var prologue: std.ArrayList(ast.Stmt) = .empty;
-        const params = try self.parse_params(&prologue, "arguments");
+        const params = try self.parse_params(&prologue, "arguments", is_generator, is_async);
         const length = self.params_length;
         const block = try self.parse_block();
         try self.check_non_simple_params(params, prologue.items, block.block.stmts);
