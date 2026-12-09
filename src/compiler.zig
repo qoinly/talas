@@ -2291,10 +2291,34 @@ const Compiler = struct {
         }
     }
 
+    // CreatePerIterationEnvironment: each `let` the loop header declares gets a fresh binding per
+    // iteration, holding the value it had - so a closure made in one iteration keeps that
+    // iteration's value while the update steps the next one's. Only a captured (boxed) binding
+    // needs it: an unboxed one is captured by value already. Emitted after the init and at the
+    // continue target, before the update.
+    fn per_iteration_copy(self: *Compiler, init: ?*const ast.Stmt) Error!void {
+        const stmt = init orelse return;
+        const decls: []const ast.Stmt = switch (stmt.*) {
+            .var_decl => (stmt)[0..1],
+            .block => |b| if (b.scoped) return else b.stmts,
+            else => return,
+        };
+        for (decls) |d| switch (d) {
+            .var_decl => |decl| if (!decl.is_var and !decl.is_synthetic) {
+                const slot = self.resolve_local(decl.name) orelse continue;
+                if (!self.local_boxed.items[slot]) continue;
+                try self.emit(.load_cell, slot);
+                try self.emit(.init_cell, slot);
+            },
+            else => {},
+        };
+    }
+
     fn compile_for(self: *Compiler, f: ast.Stmt.For, depth: u32) Error!void {
         const label_names = try self.consume_loop_labels();
         const labeled_continue_base = self.labeled_continue_sites.items.len;
         if (f.init) |init_stmt| try self.compile_stmt(init_stmt.*, depth + 1);
+        try self.per_iteration_copy(f.init);
         const loop_start: u32 = @intCast(self.code.items.len);
         var exit: ?u32 = null;
         if (f.cond) |cond| {
@@ -2306,6 +2330,7 @@ const Compiler = struct {
         // continue runs the update then re-tests: its target is the update (or the back-edge
         // when there is no update).
         const continue_target: u32 = @intCast(self.code.items.len);
+        try self.per_iteration_copy(f.init);
         if (f.update) |update| try self.compile_discard(update, 0);
         try self.emit(.jump, loop_start);
         if (exit) |e| self.patch_jump(e);

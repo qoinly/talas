@@ -8827,3 +8827,23 @@ test "++ and -- on a property or an index evaluate the object and key once and c
         \\++b; console.log(o.v, b);
     , &.{"1 2"});
 }
+
+test "a for loop's let gets a fresh binding per iteration, so each closure keeps its iteration's value" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function run(f) { var fs = []; f(fs); return fs.map(function (g) { return g(); }).join(); }
+        \\console.log('a', run(function (fs) { for (let i = 0; i < 3; i++) fs.push(() => i); }));
+        \\console.log('b', run(function (fs) { for (let i = 0; i < 3; i++) { let k = i; fs.push(() => k); } }));
+        \\console.log('c', run(function (fs) { for (let i = 0; i < 3; i++) { i += 0; fs.push(() => i); } }));
+        \\console.log('d', run(function (fs) { for (let i = 0, n = 3; i < n; i++) fs.push(() => i + ':' + n); }));
+        \\console.log('e', run(function (fs) { for (let x of [1, 2, 3]) fs.push(() => x); }));
+        \\console.log('f', run(function (fs) { for (const k in { p: 1, q: 2 }) fs.push(() => k); }));
+        \\console.log('g', run(function (fs) { for (let i = 0; i < 3; i++) { fs.push(() => i); i++; } }));
+        \\console.log('h', run(function (fs) { for (let i = 0; fs.push(() => i), i < 2; i++) {} }));
+        \\for (let t = 0; t < 2; t++) {} console.log('top ok');
+        \\var tops = []; for (let i = 0; i < 2; i++) tops.push(() => i); console.log('top', tops.map((g) => g()).join());
+        \\console.log('k', run(function (fs) { for (let i = 0; i < 3; i++) { if (i === 1) { fs.push(() => i); continue; } fs.push(() => i * 10); } }));
+        \\console.log('l', run(function (fs) { outer: for (let i = 0; i < 2; i++) { for (let j = 0; j < 2; j++) { fs.push(() => i + '' + j); if (j === 0) continue outer; } } }));
+        \\console.log('m', run(function (fs) { for (let i = 0, get = () => i; i < 3; i++) { fs.push(get); i++; } }));
+    , &.{ "a 0,1,2", "b 0,1,2", "c 0,1,2", "d 0:3,1:3,2:3", "e 1,2,3", "f p,q", "g 1,3", "h 0,1,2", "top ok", "top 0,1", "k 0,1,20", "l 00,10", "m 0,0" });
+}

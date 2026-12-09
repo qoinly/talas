@@ -2981,12 +2981,39 @@ const RegCompiler = struct {
         }
     }
 
+    // CreatePerIterationEnvironment: each `let` the loop header declares gets a fresh binding per
+    // iteration, holding the value it had - so a closure made in one iteration keeps that
+    // iteration's value while the update steps the next one's. Only a captured (boxed) binding
+    // needs it: an unboxed one is captured by value already. Emitted after the init and at the
+    // continue target, before the update.
+    fn per_iteration_copy(self: *RegCompiler, init: ?*const ast.Stmt) Error!void {
+        const stmt = init orelse return;
+        const decls: []const ast.Stmt = switch (stmt.*) {
+            .var_decl => (stmt)[0..1],
+            .block => |b| if (b.scoped) return else b.stmts,
+            else => return,
+        };
+        for (decls) |d| switch (d) {
+            .var_decl => |decl| if (!decl.is_var and !decl.is_synthetic) {
+                const slot = self.resolve_local(decl.name) orelse continue;
+                if (!self.local_boxed.items[slot]) continue;
+                const save = self.free_reg;
+                const t = try self.reserve_reg();
+                try self.emit(.r_load_cell, t, slot, 0);
+                try self.emit(.r_init_cell, slot, t, 0);
+                self.free_to(save);
+            },
+            else => {},
+        };
+    }
+
     fn compile_for(self: *RegCompiler, f: ast.Stmt.For, depth: u32) Error!void {
         const label_names = try self.consume_loop_labels();
         const labeled_continue_base = self.labeled_continue_sites.items.len;
         // The init may declare a pinned loop var; it stays in scope after the loop (the
         // subset has no block scoping, matching the oracle).
         if (f.init) |init_stmt| try self.compile_stmt(init_stmt.*, depth + 1);
+        try self.per_iteration_copy(f.init);
         const loop_start: u32 = @intCast(self.code.items.len);
         var exit: ?u32 = null;
         if (f.cond) |cond| {
@@ -3002,6 +3029,7 @@ const RegCompiler = struct {
         // when there is no update).
         self.stmt_reset(); // the body's temps are dead; the update reuses their slots
         const continue_target: u32 = @intCast(self.code.items.len);
+        try self.per_iteration_copy(f.init);
         if (f.update) |update| try self.compile_discard(update, depth + 1);
         try self.emit(.r_jump, 0, loop_start, 0);
         if (exit) |e| self.patch_jump_cond(e);
