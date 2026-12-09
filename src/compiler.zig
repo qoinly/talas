@@ -1831,7 +1831,9 @@ const Compiler = struct {
                     !self.top_level_locals and
                     !self.module_env and
                     !decl.is_synthetic and
-                    (decl.is_var or self.scope_depth == 0);
+                    (decl.is_var or self.scope_depth == 0) and
+                    // Inside a catch block a var naming the catch binding writes that binding.
+                    !(decl.is_var and self.resolve_local(decl.name) != null);
                 const module_root = self.module_env and self.enclosing == null;
                 // A block-scoped let/const claims the slot its block
                 // prescanned; the initializer compiles while the slot is
@@ -2217,14 +2219,30 @@ const Compiler = struct {
         try self.emit(.pop_handler, 0);
         const end_jump = try self.emit_jump(.jump);
         self.patch_jump(push_idx); // catch_pc = the catch entry
+        // A named catch binding is its own binding, scoped to its catch block: a fresh slot (never
+        // a same-name var's, so `catch (e) { var e = 2 }` writes the catch's e and leaves the
+        // function's) that shadows every other binding of its name there, whatever the slot
+        // order, and is dead after the block.
+        var shadowed: std.ArrayList(u32) = .empty;
+        var catch_slot: ?u32 = null;
         if (t.catch_binding) |name| {
-            const slot = self.resolve_local(name) orelse try self.declare_local(name, false);
+            for (self.locals.items, 0..) |n, i| {
+                if (self.local_dead.items[i] or !std.mem.eql(u8, n, name)) continue;
+                self.local_dead.items[i] = true;
+                try shadowed.append(self.arena, @intCast(i));
+            }
+            const slot = try self.declare_local(name, false);
+            catch_slot = slot;
             // A boxed catch binding boxes the thrown value into a fresh cell.
             try self.emit(if (self.local_boxed.items[slot]) .init_cell else .store_local, slot);
         } else {
             try self.emit(.pop, 0);
         }
         for (catch_block) |s| try self.compile_stmt(s, depth + 1);
+        if (catch_slot) |slot| {
+            self.local_dead.items[slot] = true;
+            for (shadowed.items) |i| self.local_dead.items[i] = false;
+        }
         self.patch_jump(end_jump);
     }
 

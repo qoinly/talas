@@ -340,6 +340,9 @@ const RegCompiler = struct {
     // jump to; find_label stops here.
     label_floor: usize = 0,
     labels: std.ArrayList(LabelRegion) = .empty,
+    // The slot each named catch binding pre-reserved (keyed by its try statement): its own
+    // binding, dead until its catch entry and again after its catch block.
+    catch_slots: std.AutoHashMapUnmanaged(*const ast.Stmt.Try, u32) = .{},
     // The top-level `var` names of this program, collected before the body
     // compiles: a LOAD of one selects r_load_global_or_undef, so a read before
     // the binding's line yields undefined (the spec's hoist) with ZERO runtime
@@ -726,6 +729,9 @@ const RegCompiler = struct {
         var i: u32 = @intCast(self.locals.items.len);
         while (i > 0) {
             i -= 1;
+            // A dead slot (a closed block's let, a catch binding outside its block) is no
+            // binding here: `{ let x } var x = 2` writes the var.
+            if (self.local_dead.items[i]) continue;
             if (std.mem.eql(u8, self.locals.items[i], name)) return i;
         }
         return null;
@@ -785,7 +791,9 @@ const RegCompiler = struct {
             // until the catch entry flips it), so the temp watermark sits above it.
             .try_ => |t| {
                 if (t.catch_block) |cb| {
-                    try self.prereserve_catch(t.catch_binding orelse bare_catch_name);
+                    if (t.catch_binding) |name| {
+                        try self.prereserve_catch_binding(t, name);
+                    } else try self.prereserve_catch(bare_catch_name);
                     try self.prescan_vars_in(t.block, depth + 1, in_block);
                     try self.prescan_vars_in(cb, depth + 1, in_block);
                 } else {
@@ -923,6 +931,18 @@ const RegCompiler = struct {
     // takes no global-skip. Dedup with an existing same-name local: the no-block-scope subset
     // shares the slot (and nested same-name catches share one slot), matching the stack
     // backend's resolve-or-declare at catch entry, so the two backends stay byte-identical.
+    // A named catch binding is its own binding, scoped to its catch block: a fresh slot (never
+    // a same-name var's, so `catch (e) { var e = 2 }` writes the catch's e and leaves the
+    // function's), dead until the catch entry so no lookup meets it before.
+    fn prereserve_catch_binding(self: *RegCompiler, t: *const ast.Stmt.Try, name: []const u8) Error!void {
+        assert(name.len > 0);
+        const slot = try self.declare_local(name, false, false);
+        const r = try self.reserve_reg();
+        assert(r == slot);
+        self.local_dead.items[slot] = true;
+        try self.catch_slots.put(self.arena, t, slot);
+    }
+
     fn prereserve_catch(self: *RegCompiler, name: []const u8) Error!void {
         assert(name.len > 0);
         if (self.find_local_any(name) != null) return;
@@ -2829,7 +2849,10 @@ const RegCompiler = struct {
 
     fn compile_try_catch(self: *RegCompiler, t: *const ast.Stmt.Try, depth: u32) Error!void {
         const catch_block = t.catch_block orelse return error.Unimplemented; // a catch is required
-        const catch_slot = self.find_local_any(t.catch_binding orelse bare_catch_name).?;
+        const catch_slot = if (t.catch_binding != null)
+            self.catch_slots.get(t).?
+        else
+            self.find_local_any(bare_catch_name).?;
         assert(catch_slot < self.local_count());
         const push_idx: u32 = @intCast(self.code.items.len);
         try self.emit(.r_push_handler, catch_slot, 0, 0); // a = catch_pc, patched below
@@ -2839,14 +2862,29 @@ const RegCompiler = struct {
         try self.emit(.r_pop_handler, 0, 0, 0);
         const end_jump = try self.emit_jump_uncond();
         self.patch_handler_pc(push_idx); // catch_pc = the catch entry
-        // A named binding is visible from the catch entry onward; a bare catch stays invisible.
-        if (t.catch_binding != null) self.local_visible.items[catch_slot] = true;
+        // A named binding is live and visible in its catch block, where it shadows every other
+        // binding of its name (a var, an outer catch's), whatever their slot order; a bare
+        // catch stays invisible.
+        var shadowed: std.ArrayList(u32) = .empty;
+        if (t.catch_binding) |name| {
+            for (self.locals.items, 0..) |n, i| {
+                if (i == catch_slot or self.local_dead.items[i] or !std.mem.eql(u8, n, name)) continue;
+                self.local_dead.items[i] = true;
+                try shadowed.append(self.arena, @intCast(i));
+            }
+            self.local_dead.items[catch_slot] = false;
+            self.local_visible.items[catch_slot] = true;
+        }
         // A boxed catch binding: the unwind wrote the thrown value into the catch register; box
         // it into a fresh cell so a closure that captures-and-assigns it shares one binding.
         if (t.catch_binding != null and self.local_boxed.items[catch_slot]) {
             try self.emit(.r_make_cell, catch_slot, 0, 0);
         }
         for (catch_block) |s| try self.compile_stmt(s, depth + 1);
+        if (t.catch_binding != null) {
+            self.local_dead.items[catch_slot] = true;
+            for (shadowed.items) |i| self.local_dead.items[i] = false;
+        }
         self.patch_jump_uncond(end_jump);
     }
 
@@ -2887,8 +2925,9 @@ const RegCompiler = struct {
         // A top-level `var` is a GLOBAL when the run keeps top-level globals (a closure-
         // bearing run); a script run with no functions makes it a pinned frame LOCAL. Inside
         // a function it is always a frame local. A module root never routes here.
+        // (Inside a catch block a var naming the catch binding writes that binding instead.)
         if (self.enclosing == null and !self.top_level_locals and !self.module_env and
-            !decl.is_synthetic)
+            !decl.is_synthetic and !(decl.is_var and self.resolve_local(decl.name) != null))
         {
             if (decl.is_const) try self.const_globals.append(self.arena, decl.name);
             if (decl.value == null and decl.is_var) return;

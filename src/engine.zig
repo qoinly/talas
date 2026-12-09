@@ -6551,6 +6551,20 @@ test "a named function expression's own name ignores a sloppy write, and a paren
     }
 }
 
+test "a catch binding is its own binding in its block: a var of its name inside writes it, never the function's" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function f() { try { throw 1; } catch (e) { var e = 2; var r = e; } return [typeof e, r].join(); }
+        \\function g() { var e = 'outer'; try { throw 'x'; } catch (e) { e = 'inner'; } return e; }
+        \\function h() { try { throw 1; } catch (e) { try { throw 2; } catch (e) { var e = 3; } return e; } }
+        \\function k() { var fs = []; for (var i = 0; i < 2; i++) { try { throw i; } catch (e) { fs.push(() => e); } } return fs.map((q) => q()).join(); }
+        \\function m() { try { var e = 9; throw 1; } catch (e) { } return e; }
+        \\var e = 5; try { throw 1; } catch (e) { var e = 3; }
+        \\console.log(f(), g(), h(), k(), m(), e);
+        \\function q(){ { let x = 1 } var x = 2; return x } function q2(){ var x = 2; { let x = 1 } return x } console.log(q(), q2())
+    , &.{ "undefined,2 outer 1 0,1 9 5", "2 2" });
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{
