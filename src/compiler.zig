@@ -96,6 +96,7 @@ const BoxScan = struct {
     // undefined forever - these need a cell born at entry that every later write goes through.
     // The per-function analogue of analyze_captured's module rule.
     hoist_shared: NameSet = .{},
+    forward_shared: NameSet = .{},
     // Names shadowed by the nested functions currently on the walk path (var scoping), and
     // whether the walk is inside at least one nested function. Both are saved/restored across a
     // nested-function descent (enter_nested). in_decl additionally marks a descent that passed
@@ -104,12 +105,66 @@ const BoxScan = struct {
     shadow: NameSet = .{},
     in_nested: bool = false,
     in_decl: bool = false,
+    // A declaration's initializer is a write too, and a by-value capture only sees it when the
+    // closure is made after it ran - for good. So the walk tracks, in source order: the own
+    // names whose initializer has run (`initialized`), and those whose initializer a closure can
+    // miss (`late_init`): captured before it ran (a closure inside its own initializer, a
+    // recursive `var g = function () { g() }`), run inside a loop (a later iteration rewrites
+    // what an earlier closure holds), or run twice. A captured name in late_init is boxed.
+    initialized: NameSet = .{},
+    early_captured: NameSet = .{},
+    late_init: NameSet = .{},
+    loop_depth: u32 = 0,
+    // How many scoped blocks (or statement bodies) deep the walk is: 0 at the function body's
+    // own level, where a let/const is the function's binding for the whole body.
+    level: u32 = 0,
 
     fn on_ref(self: *BoxScan, name: []const u8) Error!void {
         if (self.in_nested and self.own.has(name) and !self.shadow.has(name)) {
             try self.captured.add(self.arena, name);
             if (self.in_decl) try self.hoist_shared.add(self.arena, name);
+            if (!self.initialized.has(name)) try self.early_captured.add(self.arena, name);
         }
+    }
+
+    // The initializer of the own declaration `decl` has just run (in this function's body, in
+    // source order). A function-level let/const a closure captured before this line (`const
+    // a = () => b(); const b = ...`) is hoist-shared: its cell is born at entry, so the earlier
+    // closure binds the cell this line then writes through.
+    fn on_init(self: *BoxScan, decl: ast.Stmt.VarDecl) Error!void {
+        const name = decl.name;
+        if (self.in_nested or !self.own.has(name)) return;
+        const late = self.loop_depth > 0 or self.initialized.has(name) or self.early_captured.has(name);
+        if (late) try self.late_init.add(self.arena, name);
+        if (!decl.is_var and self.early_captured.has(name) and self.level == 0 and self.loop_depth == 0) {
+            try self.hoist_shared.add(self.arena, name);
+            try self.forward_shared.add(self.arena, name);
+        }
+        try self.initialized.add(self.arena, name);
+    }
+
+    fn walk_level(self: *BoxScan, stmts: []const ast.Stmt, d: u32) Error!void {
+        self.level += 1;
+        defer self.level -= 1;
+        try self.walk_stmts(stmts, d);
+    }
+
+    fn walk_level_stmt(self: *BoxScan, stmt: ast.Stmt, d: u32) Error!void {
+        self.level += 1;
+        defer self.level -= 1;
+        try self.walk_stmt(stmt, d);
+    }
+
+    fn walk_loop_stmt(self: *BoxScan, stmt: ast.Stmt, d: u32) Error!void {
+        self.loop_depth += 1;
+        defer self.loop_depth -= 1;
+        try self.walk_stmt(stmt, d);
+    }
+
+    fn walk_loop_expr(self: *BoxScan, expr: *const ast.Expr, d: u32) Error!void {
+        self.loop_depth += 1;
+        defer self.loop_depth -= 1;
+        try self.walk_expr(expr, d);
     }
 
     fn on_assign(self: *BoxScan, name: []const u8) Error!void {
@@ -128,46 +183,50 @@ const BoxScan = struct {
     fn walk_stmt(self: *BoxScan, stmt: ast.Stmt, d: u32) Error!void {
         if (d >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
-            // The initializer is a normal expression; the declaration itself is not a
-            // reassignment (an immutable capture stays by-value), so it is not on_assign'd.
-            .var_decl => |decl| if (decl.value) |v| try self.walk_expr(v, d + 1),
+            // The initializer is a normal expression; the declaration itself is no reassignment,
+            // so an immutable capture made after it stays by-value (see late_init).
+            .var_decl => |decl| if (decl.value) |v| {
+                try self.walk_expr(v, d + 1);
+                try self.on_init(decl);
+            },
             .expr => |e| try self.walk_expr(e, d + 1),
-            .block => |b| try self.walk_stmts(b.stmts, d + 1),
+            // A lowering wrapper (unscoped) is transparent: its declarations are this level's.
+            .block => |b| if (b.scoped) try self.walk_level(b.stmts, d + 1) else try self.walk_stmts(b.stmts, d + 1),
             .while_ => |w| {
-                try self.walk_expr(w.cond, d + 1);
-                try self.walk_stmt(w.body.*, d + 1);
+                try self.walk_loop_expr(w.cond, d + 1);
+                try self.walk_loop_stmt(w.body.*, d + 1);
             },
             .do_while => |dw| {
-                try self.walk_stmt(dw.body.*, d + 1);
-                try self.walk_expr(dw.cond, d + 1);
+                try self.walk_loop_stmt(dw.body.*, d + 1);
+                try self.walk_loop_expr(dw.cond, d + 1);
             },
             .for_ => |f| {
-                if (f.init) |i| try self.walk_stmt(i.*, d + 1);
-                if (f.cond) |c| try self.walk_expr(c, d + 1);
-                if (f.update) |u| try self.walk_expr(u, d + 1);
-                try self.walk_stmt(f.body.*, d + 1);
+                if (f.init) |i| try self.walk_stmt(i.*, d + 1); // runs once
+                if (f.cond) |c| try self.walk_loop_expr(c, d + 1);
+                if (f.update) |u| try self.walk_loop_expr(u, d + 1);
+                try self.walk_loop_stmt(f.body.*, d + 1);
             },
             .if_ => |i| {
                 try self.walk_expr(i.cond, d + 1);
-                try self.walk_stmt(i.then.*, d + 1);
-                if (i.else_) |e| try self.walk_stmt(e.*, d + 1);
+                try self.walk_level_stmt(i.then.*, d + 1);
+                if (i.else_) |e| try self.walk_level_stmt(e.*, d + 1);
             },
             .return_ => |v| if (v) |e| try self.walk_expr(e, d + 1),
             .fn_decl => |func| try self.enter_nested(func.params, func.body, null, true, d + 1),
             .throw_ => |e| try self.walk_expr(e, d + 1),
             .try_ => |t| {
-                try self.walk_stmts(t.block, d + 1);
-                if (t.catch_block) |cb| try self.walk_stmts(cb, d + 1);
-                if (t.finally_block) |fb| try self.walk_stmts(fb, d + 1);
+                try self.walk_level(t.block, d + 1);
+                if (t.catch_block) |cb| try self.walk_level(cb, d + 1);
+                if (t.finally_block) |fb| try self.walk_level(fb, d + 1);
             },
             .switch_ => |sw| {
                 try self.walk_expr(sw.disc, d + 1);
                 for (sw.cases) |case| {
                     if (case.test_) |t| try self.walk_expr(t, d + 1);
-                    try self.walk_stmts(case.body, d + 1);
+                    try self.walk_level(case.body, d + 1);
                 }
             },
-            .label => |l| try self.walk_stmt(l.body.*, d + 1),
+            .label => |l| try self.walk_level_stmt(l.body.*, d + 1),
             .import_decl => {},
             .export_decl => |e| switch (e.*) {
                 .decl, .default_decl => |inner| try self.walk_stmt(inner.*, d + 1),
@@ -444,9 +503,17 @@ fn stmt_has_block_lets(stmt: ast.Stmt, d: u32, in_scope: bool) Error!bool {
 /// function entry (before the hoist builds any closure) and every later write - the var's own
 /// initializer line, a sibling's hoist write, an assignment - goes THROUGH that one cell, so
 /// the capture observes them all. The rest of `boxed` keeps the declaration-line re-cell.
+pub fn names_have(names: []const []const u8, name: []const u8) bool {
+    for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
 pub const Boxing = struct {
     boxed: []const []const u8,
     hoist_shared: []const []const u8,
+    // The hoist-shared function-level let/consts a closure captures before their line: such a
+    // closure binds the entry cell wherever it is made (see BoxScan.on_init).
+    forward_shared: []const []const u8 = &.{},
 };
 
 /// Compute the function's Boxing plan: a name is boxed when CAPTURED by a nested function AND
@@ -469,12 +536,13 @@ pub fn analyze_boxed(
     var hoist: std.ArrayList([]const u8) = .empty;
     for (scan.own.items.items) |name| {
         const shared = scan.hoist_shared.has(name);
-        if (shared or (scan.captured.has(name) and scan.assigned.has(name))) {
+        const written = scan.assigned.has(name) or scan.late_init.has(name);
+        if (shared or (scan.captured.has(name) and written)) {
             try boxed.append(arena, name);
         }
         if (shared) try hoist.append(arena, name);
     }
-    return .{ .boxed = boxed.items, .hoist_shared = hoist.items };
+    return .{ .boxed = boxed.items, .hoist_shared = hoist.items, .forward_shared = scan.forward_shared.items.items };
 }
 
 /// Every module-scope name referenced from a nested function - captured at
@@ -1059,6 +1127,8 @@ const Compiler = struct {
     // declaration line writes THROUGH that cell, so the hoist-time capture stays live across
     // the initializer and sibling hoist writes.
     hoist_names: []const []const u8 = &.{},
+    // Boxing.forward_shared: hoist names a capture binds wherever it is made.
+    forward_names: []const []const u8 = &.{},
     // Parallel to `locals`: whether the slot is VISIBLE to name resolution. Only the entry
     // prologue's hoist-shared slots start invisible (a straight-line read before the binding's
     // own line keeps resolving past them, the no-hoist rule); the binding's line flips it.
@@ -1546,7 +1616,8 @@ const Compiler = struct {
     fn capture_source(self: *const Compiler, name: []const u8) ?u32 {
         assert(name.len > 0);
         if (self.resolve_local(name)) |slot| return slot;
-        if (!self.in_hoist) return null;
+        // A forward-captured let/const is a cell from entry: a closure binds it before its line.
+        if (!self.in_hoist and !names_have(self.forward_names, name)) return null;
         return self.find_hoist_slot(name);
     }
 
@@ -2902,6 +2973,7 @@ const Compiler = struct {
         };
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
+        sub.forward_names = boxing.forward_shared;
         sub.param_exprs = arrow.param_exprs;
         for (arrow.params) |param| _ = try sub.declare_local(param, false);
         try sub.box_params_prologue(@intCast(arrow.params.len)); // box captured params at entry
@@ -2966,6 +3038,7 @@ const Compiler = struct {
         sub.param_exprs = func.param_exprs;
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
+        sub.forward_names = boxing.forward_shared;
         for (func.params) |param| _ = try sub.declare_local(param, false);
         const arguments_slot = if (!is_gen and !func.is_async and
             !names_contain_arguments(func.params) and
@@ -3137,6 +3210,7 @@ pub fn compile(
         const boxing = try analyze_boxed(arena, &.{}, program, null);
         compiler.boxed_names = boxing.boxed;
         compiler.hoist_names = boxing.hoist_shared;
+        compiler.forward_names = boxing.forward_shared;
     }
     // All but the last statement balance the stack; the last one leaves its
     // completion value on the stack (an empty program leaves undefined) for halt.

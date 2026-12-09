@@ -233,11 +233,16 @@ const RegCompiler = struct {
     // the prescan births the cell at entry and the declaration line writes THROUGH it, so the
     // hoist-time capture stays live across the initializer and sibling hoist writes.
     hoist_names: []const []const u8 = &.{},
+    // Boxing.forward_shared: hoist names a capture binds wherever it is made.
+    forward_names: []const []const u8 = &.{},
     // Set while hoist_fn_decls builds this scope's declaration closures: capture resolution
     // INTO this scope may then see a pre-reserved slot that is still invisible (a var before
     // its line, a not-yet-built sibling), which resolves the declaration's lexical names. The
     // straight-line no-hoist rule for this scope's own reads is untouched.
     in_hoist: bool = false,
+    // The block-scoped let/const whose initializer is compiling: a closure there binds its cell
+    // (compile_var_decl), while the initializer's own reads still meet the TDZ.
+    init_slot: ?u32 = null,
     // Module compile mode: top-level bindings are cell-backed pinned
     // registers and nothing resolves to Engine.globals except undeclared
     // names (builtins). False keeps every script path untouched.
@@ -933,7 +938,10 @@ const RegCompiler = struct {
     fn capture_source(self: *const RegCompiler, name: []const u8) ?u32 {
         assert(name.len > 0);
         if (self.resolve_local(name)) |slot| return slot;
-        if (!self.in_hoist) return null;
+        // A closure inside a let/const's own initializer binds that declaration's cell.
+        if (self.init_slot) |slot| if (std.mem.eql(u8, self.locals.items[slot], name)) return slot;
+        // A forward-captured let/const is a cell from entry: a closure binds it before its line.
+        if (!self.in_hoist and !box_pass.names_have(self.forward_names, name)) return null;
         const slot = self.find_local_any(name) orelse return null;
         if (self.local_dead.items[slot]) return null;
         return slot;
@@ -2032,6 +2040,7 @@ const RegCompiler = struct {
         sub.param_exprs = arrow.param_exprs;
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
+        sub.forward_names = boxing.forward_shared;
         // Params are pinned low VISIBLE registers; free_reg == reg_count == param_count now.
         for (arrow.params) |param| {
             _ = try sub.declare_local(param, false, true);
@@ -2106,6 +2115,7 @@ const RegCompiler = struct {
         sub.param_exprs = func.param_exprs;
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
+        sub.forward_names = boxing.forward_shared;
         for (func.params) |param| {
             _ = try sub.declare_local(param, false, true);
             _ = try sub.reserve_reg();
@@ -2707,6 +2717,11 @@ const RegCompiler = struct {
                     const save = self.free_reg;
                     const t = try self.reserve_reg();
                     if (decl.value) |expr| {
+                        // A closure in the initializer binds the block's cell (`let f = (n) =>
+                        // f(n - 1)`); the initializer's own reads still meet the TDZ.
+                        const was = self.init_slot;
+                        self.init_slot = slot;
+                        defer self.init_slot = was;
                         try self.compile_expr_to(expr, t, depth + 1);
                     } else {
                         try self.emit(.r_undef, t, 0, 0);
@@ -3090,6 +3105,7 @@ pub fn compile(
         const boxing = try box_pass.analyze_boxed(arena, &.{}, program, null);
         compiler.boxed_names = boxing.boxed;
         compiler.hoist_names = boxing.hoist_shared;
+        compiler.forward_names = boxing.forward_shared;
     }
     // All but the last statement run for effect; the last leaves its completion value in a
     // register for r_halt (an empty program leaves undefined).

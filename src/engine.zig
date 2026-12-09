@@ -8725,3 +8725,26 @@ test "unary plus is ToNumber anywhere an operand goes, and a postfix ++ or -- yi
         try std.testing.expectError(error.UnexpectedToken, e.run_script(src));
     }
 }
+
+test "a closure sees the binding it is assigned to, a forward or recursive let or const, and a var a loop rewrites, as one binding" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function a() { var g = function () { return typeof g; }; return g(); }
+        \\function b() { var fact = function (n) { return n ? n * fact(n - 1) : 1; }; return fact(5); }
+        \\function c() { let fib = (n) => n < 2 ? n : fib(n - 1) + fib(n - 2); return fib(10); }
+        \\function d() { const ev = (n) => n ? od(n - 1) : true; const od = (n) => n ? ev(n - 1) : false; return ev(7); }
+        \\function e() { var get = function () { return v; }; var v = 'late'; return get(); }
+        \\function f(p) { var g = () => p; var p = 2; return g(); }
+        \\function h() { var fs = []; for (var i = 0; i < 3; i++) { var k = i; fs.push(() => k); } return fs.map((q) => q()).join(); }
+        \\function l() { var fs = []; for (let i = 0; i < 3; i++) { let k = i; fs.push(() => k); } return fs.map((q) => q()).join(); }
+        \\function m() { var x = 1; var y = () => x; var x = 2; return y(); }
+        \\function n() { var once = 5; return [1, 2].map(() => once).join(); }
+        \\console.log(a(), b(), c(), d(), e(), f(1), h(), l(), m(), n());
+        \\function p() { { let f = (n) => n ? f(n - 1) : 'blk'; return f(3); } }
+        \\function q() { var fs = []; for (var i = 0; i < 3; i++) { const g = (n) => n ? g(n - 1) : i; let k = i; fs.push(() => g(2) + ':' + k); } return fs.map((h) => h()).join(); }
+        \\function r() { const run = () => helper() * 2; const helper = () => 21; return run(); }
+        \\function s() { let count = 0; const inc = () => ++count; inc(); inc(); return count; }
+        \\function t() { var x = 1; var read = () => x; x = 5; return read(); }
+        \\console.log(p(), q(), r(), s(), t());
+    , &.{ "function 120 55 false late 2 2,2,2 0,1,2 2 5,5", "blk 3:0,3:1,3:2 42 2 5" });
+}
