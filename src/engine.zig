@@ -8636,3 +8636,22 @@ test "var x without an initializer assigns nothing: a parameter or an earlier va
         }
     }
 }
+
+test "a fault in an async function's body rejects its promise, before or after an await, and the run goes on" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\async function a() { await null; null.x; }
+        \\a().catch(function (e) { console.log('caught', e instanceof TypeError); });
+        \\async function b() { null.x; }
+        \\b().catch(function (e) { console.log('sync part', e instanceof TypeError); });
+        \\async function c() { await null; undefinedName; }
+        \\c().catch(function (e) { console.log('ref', e instanceof ReferenceError); });
+        \\async function d() { await null; throw new Error('mine'); }
+        \\d().catch(function (e) { console.log('user', e.message); });
+        \\console.log('end of script');
+        \\function* gen() { yield 1; null.y; }
+        \\var it = gen(); it.next(); try { it.next(); console.log('no'); } catch (e) { console.log('gen', e instanceof TypeError); }
+        \\async function deep(n) { await null; return n ? deep(n - 1) : null.z; }
+        \\deep(3).catch(function (e) { console.log('deep', e instanceof TypeError); });
+    , &.{ "end of script", "gen true", "sync part true", "caught true", "ref true", "user mine", "deep true" });
+}

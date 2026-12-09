@@ -2149,6 +2149,14 @@ pub const VmReg = struct {
             while (self.fp > base_fp) self.pop_frame();
             self.locals_top = base_top;
             coro.status = .completed;
+            // A catchable fault in the body (a TypeError, a ReferenceError, the stack bound) is
+            // the Error the body threw: it crosses the boundary like a user throw, so an async
+            // function rejects its promise instead of ending the run.
+            if (err != error.Thrown) if (self.catch_value(err)) |thrown| {
+                self.pending_exception = thrown;
+                self.err_message = null;
+                return error.Thrown;
+            };
             return err;
         };
         assert(self.fp == base_fp);
