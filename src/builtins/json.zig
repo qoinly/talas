@@ -95,6 +95,7 @@ pub fn json_stringify(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     if (!wrote) return Value.undef;
     // The text becomes the String as is (no second copy of a large text).
+    host.charge_work(s.out.items.len / limits.json_stringify_bytes_per_work);
     const owned = s.out.toOwnedSlice(s.gpa) catch {
         throw_out_of_memory(host, "JSON.stringify");
         return Value.undef;
@@ -577,6 +578,7 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
     defer gc.drop(host.heap, str); // the owned coercion string outlives the parse below
     const text = str.as(value.String).bytes;
+    host.charge_work(text.len / 8 * limits.json_parse_work_per_8_bytes);
     const parsed = json.parse(host.heap, text, host.stack_floor) catch |err| switch (err) {
         error.StackExhausted => {
             host.throw_error(.range_error, "Maximum call stack size exceeded");

@@ -258,6 +258,7 @@ pub const Vm = struct {
 
     pub fn run(self: *Vm) Error!void {
         self.host.vm = self;
+        self.host.stack_fuel = &self.fuel;
         try self.push_frame(self.entry_chunk, &.{}, null, self.program, 0, Value.undef, false);
         // One owned ref per seeded slot (the dup); pop_frame's per-slot
         // drop balances it on every exit path. Slots were just zeroed,
@@ -316,6 +317,7 @@ pub const Vm = struct {
     // top-level frame; call_value drives directly.
     pub fn call_entry(self: *Vm, callee: Value, args: []const Value) Error!Value {
         self.host.vm = self;
+        self.host.stack_fuel = &self.fuel;
         return self.call_value(callee, args) catch |err| {
             // A native callee that threw via the host channel has no enclosing dispatch frame to
             // drain it; drop the staged Error here so the abandoned channel leaks nothing.
@@ -3206,6 +3208,7 @@ pub const Vm = struct {
         const base_fp = self.fp;
         const base_sp = self.sp;
         self.host.vm = self;
+        self.host.stack_fuel = &self.fuel;
         self.restore_frame(coro) catch |err| {
             gc.drop(self.heap, send);
             return err;

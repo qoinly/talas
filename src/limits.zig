@@ -197,6 +197,15 @@ pub const regexp_steps_max: u64 = 1 << 26;
 /// throws).
 pub const fuel_per_throw: u64 = 256;
 pub const fuel_per_unwound_frame: u64 = 16;
+/// Fuel a heavy native charges for its work, about a sixteenth of its measured time in
+/// instructions (an instruction is ~4 ns): a loop over big natives then meets a 10M budget within
+/// about half a second of CPU, not minutes, while a script that round-trips megabytes of JSON
+/// keeps most of its budget. Per element (join, split part, default sort) and per byte divisors.
+pub const native_work_per_element: u64 = 3;
+pub const native_bytes_per_work: u64 = 24; // replace/replaceAll input
+pub const native_repeat_bytes_per_work: u64 = 128; // repeat/pad output
+pub const json_parse_work_per_8_bytes: u64 = 3; // JSON.parse: 3 units per 8 input bytes
+pub const json_stringify_bytes_per_work: u64 = 10; // JSON.stringify output
 
 /// One fuel unit per instruction. A deterministic budget bounds an infinite
 /// loop without a wall clock.

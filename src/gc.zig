@@ -337,8 +337,14 @@ pub const Heap = struct {
     /// Whether `extra` more bytes fit the heap's budget; refused (marking budget_refused) when
     /// not. Called before a charged allocation is made.
     pub inline fn admit(self: *Heap, extra: u64) Error!void {
-        const limit = if (self.budget_grace) self.bytes_max +| limits.heap_grace_bytes else self.bytes_max;
-        if (self.bytes_allocated +| extra <= limit) return;
+        // The common case is one compare inline; the grace and the refusal live out of line, so
+        // the hot allocation paths stay small.
+        if (self.bytes_allocated +| extra <= self.bytes_max) return;
+        return self.admit_past_max(extra);
+    }
+
+    noinline fn admit_past_max(self: *Heap, extra: u64) Error!void {
+        if (self.budget_grace and self.bytes_allocated +| extra <= self.bytes_max +| limits.heap_grace_bytes) return;
         self.budget_refused = true;
         return error.OutOfMemory;
     }

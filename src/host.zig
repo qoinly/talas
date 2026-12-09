@@ -131,6 +131,8 @@ pub const Host = struct {
     // register coroutine job-drain), else null. A re-entrant native checks this first to
     // route to the register VM; the stack path leaves it null and uses `vm`.
     vm_reg: ?*VmReg = null,
+    // The stack VM's fuel, set when it runs (the register VM's is reached through vm_reg).
+    stack_fuel: ?*u64 = null,
     // The native throw channel: a JS Error object a native staged with throw_error, .undef when
     // no native throw is in flight. OWNED while set. A native that needs to throw stages the
     // matching Error here and returns Value.undef; the VM drains this after every native dispatch
@@ -202,9 +204,29 @@ pub const Host = struct {
 
     /// After a native returns: a limit it met is the script's RangeError, whatever the native
     /// answered (unless it staged its own throw).
-    pub fn settle_native_limits(self: *Host) void {
+    pub inline fn settle_native_limits(self: *Host) void {
+        // The common case - no limit met - is a few flag reads, inline after every native.
+        const h = self.heap;
+        const scratch_hit = if (self.scratch_exhausted) |ex| ex.* else false;
+        if (!h.string_refused and !h.budget_refused and h.atoms.refused == null and
+            h.count_refused == null and !scratch_hit) return;
+        self.settle_native_limits_slow();
+    }
+
+    noinline fn settle_native_limits_slow(self: *Host) void {
         const msg = self.take_limit_message() orelse return;
         if (!self.pending_set) self.throw_error(.range_error, msg);
+    }
+
+    /// Charge a heavy native's work to the running VM's instruction budget (limits.native_work_*
+    /// give the rates): the VM's next fuel check then ends a script that loops over big natives,
+    /// as it ends one that loops over instructions.
+    pub fn charge_work(self: *Host, units: u64) void {
+        if (self.vm_reg) |vr| {
+            vr.fuel -|= units;
+        } else if (self.stack_fuel) |f| {
+            f.* -|= units;
+        }
     }
 
     pub fn global(self: *const Host, name: []const u8) ?Value {

@@ -9307,3 +9307,48 @@ test "a property key past its bound, an object count past its bound and a store 
         }
     }
 }
+
+test "heavy natives charge their work to the budget, so a loop over them ends like a loop over instructions" {
+    const ta = std.testing.allocator;
+    const setup = "var a = []; for (var i = 0; i < 6000; i++) a.push(i); var big = 'abcdefgh'.repeat(16384); var obj = []; for (var i = 0; i < 2000; i++) obj.push({ k: i, s: 'x' + i }); var js = JSON.stringify(obj); var s = a.join(','); ";
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            for ([_][]const u8{ "a.join(',')", "s.split(',')", "a.slice().sort()", "big.replaceAll('c', 'C')", "big.replace('c', 'C')", "JSON.parse(js)", "JSON.stringify(obj)", "'abcdefgh'.repeat(65536)" }) |op| {
+                var e = try Engine.init(ta);
+                defer e.deinit();
+                try register_std(&e);
+                e.budget = 4_000_000;
+                // 1000 calls fit in 4M fuel uncharged (a few instructions each); charged, they do not.
+                const src = try std.fmt.allocPrint(ta, "{s}for (var r = 0; r < 1000; r++) {{ {s}; }} console.log('done');", .{ setup, op });
+                defer ta.free(src);
+                const r = if (reg) e.run_register(src) else e.run_script(src);
+                r catch |err| {
+                    try std.testing.expectEqual(error.FuelExhausted, err);
+                    continue;
+                };
+                std.debug.print("not charged: {s}\n", .{op});
+                return error.TestUnexpectedResult;
+            }
+            // A single large parse keeps most of the default budget.
+            var d = try Engine.init(ta);
+            defer d.deinit();
+            try register_std(&d);
+            const one = "var o = []; for (var i = 0; i < 20000; i++) o.push({ k: i, s: 'x' + i }); var t = JSON.stringify(o); console.log(JSON.parse(t).length, t.length > 400000);";
+            if (reg) try d.run_register(one) else try d.run_script(one);
+            try std.testing.expectEqualStrings("20000 true", d.console.items[0]);
+            try std.testing.expect(d.budget - d.tick_fuel < d.budget / 2);
+        }
+    }
+}
+
+test "the default sort converts each element once, so a long array sorts in constant scratch, stably" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var a = []; for (var i = 0; i < 60000; i++) a.push((i * 7919) % 60000);
+        \\var r = a.sort(); console.log(r.length, r[0], r[1], r[59999]);
+        \\console.log([3, 1, undefined, 10, 2, 'b', 'a', null].sort().join('|'));
+        \\var n = 0, objs = [['b', 1], ['a', 2], ['b', 0], ['a', 1]].map(function (p) { return { toString: function () { n++; return p[0]; }, k: p[1] }; });
+        \\console.log(objs.sort().map(function (o) { return String(o) + o.k; }).join(), n);
+        \\var t = [{ toString: function () { throw new Error('ts'); } }, 1]; try { t.sort(); } catch (e) { console.log('threw', e.message, t.length); }
+    , &.{ "60000 0 1 9999", "1|10|2|3|a|b||", "a2,a1,b1,b0 8", "threw ts 2" });
+}

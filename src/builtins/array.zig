@@ -842,6 +842,7 @@ fn array_join(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const recv = array_receiver(host, this, false) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
+    host.charge_work(@as(u64, arr.items.len) * limits.native_work_per_element);
     // Coerce the separator first (a user toString re-enters; its arena bytes stay live for the
     // tick). Then capture length once (the spec's len) and re-read each element, since an
     // element's own re-entrant coercion may resize the backing store. The buffer lives in gpa
@@ -1869,6 +1870,7 @@ fn sort_items(host: *Host, cmp: ?Value, buf: []Value) anyerror!void {
     const len = buf.len;
     assert(len <= limits.array_len_max);
     if (len <= 1) return;
+    if (cmp == null) return sort_by_string_keys(host, buf);
     const scratch = try host.heap.gpa.alloc(Value, len);
     defer host.heap.gpa.free(scratch);
     var width: usize = 1;
@@ -1876,6 +1878,39 @@ fn sort_items(host: *Host, cmp: ?Value, buf: []Value) anyerror!void {
         assert(width <= len);
         try sort_pass(host, cmp, buf, scratch, width);
     }
+}
+
+// The default sort: ToString ascending by bytes, stable. Each element converts ONCE into a heap
+// String (its scratch given back after each, so a long array does not exhaust the arena; the
+// number and order of conversions is implementation-defined, and V8 converts once too), then an
+// index permutation is sorted by those keys and applied. A throwing toString propagates with
+// `buf` untouched.
+fn sort_by_string_keys(host: *Host, buf: []Value) anyerror!void {
+    const len = buf.len;
+    const keys = try host.heap.gpa.alloc(Value, len);
+    defer host.heap.gpa.free(keys);
+    var made: usize = 0;
+    defer for (keys[0..made]) |k| gc.drop(host.heap, k);
+    for (buf, 0..) |v, i| {
+        const mark = host.scratch_mark();
+        const k = try abstract_ops.to_string(host, v);
+        host.scratch_trim(mark, null);
+        keys[i] = k;
+        made += 1;
+    }
+    const order = try host.heap.gpa.alloc(u32, len);
+    defer host.heap.gpa.free(order);
+    for (order, 0..) |*o, i| o.* = @intCast(i);
+    const Ctx = struct {
+        fn before(ks: []const Value, a: u32, b: u32) bool {
+            return std.mem.order(u8, ks[a].as(value.String).bytes, ks[b].as(value.String).bytes) == .lt;
+        }
+    };
+    std.sort.block(u32, order, @as([]const Value, keys), Ctx.before); // stable
+    const sorted = try host.heap.gpa.alloc(Value, len);
+    defer host.heap.gpa.free(sorted);
+    for (order, 0..) |src, i| sorted[i] = buf[src];
+    @memcpy(buf, sorted); // a permutation: the refs move, none is dup'd or dropped
 }
 
 // sort([cmp]): a STABLE sort, in place, returning the receiver. The elements are snapshotted
@@ -1897,6 +1932,7 @@ fn array_sort(ctx: *anyopaque, this: Value, args: []const Value) Value {
     }
     const arr = this.as(Array);
     const len = arr.items.len;
+    host.charge_work(@as(u64, len) * limits.native_work_per_element);
     if (len <= 1) {
         gc.dup(this);
         return this;

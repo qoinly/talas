@@ -479,6 +479,7 @@ fn string_repeat(ctx: *anyopaque, this: Value, args: []const Value) Value {
     }
     const total = bytes.len * count;
     assert(total <= host.heap.string_bytes_max);
+    host.charge_work(total / limits.native_repeat_bytes_per_work); // ~0.6 ns a byte
     const buf = host.heap.gpa.alloc(u8, total) catch return Value.undef;
     var i: usize = 0;
     while (i < count) : (i += 1) @memcpy(buf[i * bytes.len ..][0..bytes.len], bytes);
@@ -862,6 +863,7 @@ const Replacement = union(enum) {
 // $-pattern expansion, or with what a replacement function answers.
 fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    if (this.is(.string)) host.charge_work(this.as(value.String).bytes.len / limits.native_bytes_per_work);
     const pattern = arg_at(args, 0);
     if (delegate_to_hook(host, this, args, pattern, .replace) catch
         return Value.undef) |out|
@@ -894,6 +896,7 @@ fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // The advance-by-match loop is bounded by the source length.
 fn string_replace_all(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    if (this.is(.string)) host.charge_work(this.as(value.String).bytes.len / limits.native_bytes_per_work);
     const pattern = arg_at(args, 0);
     if (regexp.is_regexp(host, pattern)) {
         if (!regexp.has_global_flag(host, pattern.as(Object))) {
@@ -977,6 +980,8 @@ fn strings_to_array(host: *Host, parts: []const []const u8) Value {
 // (each advances past its match).
 fn string_split(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
+    // ~6 bytes a part on typical input: a part's charge per 6 bytes.
+    if (this.is(.string)) host.charge_work(this.as(value.String).bytes.len * limits.native_work_per_element / 6);
     const separator = arg_at(args, 0);
     if (delegate_to_hook(host, this, args, separator, .split) catch
         return Value.undef) |out|
