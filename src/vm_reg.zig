@@ -1323,7 +1323,7 @@ pub const VmReg = struct {
                 if (!value.is_primitive(va) or !value.is_primitive(vb)) {
                     self.write(base + i.dst, try self.r_order_slow(va, vb, .lt));
                 } else {
-                    self.write(base + i.dst, order_op(va, vb, .lt));
+                    self.write(base + i.dst, try self.order_op(va, vb, .lt));
                 }
                 ip += 1;
                 continue :dispatch code[ip].op;
@@ -1482,6 +1482,7 @@ pub const VmReg = struct {
                 } else {
                     const prim = try self.to_primitive(v, .string);
                     defer gc.drop(self.heap, prim);
+                    if (prim.is(.symbol)) return self.symbol_error("string");
                     const bytes = value.to_string(self.host.arena, prim) catch
                         return error.OutOfMemory;
                     self.write(base + i.dst, Value.ref(try value.new_string(self.heap, bytes)));
@@ -2719,6 +2720,36 @@ pub const VmReg = struct {
         return error.TypeError;
     }
 
+    // ToNumber on a primitive the numeric operators already have: a Symbol is the TypeError.
+    fn to_num(self: *VmReg, v: Value) Error!f64 {
+        if (v.is(.symbol)) return self.symbol_error("number");
+        return value.to_number(v);
+    }
+
+    // A Symbol met by a numeric or string conversion (ToNumber, ToString): the TypeError.
+    noinline fn symbol_error(self: *VmReg, comptime to: []const u8) Error {
+        self.err_message = "Cannot convert a Symbol value to a " ++ to;
+        return error.TypeError;
+    }
+
+    inline fn order_op(self: *VmReg, va: Value, vb: Value, comptime op: Cmp) Error!Value {
+        const result = if (try self.order_prim(va, vb)) |order| switch (op) {
+            .lt => order == .lt,
+            .gt => order == .gt,
+            .le => order != .gt,
+            .ge => order != .lt,
+        } else false;
+        return Value.from_bool(result);
+    }
+
+    // A relational op over two primitives: unordered (a NaN) is false, but a Symbol operand
+    // cannot convert (ToNumeric), so it is the TypeError, checked only on that cold path.
+    inline fn order_prim(self: *VmReg, a: Value, b: Value) Error!?std.math.Order {
+        if (value.compare(a, b)) |order| return order;
+        if (a.is(.symbol) or b.is(.symbol)) return self.symbol_error("number");
+        return null;
+    }
+
     // Call an object's @@toPrimitive method with the hint's name; a non-callable method or an
     // object result is the TypeError. The returned primitive is OWNED.
     noinline fn call_to_primitive(self: *VmReg, method: Value, v: Value, hint: value.ToPrimitiveHint) Error!Value {
@@ -2744,8 +2775,11 @@ pub const VmReg = struct {
         defer gc.drop(self.heap, pa);
         const pb = try self.to_primitive(vb, .default);
         defer gc.drop(self.heap, pb);
-        if (pa.is(.string) or pb.is(.string)) return self.add_concat(pa, pb);
-        return Value.num(value.to_number(pa) + value.to_number(pb));
+        if (pa.is(.string) or pb.is(.string)) {
+            if (pa.is(.symbol) or pb.is(.symbol)) return self.symbol_error("string");
+            return self.add_concat(pa, pb);
+        }
+        return Value.num(try self.to_num(pa) + try self.to_num(pb));
     }
 
     // A pair of ToNumber'd operands after ToPrimitive(number): the shared coercion the numeric
@@ -2757,7 +2791,7 @@ pub const VmReg = struct {
         defer gc.drop(self.heap, pa);
         const pb = try self.to_primitive(vb, .number);
         defer gc.drop(self.heap, pb);
-        return .{ .a = value.to_number(pa), .b = value.to_number(pb) };
+        return .{ .a = try self.to_num(pa), .b = try self.to_num(pb) };
     }
 
     // The numeric binary operators (sub/mul/div/mod/exp). Both operands coerce to a number -
@@ -2768,7 +2802,7 @@ pub const VmReg = struct {
         const nums = if (!value.is_primitive(va) or !value.is_primitive(vb))
             try self.coerce_nums(va, vb)
         else
-            Nums2{ .a = value.to_number(va), .b = value.to_number(vb) };
+            Nums2{ .a = try self.to_num(va), .b = try self.to_num(vb) };
         return Value.num(switch (op) {
             .sub => nums.a - nums.b,
             .mul => nums.a * nums.b,
@@ -2784,7 +2818,7 @@ pub const VmReg = struct {
         const nums = if (!value.is_primitive(va) or !value.is_primitive(vb))
             try self.coerce_nums(va, vb)
         else
-            Nums2{ .a = value.to_number(va), .b = value.to_number(vb) };
+            Nums2{ .a = try self.to_num(va), .b = try self.to_num(vb) };
         const av = Value.num(nums.a);
         const bv = Value.num(nums.b);
         const result = switch (op) {
@@ -2803,8 +2837,8 @@ pub const VmReg = struct {
         const n = if (!value.is_primitive(va)) blk: {
             const pa = try self.to_primitive(va, .number);
             defer gc.drop(self.heap, pa);
-            break :blk value.to_int32(pa);
-        } else value.to_int32(va);
+            break :blk value.to_int32(Value.num(try self.to_num(pa)));
+        } else value.to_int32(Value.num(try self.to_num(va)));
         return Value.num(@floatFromInt(~n));
     }
 
@@ -2813,9 +2847,9 @@ pub const VmReg = struct {
         if (!value.is_primitive(va)) {
             const pa = try self.to_primitive(va, .number);
             defer gc.drop(self.heap, pa);
-            return Value.num(-value.to_number(pa));
+            return Value.num(-try self.to_num(pa));
         }
-        return Value.num(-value.to_number(va));
+        return Value.num(-try self.to_num(va));
     }
 
     // `< > <= >=` for the non-hot relational ops (gt/le/ge): ToPrimitive(number) an object operand
@@ -2825,18 +2859,19 @@ pub const VmReg = struct {
         if (!value.is_primitive(va) or !value.is_primitive(vb)) {
             return self.r_order_slow(va, vb, op);
         }
-        return order_op(va, vb, op);
+        return self.order_op(va, vb, op);
     }
 
     // The cold relational path (`< > <= >=` with an object operand): ToPrimitive(number) both
     // (a re-entrant call) before the shared string-or-number ordering. The primitive fast path
-    // stays inline in r_lt's dispatch arm as a direct, non-fallible order_op call.
+    // stays inline in r_lt's dispatch arm as a direct order_op call (fallible only on a Symbol,
+    // its cold unordered path).
     noinline fn r_order_slow(self: *VmReg, va: Value, vb: Value, comptime op: Cmp) Error!Value {
         const pa = try self.to_primitive(va, .number);
         defer gc.drop(self.heap, pa);
         const pb = try self.to_primitive(vb, .number);
         defer gc.drop(self.heap, pb);
-        return order_op(pa, pb, op);
+        return self.order_op(pa, pb, op);
     }
 
     // `==` / `!=` coercion: an object-vs-primitive pair ToPrimitive(default)s the object then
@@ -3529,15 +3564,6 @@ pub const VmReg = struct {
 // both via ToNumber and orders numerically; a NaN operand yields null, which reads as false
 // (matching the stack VM's exec_compare).
 const Cmp = enum { lt, gt, le, ge };
-inline fn order_op(va: Value, vb: Value, comptime op: Cmp) Value {
-    const result = if (value.compare(va, vb)) |order| switch (op) {
-        .lt => order == .lt,
-        .gt => order == .gt,
-        .le => order != .gt,
-        .ge => order != .lt,
-    } else false;
-    return Value.from_bool(result);
-}
 
 // Increment a borrowed value's refcount and hand it back as an owned reference - the
 // borrow-result helper for the IC reads (R4): the source slot keeps its ref, the returned

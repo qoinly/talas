@@ -2254,36 +2254,123 @@ pub fn shift_right_unsigned(a: Value, b: Value) u32 {
     return to_uint32(a) >> to_shift_count(b);
 }
 
+// ToNumber on a string (StringToNumber): the text trimmed of every JS WhiteSpace and
+// LineTerminator code point must be empty (0), an unsigned 0x/0o/0b integer, or a
+// StrDecimalLiteral (an optional sign, then Infinity or digits with an optional fraction and
+// exponent); anything else is NaN. `-0x10`, `1_000`, `1e`, `inf` and hex floats are NaN.
 fn string_to_number(bytes: []const u8) f64 {
-    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    const trimmed = js_trim(bytes, true, true);
     if (trimmed.len == 0) return 0;
-    // Zig's parseFloat accepts forms JS ToNumber rejects: `_` digit separators
-    // ("1_000" is NaN in JS) and the lowercase inf/infinity/nan words (only the
-    // capitalized "Infinity" is a numeric string in JS). Reject those so a
-    // plausible-looking string NaNs the way JS does. The full StringNumericLiteral
-    // grammar (hex p-exponents, 0b/0o, the exotic whitespace set) stays best-effort.
-    if (std.mem.indexOfScalar(u8, trimmed, '_') != null) return std.math.nan(f64);
-    // 0b/0o binary and octal integer literals (a hex 0x literal is already accepted by
-    // parseFloat). No sign is permitted on these forms; an empty or invalid digit run NaNs.
-    if (trimmed.len > 2 and trimmed[0] == '0') {
+    if (trimmed.len >= 2 and trimmed[0] == '0') {
         const radix: u8 = switch (trimmed[1]) {
-            'b', 'B' => 2,
+            'x', 'X' => 16,
             'o', 'O' => 8,
+            'b', 'B' => 2,
             else => 0,
         };
-        if (radix != 0) {
-            const i = std.fmt.parseInt(u64, trimmed[2..], radix) catch return std.math.nan(f64);
-            return @floatFromInt(i);
-        }
+        if (radix != 0) return radix_integer(trimmed[2..], radix);
     }
-    const n = std.fmt.parseFloat(f64, trimmed) catch return std.math.nan(f64);
-    if (!std.math.isFinite(n) and !is_infinity_word(trimmed)) return std.math.nan(f64);
-    return n;
+    if (decimal_prefix_len(trimmed) != trimmed.len) return std.math.nan(f64);
+    if (is_infinity_word(trimmed)) return if (trimmed[0] == '-') -std.math.inf(f64) else std.math.inf(f64);
+    return std.fmt.parseFloat(f64, trimmed) catch std.math.nan(f64);
+}
+
+// The digits of a 0x/0o/0b literal (past its prefix) in `radix`: NaN when empty or when any
+// character is not a digit of the radix. Accumulated in f64, exact below 2^53.
+fn radix_integer(digits: []const u8, radix: u8) f64 {
+    if (digits.len == 0) return std.math.nan(f64);
+    var acc: f64 = 0;
+    const radf: f64 = @floatFromInt(radix);
+    for (digits) |c| {
+        const d: u8 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'z' => c - 'a' + 10,
+            'A'...'Z' => c - 'A' + 10,
+            else => return std.math.nan(f64),
+        };
+        if (d >= radix) return std.math.nan(f64);
+        acc = acc * radf + @as(f64, @floatFromInt(d));
+    }
+    return acc;
+}
+
+/// The length of the longest leading StrDecimalLiteral prefix of `s` (a sign, then Infinity or
+/// digits with an optional fraction and an exponent that counts only with digits); 0 when `s`
+/// does not start with one. parseFloat takes the prefix; ToNumber needs it to be all of `s`.
+pub fn decimal_prefix_len(s: []const u8) usize {
+    var i: usize = 0;
+    if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+    if (std.mem.startsWith(u8, s[i..], "Infinity")) return i + "Infinity".len;
+    var saw_digit = false;
+    while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) saw_digit = true;
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) saw_digit = true;
+    }
+    if (!saw_digit) return 0;
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        var j = i + 1;
+        if (j < s.len and (s[j] == '+' or s[j] == '-')) j += 1;
+        var exp_digit = false;
+        while (j < s.len and s[j] >= '0' and s[j] <= '9') : (j += 1) exp_digit = true;
+        if (exp_digit) i = j;
+    }
+    return i;
 }
 
 fn is_infinity_word(s: []const u8) bool {
     const body = if (s.len > 0 and (s[0] == '+' or s[0] == '-')) s[1..] else s;
     return std.mem.eql(u8, body, "Infinity");
+}
+
+/// Is `cp` a JS WhiteSpace or LineTerminator code point: the ASCII set (tab, LF, VT, FF, CR,
+/// space), every Space_Separator (NBSP, OGHAM SPACE, U+2000-U+200A, U+202F, U+205F, U+3000),
+/// the line and paragraph separators, and the BOM. Not U+0085, U+180E or U+200B.
+pub fn is_js_whitespace(cp: u21) bool {
+    return switch (cp) {
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20 => true,
+        0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
+        0x2000...0x200A => true,
+        else => false,
+    };
+}
+
+// The byte length of the code point at bytes[i..] and whether it is JS whitespace. Invalid or
+// truncated UTF-8 is one non-whitespace byte, so a trim never stalls or reads past the slice.
+fn whitespace_at(bytes: []const u8, i: usize) struct { len: usize, ws: bool } {
+    assert(i < bytes.len);
+    const c = bytes[i];
+    if (c < 0x80) return .{ .len = 1, .ws = is_js_whitespace(c) };
+    const len = std.unicode.utf8ByteSequenceLength(c) catch return .{ .len = 1, .ws = false };
+    if (i + len > bytes.len) return .{ .len = 1, .ws = false };
+    const cp = std.unicode.utf8Decode(bytes[i..][0..len]) catch return .{ .len = 1, .ws = false };
+    return .{ .len = len, .ws = is_js_whitespace(cp) };
+}
+
+/// `bytes` without its leading (when `left`) and trailing (when `right`) JS whitespace code
+/// points: TrimString, shared by ToNumber, parseInt/parseFloat and String.prototype.trim*.
+pub fn js_trim(bytes: []const u8, left: bool, right: bool) []const u8 {
+    var start: usize = 0;
+    if (left) {
+        while (start < bytes.len) {
+            const cp = whitespace_at(bytes, start);
+            if (!cp.ws) break;
+            start += cp.len;
+        }
+    }
+    var end: usize = bytes.len;
+    if (right) {
+        // A forward scan (UTF-8 is not seekable backward without re-decoding): the end is just
+        // past the last non-whitespace code point.
+        end = start;
+        var i = start;
+        while (i < bytes.len) {
+            const cp = whitespace_at(bytes, i);
+            i += cp.len;
+            if (!cp.ws) end = i;
+        }
+    }
+    return bytes[start..end];
 }
 
 /// A valid header for a stack-allocated reference in a test: a NaN-boxed value reads

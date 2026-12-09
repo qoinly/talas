@@ -1068,6 +1068,7 @@ pub const Vm = struct {
                 } else {
                     const prim = try self.to_primitive(v, .string);
                     defer gc.drop(self.heap, prim);
+                    if (prim.is(.symbol)) return self.symbol_error("string");
                     const bytes = value.to_string(self.host.arena, prim) catch
                         return error.OutOfMemory;
                     self.push(Value.ref(try value.new_string(self.heap, bytes)));
@@ -3011,6 +3012,40 @@ pub const Vm = struct {
         return error.TypeError;
     }
 
+    // ToNumber on a primitive the numeric operators already have: a Symbol is the TypeError.
+    fn to_num(self: *Vm, v: Value) Error!f64 {
+        if (v.is(.symbol)) return self.symbol_error("number");
+        return value.to_number(v);
+    }
+
+    // A Symbol met by a numeric or string conversion (ToNumber, ToString): the TypeError.
+    noinline fn symbol_error(self: *Vm, comptime to: []const u8) Error {
+        self.err_message = "Cannot convert a Symbol value to a " ++ to;
+        return error.TypeError;
+    }
+
+    // The boolean result of a relational op over two primitives. value.compare orders two
+    // strings lexicographically, else coerces both via ToNumber; a NaN operand yields null, read
+    // as false, and a Symbol is the TypeError.
+    fn order_result(self: *Vm, a: Value, b: Value, op: bc.Op) Error!Value {
+        const result = if (try self.order_prim(a, b)) |order| switch (op) {
+            .lt => order == .lt,
+            .gt => order == .gt,
+            .le => order != .gt,
+            .ge => order != .lt,
+            else => unreachable,
+        } else false;
+        return Value.from_bool(result);
+    }
+
+    // A relational op over two primitives: unordered (a NaN) is false, but a Symbol operand
+    // cannot convert (ToNumeric), so it is the TypeError, checked only on that cold path.
+    inline fn order_prim(self: *Vm, a: Value, b: Value) Error!?std.math.Order {
+        if (value.compare(a, b)) |order| return order;
+        if (a.is(.symbol) or b.is(.symbol)) return self.symbol_error("number");
+        return null;
+    }
+
     // Call an object's @@toPrimitive method with the hint's name; a non-callable method or an
     // object result is the TypeError. The returned primitive is OWNED.
     noinline fn call_to_primitive(self: *Vm, method: Value, v: Value, hint: value.ToPrimitiveHint) Error!Value {
@@ -3271,8 +3306,11 @@ pub const Vm = struct {
         defer gc.drop(self.heap, pa);
         const pb = try self.to_primitive(b, .default);
         defer gc.drop(self.heap, pb);
-        if (pa.is(.string) or pb.is(.string)) return self.exec_add_concat(pa, pb);
-        self.push(Value.num(value.to_number(pa) + value.to_number(pb)));
+        if (pa.is(.string) or pb.is(.string)) {
+            if (pa.is(.symbol) or pb.is(.symbol)) return self.symbol_error("string");
+            return self.exec_add_concat(pa, pb);
+        }
+        self.push(Value.num(try self.to_num(pa) + try self.to_num(pb)));
     }
 
     fn exec_add_concat(self: *Vm, a: Value, b: Value) Error!void {
@@ -3303,7 +3341,7 @@ pub const Vm = struct {
         const nums = if (!value.is_primitive(a) or !value.is_primitive(b))
             try self.coerce_nums(a, b)
         else
-            Nums2{ .a = value.to_number(a), .b = value.to_number(b) };
+            Nums2{ .a = try self.to_num(a), .b = try self.to_num(b) };
         const result = switch (op) {
             .sub => nums.a - nums.b,
             .mul => nums.a * nums.b,
@@ -3325,7 +3363,7 @@ pub const Vm = struct {
         defer gc.drop(self.heap, pa);
         const pb = try self.to_primitive(b, .number);
         defer gc.drop(self.heap, pb);
-        return .{ .a = value.to_number(pa), .b = value.to_number(pb) };
+        return .{ .a = try self.to_num(pa), .b = try self.to_num(pb) };
     }
 
     inline fn exec_bitwise(self: *Vm, op: bc.Op) Error!void {
@@ -3336,7 +3374,7 @@ pub const Vm = struct {
         const nums = if (!value.is_primitive(a) or !value.is_primitive(b))
             try self.coerce_nums(a, b)
         else
-            Nums2{ .a = value.to_number(a), .b = value.to_number(b) };
+            Nums2{ .a = try self.to_num(a), .b = try self.to_num(b) };
         const av = Value.num(nums.a);
         const bv = Value.num(nums.b);
         const result = switch (op) {
@@ -3357,8 +3395,8 @@ pub const Vm = struct {
         const n = if (!value.is_primitive(a)) blk: {
             const pa = try self.to_primitive(a, .number);
             defer gc.drop(self.heap, pa);
-            break :blk value.to_int32(pa);
-        } else value.to_int32(a);
+            break :blk value.to_int32(Value.num(try self.to_num(pa)));
+        } else value.to_int32(Value.num(try self.to_num(a)));
         self.push(Value.num(@floatFromInt(~n)));
     }
 
@@ -3368,10 +3406,10 @@ pub const Vm = struct {
         if (!value.is_primitive(a)) {
             const pa = try self.to_primitive(a, .number);
             defer gc.drop(self.heap, pa);
-            self.push(Value.num(-value.to_number(pa)));
+            self.push(Value.num(-try self.to_num(pa)));
             return;
         }
-        self.push(Value.num(-value.to_number(a)));
+        self.push(Value.num(-try self.to_num(a)));
     }
 
     // `a ** b`: IEEE exponentiation. Both operands coerce to a number (ToPrimitive(number) an
@@ -3385,7 +3423,7 @@ pub const Vm = struct {
         const nums = if (!value.is_primitive(a) or !value.is_primitive(b))
             try self.coerce_nums(a, b)
         else
-            Nums2{ .a = value.to_number(a), .b = value.to_number(b) };
+            Nums2{ .a = try self.to_num(a), .b = try self.to_num(b) };
         self.push(Value.num(std.math.pow(f64, nums.a, nums.b)));
     }
 
@@ -3438,7 +3476,7 @@ pub const Vm = struct {
         if (!value.is_primitive(a) or !value.is_primitive(b)) {
             return self.exec_compare_slow(a, b, op);
         }
-        self.push(order_result(a, b, op));
+        self.push(try self.order_result(a, b, op));
     }
 
     noinline fn exec_compare_slow(self: *Vm, a: Value, b: Value, op: bc.Op) Error!void {
@@ -3446,22 +3484,9 @@ pub const Vm = struct {
         defer gc.drop(self.heap, pa);
         const pb = try self.to_primitive(b, .number);
         defer gc.drop(self.heap, pb);
-        self.push(order_result(pa, pb, op));
+        self.push(try self.order_result(pa, pb, op));
     }
 };
-
-// The boolean result of a relational op over two primitives. value.compare orders two strings
-// lexicographically, else coerces both via ToNumber; a NaN operand yields null, read as false.
-fn order_result(a: Value, b: Value, op: bc.Op) Value {
-    const result = if (value.compare(a, b)) |order| switch (op) {
-        .lt => order == .lt,
-        .gt => order == .gt,
-        .le => order != .gt,
-        .ge => order != .lt,
-        else => unreachable,
-    } else false;
-    return Value.from_bool(result);
-}
 
 // A standalone Vm over a fresh heap, for exercising the coroutine machinery with
 // hand-built generator chunks (generators are not reachable from script).

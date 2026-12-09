@@ -424,61 +424,8 @@ fn string_match_all(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return regexp.match_all_impl(host, re_v.as(Object), src);
 }
 
-// Is `cp` a JS WhiteSpace or LineTerminator code point? The ASCII set (tab/LF/VT/FF/CR/space)
-// plus every Space_Separator (Zs) code point - NBSP, OGHAM SPACE, the U+2000-block spaces, the
-// narrow/medium-math spaces, the ideographic space - the two line/paragraph separators, and the
-// BOM/ZWNBSP. Notably EXCLUDES near-spaces the spec does not strip (U+0085 NEL, U+200B ZWSP,
-// U+180E). The single source of truth for trim/trimStart/trimEnd over the full Unicode set.
-fn ws_code_point(cp: u21) bool {
-    return switch (cp) {
-        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20 => true,
-        0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
-        0x2000...0x200A => true,
-        else => false,
-    };
-}
-
-// The code point at `bytes[i..]` decoded from UTF-8: its byte length and whether it is JS
-// whitespace. Invalid/truncated UTF-8 is treated as a single non-whitespace byte so trim never
-// stalls or reads past the slice (Talas strings are byte-oriented; a lone continuation byte is not
-// whitespace anyway). `i` MUST be < bytes.len.
-const CodePoint = struct { len: usize, ws: bool };
-fn decode_cp(bytes: []const u8, i: usize) CodePoint {
-    assert(i < bytes.len);
-    const c = bytes[i];
-    if (c < 0x80) return .{ .len = 1, .ws = ws_code_point(c) };
-    const len = std.unicode.utf8ByteSequenceLength(c) catch return .{ .len = 1, .ws = false };
-    if (i + len > bytes.len) return .{ .len = 1, .ws = false };
-    const cp = std.unicode.utf8Decode(bytes[i..][0..len]) catch return .{ .len = 1, .ws = false };
-    return .{ .len = len, .ws = ws_code_point(cp) };
-}
-
-// The [start, end) slice of `bytes` with leading (when `left`) and trailing (when `right`) JS
-// whitespace code points removed - the shared core of trim/trimStart/trimEnd. The trailing trim is
-// a forward scan (UTF-8 is not seekable backward without re-decoding) tracking the byte index just
-// past the last non-whitespace code point.
-fn js_trim(bytes: []const u8, left: bool, right: bool) []const u8 {
-    var start: usize = 0;
-    if (left) {
-        while (start < bytes.len) {
-            const cp = decode_cp(bytes, start);
-            if (!cp.ws) break;
-            start += cp.len;
-        }
-    }
-    var end: usize = bytes.len;
-    if (right) {
-        var i: usize = start;
-        end = start;
-        while (i < bytes.len) {
-            const cp = decode_cp(bytes, i);
-            i += cp.len;
-            if (!cp.ws) end = i;
-        }
-    }
-    assert(start <= end and end <= bytes.len);
-    return bytes[start..end];
-}
+// trim/trimStart/trimEnd strip the full JS whitespace set (value.js_trim, shared with ToNumber).
+const js_trim = value.js_trim;
 
 fn string_trim(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));

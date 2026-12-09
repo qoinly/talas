@@ -16,7 +16,6 @@ const Object = value.Object;
 const Host = host_iface.Host;
 const Globals = host_iface.Globals;
 
-const js_ws = common.js_ws;
 const arg_at = common.arg_at;
 
 const number_max_safe: f64 = 9007199254740991; // 2^53 - 1
@@ -140,7 +139,7 @@ fn digit_value(c: u8) u32 {
 // JS parseInt: leading whitespace, an optional sign, an optional 0x prefix, then the run of
 // digits valid in the radix; the first invalid character ends the scan. No valid digit is NaN.
 fn parse_int_impl(text: []const u8, radix_arg: f64) f64 {
-    var s = std.mem.trimStart(u8, text, js_ws);
+    var s = value.js_trim(text, true, false);
     var negative = false;
     if (s.len > 0 and (s[0] == '+' or s[0] == '-')) {
         negative = s[0] == '-';
@@ -171,32 +170,9 @@ fn parse_int_impl(text: []const u8, radix_arg: f64) f64 {
     return if (negative) -acc else acc;
 }
 
-// The length of the longest leading decimal-literal prefix (sign, digits, fraction,
-// exponent) or an Infinity word; 0 if the start is not a number.
-fn scan_float_prefix(s: []const u8) usize {
-    var i: usize = 0;
-    if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
-    if (std.mem.startsWith(u8, s[i..], "Infinity")) return i + "Infinity".len;
-    var saw_digit = false;
-    while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) saw_digit = true;
-    if (i < s.len and s[i] == '.') {
-        i += 1;
-        while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) saw_digit = true;
-    }
-    if (!saw_digit) return 0;
-    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
-        var j = i + 1;
-        if (j < s.len and (s[j] == '+' or s[j] == '-')) j += 1;
-        var exp_digit = false;
-        while (j < s.len and s[j] >= '0' and s[j] <= '9') : (j += 1) exp_digit = true;
-        if (exp_digit) i = j; // an exponent counts only when it carries digits
-    }
-    return i;
-}
-
 fn parse_float_impl(text: []const u8) f64 {
-    const s = std.mem.trimStart(u8, text, js_ws);
-    const prefix = scan_float_prefix(s);
+    const s = value.js_trim(text, true, false);
+    const prefix = value.decimal_prefix_len(s);
     if (prefix == 0) return std.math.nan(f64);
     assert(prefix <= s.len);
     return std.fmt.parseFloat(f64, s[0..prefix]) catch std.math.nan(f64);

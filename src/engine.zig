@@ -6516,6 +6516,26 @@ test "Symbol.toPrimitive decides an object's conversions with the hint's name, a
     });
 }
 
+test "a string converts to a number by the StringNumericLiteral grammar, trimming every JS whitespace" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\console.log(+"-0x10", +"0x10", +"\u00a0 7\u3000", +"\u2028 8 \ufeff", +" 1e", +"1_0", +"0x", +"0b12", +"0o17", +"-Infinity", +"infinity", +".5", +"5.", +"+.5e1", +"0x1p3", +"\u200b1");
+        \\console.log(parseFloat("\u00a0 2.5x"), parseInt("\u3000 42"), " \u00a0x\u2029 ".trim().length, Number("\t\n\v\f\r 12 "));
+    , &.{
+        "NaN 16 7 8 NaN NaN NaN NaN 15 -Infinity NaN 0.5 5 5 NaN NaN",
+        "2.5 42 1 12",
+    });
+}
+
+test "a Symbol in a numeric, relational or string conversion is a TypeError on both backends" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var s = Symbol('q');
+        \\function t(f) { try { return String(f()); } catch (e) { return e.constructor.name; } }
+        \\console.log(t(() => +s), t(() => s - 1), t(() => s * 2), t(() => -s), t(() => ~s), t(() => s | 0), t(() => s + 1), t(() => s + ''), t(() => `${s}`), t(() => { var x = s; x++; return x; }), t(() => s < 1), t(() => s == 1), t(() => ({ valueOf() { return s; } }) * 1), t(() => String(s)));
+    , &.{"TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError false TypeError Symbol(q)"});
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{
