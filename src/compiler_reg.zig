@@ -1765,6 +1765,22 @@ const RegCompiler = struct {
 
     // ++x / x++ / --x / x-- as `x = x - delta` (ToNumber-coercing: `- (-1)` for ++, `- 1`
     // for --, matching the stack compiler). prefix yields the new value, postfix the old.
+    // One ++/-- step on reg[cur] (`delta` is -1 for ++), with `k` a scratch register. A postfix
+    // whose value is used (old_dst) yields ToNumber of the old value, the one conversion the
+    // step makes (so a string `'3'++` yields the number 3 and valueOf runs once):
+    // old_dst = cur - 0, cur = old_dst - delta. Otherwise cur = cur - delta.
+    fn emit_step(self: *RegCompiler, cur: u32, k: u32, delta: f64, old_dst: ?u32) Error!void {
+        if (old_dst) |dd| {
+            try self.emit(.r_const, k, try self.add_constant(.{ .number = 0 }), 0);
+            try self.emit(.r_sub, dd, cur, k);
+            try self.emit(.r_const, k, try self.add_constant(.{ .number = delta }), 0);
+            try self.emit(.r_sub, cur, dd, k);
+        } else {
+            try self.emit(.r_const, k, try self.add_constant(.{ .number = delta }), 0);
+            try self.emit(.r_sub, cur, cur, k);
+        }
+    }
+
     fn compile_update(self: *RegCompiler, u: ast.Expr.Update, dst: ?u32, depth: u32) Error!void {
         _ = depth;
         const delta: f64 = if (u.inc) -1 else 1; // x = x - delta (ToNumber-coercing, like `-`)
@@ -1780,10 +1796,8 @@ const RegCompiler = struct {
                     }
                     const cur = try self.reserve_reg();
                     try self.emit(.r_load_cell, cur, slot, 0);
-                    if (dst) |dd| if (!u.prefix) try self.emit(.r_mov, dd, cur, 0); // OLD value
                     const k = try self.reserve_reg();
-                    try self.emit(.r_const, k, try self.add_constant(.{ .number = delta }), 0);
-                    try self.emit(.r_sub, cur, cur, k);
+                    try self.emit_step(cur, k, delta, if (u.prefix) null else dst);
                     try self.emit(.r_store_cell, slot, cur, 0);
                     if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // NEW value
                     self.free_to(save);
@@ -1797,14 +1811,8 @@ const RegCompiler = struct {
                     if (dd == self.free_reg) _ = try self.reserve_reg();
                 }
                 const k = try self.reserve_reg();
-                try self.emit(.r_const, k, try self.add_constant(.{ .number = delta }), 0);
-                if (dst) |dd| {
-                    if (!u.prefix) try self.emit(.r_mov, dd, slot, 0); // postfix: the OLD value
-                    try self.emit(.r_sub, slot, slot, k); // slot = slot - delta
-                    if (u.prefix) try self.emit(.r_mov, dd, slot, 0); // prefix: the NEW value
-                } else {
-                    try self.emit(.r_sub, slot, slot, k);
-                }
+                try self.emit_step(slot, k, delta, if (u.prefix) null else dst);
+                if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, slot, 0); // prefix: the NEW value
                 self.free_to(save);
             },
             // ++/-- on a captured-and-assigned binding mutates the shared cell.
@@ -1819,10 +1827,8 @@ const RegCompiler = struct {
                 }
                 const cur = try self.reserve_reg();
                 try self.emit(.r_load_capture_cell, cur, idx, 0);
-                if (dst) |dd| if (!u.prefix) try self.emit(.r_mov, dd, cur, 0); // OLD value
                 const k = try self.reserve_reg();
-                try self.emit(.r_const, k, try self.add_constant(.{ .number = delta }), 0);
-                try self.emit(.r_sub, cur, cur, k);
+                try self.emit_step(cur, k, delta, if (u.prefix) null else dst);
                 try self.emit(.r_store_capture_cell, 0, idx, cur);
                 if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // NEW value
                 self.free_to(save);
@@ -1839,9 +1845,7 @@ const RegCompiler = struct {
                 const cur = try self.reserve_reg();
                 try self.emit(self.load_global_op(u.target), cur, name_c, 0);
                 const k = try self.reserve_reg();
-                try self.emit(.r_const, k, try self.add_constant(.{ .number = delta }), 0);
-                if (dst) |dd| if (!u.prefix) try self.emit(.r_mov, dd, cur, 0); // OLD value
-                try self.emit(.r_sub, cur, cur, k);
+                try self.emit_step(cur, k, delta, if (u.prefix) null else dst);
                 if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // NEW value
                 try self.emit(.r_store_global, name_c, cur, 0);
                 self.free_to(save);

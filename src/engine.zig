@@ -8703,3 +8703,25 @@ test "a var declared in a nested block is the function's binding on both backend
         \\console.log(before(), new C().r);
     , &.{ "5 3:3 yz undefined q 1 2", "2", "outside:inside true:number object2", "3 out:in" });
 }
+
+test "unary plus is ToNumber anywhere an operand goes, and a postfix ++ or -- yields the number it stepped from" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\var x = '3', c = true, o = { valueOf: function () { return 7; } };
+        \\console.log(+x, typeof +x, c ? +x : 0, +'', +' 12 ', +'0x10', +null, +undefined, +true, +[], +[5], +o, 1 / +'-0', 1 / +(-0), - +x, +-x, + +x, 2 + +x, '2' + +x, x++ + +x);
+        \\var x = '3'; var y = x++; console.log(typeof y, y, x);
+        \\var z = '5'; var w = z--; console.log(typeof w, w, z);
+        \\var n = 0, o = { valueOf: function () { n++; return 10; } }; var p = o++; console.log(p, o, n);
+        \\function f() { var c = '7'; var g = function () { return c++; }; return [g(), c]; } console.log(f().join());
+        \\var t = '2'; t++; console.log(typeof t, t); for (var i = 0; i < 3; i++) {} console.log(i);
+        \\var s = '3', r = s++ + +s; console.log(r);
+        \\console.log((-2) ** 2, 2 ** -2, -(2 ** 2), 2 ** +x, (+x) ** 2, x ** 2 ** 0);
+    , &.{ "3 number 3 0 12 16 0 NaN 1 0 5 7 -Infinity -Infinity -3 -3 3 5 23 7", "number 3 4", "number 5 4", "10 11 1", "7,8", "number 3", "3", "7", "4 0.25 -4 16 16 4" });
+    // A unary expression is no base for `**`.
+    for ([_][]const u8{ "-2 ** 2", "+x ** 2", "typeof 1 ** 2", "!1 ** 2", "var a = 1 + -2 ** 2", "void 0 ** 1" }) |src| {
+        var e = try Engine.init(ta);
+        defer e.deinit();
+        try register_std(&e);
+        try std.testing.expectError(error.UnexpectedToken, e.run_script(src));
+    }
+}

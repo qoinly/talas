@@ -2234,6 +2234,15 @@ const Compiler = struct {
     // ++x / x++ / --x / x-- on a named binding. The step is numeric: `x - (-1)` for
     // ++ and `x - 1` for -- both coerce through ToNumber (unlike `+`, which would
     // concatenate). prefix leaves the new value on the stack, postfix the old.
+    // A postfix ++/-- yields ToNumber of the old value, the one conversion the step makes (a
+    // string `'3'++` yields the number 3, valueOf runs once): convert (`- 0`), then keep a copy.
+    fn emit_postfix_old(self: *Compiler, u: ast.Expr.Update) Error!void {
+        if (u.prefix) return;
+        try self.emit(.push_const, try self.add_constant(.{ .number = 0 }));
+        try self.emit(.sub, 0);
+        try self.emit(.dup, 0);
+    }
+
     fn compile_update(self: *Compiler, u: ast.Expr.Update) Error!void {
         const delta: f64 = if (u.inc) -1 else 1;
         switch (try self.resolve(u.target)) {
@@ -2242,7 +2251,7 @@ const Compiler = struct {
                 if (self.local_const.items[slot]) return error.AssignToConst;
                 const boxed = self.local_boxed.items[slot];
                 try self.emit(if (boxed) .load_cell else .load_local, slot);
-                if (!u.prefix) try self.emit(.dup, 0);
+                try self.emit_postfix_old(u);
                 try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
                 try self.emit(.sub, 0);
                 if (u.prefix) try self.emit(.dup, 0);
@@ -2255,7 +2264,7 @@ const Compiler = struct {
                 if (self.module_env and self.captures.items[index].from_const)
                     return error.AssignToConst;
                 try self.emit(.load_capture_cell, index);
-                if (!u.prefix) try self.emit(.dup, 0);
+                try self.emit_postfix_old(u);
                 try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
                 try self.emit(.sub, 0);
                 if (u.prefix) try self.emit(.dup, 0);
@@ -2265,7 +2274,7 @@ const Compiler = struct {
                 if (self.is_const_global(u.target)) return error.AssignToConst;
                 const target_c = try self.add_constant(.{ .bytes = u.target });
                 try self.emit(self.load_global_op(u.target), target_c);
-                if (!u.prefix) try self.emit(.dup, 0);
+                try self.emit_postfix_old(u);
                 try self.emit(.push_const, try self.add_constant(.{ .number = delta }));
                 try self.emit(.sub, 0);
                 if (u.prefix) try self.emit(.dup, 0);

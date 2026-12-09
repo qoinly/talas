@@ -2237,9 +2237,17 @@ const Parser = struct {
     // Precedence climbing: one loop handles every left-associative binary
     // operator by precedence, in place of a per-level function cascade.
     fn parse_binary(self: *Parser, depth: u32, min_prec: u8) Error!*ast.Expr {
+        // A unary expression (`-x`, `+x`, `typeof x`...) is no base for `**`: `-x ** 2` is a
+        // SyntaxError, `(-x) ** 2` is not (its operand starts with the parenthesis).
+        var unary_left = switch (self.peek().kind) {
+            .bang, .minus, .plus, .tilde, .kw_typeof, .kw_void, .kw_delete => true,
+            else => false,
+        };
         var left = try self.parse_unary(depth);
         while (binop_info(self.peek().kind)) |info| {
             if (info.prec < min_prec) break;
+            if (info.op == .exp and unary_left) return self.early_error_here();
+            unary_left = false;
             _ = self.advance();
             // A right-associative operator (`**`) re-enters at its OWN precedence so a
             // same-precedence operator on the right binds first; a left-associative one
@@ -2295,6 +2303,14 @@ const Parser = struct {
             _ = self.advance();
             const operand = try self.parse_unary(depth + 1);
             return self.new_expr(.{ .unary = .{ .op = .neg, .operand = operand } });
+        }
+        if (self.peek().kind == .plus) {
+            // Unary `+x` is ToNumber(x): lowered to `x - 0`, the same conversion (valueOf, string
+            // parsing, the TypeError for a BigInt or Symbol) with -0 kept (-0 - 0 is -0).
+            _ = self.advance();
+            const operand = try self.parse_unary(depth + 1);
+            const zero = try self.new_expr(.{ .number = 0 });
+            return self.new_expr(.{ .binary = .{ .op = .sub, .left = operand, .right = zero } });
         }
         if (self.peek().kind == .tilde) {
             _ = self.advance();
@@ -2909,6 +2925,12 @@ const Parser = struct {
                 else => {},
             };
         }
+    }
+
+    // An early error at the token about to be read.
+    fn early_error_here(self: *Parser) Error {
+        self.err_pos = self.peek().pos;
+        return error.UnexpectedToken;
     }
 
     fn early_error(self: *Parser) Error {
