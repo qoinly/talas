@@ -1364,6 +1364,13 @@ pub fn for_in_keys(host: *Host, source: Value) gc.Error!Value {
 /// check. Errors staged like a native; on error the array keeps what was
 /// appended so far (the literal build then unwinds it whole).
 pub fn array_extend(host: *Host, arr_v: Value, iterable: Value) void {
+    array_extend_unsettled(host, arr_v, iterable);
+    // A limit that refused the growth is the spread's own RangeError: left marked, the literal
+    // came out empty and the error was thrown by the next native to settle.
+    host.settle_native_limits();
+}
+
+fn array_extend_unsettled(host: *Host, arr_v: Value, iterable: Value) void {
     if (!arr_v.is(.array)) {
         if (!host.pending_set) {
             host.throw_error(.type_error, "spread target is not an array");

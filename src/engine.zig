@@ -9150,6 +9150,20 @@ test "an array length the budget refuses costs no memory and is thrown once; Arr
             ;
             if (reg) try e.run_register(whole) else try e.run_script(whole);
             try std.testing.expectEqualStrings("1048577 x undefined z", e.console.items[0]);
+            // A spread or an Array.from over a string the budget cannot hold as elements: the
+            // RangeError is thrown where it happens, not an empty array now and the error later.
+            const spread =
+                \\var s = 'x'.repeat(3000000), r = [];
+                \\try { var b = [...s]; r.push('returned ' + b.length); } catch (e) { r.push(e instanceof RangeError); }
+                \\try { var c = [1, ...s, 2]; r.push('returned ' + c.length); } catch (e) { r.push(e instanceof RangeError); }
+                \\try { var d = Array.from(s); r.push('returned ' + d.length); } catch (e) { r.push(e instanceof RangeError); }
+                \\console.log(r.join());
+                \\console.log('after');
+            ;
+            e.set_heap_bytes_max(16 << 20); // 3M elements are 24 MB
+            if (reg) try e.run_register(spread) else try e.run_script(spread);
+            try std.testing.expectEqualStrings("true,true,true", e.console.items[0]);
+            try std.testing.expectEqualStrings("after", e.console.items[1]);
         }
     }
 }

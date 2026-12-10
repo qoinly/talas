@@ -2463,6 +2463,12 @@ fn from_iterable(
             gc.drop(host.heap, raw);
             break :blk r;
         } else raw;
+        // The list is the result's elements-to-be: the budget is asked for each before it grows.
+        host.heap.admit(@as(u64, list.items.len + 1) * @sizeOf(Value)) catch {
+            gc.drop(host.heap, v);
+            host.settle_native_limits(); // the refusal is the pending RangeError the close unwinds with
+            return close_then_false(host, iter);
+        };
         list.append(gpa, v) catch {
             gc.drop(host.heap, v);
             return close_then_false(host, iter);
