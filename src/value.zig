@@ -350,9 +350,15 @@ comptime {
 pub const String = struct {
     header: gc.GCHeader align(header_align),
     bytes: []const u8 = &.{},
-    // Set when `bytes` is a prefix of a shared append buffer (a long concatenation's result)
-    // rather than its own allocation: the buffer is freed with the last string viewing it.
+    // Set when `bytes` is a prefix of a shared append buffer (a run of concatenations) rather
+    // than its own allocation: the buffer is freed with the last string viewing it. It is
+    // `concat_mark` for a long concatenation's first result, which still owns exact bytes.
     buf: ?*AppendBuf = null,
+
+    /// The shared buffer `bytes` is a prefix of; null when the string owns its bytes.
+    pub fn view(self: *const String) ?*AppendBuf {
+        return if (self.buf == concat_mark) null else self.buf;
+    }
 };
 
 /// The growable text behind a run of concatenations (`s += piece` in a loop): one gpa
@@ -370,6 +376,13 @@ pub const AppendBuf = struct {
     /// The most spare room a new buffer gets past its text.
     pub const room_max: usize = 16 << 20;
 };
+
+// What a long concatenation's first result carries in place of a buffer: it owns exact bytes,
+// like any other string, and only says that a concatenation made it. Appending to it is a run's
+// second step, and that is when a buffer with spare room is made: a string that is joined once
+// and never appended to (`base + i`, a thousand times over) costs no room at all.
+var concat_mark_cell: AppendBuf = .{ .data = &.{}, .used = 0, .refs = 0 };
+pub const concat_mark: *AppendBuf = &concat_mark_cell;
 
 /// A heap-allocated, refcounted Symbol: a unique identity (the cell pointer) plus an
 /// optional description. `desc` is owned (gpa-allocated) bytes like String's, freed with the
@@ -1328,7 +1341,7 @@ pub fn new_string_concat(heap: *gc.Heap, a: []const u8, b: []const u8) gc.Error!
 fn new_string_buffered(heap: *gc.Heap, left: ?*const String, a: []const u8, b: []const u8) gc.Error!*String {
     const len = a.len + b.len;
     assert(len <= heap.string_bytes_max);
-    if (left) |l| if (l.buf) |ab| {
+    if (left) |l| if (l.view()) |ab| {
         assert(l.bytes.ptr == ab.data.ptr);
         if (l.bytes.len == ab.used and len <= ab.data.len) {
             try heap.admit(@sizeOf(String));
@@ -1341,8 +1354,8 @@ fn new_string_buffered(heap: *gc.Heap, left: ?*const String, a: []const u8, b: [
             return s;
         }
     };
-    // Room to double, at most AppendBuf.room_max past the text: appends stay amortized linear
-    // and a one-off long concatenation costs at most that much spare.
+    // Room to double, at most AppendBuf.room_max past the text: appends stay amortized linear.
+    // Only a run's second step comes here (new_string_append), so a one-off costs no spare.
     const cap = @min(len + @min(len, AppendBuf.room_max), heap.string_bytes_max);
     try heap.admit(cap + @sizeOf(String) + @sizeOf(AppendBuf));
     const data = try heap.gpa.alloc(u8, cap);
@@ -1365,7 +1378,12 @@ fn new_string_buffered(heap: *gc.Heap, left: ?*const String, a: []const u8, b: [
 pub fn new_string_append(heap: *gc.Heap, left: *const String, b: []const u8) gc.Error!*String {
     const a = left.bytes;
     if (a.len + b.len > heap.string_bytes_max) return refuse_string(heap);
-    if (left.buf == null and a.len + b.len < AppendBuf.min_len) return new_string_concat(heap, a, b);
+    if (left.buf == null) {
+        // The first concatenation: exact bytes, and a long result is marked as one.
+        const s = try new_string_concat(heap, a, b);
+        if (s.bytes.len >= AppendBuf.min_len) s.buf = concat_mark;
+        return s;
+    }
     return new_string_buffered(heap, left, a, b);
 }
 

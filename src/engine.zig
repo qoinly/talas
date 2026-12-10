@@ -9036,6 +9036,28 @@ test "string += in a loop is amortized linear, and appending to a shared prefix 
     }
 }
 
+test "a long string joined once and never appended to gets no spare room" {
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(std.testing.allocator);
+            defer e.deinit();
+            try register_std(&e);
+            // 20,000 kept strings of ~262 bytes: exact, they are ~6.5 MB with their cells; with
+            // room to double each they were over 11 MB, and the heap budget counted the room.
+            const src =
+                \\var base = 'q'.repeat(257), keep = [];
+                \\for (var i = 0; i < 20000; i++) keep.push(base + i);
+                \\var run = base + 'a'; run += 'b'; run += 'c';
+                \\console.log(keep.length, keep[19999].length, keep[7].slice(-3), run.slice(-4));
+            ;
+            const before = e.heap.bytes_allocated;
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            try std.testing.expectEqualStrings("20000 262 qq7 qabc", e.console.items[0]);
+            try std.testing.expect(e.heap_bytes_peak() - before < 8_000_000);
+        }
+    }
+}
+
 const PeakAllocator = struct {
     child: std.mem.Allocator,
     live: usize = 0,
