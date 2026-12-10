@@ -7561,6 +7561,22 @@ test "in a stack build, jobs queued by run_register are refused instead of run a
     try f.run_pending_jobs();
 }
 
+test "a class whose heritage or computed key throws leaves the variable it was being bound to alone" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function boom() { throw new Error('k'); }
+        \\var E = 'init'; try { E = class { [boom()]() {} }; } catch (e) {}
+        \\var F = 'init'; try { F = class extends boom() {}; } catch (e) {}
+        \\var G = 'init'; try { var G = class { [boom()]() {} }; } catch (e) {}
+        \\var k = 'm'; var H; H = class { [k]() { return 1; } }; var I = class { [k]() { return 2; } };
+        \\class B { v() { return 'b'; } } var J = class extends B { w() { return super.v() + 'j'; } };
+        \\var K; K = class extends B {};
+        \\var order = []; function o(x) { order.push(x); return x; }
+        \\var L = class extends (o('h'), B) { [o('k1')]() {} [o('k2')]() {} };
+        \\console.log(E, F, G, H.name, new H().m(), I.name, new I().m(), J.name, new J().w(), K.name, new K().v(), order.join(), L.name);
+    , &.{"init init init H 1 I 2 J bj K b h,k1,k2 L"});
+}
+
 test "a class expression works in every expression position, keeping its name rules" {
     const ta = std.testing.allocator;
     try expect_logged(ta,

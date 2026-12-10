@@ -299,7 +299,8 @@ const Parser = struct {
                     return self.expand_class(cls, .discard);
                 }
                 if (expr.* == .assign) if (self.class_of(expr.assign.value)) |cls| {
-                    return self.expand_class(cls, .{ .assign = expr.assign.name });
+                    if (!class_binds_late(cls)) return self.expand_class(cls, .{ .assign = expr.assign.name });
+                    self.name_anonymous(expr.assign.value, expr.assign.name);
                 };
                 return .{ .expr = expr };
             },
@@ -688,10 +689,11 @@ const Parser = struct {
             } });
         };
         if (value) |v| if (self.class_of(v)) |cls| {
-            return self.expand_class(cls, .{ .declare = .{
+            if (!class_binds_late(cls)) return self.expand_class(cls, .{ .declare = .{
                 .name = name,
                 .kind = .{ .is_const = is_const, .is_var = is_var },
             } });
+            self.name_anonymous(v, name);
         };
         return .{ .var_decl = .{
             .name = name,
@@ -1304,6 +1306,16 @@ const Parser = struct {
         // The places that expand a class in place take the class as written.
         try self.class_iifes.put(self.arena, call, .{ .cls = original, .ctor = ctor });
         return call;
+    }
+
+    // Whether a class runs code of the enclosing scope while it is built: a heritage or a
+    // computed key, either of which may throw. Such a class is built whole (the lowered call)
+    // before its target is bound; expanded in place, the target would be bound first and keep a
+    // half-made class after the throw (`E = class { [k()]() {} }` must leave E as it was).
+    fn class_binds_late(cls: *const ast.Expr.Class) bool {
+        if (cls.heritage != null) return true;
+        for (cls.members) |m| if (m.computed != null) return true;
+        return false;
     }
 
     // The class a lowered class expression builds, when `e` is one.
