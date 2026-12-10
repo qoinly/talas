@@ -465,6 +465,18 @@ pub const VmReg = struct {
     // Mint the JS Error object for a semantic fault, message from the fault site (err_message)
     // or the kind's default. Null when the Error built-ins are not registered, leaving the
     // underlying fault fatal.
+    // The fault of calling (or constructing) what is not callable, with the message naming the
+    // callee as the script wrote it: "o.x is not a function". The running frame's ip is one
+    // past the call instruction; a call the compiler recorded no text for says "value".
+    fn not_callable(self: *VmReg, what: []const u8) Error {
+        if (self.err_message == null and self.fp > 0) {
+            const frame = &self.frames[self.fp - 1];
+            const text = if (frame.ip > 0) frame.chunk.call_site_text(frame.ip - 1) else null;
+            self.err_message = std.fmt.allocPrint(self.arena, "{s} is not a {s}", .{ text orelse "value", what }) catch null;
+        }
+        return error.NotCallable;
+    }
+
     fn mint_error(self: *VmReg, kind: Host.ErrorKind) ?Value {
         const msg = self.err_message orelse kind.default_message();
         return self.host.make_error(kind, msg);
@@ -1708,7 +1720,7 @@ pub const VmReg = struct {
             .object => {
                 const obj = callee.as(value.Object);
                 const handler = value.object_call_handler(obj, &self.heap.atoms) orelse
-                    return error.NotCallable;
+                    return self.not_callable("function");
                 const ctx: *anyopaque = @ptrCast(self.host);
                 // The handler receives the callable object as `this` (borrowed; the window
                 // reclaim below drops it) so a bound function reads its slots; Symbol/Object
@@ -1722,7 +1734,7 @@ pub const VmReg = struct {
                 self.write(ret_reg, result);
             },
             // Not callable: the window keeps callee+args, so the run's unwind drops them.
-            else => return error.NotCallable,
+            else => return self.not_callable("function"),
         }
     }
 
@@ -1777,7 +1789,7 @@ pub const VmReg = struct {
                     return err;
                 };
             },
-            else => return error.NotCallable,
+            else => return self.not_callable("function"),
         }
     }
 
@@ -1808,10 +1820,10 @@ pub const VmReg = struct {
                 return;
             }
         }
-        if (!callee.is(.closure)) return error.NotCallable;
+        if (!callee.is(.closure)) return self.not_callable("constructor");
         const clo = callee.as(Closure);
         // A generator, async function or arrow is not a constructor (as on the stack backend).
-        if (clo.proto.is_async or clo.proto.is_generator or clo.proto.is_arrow) return error.NotCallable;
+        if (clo.proto.is_async or clo.proto.is_generator or clo.proto.is_arrow) return self.not_callable("constructor");
         const obj = try value.construct_object(self.heap, clo);
         // The instance (ref 1) transfers to the frame's `this`; on enter error drop it once.
         self.enter_closure_reg(win, argc, callee, args, ret_reg, Value.ref(obj), true) catch |err| {

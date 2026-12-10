@@ -88,6 +88,9 @@ pub const Engine = struct {
     // "an unbounded loop terminates" costs seconds, not minutes - the bound's
     // REALITY is what the test guards, not its size.
     budget: u64 = limits.instruction_budget,
+    // Set once run_register ran in a STACK build (the dual-suite cross-check): its closures
+    // are register code, which the stack VM's job drain must never run (run_pending_jobs).
+    oracle_register_ran: bool = false,
     globals: Globals = .{},
     // The capture buffer console.log writes to; the console GLOBAL is opt-in (see
     // register_console), but the buffer lives here so the host can read the output.
@@ -492,6 +495,7 @@ pub const Engine = struct {
     /// the same backend run_mode already selects, so the cross-check degenerates to an
     /// identity (harmless). The completion lands in self.last_completion, like the stack path.
     pub fn run_register(self: *Engine, source: []const u8) RegRunError!void {
+        self.oracle_register_ran = !build_options.register_vm;
         self.run_reg(source, true) catch |err| return self.scratch_or(err);
         try self.check_scratch();
     }
@@ -633,6 +637,7 @@ pub const Engine = struct {
     }
 
     pub fn run_module_register(self: *Engine, specifier: []const u8) RegRunError!void {
+        self.oracle_register_ran = !build_options.register_vm;
         self.run_module_impl(true, specifier) catch |err| return self.scratch_or(err);
         try self.check_scratch();
     }
@@ -1682,6 +1687,14 @@ pub const Engine = struct {
     /// Drains the microtask queue to completion - ECMAScript runs microtasks to
     /// empty after each macrotask. Bounded against an unbounded then-chain.
     pub fn run_pending_jobs(self: *Engine) RunError!void {
+        // In a stack build the job drain runs on the stack VM: jobs a run_register (the
+        // cross-check entry) queued hold register closures it cannot run, so they are
+        // discarded and the drain refuses instead of executing them as stack code.
+        if (self.oracle_register_ran and self.jobs.has_pending()) {
+            self.discard_pending_jobs();
+            self.err_message = "jobs queued by run_register cannot run in a stack build (build with -Dregister_vm=true)";
+            return error.PendingJobs;
+        }
         var drained: u64 = 0;
         self.flush_finalizers();
         while (self.jobs.has_pending()) {
@@ -7454,6 +7467,50 @@ test "named and default imports read live bindings on both backends" {
         .{ "d", "export default 6 + 1;" },
         .{ "main", "import seven from 'd'; String(seven)" },
     }, "main", "7");
+}
+
+test "calling or constructing a non-function names the callee, and iterating a non-iterable names the value" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function t(f) { try { f(); return 'no throw'; } catch (e) { return e.name + ': ' + e.message; } }
+        \\var o = { a: {}, n: 5 }, f = 5, arr = [1];
+        \\console.log(t(() => o.x()), '|', t(() => f()), '|', t(() => o.a.b()), '|', t(() => 5()), '|', t(() => o['k']()));
+        \\console.log(t(() => arr.nope(1, 2)), '|', t(() => o.x(...arr)), '|', t(() => f(...arr)), '|', t(() => o?.x()), '|', t(() => (() => 1)()()));
+        \\console.log(t(() => new f()), '|', t(() => new o.n(1)), '|', t(() => o.a.b.c()));
+        \\function many(k) { var g = (x) => x, h = {}; g(1); g(2); if (k === 0) h.first(); g(3); g(4); g(5); if (k === 1) h.mid(); g(6); g(7); g(8); g(9); if (k === 2) h.last(); }
+        \\console.log(t(() => many(0)), '|', t(() => many(1)), '|', t(() => many(2)));
+        \\console.log(t(() => { for (var x of 5) {} }), '|', t(() => { var [a] = undefined; }), '|', t(() => [...{}]), '|', t(() => { for (var y of null) {} }), '|', t(() => [...true]));
+    , &.{
+        "TypeError: o.x is not a function | TypeError: f is not a function | TypeError: o.a.b is not a function | TypeError: 5 is not a function | TypeError: o[...] is not a function",
+        "TypeError: arr.nope is not a function | TypeError: o.x is not a function | TypeError: f is not a function | TypeError: o?.x is not a function | TypeError: value is not a function",
+        "TypeError: f is not a constructor | TypeError: o.n is not a constructor | TypeError: cannot read 'c' of undefined",
+        "TypeError: h.first is not a function | TypeError: h.mid is not a function | TypeError: h.last is not a function",
+        "TypeError: 5 is not iterable | TypeError: undefined is not iterable | TypeError: object is not iterable | TypeError: null is not iterable | TypeError: true is not iterable",
+    });
+    // Uncaught, the message reaches the host the same way.
+    var e = try Engine.init(ta);
+    defer e.deinit();
+    try register_std(&e);
+    try std.testing.expectError(error.NotCallable, e.run_script("var o = {}; o.go(1);"));
+    try std.testing.expectEqualStrings("o.go is not a function", e.err_message.?);
+}
+
+test "in a stack build, jobs queued by run_register are refused instead of run as stack code" {
+    if (build_options.register_vm) return;
+    const ta = std.testing.allocator;
+    var e = try Engine.init(ta);
+    defer e.deinit();
+    try register_std(&e);
+    try e.run_register("Promise.resolve().then(function () { console.log('ran'); });");
+    try std.testing.expectError(error.PendingJobs, e.run_pending_jobs());
+    try std.testing.expectEqual(@as(usize, 0), e.console.items.len);
+    try e.run_pending_jobs(); // the queue was discarded: nothing left to refuse
+    // A register run that queued nothing leaves the drain usable.
+    var f = try Engine.init(ta);
+    defer f.deinit();
+    try register_std(&f);
+    try f.run_register("var a = 1;");
+    try f.run_pending_jobs();
 }
 
 test "a module body evaluates once however often it is imported" {

@@ -433,6 +433,18 @@ pub const Vm = struct {
     // Mint the JS Error object for a semantic fault, message from the fault site (err_message)
     // or the kind's default. Null when the Error built-ins are not registered, leaving the
     // underlying fault fatal.
+    // The fault of calling (or constructing) what is not callable, with the message naming the
+    // callee as the script wrote it: "o.x is not a function". The running frame's ip is one
+    // past the call instruction; a call the compiler recorded no text for says "value".
+    fn not_callable(self: *Vm, what: []const u8) Error {
+        if (self.err_message == null and self.fp > 0) {
+            const frame = &self.frames[self.fp - 1];
+            const text = if (frame.ip > 0) frame.chunk.call_site_text(frame.ip - 1) else null;
+            self.err_message = std.fmt.allocPrint(self.arena, "{s} is not a {s}", .{ text orelse "value", what }) catch null;
+        }
+        return error.NotCallable;
+    }
+
     fn mint_error(self: *Vm, kind: Host.ErrorKind) ?Value {
         const msg = self.err_message orelse kind.default_message();
         return self.host.make_error(kind, msg);
@@ -2516,7 +2528,7 @@ pub const Vm = struct {
                 const handler = value.object_call_handler(obj, &self.heap.atoms) orelse {
                     self.drop_slice(args[0..argc]);
                     gc.drop(self.heap, callee);
-                    return error.NotCallable;
+                    return self.not_callable("function");
                 };
                 const ctx: *anyopaque = @ptrCast(self.host);
                 // The handler receives the callable object itself as `this` (borrowed, dropped
@@ -2533,7 +2545,7 @@ pub const Vm = struct {
             else => {
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, callee);
-                return error.NotCallable;
+                return self.not_callable("function");
             },
         }
     }
@@ -2595,7 +2607,7 @@ pub const Vm = struct {
                 self.drop_slice(args[0..argc]);
                 gc.drop(self.heap, method);
                 gc.drop(self.heap, receiver);
-                return error.NotCallable;
+                return self.not_callable("function");
             },
         }
     }
@@ -2635,7 +2647,7 @@ pub const Vm = struct {
         if (!callee.is(.closure)) {
             self.drop_slice(args[0..argc]);
             gc.drop(self.heap, callee);
-            return error.NotCallable;
+            return self.not_callable("constructor");
         }
         const clo = callee.as(Closure);
         // A generator/async function is not a constructor (it would have to yield an iterator
@@ -2644,7 +2656,7 @@ pub const Vm = struct {
         if (clo.proto.is_async or clo.proto.is_generator or clo.proto.is_arrow) {
             self.drop_slice(args[0..argc]);
             gc.drop(self.heap, callee);
-            return error.NotCallable;
+            return self.not_callable("constructor");
         }
         const obj = value.construct_object(self.heap, clo) catch |err| {
             self.drop_slice(args[0..argc]);

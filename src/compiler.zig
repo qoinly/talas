@@ -1143,6 +1143,7 @@ const Compiler = struct {
     // property). A REPL run keeps globals (cross-line persistence needs them).
     top_level_locals: bool = false,
     code: std.ArrayList(bc.Inst) = .empty,
+    call_sites: std.ArrayList(bc.CallSite) = .empty,
     constants: std.ArrayList(bc.Constant) = .empty,
     // One property-IC entry per get_prop/set_prop site; the op's operand indexes it.
     prop_ic: std.ArrayList(bc.PropCache) = .empty,
@@ -1290,6 +1291,12 @@ const Compiler = struct {
     // The loop-label CHAIN pending for the next loop: every name in
     // `a: b: while` patches its continues to that one loop.
     pending_loop_labels: std.ArrayList([]const u8) = .empty,
+
+    // Record how the callee of the call/new instruction just emitted was written.
+    fn note_call(self: *Compiler, callee: *const ast.Expr) Error!void {
+        const text = callee_text(self.arena, callee) orelse return;
+        try self.call_sites.append(self.arena, .{ .pc = @intCast(self.code.items.len - 1), .text = text });
+    }
 
     fn emit(self: *Compiler, op: bc.Op, operand: u32) Error!void {
         if (self.code.items.len >= limits.code_len_max) return error.CodeTooLong;
@@ -1867,6 +1874,7 @@ const Compiler = struct {
             .global_ic = global_ic,
             .prop_ic = self.prop_ic.items, // already unresolved-initialized per site
             .string_ic = string_ic,
+            .call_sites = self.call_sites.items,
         };
     }
 
@@ -2830,6 +2838,7 @@ const Compiler = struct {
             try self.emit(.get_prop, try self.add_prop_site(m.name));
             try self.compile_expr(cs.array, depth + 1);
             try self.emit(.call_method_spread, 0);
+            try self.note_call(cs.callee);
         } else if (cs.callee.* == .index) {
             const x = cs.callee.index;
             try self.compile_expr(x.object, depth + 1);
@@ -2839,6 +2848,7 @@ const Compiler = struct {
             try self.emit(.get_index, 0);
             try self.compile_expr(cs.array, depth + 1);
             try self.emit(.call_method_spread, 0);
+            try self.note_call(cs.callee);
         } else if (cs.callee.* == .private_member) {
             const m = cs.callee.private_member;
             try self.compile_expr(m.object, depth + 1);
@@ -2848,10 +2858,12 @@ const Compiler = struct {
             try self.emit(.private_get, 0);
             try self.compile_expr(cs.array, depth + 1);
             try self.emit(.call_method_spread, 0);
+            try self.note_call(cs.callee);
         } else {
             try self.compile_expr(cs.callee, depth + 1);
             try self.compile_expr(cs.array, depth + 1);
             try self.emit(.call_spread, 0);
+            try self.note_call(cs.callee);
         }
     }
 
@@ -3128,6 +3140,7 @@ const Compiler = struct {
                     try self.emit(.get_prop, try self.add_prop_site(m.name));
                     for (c.args) |arg| try self.compile_expr(arg, depth + 1);
                     try self.emit(.call_method, @intCast(c.args.len));
+                    try self.note_call(c.callee);
                 } else if (c.callee.* == .index) {
                     // Computed method call obj[key](): keep the receiver for `this`, like a
                     // dotted method call - dup it under the looked-up method.
@@ -3139,6 +3152,7 @@ const Compiler = struct {
                     try self.emit(.get_index, 0);
                     for (c.args) |arg| try self.compile_expr(arg, depth + 1);
                     try self.emit(.call_method, @intCast(c.args.len));
+                    try self.note_call(c.callee);
                 } else if (c.callee.* == .private_member) {
                     // Private method call obj.#m(): the receiver is `this`,
                     // dup'd under the brand-checked read.
@@ -3150,10 +3164,12 @@ const Compiler = struct {
                     try self.emit(.private_get, 0);
                     for (c.args) |arg| try self.compile_expr(arg, depth + 1);
                     try self.emit(.call_method, @intCast(c.args.len));
+                    try self.note_call(c.callee);
                 } else {
                     try self.compile_expr(c.callee, depth + 1);
                     for (c.args) |arg| try self.compile_expr(arg, depth + 1);
                     try self.emit(.call, @intCast(c.args.len));
+                    try self.note_call(c.callee);
                 }
             },
             .assign => |a| try self.compile_assign(a, depth, true),
@@ -3269,6 +3285,7 @@ const Compiler = struct {
                 try self.compile_expr(n.callee, depth + 1);
                 for (n.args) |arg| try self.compile_expr(arg, depth + 1);
                 try self.emit(.new_op, @intCast(n.args.len));
+                try self.note_call(n.callee);
             },
         }
     }
@@ -3986,4 +4003,43 @@ test "compile_module: exporting an import is an alias binding, never a second ce
     for (r.out.chunk.code) |inst| {
         try std.testing.expect(inst.op != .init_cell and inst.op != .make_cell);
     }
+}
+
+/// How a callee was written, for a "... is not a function" message: a name, `this`, a member
+/// or index chain, a call result; null for anything longer or stranger (the message then
+/// says "value"). At most callee_text_max bytes.
+pub const callee_text_max: usize = 64;
+
+pub fn callee_text(arena: std.mem.Allocator, e: *const ast.Expr) ?[]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    if (!write_callee_text(arena, &buf, e, 0)) return null;
+    if (buf.items.len == 0 or buf.items.len > callee_text_max) return null;
+    return buf.items;
+}
+
+fn write_callee_text(arena: std.mem.Allocator, buf: *std.ArrayList(u8), e: *const ast.Expr, d: u32) bool {
+    if (d > 8 or buf.items.len > callee_text_max) return false;
+    switch (e.*) {
+        .ident => |name| {
+            if (name.len == 0 or name[0] == ' ') return false; // a synthetic binding
+            buf.appendSlice(arena, name) catch return false;
+        },
+        .this_ => buf.appendSlice(arena, "this") catch return false,
+        .number => |n| buf.print(arena, "{d}", .{n}) catch return false,
+        .member => |m| {
+            if (!write_callee_text(arena, buf, m.object, d + 1)) return false;
+            buf.appendSlice(arena, if (m.optional) "?." else ".") catch return false;
+            buf.appendSlice(arena, m.name) catch return false;
+        },
+        .index => |x| {
+            if (!write_callee_text(arena, buf, x.object, d + 1)) return false;
+            buf.appendSlice(arena, "[...]") catch return false;
+        },
+        .call => |c| {
+            if (!write_callee_text(arena, buf, c.callee, d + 1)) return false;
+            buf.appendSlice(arena, "(...)") catch return false;
+        },
+        else => return false,
+    }
+    return true;
 }

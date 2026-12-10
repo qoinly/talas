@@ -233,6 +233,7 @@ const RegCompiler = struct {
     // globals (a closure may capture one through the global path).
     top_level_locals: bool = false,
     code: std.ArrayList(RInst) = .empty,
+    call_sites: std.ArrayList(bc.CallSite) = .empty,
     // A constant is a number literal, or the bytes of a string literal / a global name,
     // indexed by an op operand. The bytes are borrowed from the AST (the scratch path) or
     // owned (the durable path).
@@ -396,6 +397,12 @@ const RegCompiler = struct {
     // The watermark allocator state.
     free_reg: u32 = 0, // high-water cursor; a freed temp is reclaimed lazily, not dropped
     reg_count: u32 = 0, // max free_reg ever reached -> the frame window size (Lua maxstacksize)
+
+    // Record how the callee of the call/new instruction just emitted was written.
+    fn note_call(self: *RegCompiler, callee: *const ast.Expr) Error!void {
+        const text = box_pass.callee_text(self.arena, callee) orelse return;
+        try self.call_sites.append(self.arena, .{ .pc = @intCast(self.code.items.len - 1), .text = text });
+    }
 
     fn emit(self: *RegCompiler, op: ROp, dst: u32, a: u32, b: u32) Error!void {
         if (self.code.items.len >= limits.code_len_max) return error.CodeTooLong;
@@ -2107,6 +2114,7 @@ const RegCompiler = struct {
                 try self.compile_expr_to(arg, r, depth + 1);
             }
             try self.emit(.r_call_method, dst, base, @intCast(c.args.len));
+            try self.note_call(c.callee);
         } else if (c.callee.* == .index) {
             // Computed method obj[key](): reg[base] = receiver (this), reg[base+1] = obj[key].
             // The key is a transient above the method; the args reuse its register (its value is
@@ -2125,6 +2133,7 @@ const RegCompiler = struct {
                 try self.compile_expr_to(arg, r, depth + 1);
             }
             try self.emit(.r_call_method, dst, base, @intCast(c.args.len));
+            try self.note_call(c.callee);
         } else if (c.callee.* == .private_member) {
             // Private method obj.#m(): reg[base] = receiver (this), reg[base+1]
             // = the brand-checked method; the key is a transient above it.
@@ -2142,6 +2151,7 @@ const RegCompiler = struct {
                 try self.compile_expr_to(arg, r, depth + 1);
             }
             try self.emit(.r_call_method, dst, base, @intCast(c.args.len));
+            try self.note_call(c.callee);
         } else {
             // Plain: reg[base] = callee.
             const callee = try self.reserve_reg();
@@ -2151,6 +2161,7 @@ const RegCompiler = struct {
                 try self.compile_expr_to(arg, r, depth + 1);
             }
             try self.emit(.r_call, dst, base, @intCast(c.args.len));
+            try self.note_call(c.callee);
         }
         self.free_to(save); // the window is consumed by the frame; the result is already in dst
     }
@@ -2172,6 +2183,7 @@ const RegCompiler = struct {
             try self.compile_expr_to(arg, r, depth + 1);
         }
         try self.emit(.r_new, dst, base, @intCast(n.args.len));
+        try self.note_call(n.callee);
         self.free_to(save); // the window is consumed by the frame; the result is already in dst
     }
 
@@ -2197,6 +2209,7 @@ const RegCompiler = struct {
             try self.emit(.r_get_prop, meth, recv, try self.add_prop_site(m.name));
             try self.compile_spread_args(cs.array, depth);
             try self.emit(.r_call_method_spread, dst, base, 0);
+            try self.note_call(cs.callee);
         } else if (cs.callee.* == .index) {
             const x = cs.callee.index;
             const recv = try self.reserve_reg();
@@ -2209,6 +2222,7 @@ const RegCompiler = struct {
             self.free_to(meth + 1);
             try self.compile_spread_args(cs.array, depth);
             try self.emit(.r_call_method_spread, dst, base, 0);
+            try self.note_call(cs.callee);
         } else if (cs.callee.* == .private_member) {
             const m = cs.callee.private_member;
             const recv = try self.reserve_reg();
@@ -2221,11 +2235,13 @@ const RegCompiler = struct {
             self.free_to(meth + 1);
             try self.compile_spread_args(cs.array, depth);
             try self.emit(.r_call_method_spread, dst, base, 0);
+            try self.note_call(cs.callee);
         } else {
             const callee = try self.reserve_reg();
             try self.compile_expr_to(cs.callee, callee, depth + 1);
             try self.compile_spread_args(cs.array, depth);
             try self.emit(.r_call_spread, dst, base, 0);
+            try self.note_call(cs.callee);
         }
         self.free_to(save);
     }
@@ -3402,6 +3418,7 @@ const RegCompiler = struct {
             .prop_ic = self.prop_ic.items, // already unresolved-initialized per site
             .string_ic = string_ic,
             .reg_code = self.code.items,
+            .call_sites = self.call_sites.items,
             .reg_count = self.reg_count,
         };
     }

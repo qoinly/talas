@@ -921,6 +921,23 @@ const dstr_done_key = "\x00dstr_done";
 /// materializes its index properties; anything else resolves its iterator (per
 /// spec, even for an empty pattern) into a hidden stepping state. Errors are
 /// staged on the host throw channel and undefined returned, like a native.
+/// Stage the TypeError for iterating what is not iterable, naming the value: "undefined is not
+/// iterable", "5 is not iterable", "object is not iterable".
+fn throw_not_iterable(host: *Host, v: Value) void {
+    var buf: [64]u8 = undefined;
+    const what: []const u8 = switch (v.kind()) {
+        .undef => "undefined",
+        .nul => "null",
+        .boolean => if (v.is_truthy()) "true" else "false",
+        .number => std.fmt.bufPrint(&buf, "{d}", .{v.as_number()}) catch "number",
+        .symbol => "symbol",
+        .closure, .native => "function",
+        else => "object",
+    };
+    var msg: [96]u8 = undefined;
+    host.throw_error(.type_error, std.fmt.bufPrint(&msg, "{s} is not iterable", .{what}) catch "value is not iterable");
+}
+
 pub fn destructure_open(host: *Host, v: Value) Value {
     if (v.is(.array) or v.is(.string)) {
         gc.dup(v);
@@ -931,12 +948,12 @@ pub fn destructure_open(host: *Host, v: Value) Value {
     }
     var iter = (get_iterator(host, v) catch {
         if (!host.pending_set) {
-            host.throw_error(.type_error, "value is not iterable");
+            throw_not_iterable(host, v);
         }
         return Value.undef;
     }) orelse {
         if (!host.pending_set) {
-            host.throw_error(.type_error, "value is not iterable");
+            throw_not_iterable(host, v);
         }
         return Value.undef;
     };
@@ -1001,7 +1018,7 @@ pub fn destructure_element(host: *Host, state: Value, idx: u32) Value {
     }
     const obj = dstr_state_of(host, state) orelse {
         if (!host.pending_set) {
-            host.throw_error(.type_error, "value is not iterable");
+            throw_not_iterable(host, state);
         }
         return Value.undef;
     };
@@ -1029,7 +1046,7 @@ pub fn destructure_rest(host: *Host, state: Value, idx: u32) Value {
     if (state.is(.string)) return string_rest(host, state.as(value.String).bytes, idx);
     const obj = dstr_state_of(host, state) orelse {
         if (!host.pending_set) {
-            host.throw_error(.type_error, "value is not iterable");
+            throw_not_iterable(host, state);
         }
         return Value.undef;
     };
@@ -1103,7 +1120,7 @@ pub fn iterate_step(host: *Host, state: Value, index_v: Value) Value {
     }
     const obj = dstr_state_of(host, state) orelse {
         if (!host.pending_set) {
-            host.throw_error(.type_error, "value is not iterable");
+            throw_not_iterable(host, state);
         }
         return Value.undef;
     };
@@ -1377,7 +1394,7 @@ pub fn array_extend(host: *Host, arr_v: Value, iterable: Value) void {
     }
     const obj = dstr_state_of(host, opened) orelse {
         if (!host.pending_set) {
-            host.throw_error(.type_error, "value is not iterable");
+            throw_not_iterable(host, iterable);
         }
         return;
     };
@@ -1449,12 +1466,12 @@ pub fn delegate_open(host: *Host, v: Value) Value {
     }
     var iter = (get_iterator(host, subject) catch {
         if (!host.pending_set) {
-            host.throw_error(.type_error, "value is not iterable");
+            throw_not_iterable(host, v);
         }
         return Value.undef;
     }) orelse {
         if (!host.pending_set) {
-            host.throw_error(.type_error, "value is not iterable");
+            throw_not_iterable(host, v);
         }
         return Value.undef;
     };
@@ -1466,7 +1483,7 @@ pub fn delegate_open(host: *Host, v: Value) Value {
 pub fn delegate_step(host: *Host, state: Value) Value {
     const obj = dstr_state_of(host, state) orelse {
         if (!host.pending_set) {
-            host.throw_error(.type_error, "value is not iterable");
+            throw_not_iterable(host, state);
         }
         return Value.undef;
     };
