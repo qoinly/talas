@@ -9003,10 +9003,44 @@ test "string builders handle results past the scratch arena and throw a RangeErr
 
 // An allocator that tracks the peak of live bytes, to show a builder stops at the string bound
 // instead of building the whole text first.
+test "string += in a loop is amortized linear, and appending to a shared prefix never changes another string" {
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var peak: PeakAllocator = .{ .child = std.testing.allocator };
+            var e = try Engine.init(peak.allocator());
+            defer e.deinit();
+            try register_std(&e);
+            // 100k appends: copied whole each time this is ~5 GB of allocation; amortized it is
+            // a few MB (each step's String cell plus buffers that double).
+            const loop =
+                \\var s = ''; for (var i = 0; i < 100000; i++) s += 'x';
+                \\var o = { t: '' }; for (var i = 0; i < 20000; i++) o.t += 'ab' + i;
+                \\console.log(s.length, o.t.length, o.t.slice(-10));
+            ;
+            const before = peak.total;
+            if (reg) try e.run_register(loop) else try e.run_script(loop);
+            try std.testing.expectEqualStrings("100000 128890 998ab19999", e.console.items[0]);
+            try std.testing.expect(peak.total - before < 64_000_000);
+            // Branching appends from one string, appends after a copy, an append to a string
+            // that is also a key and to one kept in an array: each keeps its own text.
+            const branch =
+                \\var base = 'q'.repeat(300) + '!'; var a = base + 'A'; var b = base + 'B'; var c = a + 'C';
+                \\var d = base; d += 'D'; var kept = []; var t = 'k'.repeat(300);
+                \\for (var i = 0; i < 5; i++) { kept.push(t); t += i; }
+                \\var m = {}; m[a] = 1; a += 'Z';
+                \\console.log(a.slice(-3), b.slice(-2), c.slice(-3), d.slice(-2), base.slice(-1), base.length, kept.map(function (k) { return k.length; }).join(), t.slice(-5), m[base + 'A'], Object.keys(m)[0].slice(-2));
+            ;
+            if (reg) try e.run_register(branch) else try e.run_script(branch);
+            try std.testing.expectEqualStrings("!AZ !B !AC !D ! 301 300,301,302,303,304 01234 1 !A", e.console.items[e.console.items.len - 1]);
+        }
+    }
+}
+
 const PeakAllocator = struct {
     child: std.mem.Allocator,
     live: usize = 0,
     peak: usize = 0,
+    total: usize = 0, // every byte ever allocated or grown: the copying work a loop did
 
     fn allocator(self: *PeakAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -9014,6 +9048,7 @@ const PeakAllocator = struct {
     fn note(self: *PeakAllocator, grow: usize, shrink: usize) void {
         self.live = self.live + grow - shrink;
         self.peak = @max(self.peak, self.live);
+        self.total += grow;
     }
     fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *PeakAllocator = @ptrCast(@alignCast(ctx));

@@ -3472,7 +3472,10 @@ pub const Vm = struct {
         const as = value.to_string(self.arena, a) catch return error.OutOfMemory;
         const bs = value.to_string(self.arena, b) catch return error.OutOfMemory;
         // A string operand's bytes are borrowed; the joined text is built once, on the heap.
-        const s = value.new_string_concat(self.heap, as, bs) catch {
+        const s = (if (a.is(.string))
+            value.new_string_append(self.heap, a.as(value.String), bs)
+        else
+            value.new_string_concat(self.heap, as, bs)) catch {
             const msg = self.host.take_limit_message() orelse return error.OutOfMemory;
             self.host.throw_error(.range_error, msg);
             return self.raise_pending();

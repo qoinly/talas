@@ -715,8 +715,21 @@ pub const Heap = struct {
             },
             .string => {
                 const s: *value.String = parent_of(value.String, header);
-                const payload = s.bytes.len;
-                self.gpa.free(s.bytes);
+                if (s.buf) |ab| {
+                    // A view of a shared append buffer: the last view frees the buffer.
+                    assert(ab.refs > 0);
+                    ab.refs -= 1;
+                    if (ab.refs == 0) {
+                        const charged = ab.data.len + @sizeOf(value.AppendBuf);
+                        assert(self.bytes_allocated >= charged);
+                        self.bytes_allocated -= charged;
+                        self.gpa.free(ab.data);
+                        self.gpa.destroy(ab);
+                    }
+                } else {
+                    self.gpa.free(s.bytes);
+                }
+                const payload = if (s.buf == null) s.bytes.len else 0; // a view's bytes are the buffer's
                 assert(self.bytes_allocated >= @sizeOf(value.String) + payload);
                 self.bytes_allocated -= @sizeOf(value.String) + payload;
                 self.gpa.destroy(s);

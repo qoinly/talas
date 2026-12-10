@@ -350,6 +350,25 @@ comptime {
 pub const String = struct {
     header: gc.GCHeader align(header_align),
     bytes: []const u8 = &.{},
+    // Set when `bytes` is a prefix of a shared append buffer (a long concatenation's result)
+    // rather than its own allocation: the buffer is freed with the last string viewing it.
+    buf: ?*AppendBuf = null,
+};
+
+/// The growable text behind a run of concatenations (`s += piece` in a loop): one gpa
+/// allocation with spare room, viewed by every String made from it, each as its own prefix.
+/// A concatenation whose left string ends exactly at `used` appends into the room and makes a
+/// new String over the longer prefix: no string's bytes ever change, so a string never sees
+/// another's append, and a loop of appends is amortized linear instead of quadratic.
+pub const AppendBuf = struct {
+    data: []u8, // the whole allocation (its capacity), charged to the heap when made
+    used: usize, // the longest prefix any String views; appends write past it
+    refs: u32, // the Strings viewing it
+
+    /// A concatenation result at least this long gets a buffer (shorter ones stay exact).
+    pub const min_len: usize = 256;
+    /// The most spare room a new buffer gets past its text.
+    pub const room_max: usize = 16 << 20;
 };
 
 /// A heap-allocated, refcounted Symbol: a unique identity (the cell pointer) plus an
@@ -1278,6 +1297,7 @@ pub fn new_string(heap: *gc.Heap, bytes: []const u8) gc.Error!*String {
     errdefer heap.gpa.free(owned);
     const s = try heap.create(String, .string);
     s.bytes = owned;
+    s.buf = null;
     // create charged the cell; charge the owned byte payload too so the GC-heap
     // high-water reflects the real string memory (freed symmetrically in free_cell).
     heap.account_alloc(owned.len);
@@ -1296,9 +1316,57 @@ pub fn new_string_concat(heap: *gc.Heap, a: []const u8, b: []const u8) gc.Error!
     @memcpy(owned[a.len..], b);
     const s = try heap.create(String, .string);
     s.bytes = owned;
+    s.buf = null;
     heap.account_alloc(owned.len);
     assert(s.header.ref_count == 1);
     return s;
+}
+
+/// `left` (its bytes `a`, when the left operand is a heap String) joined with `b`: appended in
+/// place when `left` ends at its buffer's high-water mark and the room holds `b`, else copied
+/// into a new buffer with room to double. The caller checked the string bound.
+fn new_string_buffered(heap: *gc.Heap, left: ?*const String, a: []const u8, b: []const u8) gc.Error!*String {
+    const len = a.len + b.len;
+    assert(len <= heap.string_bytes_max);
+    if (left) |l| if (l.buf) |ab| {
+        assert(l.bytes.ptr == ab.data.ptr);
+        if (l.bytes.len == ab.used and len <= ab.data.len) {
+            try heap.admit(@sizeOf(String));
+            const s = try heap.create(String, .string);
+            @memcpy(ab.data[ab.used..len], b);
+            ab.used = len;
+            ab.refs += 1;
+            s.bytes = ab.data[0..len];
+            s.buf = ab;
+            return s;
+        }
+    };
+    // Room to double, at most AppendBuf.room_max past the text: appends stay amortized linear
+    // and a one-off long concatenation costs at most that much spare.
+    const cap = @min(len + @min(len, AppendBuf.room_max), heap.string_bytes_max);
+    try heap.admit(cap + @sizeOf(String) + @sizeOf(AppendBuf));
+    const data = try heap.gpa.alloc(u8, cap);
+    errdefer heap.gpa.free(data);
+    const ab = try heap.gpa.create(AppendBuf);
+    errdefer heap.gpa.destroy(ab);
+    const s = try heap.create(String, .string);
+    @memcpy(data[0..a.len], a);
+    @memcpy(data[a.len..len], b);
+    ab.* = .{ .data = data, .used = len, .refs = 1 };
+    heap.account_alloc(cap + @sizeOf(AppendBuf));
+    s.bytes = data[0..len];
+    s.buf = ab;
+    assert(s.header.ref_count == 1);
+    return s;
+}
+
+/// Concatenate where the left operand is a heap String (`s += piece`): its buffer may take the
+/// piece in place. Refused past the string bound like new_string.
+pub fn new_string_append(heap: *gc.Heap, left: *const String, b: []const u8) gc.Error!*String {
+    const a = left.bytes;
+    if (a.len + b.len > heap.string_bytes_max) return refuse_string(heap);
+    if (left.buf == null and a.len + b.len < AppendBuf.min_len) return new_string_concat(heap, a, b);
+    return new_string_buffered(heap, left, a, b);
 }
 
 /// A fresh heap String that takes ownership of `owned`, a heap.gpa allocation of exactly its
@@ -1318,6 +1386,7 @@ pub fn new_string_adopt(heap: *gc.Heap, owned: []u8) gc.Error!*String {
         return err;
     };
     s.bytes = owned;
+    s.buf = null;
     heap.account_alloc(owned.len);
     assert(s.header.ref_count == 1);
     return s;
