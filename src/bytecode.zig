@@ -355,7 +355,7 @@ pub const chunk_format_version: u32 = 1;
 
 /// Where a call or `new` sits in a chunk and how its callee was written, for the message of
 /// the TypeError when that callee is not callable ("o.x is not a function"). Read only then.
-pub const CallSite = struct { pc: u32, text: []const u8 };
+pub const CallSite = struct { pc: u32, start: u32, len: u32 };
 
 pub const Chunk = struct {
     code: []const Inst,
@@ -390,6 +390,9 @@ pub const Chunk = struct {
     string_ic: []?*value.String,
     // The chunk's calls in code order (ascending pc): each callee's source text.
     call_sites: []const CallSite = &.{},
+    // Every site's text, end to end (one buffer per chunk: recording a call allocates nothing
+    // of its own); a site is call_text[start..][0..len].
+    call_text: []const u8 = "",
 
     /// The callee text of the call or `new` instruction at `pc`, if the compiler recorded one.
     pub fn call_site_text(self: *const Chunk, pc: u32) ?[]const u8 {
@@ -398,7 +401,10 @@ pub const Chunk = struct {
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             const at = self.call_sites[mid].pc;
-            if (at == pc) return self.call_sites[mid].text;
+            if (at == pc) {
+                const site = self.call_sites[mid];
+                return self.call_text[site.start..][0..site.len];
+            }
             if (at < pc) lo = mid + 1 else hi = mid;
         }
         return null;

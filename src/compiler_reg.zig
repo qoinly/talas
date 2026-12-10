@@ -234,6 +234,7 @@ const RegCompiler = struct {
     top_level_locals: bool = false,
     code: std.ArrayList(RInst) = .empty,
     call_sites: std.ArrayList(bc.CallSite) = .empty,
+    call_text: std.ArrayList(u8) = .empty,
     // A constant is a number literal, or the bytes of a string literal / a global name,
     // indexed by an op operand. The bytes are borrowed from the AST (the scratch path) or
     // owned (the durable path).
@@ -400,8 +401,9 @@ const RegCompiler = struct {
 
     // Record how the callee of the call/new instruction just emitted was written.
     fn note_call(self: *RegCompiler, callee: *const ast.Expr) Error!void {
-        const text = box_pass.callee_text(self.arena, callee) orelse return;
-        try self.call_sites.append(self.arena, .{ .pc = @intCast(self.code.items.len - 1), .text = text });
+        var site = box_pass.callee_text(self.arena, &self.call_text, callee) orelse return;
+        site.pc = @intCast(self.code.items.len - 1);
+        try self.call_sites.append(self.arena, site);
     }
 
     fn emit(self: *RegCompiler, op: ROp, dst: u32, a: u32, b: u32) Error!void {
@@ -3419,6 +3421,7 @@ const RegCompiler = struct {
             .string_ic = string_ic,
             .reg_code = self.code.items,
             .call_sites = self.call_sites.items,
+            .call_text = self.call_text.items,
             .reg_count = self.reg_count,
         };
     }

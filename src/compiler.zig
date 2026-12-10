@@ -1144,6 +1144,7 @@ const Compiler = struct {
     top_level_locals: bool = false,
     code: std.ArrayList(bc.Inst) = .empty,
     call_sites: std.ArrayList(bc.CallSite) = .empty,
+    call_text: std.ArrayList(u8) = .empty,
     constants: std.ArrayList(bc.Constant) = .empty,
     // One property-IC entry per get_prop/set_prop site; the op's operand indexes it.
     prop_ic: std.ArrayList(bc.PropCache) = .empty,
@@ -1294,8 +1295,9 @@ const Compiler = struct {
 
     // Record how the callee of the call/new instruction just emitted was written.
     fn note_call(self: *Compiler, callee: *const ast.Expr) Error!void {
-        const text = callee_text(self.arena, callee) orelse return;
-        try self.call_sites.append(self.arena, .{ .pc = @intCast(self.code.items.len - 1), .text = text });
+        var site = callee_text(self.arena, &self.call_text, callee) orelse return;
+        site.pc = @intCast(self.code.items.len - 1);
+        try self.call_sites.append(self.arena, site);
     }
 
     fn emit(self: *Compiler, op: bc.Op, operand: u32) Error!void {
@@ -1875,6 +1877,7 @@ const Compiler = struct {
             .prop_ic = self.prop_ic.items, // already unresolved-initialized per site
             .string_ic = string_ic,
             .call_sites = self.call_sites.items,
+            .call_text = self.call_text.items,
         };
     }
 
@@ -4010,15 +4013,19 @@ test "compile_module: exporting an import is an alias binding, never a second ce
 /// says "value"). At most callee_text_max bytes.
 pub const callee_text_max: usize = 64;
 
-pub fn callee_text(arena: std.mem.Allocator, e: *const ast.Expr) ?[]const u8 {
-    var buf: std.ArrayList(u8) = .empty;
-    if (!write_callee_text(arena, &buf, e, 0)) return null;
-    if (buf.items.len == 0 or buf.items.len > callee_text_max) return null;
-    return buf.items;
+/// Append the callee text of `e` to `buf` (a chunk's shared call-text buffer) and return where
+/// it sits, or null with `buf` left as it was.
+pub fn callee_text(arena: std.mem.Allocator, buf: *std.ArrayList(u8), e: *const ast.Expr) ?bc.CallSite {
+    const start = buf.items.len;
+    if (!write_callee_text(arena, buf, e, 0) or buf.items.len == start or buf.items.len - start > callee_text_max) {
+        buf.shrinkRetainingCapacity(start);
+        return null;
+    }
+    return .{ .pc = 0, .start = @intCast(start), .len = @intCast(buf.items.len - start) };
 }
 
 fn write_callee_text(arena: std.mem.Allocator, buf: *std.ArrayList(u8), e: *const ast.Expr, d: u32) bool {
-    if (d > 8 or buf.items.len > callee_text_max) return false;
+    if (d > 8) return false;
     switch (e.*) {
         .ident => |name| {
             if (name.len == 0 or name[0] == ' ') return false; // a synthetic binding
