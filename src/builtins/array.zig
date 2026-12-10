@@ -113,7 +113,7 @@ fn array_receiver(host: *Host, this: Value, want_object_arg: bool) ?Recv {
     // Only a string or an array-like object carries collectable indices; a bare primitive
     // gathers nothing (an empty snapshot). from_gather returns false only on OOM here.
     if (this.is(.string) or this.is(.object)) {
-        if (!from_gather(host, this, &list)) {
+        if (!from_gather(host, this, &list, .clamp)) {
             drop_list(host, &list);
             if (object_owned) gc.drop(host.heap, object_arg);
             return null;
@@ -2315,6 +2315,8 @@ fn js_array(ctx: *anyopaque, _: Value, args: []const Value) Value {
         }
         const count: usize = @intFromFloat(n);
         if (count == 0) return empty_array(host.heap);
+        // The budget is asked before the buffer exists, so a refused length costs no memory.
+        host.heap.admit(@as(u64, count) * @sizeOf(Value)) catch return Value.undef;
         const items = host.heap.gpa.alloc(Value, count) catch return Value.undef;
         @memset(items, Value.undef); // the holes read as undefined (a no-GC immediate)
         return array_of(host.heap, items);
@@ -2352,7 +2354,10 @@ fn drop_list(host: *Host, list: *std.ArrayList(Value)) void {
 }
 
 // Append the array-like source elements of `src` into `list` (each a fresh owned ref).
-fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value)) bool {
+// `past` is how a length past the bound is met: a receiver snapshot (.clamp) is cut at
+// array_like_snapshot_max, while Array.from (.throw), whose result is every element, takes any
+// length the array bound and the heap budget admit and throws the RangeError past them.
+fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value), past: PastBound) bool {
     const gpa = host.heap.gpa;
     if (src.is(.array)) {
         for (src.as(Array).items) |v| {
@@ -2395,11 +2400,23 @@ fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value)) bool {
         if (!(len_f >= 1)) return true; // <=0 clamps to 0 -> an empty result
         // A snapshot materializes every index up to the length, so an absurd one (Infinity,
         // 2^32) is cut at the snapshot bound instead of allocating far past the heap budget.
-        const snap: f64 = @floatFromInt(limits.array_like_snapshot_max);
-        const length: usize = if (len_f >= snap) limits.array_like_snapshot_max else @intFromFloat(len_f);
+        const bound: u32 = if (past == .clamp) limits.array_like_snapshot_max else limits.array_len_max;
+        const fbound: f64 = @floatFromInt(bound);
+        if (past == .throw and len_f > fbound) {
+            host.throw_error(.range_error, "Array length exceeds the implementation limit");
+            return false;
+        }
+        const length: usize = if (len_f >= fbound) bound else @intFromFloat(len_f);
+        if (past == .throw) {
+            // Every element is copied, so the budget is asked for all of them first and the
+            // walk is charged as work: a refused length costs neither memory nor time.
+            host.heap.admit(@as(u64, length) * @sizeOf(Value)) catch return false;
+            list.ensureTotalCapacity(gpa, length) catch return false;
+            host.charge_work(@as(u64, length) * limits.native_work_per_element);
+        }
         var i: usize = 0;
         while (i < length) : (i += 1) {
-            assert(i < limits.array_like_snapshot_max);
+            assert(i < bound);
             var buf: [24]u8 = undefined;
             const key = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return false;
             const v = if (host.heap.atoms.lookup(key)) |atom|
@@ -2490,7 +2507,7 @@ fn js_array_from(ctx: *anyopaque, _: Value, args: []const Value) Value {
         drop_list(host, &list);
         return Value.undef;
     }
-    if (!from_gather(host, src, &list)) {
+    if (!from_gather(host, src, &list, .throw)) {
         drop_list(host, &list);
         return Value.undef;
     }

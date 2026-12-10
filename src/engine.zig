@@ -1679,7 +1679,7 @@ pub const Engine = struct {
     }
 
     /// The longest text JSON.stringify writes (bytes); past it the call throws a RangeError.
-    /// Default limits.json_text_bytes_max (16 MiB).
+    /// Default limits.json_text_bytes_max (the string bound, 64 MiB).
     pub fn set_json_text_bytes_max(self: *Engine, n: usize) void {
         self.heap.json_text_bytes_max = n;
     }
@@ -9112,6 +9112,44 @@ test "a join's separator, concat, String.raw and an HTML method stop at the stri
             if (reg) try e.run_register(src) else try e.run_script(src);
             try std.testing.expectEqualStrings("true,true,true,true ab abc x1y", e.console.items[0]);
             try std.testing.expect(peak.peak - before < 8_000_000);
+        }
+    }
+}
+
+test "an array length the budget refuses costs no memory and is thrown once; Array.from copies a long array-like whole" {
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var peak: PeakAllocator = .{ .child = std.testing.allocator };
+            var e = try Engine.init(peak.allocator());
+            defer e.deinit();
+            try register_std(&e);
+            e.set_heap_bytes_max(64 << 20);
+            // Each length is hundreds of MB of elements: refused before any buffer exists, and
+            // the one RangeError is the catch's, with nothing left to end the run afterwards.
+            const refused =
+                \\var r = [], a = [];
+                \\try { new Array(67108864); } catch (e) { r.push(e instanceof RangeError); }
+                \\try { new Array(40000000).fill(0); } catch (e) { r.push(e instanceof RangeError); }
+                \\try { a[67108863] = 1; } catch (e) { r.push(e instanceof RangeError); }
+                \\try { a[33554432] = 1; } catch (e) { r.push(e instanceof RangeError); }
+                \\try { Array.from({ length: 60000000 }); } catch (e) { r.push(e instanceof RangeError); }
+                \\try { Array.from({ length: 4294967296 }); } catch (e) { r.push(e instanceof RangeError); }
+                \\console.log(r.join(), a.length);
+                \\console.log('after');
+            ;
+            const before = peak.peak;
+            if (reg) try e.run_register(refused) else try e.run_script(refused);
+            try std.testing.expectEqualStrings("true,true,true,true,true,true 0", e.console.items[0]);
+            try std.testing.expectEqualStrings("after", e.console.items[1]);
+            try std.testing.expect(peak.peak - before < 8_000_000);
+            // One element past the snapshot bound of a receiver copy: Array.from's result holds
+            // every index, where it used to stop at 1,048,576 without a word.
+            const whole =
+                \\var f = Array.from({ length: 1048577, 0: 'x', 1048576: 'z' });
+                \\console.log(f.length, f[0], f[1], f[1048576]);
+            ;
+            if (reg) try e.run_register(whole) else try e.run_script(whole);
+            try std.testing.expectEqualStrings("1048577 x undefined z", e.console.items[0]);
         }
     }
 }

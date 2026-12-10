@@ -760,7 +760,9 @@ fn store_array_index(host: *Host, arr: *value.Array, idx: u32, v: Value) void {
     if (!value.array_index_writable(arr, idx)) return; // sloppy: a frozen element stays
     if (idx >= arr.items.len) {
         value.resize_array(host.heap, arr, idx + 1) catch {
-            host.throw_error(.range_error, "array allocation failed");
+            // A limit that refused the growth is taken here, as the one RangeError: left
+            // marked, it would be thrown a second time by the next native to settle.
+            host.throw_error(.range_error, host.take_limit_message() orelse "array allocation failed");
             return;
         };
     }
