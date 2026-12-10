@@ -1257,7 +1257,30 @@ const Parser = struct {
     // The constructor is a copy named N, or "" for an anonymous class until a naming context
     // names it (name_anonymous), so the synthetic binding's name never shows. The arrow keeps
     // `this`, `arguments` and `super` of the enclosing code for a computed key or heritage.
-    fn lower_class_expr(self: *Parser, cls: *const ast.Expr.Class) Error!*ast.Expr {
+    fn lower_class_expr(self: *Parser, original: *const ast.Expr.Class) Error!*ast.Expr {
+        // The heritage and each computed key are evaluated by the enclosing code, in source
+        // order, and passed in as the arrow's arguments: a `yield` or `await` in one belongs to
+        // the enclosing generator or async function, which an arrow body could not suspend.
+        var params: std.ArrayList([]const u8) = .empty;
+        var args: std.ArrayList(*ast.Expr) = .empty;
+        const members = try self.arena.dupe(ast.Expr.Class.Element, original.members);
+        const inner = try self.arena.create(ast.Expr.Class);
+        inner.* = original.*;
+        inner.members = members;
+        if (original.heritage) |h| {
+            const name = try self.synth_name();
+            try params.append(self.arena, name);
+            try args.append(self.arena, h);
+            inner.heritage = try self.mk_ident(name);
+        }
+        for (members) |*m| if (m.computed) |k| {
+            const name = try self.synth_name();
+            try params.append(self.arena, name);
+            try args.append(self.arena, k);
+            m.computed = try self.mk_ident(name);
+        };
+        if (args.items.len > limits.call_args_max) return error.TooManyArgs;
+        const cls: *const ast.Expr.Class = inner;
         const bind = cls.name orelse try self.synth_name();
         const block = try self.expand_class(cls, .{ .declare = .{
             .name = bind,
@@ -1276,9 +1299,10 @@ const Parser = struct {
         body[0] = block;
         body[1] = .{ .return_ = try self.mk_ident(bind) };
         const arrow = try self.arena.create(ast.Expr.Arrow);
-        arrow.* = .{ .params = &.{}, .body = .{ .block = body } };
-        const call = try self.new_expr(.{ .call = .{ .callee = try self.new_expr(.{ .arrow = arrow }), .args = &.{} } });
-        try self.class_iifes.put(self.arena, call, .{ .cls = cls, .ctor = ctor });
+        arrow.* = .{ .params = params.items, .body = .{ .block = body } };
+        const call = try self.new_expr(.{ .call = .{ .callee = try self.new_expr(.{ .arrow = arrow }), .args = args.items } });
+        // The places that expand a class in place take the class as written.
+        try self.class_iifes.put(self.arena, call, .{ .cls = original, .ctor = ctor });
         return call;
     }
 

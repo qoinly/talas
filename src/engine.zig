@@ -7571,7 +7571,16 @@ test "a class expression works in every expression position, keeping its name ru
         \\var { a = class {} } = {}, g = (c = class {}) => c.name;
         \\console.log(mk().v, r.name, new r().dyn(), a.name, g(), (0, class {}).name === '', [1, 2].map(x => new (class { constructor() { this.y = x; } })().y).join());
         \\var C = class { static s = 1; #p = 2; get p() { return this.#p; } }; console.log(C.s, new C().p, C.name);
-    , &.{ "function 7 A", "2 N", "10 r 1 a c true 1,2", "1 2 C" });
+        \\function* gk() { return [class { [yield 1]() { return 7; } [yield 2]() { return 8; } }][0]; }
+        \\function* gh() { return (class extends (yield 'h') { [yield 'k']() { return super.hi() + 1; } }); }
+        \\var i1 = gk(), s1 = [i1.next().value, i1.next('a').value], K = i1.next('b').value;
+        \\var i2 = gh(), s2 = [i2.next().value, i2.next(B2).value], H = i2.next('m').value;
+        \\function B2() {} B2.prototype.hi = function () { return 1; };
+        \\console.log(s1.join(), new K().a(), new K().b(), s2.join(), new H().m());
+        \\async function af() { return new (class extends (await Promise.resolve(B2)) { [await Promise.resolve('z')]() { return this.hi() + 10; } })().z(); }
+        \\af().then(function (v) { console.log('async', v); });
+        \\var order = [], ev = (x) => (order.push(x), x), O = (class extends ev(B2) { [ev('p')]() {} static [ev('q')]() {} }); console.log(order.length, order[1], order[2], typeof O.q);
+    , &.{ "function 7 A", "2 N", "10 r 1 a c true 1,2", "1 2 C", "1,2 7 8 h,k 2", "3 p q function", "async 11" });
     try expect_module_str(ta, &.{
         .{ "d", "export default class { hi() { return 'hi'; } }" },
         .{ "main", "import K from 'd'; K.name + ' ' + new K().hi()" },
