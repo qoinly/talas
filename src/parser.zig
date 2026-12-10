@@ -128,6 +128,11 @@ const Parser = struct {
     // (a source temp, a nested sub-source, an object-rest scratch). Each name leads with a
     // space, which no lexer identifier can, so it never collides with a user binding.
     synth_count: u32 = 0,
+    // Each class expression outside the three places that bind it directly (an expression
+    // statement, `x = class {}`, a declaration's initializer) is lowered to an arrow IIFE that
+    // builds the class and returns it; this maps that IIFE back to the class, so those places
+    // still expand it in place and a naming context can name its constructor.
+    class_iifes: std.AutoHashMapUnmanaged(*const ast.Expr, ClassIife) = .{},
     // Private-name mangling: each class OCCURRENCE gets a serial at parse time;
     // private_serial is the enclosing class body's serial (0 = outside any).
     class_count: u32 = 0,
@@ -290,15 +295,12 @@ const Parser = struct {
                         .{ .assign = expr.assign.name },
                     );
                 }
-                if (expr.* == .class_expr) {
-                    return self.expand_class(expr.class_expr, .discard);
+                if (self.class_of(expr)) |cls| {
+                    return self.expand_class(cls, .discard);
                 }
-                if (expr.* == .assign and expr.assign.value.* == .class_expr) {
-                    return self.expand_class(
-                        expr.assign.value.class_expr,
-                        .{ .assign = expr.assign.name },
-                    );
-                }
+                if (expr.* == .assign) if (self.class_of(expr.assign.value)) |cls| {
+                    return self.expand_class(cls, .{ .assign = expr.assign.name });
+                };
                 return .{ .expr = expr };
             },
         }
@@ -546,6 +548,7 @@ const Parser = struct {
         const expr = try self.parse_assign(0);
         if (self.peek().kind == .comma) return error.UnexpectedToken;
         _ = self.eat_semicolon();
+        self.name_anonymous(expr, "default"); // `export default class {}` is named "default"
         return self.finish_export_decl(.{ .default_expr = expr });
     }
 
@@ -684,8 +687,8 @@ const Parser = struct {
                 .kind = .{ .is_const = is_const, .is_var = is_var },
             } });
         };
-        if (value) |v| if (v.* == .class_expr) {
-            return self.expand_class(v.class_expr, .{ .declare = .{
+        if (value) |v| if (self.class_of(v)) |cls| {
+            return self.expand_class(cls, .{ .declare = .{
                 .name = name,
                 .kind = .{ .is_const = is_const, .is_var = is_var },
             } });
@@ -868,7 +871,7 @@ const Parser = struct {
                     } else {
                         var v = try self.mk_dstr_elem(mat_ref, idx);
                         if (elem.default) |d| {
-                            if (elem.target.? == .ident) name_anonymous(d, elem.target.?.ident);
+                            if (elem.target.? == .ident) self.name_anonymous(d, elem.target.?.ident);
                             v = try self.mk_default(v, d);
                         }
                         try self.desugar_bind(out, kind, elem.target.?, v, depth);
@@ -885,7 +888,7 @@ const Parser = struct {
                     else
                         try self.mk_member(source, prop.key);
                     if (prop.default) |d| {
-                        if (prop.target == .ident) name_anonymous(d, prop.target.ident);
+                        if (prop.target == .ident) self.name_anonymous(d, prop.target.ident);
                         v = try self.mk_default(v, d);
                     }
                     try self.desugar_bind(out, kind, prop.target, v, depth);
@@ -1247,6 +1250,43 @@ const Parser = struct {
     }
 
     const DeclTarget = struct { name: []const u8, kind: DeclKind };
+    const ClassIife = struct { cls: *const ast.Expr.Class, ctor: *ast.Expr.Func };
+
+    // `class [N] { ... }` anywhere an expression goes (`typeof (class {})`, `{ k: class {} }`,
+    // `return class {}`, an argument): `(() => { const N = ctor; ...members; return N; })()`.
+    // The constructor is a copy named N, or "" for an anonymous class until a naming context
+    // names it (name_anonymous), so the synthetic binding's name never shows. The arrow keeps
+    // `this`, `arguments` and `super` of the enclosing code for a computed key or heritage.
+    fn lower_class_expr(self: *Parser, cls: *const ast.Expr.Class) Error!*ast.Expr {
+        const bind = cls.name orelse try self.synth_name();
+        const block = try self.expand_class(cls, .{ .declare = .{
+            .name = bind,
+            .kind = .{ .is_const = true, .is_var = false },
+        } });
+        assert(block == .block and block.block.stmts.len > 0);
+        const first = &@constCast(block.block.stmts)[0];
+        assert(first.* == .var_decl);
+        const value = first.var_decl.value orelse unreachable;
+        assert(value.* == .func);
+        const ctor = try self.arena.create(ast.Expr.Func);
+        ctor.* = value.func.*;
+        if (ctor.name == null) ctor.inferred_name = cls.name orelse "";
+        first.var_decl.value = try self.new_expr(.{ .func = ctor });
+        const body = try self.arena.alloc(ast.Stmt, 2);
+        body[0] = block;
+        body[1] = .{ .return_ = try self.mk_ident(bind) };
+        const arrow = try self.arena.create(ast.Expr.Arrow);
+        arrow.* = .{ .params = &.{}, .body = .{ .block = body } };
+        const call = try self.new_expr(.{ .call = .{ .callee = try self.new_expr(.{ .arrow = arrow }), .args = &.{} } });
+        try self.class_iifes.put(self.arena, call, .{ .cls = cls, .ctor = ctor });
+        return call;
+    }
+
+    // The class a lowered class expression builds, when `e` is one.
+    fn class_of(self: *const Parser, e: *const ast.Expr) ?*const ast.Expr.Class {
+        const entry = self.class_iifes.get(e) orelse return null;
+        return entry.cls;
+    }
     const ClassTarget = union(enum) { discard, assign: []const u8, declare: DeclTarget };
 
     // `class C { ... }` at statement position (a declaration, or the lowered
@@ -1714,7 +1754,11 @@ const Parser = struct {
     // A default that is an anonymous function or arrow is named by its binding
     // (`function (n = () => 0)`, `{ a = function () {} } = o`): the ternary a default lowers to
     // would hide it from the compilers' name hint.
-    fn name_anonymous(e: *ast.Expr, name: []const u8) void {
+    fn name_anonymous(self: *const Parser, e: *ast.Expr, name: []const u8) void {
+        if (self.class_iifes.get(e)) |entry| {
+            if (entry.cls.name == null) entry.ctor.inferred_name = name;
+            return;
+        }
         switch (e.*) {
             .func => |f| if (f.name == null and f.inferred_name == null) {
                 @constCast(f).inferred_name = name;
@@ -3070,7 +3114,7 @@ const Parser = struct {
     // the top of the body so a later parameter's default sees the earlier ones already set.
     fn mk_param_default(self: *Parser, name: []const u8, def: *ast.Expr) Error!ast.Stmt {
         const cur = try self.mk_ident(name);
-        name_anonymous(def, name);
+        self.name_anonymous(def, name);
         const fixed = try self.mk_default(cur, def);
         return .{ .expr = try self.mk_assign(name, fixed) };
     }
@@ -3503,7 +3547,7 @@ const Parser = struct {
             .kw_this => self.new_expr(.this_),
             .kw_class => blk: {
                 const cls = try self.parse_class_tail(depth + 1);
-                break :blk self.new_expr(.{ .class_expr = cls });
+                break :blk self.lower_class_expr(cls);
             },
             .kw_super => self.parse_super_expr(),
             // A bare private name is legal only as `#x in obj` - the brand

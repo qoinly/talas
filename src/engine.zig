@@ -7561,6 +7561,23 @@ test "in a stack build, jobs queued by run_register are refused instead of run a
     try f.run_pending_jobs();
 }
 
+test "a class expression works in every expression position, keeping its name rules" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\console.log(typeof (class {}), new ({ k: class { m() { return 7; } } }).k().m(), [class A { static s = 3; }][0].name);
+        \\function f(b) { return class extends b { m() { return super.m() + 1; } }; } class B { m() { return 1; } }
+        \\console.log(new (f(B))().m(), new (function () { return class N { who() { return N.name; } }; }())().who());
+        \\var n = 5, mk = () => new (class { v = n * 2; })(), k = 'dyn', r = (class { [k]() { return 1; } });
+        \\var { a = class {} } = {}, g = (c = class {}) => c.name;
+        \\console.log(mk().v, r.name, new r().dyn(), a.name, g(), (0, class {}).name === '', [1, 2].map(x => new (class { constructor() { this.y = x; } })().y).join());
+        \\var C = class { static s = 1; #p = 2; get p() { return this.#p; } }; console.log(C.s, new C().p, C.name);
+    , &.{ "function 7 A", "2 N", "10 r 1 a c true 1,2", "1 2 C" });
+    try expect_module_str(ta, &.{
+        .{ "d", "export default class { hi() { return 'hi'; } }" },
+        .{ "main", "import K from 'd'; K.name + ' ' + new K().hi()" },
+    }, "main", "default hi");
+}
+
 test "a module body evaluates once however often it is imported" {
     const ta = std.testing.allocator;
     try expect_module_str(ta, &.{
