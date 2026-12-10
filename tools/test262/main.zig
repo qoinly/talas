@@ -16,6 +16,12 @@
 //! - Built ReleaseFast (see build.zig): the engine's debug asserts treat out-of-subset
 //!   input as fatal (an empty-string property key trips one), so a Debug build aborts
 //!   mid-corpus. A verdict depends only on run_script's error, never the optimize level.
+//! - Every test is capped: the engine heap budget (heap_cap_bytes), a cap on all the
+//!   runner allocates live (--mem-cap-mb; a refusal is a FAIL marked `C oom <path>`) and a
+//!   wall-clock watchdog (--timeout-s; it prints `X timeout <path>` and exits 3). Stderr
+//!   names each test before it runs (`R <path>`) and gives its verdict after (`T P|F|S
+//!   <path>`), so a dead process is attributable. --shard I/N and --resume-after PATH let
+//!   tools/test262/run.sh run N capped shards and restart one past a test that killed it.
 
 const std = @import("std");
 const talas = @import("talas");
@@ -31,6 +37,98 @@ const file_read_max: usize = 4 * 1024 * 1024;
 const test_walk_max: u64 = 1 << 20;
 // No hardcoded default root: a tracked source file must embed NO machine-specific
 // path. The test262 root is given as argv[1].
+
+// Per-test resource caps, so one runaway test is a recorded FAIL, never a dead machine.
+// The engine's own heap budget per test (what a script allocates through the GC heap).
+const heap_cap_bytes: u64 = 512 * 1024 * 1024;
+// Everything the runner allocates live at once through its allocator (parser, compiler,
+// VM stacks, the heap), the net under the heap budget: past it an allocation is refused,
+// the run ends with OutOfMemory and the test is a FAIL marked `C oom`. --mem-cap-mb.
+const mem_cap_default_mb: u64 = 1024;
+// Wall time one test may take before the watchdog ends the process (exit code 3) after
+// printing `X timeout <path>`; the driver (run.sh) records it and resumes after it.
+const timeout_default_s: u64 = 60;
+const exit_timeout: u8 = 3;
+
+// A counting allocator over the runner's: refuses any allocation that would take the
+// live total past `cap`, and remembers that it did, so the test that hit it is named.
+const CapAllocator = struct {
+    child: std.mem.Allocator,
+    cap: usize,
+    live: usize = 0,
+    hit: bool = false,
+
+    fn allocator(self: *CapAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+    fn admits(self: *CapAllocator, grow: usize) bool {
+        if (self.live + grow <= self.cap) return true;
+        self.hit = true;
+        return false;
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *CapAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.admits(len)) return null;
+        const p = self.child.rawAlloc(len, a, ra) orelse return null;
+        self.live += len;
+        return p;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *CapAllocator = @ptrCast(@alignCast(ctx));
+        if (n > m.len and !self.admits(n - m.len)) return false;
+        if (!self.child.rawResize(m, a, n, ra)) return false;
+        self.live = self.live - m.len + n;
+        return true;
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *CapAllocator = @ptrCast(@alignCast(ctx));
+        if (n > m.len and !self.admits(n - m.len)) return null;
+        const p = self.child.rawRemap(m, a, n, ra) orelse return null;
+        self.live = self.live - m.len + n;
+        return p;
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *CapAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(m, a, ra);
+        self.live -= m.len;
+    }
+};
+
+// The watchdog's view of the test in flight: when it started (0 = none) and its path.
+var watch_started_ns: std.atomic.Value(i64) = .init(0);
+var watch_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+var watch_path_len: std.atomic.Value(usize) = .init(0);
+
+fn watchdog(io: std.Io, timeout_s: u64) void {
+    const limit: i64 = @intCast(timeout_s * std.time.ns_per_s);
+    while (true) {
+        std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
+        const t0 = watch_started_ns.load(.acquire);
+        if (t0 == 0) continue;
+        const now: i64 = @intCast(std.Io.Clock.now(.awake, io).nanoseconds);
+        if (now - t0 <= limit) continue;
+        const n = watch_path_len.load(.acquire);
+        std.debug.print("X timeout {s}\n", .{watch_path_buf[0..n]});
+        std.process.exit(exit_timeout);
+    }
+}
+
+fn watch_begin(io: std.Io, path: []const u8) void {
+    const n = @min(path.len, watch_path_buf.len);
+    watch_started_ns.store(0, .release);
+    @memcpy(watch_path_buf[0..n], path[0..n]);
+    watch_path_len.store(n, .release);
+    watch_started_ns.store(@max(1, @as(i64, @intCast(std.Io.Clock.now(.awake, io).nanoseconds))), .release);
+}
+
+fn watch_end() void {
+    watch_started_ns.store(0, .release);
+}
 
 // The classification of a single engine run, derived from the returned error (or
 // its absence). Drives both bucketing and the skip-reason split.
@@ -712,6 +810,7 @@ fn run_module_probe(
     };
     var engine = talas.Engine.init(gpa) catch return .{ .err = error.OutOfMemory, .pos = null };
     defer engine.deinit();
+    engine.set_heap_bytes_max(heap_cap_bytes);
     engine.set_random_seed(0);
     engine.set_module_resolver(ModuleFiles.resolve, @ptrCast(&files));
     engine.run_module(entry_key) catch |e| {
@@ -738,6 +837,7 @@ fn run_module_full(
         .out = .{ .err = error.OutOfMemory, .pos = null },
     };
     defer engine.deinit();
+    engine.set_heap_bytes_max(heap_cap_bytes);
     engine.set_random_seed(0); // a conformance run must repeat
     talas.register_std(&engine) catch return .{
         .prologue_err = error.OutOfMemory,
@@ -774,6 +874,7 @@ fn run_module_full(
 fn run_src(gpa: std.mem.Allocator, src: []const u8, with_std: bool) RunOut {
     var engine = talas.Engine.init(gpa) catch return .{ .err = error.OutOfMemory, .pos = null };
     defer engine.deinit();
+    engine.set_heap_bytes_max(heap_cap_bytes);
     engine.set_random_seed(0); // a conformance run must repeat
     if (with_std) talas.register_std(&engine) catch
         return .{ .err = error.OutOfMemory, .pos = null };
@@ -900,7 +1001,7 @@ fn record_skip_for_body(ctx: *Ctx, body: []const u8, probe: RunOut, meta: *const
     switch (class_of(probe.err)) {
         .syntax => {
             ctx.stats.skip_body_syntax += 1;
-            ctx.stats.syn[@intFromEnum(classify_at(body, probe.pos))] += 1;
+            ctx.stats.syn[@backingInt(classify_at(body, probe.pos))] += 1;
             for (meta.features.items) |f| ctx.stats.skip_features.add(ctx.gpa, ctx.arena, f);
         },
         .too_large => ctx.stats.skip_too_large += 1,
@@ -910,7 +1011,7 @@ fn record_skip_for_body(ctx: *Ctx, body: []const u8, probe: RunOut, meta: *const
 }
 
 fn record_fail(ctx: *Ctx, path: []const u8, err: ?anyerror, meta: *const Meta) void {
-    ctx.stats.fail_class[@intFromEnum(class_of(err))] += 1;
+    ctx.stats.fail_class[@backingInt(class_of(err))] += 1;
     ctx.stats.fail_area.add(ctx.gpa, ctx.arena, area_of(path));
     for (meta.features.items) |f| ctx.stats.fail_features.add(ctx.gpa, ctx.arena, f);
 }
@@ -921,7 +1022,7 @@ fn record_module_syntax_skip(ctx: *Ctx, body: []const u8, probe: RunOut, meta: *
         return;
     }
     ctx.stats.skip_body_syntax += 1;
-    ctx.stats.syn[@intFromEnum(SynBucket.other)] += 1;
+    ctx.stats.syn[@backingInt(SynBucket.other)] += 1;
     for (meta.features.items) |f| ctx.stats.skip_features.add(ctx.gpa, ctx.arena, f);
 }
 
@@ -1256,7 +1357,7 @@ fn report(io: std.Io, gpa: std.mem.Allocator, st: *const Stats, harness_parses: 
     out(io, "\n---- SKIPPED body-syntax, ranked by missing construct (primary) ----\n", .{});
     var syn_pairs: [syn_count]Pair = undefined;
     for (0..syn_count) |i| {
-        syn_pairs[i] = .{ .name = syn_label(@enumFromInt(i)), .count = st.syn[i] };
+        syn_pairs[i] = .{ .name = syn_label(@fromBackingInt(@intCast(i))), .count = st.syn[i] };
     }
     std.mem.sort(Pair, &syn_pairs, {}, pair_gt);
     for (syn_pairs) |p| if (p.count != 0) out(io, "  {d:>7}  {s}\n", .{ p.count, p.name });
@@ -1270,7 +1371,7 @@ fn report(io: std.Io, gpa: std.mem.Allocator, st: *const Stats, harness_parses: 
     out(io, "\n---- FAILED, ranked by error class ----\n", .{});
     var cls_pairs: [class_count]Pair = undefined;
     for (0..class_count) |i| {
-        cls_pairs[i] = .{ .name = class_label(@enumFromInt(i)), .count = st.fail_class[i] };
+        cls_pairs[i] = .{ .name = class_label(@fromBackingInt(@intCast(i))), .count = st.fail_class[i] };
     }
     std.mem.sort(Pair, &cls_pairs, {}, pair_gt);
     for (cls_pairs) |p| if (p.count != 0) out(io, "  {d:>7}  {s}\n", .{ p.count, p.name });
@@ -1290,6 +1391,11 @@ fn is_test_file(name: []const u8) bool {
     return true;
 }
 
+fn usage(io: std.Io) noreturn {
+    out(io, "usage: test262 ROOT [--shard I/N] [--resume-after PATH] [--mem-cap-mb N] [--timeout-s N]\n", .{});
+    std.process.exit(2);
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
@@ -1300,17 +1406,37 @@ pub fn main(init: std.process.Init) !void {
 
     // The test262 root is given as argv[1]; there is NO hardcoded default (a tracked
     // file must disclose no local path). argv[0] is the program name.
+    // Options after the root: --shard I/N runs every Nth test from the Ith (run N
+    // processes for N-way parallelism), --resume-after PATH skips through PATH (the
+    // driver restarts a shard after a timeout this way), --mem-cap-mb and --timeout-s.
     var root: []const u8 = "";
+    var shard_i: u64 = 0;
+    var shard_n: u64 = 1;
+    var resume_after: ?[]const u8 = null;
+    var mem_cap_mb: u64 = mem_cap_default_mb;
+    var timeout_s: u64 = timeout_default_s;
     {
         var it = init.minimal.args.iterateAllocator(gpa) catch return error.OutOfMemory;
         defer it.deinit();
         _ = it.next();
         if (it.next()) |a| root = try ka.dupe(u8, a);
+        while (it.next()) |flag| {
+            const v = it.next() orelse usage(io);
+            if (std.mem.eql(u8, flag, "--shard")) {
+                const slash = std.mem.indexOfScalar(u8, v, '/') orelse usage(io);
+                shard_i = std.fmt.parseInt(u64, v[0..slash], 10) catch usage(io);
+                shard_n = std.fmt.parseInt(u64, v[slash + 1 ..], 10) catch usage(io);
+                if (shard_n == 0 or shard_i >= shard_n) usage(io);
+            } else if (std.mem.eql(u8, flag, "--resume-after")) {
+                resume_after = try ka.dupe(u8, v);
+            } else if (std.mem.eql(u8, flag, "--mem-cap-mb")) {
+                mem_cap_mb = std.fmt.parseInt(u64, v, 10) catch usage(io);
+            } else if (std.mem.eql(u8, flag, "--timeout-s")) {
+                timeout_s = std.fmt.parseInt(u64, v, 10) catch usage(io);
+            } else usage(io);
+        }
     }
-    if (root.len == 0) {
-        out(io, "test262: give the test262 repo root as argv[1] (e.g. .../test262)\n", .{});
-        std.process.exit(2);
-    }
+    if (root.len == 0) usage(io);
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const test_path = std.fmt.bufPrint(&path_buf, "{s}/test", .{root}) catch
@@ -1352,9 +1478,13 @@ pub fn main(init: std.process.Init) !void {
     out(io, "test262: root={s}\n", .{root});
     out(io, "test262: prologue self-check -> {s}\n", .{class_label(class_of(prologue_err))});
 
+    var cap: CapAllocator = .{ .child = gpa, .cap = mem_cap_mb * 1024 * 1024 };
+    const watcher = try std.Thread.spawn(.{}, watchdog, .{ io, timeout_s });
+    watcher.detach();
+
     var stats: Stats = .{};
     var ctx: Ctx = .{
-        .gpa = gpa,
+        .gpa = cap.allocator(),
         .io = io,
         .arena = ka,
         .test_dir = test_dir,
@@ -1365,14 +1495,35 @@ pub fn main(init: std.process.Init) !void {
     var walker = try test_dir.walk(gpa);
     defer walker.deinit();
     var seen: u64 = 0;
+    var walked: u64 = 0;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!is_test_file(entry.basename)) continue;
         assert(seen < test_walk_max);
+        const index = walked;
+        walked += 1;
+        if (index % shard_n != shard_i) continue;
+        if (resume_after) |r| {
+            if (std.mem.eql(u8, r, entry.path)) resume_after = null;
+            continue;
+        }
         const src = entry.dir.readFileAlloc(io, entry.basename, gpa, .limited(file_read_max)) catch
             continue;
         defer gpa.free(src);
-        try process_test(&ctx, entry.path, src);
+        // Named before it runs, so a process that dies inside a test still says which.
+        std.debug.print("R {s}\n", .{entry.path});
+        const p0 = stats.passed();
+        const f0 = stats.failed();
+        cap.hit = false;
+        watch_begin(io, entry.path);
+        // The runner's own bookkeeping refused by the cap: the test is a FAIL.
+        process_test(&ctx, entry.path, src) catch {
+            stats.fail_positive += 1;
+        };
+        watch_end();
+        const v: u8 = if (stats.passed() != p0) 'P' else if (stats.failed() != f0) 'F' else 'S';
+        if (cap.hit) std.debug.print("C oom {s}\n", .{entry.path});
+        std.debug.print("T {c} {s}\n", .{ v, entry.path });
         seen += 1;
         if (seen % 4000 == 0) std.debug.print("test262: {d} tests...\n", .{seen});
     }
