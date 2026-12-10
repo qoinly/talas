@@ -37,8 +37,18 @@ if [ "${SCOPE:-1}" = 1 ] && [ -z "${T262_IN_SCOPE:-}" ] && command -v systemd-ru
     --setenv=T262_IN_SCOPE=1 env T262_IN_SCOPE=1 "$0" "$runner" "$root" "$outdir" "$jobs"
 fi
 
+if ! command -v prlimit >/dev/null; then
+  echo "$0: prlimit (util-linux) is required for the per-shard memory limit" >&2
+  exit 2
+fi
+
 mkdir -p "$outdir"
 outdir=$(realpath "$outdir")
+# Results are appended per shard: an OUTDIR from an earlier run would mix the two.
+if compgen -G "$outdir/shard-*.err" >/dev/null || [ -e "$outdir/T.txt" ]; then
+  echo "$0: $outdir already holds a run's results; give a new OUTDIR" >&2
+  exit 2
+fi
 
 run_shard() {
   local i=$1 err="$outdir/shard-$i.err" out="$outdir/shard-$i.out"
@@ -50,6 +60,10 @@ run_shard() {
       --mem-cap-mb "$mem_cap_mb" --timeout-s "$timeout_s" "${resume[@]}" >>"$out" 2>>"$err"
     code=$?
     [ $code -eq 0 ] && return 0
+    if [ $code -eq 4 ]; then
+      echo "shard $i: the resume point was not found; stopping this shard" >&2
+      return 1
+    fi
     # The last test named but not finished is the one the shard died in.
     last=$(grep -E '^(R|T [PFS]) ' "$err" | tail -1)
     if [ "${last:0:2}" != "R " ]; then
@@ -58,7 +72,7 @@ run_shard() {
     fi
     last=${last:2}
     if [ $code -eq 3 ]; then
-      grep -q "^X timeout $last\$" "$err" || echo "X timeout $last" >>"$err"
+      grep -qxF "X timeout $last" "$err" || echo "X timeout $last" >>"$err"
     else
       echo "X exit:$code $last" >>"$err"
     fi

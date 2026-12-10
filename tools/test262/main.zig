@@ -49,6 +49,7 @@ const mem_cap_default_mb: u64 = 1024;
 // printing `X timeout <path>`; the driver (run.sh) records it and resumes after it.
 const timeout_default_s: u64 = 60;
 const exit_timeout: u8 = 3;
+const exit_resume_missing: u8 = 4;
 
 // A counting allocator over the runner's: refuses any allocation that would take the
 // live total past `cap`, and remembers that it did, so the test that hit it is named.
@@ -99,35 +100,53 @@ const CapAllocator = struct {
     }
 };
 
-// The watchdog's view of the test in flight: when it started (0 = none) and its path.
-var watch_started_ns: std.atomic.Value(i64) = .init(0);
+// The watchdog's view of the test in flight: when it started (0 = none) and its path, all
+// read and written under one lock. The watchdog holds it from its check through its exit, so
+// a test that finishes in that window cannot print its verdict after the timeout, and the
+// path it prints is never one being copied in.
+var watch_lock: std.atomic.Value(bool) = .init(false);
+var watch_started_ns: i64 = 0;
 var watch_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-var watch_path_len: std.atomic.Value(usize) = .init(0);
+var watch_path_len: usize = 0;
+
+fn watch_acquire() void {
+    while (watch_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+}
+
+fn watch_release() void {
+    watch_lock.store(false, .release);
+}
+
+fn now_ns(io: std.Io) i64 {
+    return @intCast(std.Io.Clock.now(.awake, io).nanoseconds);
+}
 
 fn watchdog(io: std.Io, timeout_s: u64) void {
     const limit: i64 = @intCast(timeout_s * std.time.ns_per_s);
     while (true) {
         std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
-        const t0 = watch_started_ns.load(.acquire);
-        if (t0 == 0) continue;
-        const now: i64 = @intCast(std.Io.Clock.now(.awake, io).nanoseconds);
-        if (now - t0 <= limit) continue;
-        const n = watch_path_len.load(.acquire);
-        std.debug.print("X timeout {s}\n", .{watch_path_buf[0..n]});
-        std.process.exit(exit_timeout);
+        watch_acquire();
+        if (watch_started_ns != 0 and now_ns(io) - watch_started_ns > limit) {
+            std.debug.print("X timeout {s}\n", .{watch_path_buf[0..watch_path_len]});
+            std.process.exit(exit_timeout); // still holding the lock: no verdict follows
+        }
+        watch_release();
     }
 }
 
 fn watch_begin(io: std.Io, path: []const u8) void {
     const n = @min(path.len, watch_path_buf.len);
-    watch_started_ns.store(0, .release);
+    watch_acquire();
+    defer watch_release();
     @memcpy(watch_path_buf[0..n], path[0..n]);
-    watch_path_len.store(n, .release);
-    watch_started_ns.store(@max(1, @as(i64, @intCast(std.Io.Clock.now(.awake, io).nanoseconds))), .release);
+    watch_path_len = n;
+    watch_started_ns = @max(1, now_ns(io));
 }
 
 fn watch_end() void {
-    watch_started_ns.store(0, .release);
+    watch_acquire();
+    defer watch_release();
+    watch_started_ns = 0;
 }
 
 // The classification of a single engine run, derived from the returned error (or
@@ -1528,6 +1547,11 @@ pub fn main(init: std.process.Init) !void {
         if (seen % 4000 == 0) std.debug.print("test262: {d} tests...\n", .{seen});
     }
 
+    if (resume_after) |r| {
+        // A resume point the walk never reached would silently skip the whole shard.
+        std.debug.print("test262: --resume-after {s}: no such test in this shard\n", .{r});
+        std.process.exit(exit_resume_missing);
+    }
     report(io, gpa, &stats, harness_parses);
     std.process.exit(0);
 }
