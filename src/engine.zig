@@ -8957,6 +8957,58 @@ test "a join or replaceAll past the string bound stops growing there instead of 
     }
 }
 
+test "one replacement that repeats a long capture or remainder stops at the string bound instead of building it all" {
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var peak: PeakAllocator = .{ .child = std.testing.allocator };
+            var e = try Engine.init(peak.allocator());
+            defer e.deinit();
+            try register_std(&e);
+            e.set_string_bytes_max(1_000_000);
+            // One expansion each, ~90 MB in full ($1 or $' a hundred times over 900 KB); the
+            // bound stops it near 1 MB, where the per-match check let it grow whole first.
+            const src =
+                \\var s = 'abcdefghij'.repeat(90000), r = [];
+                \\try { s.replace(/(.+)/, '$1'.repeat(100)); } catch (e) { r.push(e instanceof RangeError); }
+                \\try { s.replace('a', "$'".repeat(100)); } catch (e) { r.push(e instanceof RangeError); }
+                \\try { s.replaceAll(/(.+)/g, '$&'.repeat(100)); } catch (e) { r.push(e instanceof RangeError); }
+                \\console.log(r.join(), s.replace(/(b)/, '$1$1').length);
+            ;
+            const before = peak.peak;
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            try std.testing.expectEqualStrings("true,true,true 900001", e.console.items[0]);
+            try std.testing.expect(peak.peak - before < 8_000_000);
+        }
+    }
+}
+
+test "a join's separator, concat, String.raw and an HTML method stop at the string bound instead of building it all" {
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var peak: PeakAllocator = .{ .child = std.testing.allocator };
+            var e = try Engine.init(peak.allocator());
+            defer e.deinit();
+            try register_std(&e);
+            e.set_string_bytes_max(1_000_000);
+            // Each ~27-180 MB in full from pieces each under the bound; the bound stops it near
+            // 1 MB (a hole array's join appended only its separator, unchecked).
+            const src =
+                \\var s = 'abcdefghij'.repeat(90000), r = [], p = [];
+                \\for (var i = 0; i < 30; i++) p.push(s);
+                \\try { new Array(200).join(s); } catch (e) { r.push(e instanceof RangeError); }
+                \\try { ''.concat(...p); } catch (e) { r.push(e instanceof RangeError); }
+                \\try { String.raw({ raw: p }); } catch (e) { r.push(e instanceof RangeError); }
+                \\try { s.anchor('"'.repeat(900000)); } catch (e) { r.push(e instanceof RangeError); }
+                \\console.log(r.join(), [, ,].join('ab'), 'a'.concat('b', 'c'), String.raw({ raw: ['x', 'y'] }, 1));
+            ;
+            const before = peak.peak;
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            try std.testing.expectEqualStrings("true,true,true,true ab abc x1y", e.console.items[0]);
+            try std.testing.expect(peak.peak - before < 8_000_000);
+        }
+    }
+}
+
 test "JSON.stringify's skipped toJSON lookups and reused key lists follow what user code changes mid-way" {
     const ta = std.testing.allocator;
     try expect_logged(ta,

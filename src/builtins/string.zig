@@ -496,7 +496,7 @@ fn string_concat(ctx: *anyopaque, this: Value, args: []const Value) Value {
     buf.appendSlice(host.heap.gpa, bytes) catch return Value.undef;
     for (args) |a| {
         const text = arg_string(host, a) orelse return Value.undef;
-        buf.appendSlice(host.heap.gpa, text) catch return Value.undef;
+        common.append_capped(host, &buf, text) catch return Value.undef;
     }
     return common.finish_text(host, &buf);
 }
@@ -769,32 +769,32 @@ fn string_normalize(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // Expand a string replacement template into `buf` for the match `src[start..end]`. Any $x
 // other than $$ / $& / $` / $' stays literal: there are no capture groups without a regex.
 fn append_replacement(
+    host: *Host,
     buf: *std.ArrayList(u8),
-    arena: std.mem.Allocator,
     src: []const u8,
     start: usize,
     end: usize,
     repl: []const u8,
-) std.mem.Allocator.Error!void {
+) error{ OutOfMemory, StringTooLong }!void {
     assert(start <= end);
     assert(end <= src.len);
     var i: usize = 0;
     while (i < repl.len) {
         if (repl[i] == '$' and i + 1 < repl.len) {
             switch (repl[i + 1]) {
-                '$' => try buf.append(arena, '$'),
-                '&' => try buf.appendSlice(arena, src[start..end]),
-                '`' => try buf.appendSlice(arena, src[0..start]),
-                '\'' => try buf.appendSlice(arena, src[end..]),
+                '$' => try buf.append(host.heap.gpa, '$'),
+                '&' => try common.append_capped(host, buf, src[start..end]),
+                '`' => try common.append_capped(host, buf, src[0..start]),
+                '\'' => try common.append_capped(host, buf, src[end..]),
                 else => {
-                    try buf.append(arena, '$');
+                    try buf.append(host.heap.gpa, '$');
                     i += 1;
                     continue;
                 },
             }
             i += 2;
         } else {
-            try buf.append(arena, repl[i]);
+            try buf.append(host.heap.gpa, repl[i]);
             i += 1;
         }
     }
@@ -839,7 +839,7 @@ const Replacement = union(enum) {
         assert(start <= end and end <= src.len);
         const f = switch (r) {
             .text => |t| {
-                append_replacement(buf, host.heap.gpa, src, start, end, t) catch return false;
+                append_replacement(host, buf, src, start, end, t) catch return false;
                 return true;
             },
             .call => |f| f,
@@ -1075,11 +1075,11 @@ fn string_raw(ctx: *anyopaque, _: Value, args: []const Value) Value {
             host.arena,
             raw_segment(atoms, raw, i),
         ) catch return Value.undef;
-        buf.appendSlice(host.heap.gpa, seg) catch return Value.undef;
+        common.append_capped(host, &buf, seg) catch return Value.undef;
         if (i + 1 == count) break;
         if (i < num_subs) {
             const sub = arg_string(host, args[i + 1]) orelse return Value.undef;
-            buf.appendSlice(host.heap.gpa, sub) catch return Value.undef;
+            common.append_capped(host, &buf, sub) catch return Value.undef;
         }
     }
     return common.finish_text(host, &buf);
@@ -1164,14 +1164,14 @@ fn string_create_html(
         // Escape the attribute value's double quotes so the rendered attribute stays well-formed.
         for (v) |c| {
             if (c == '"')
-                buf.appendSlice(host.heap.gpa, "&quot;") catch return Value.undef
+                common.append_capped(host, &buf, "&quot;") catch return Value.undef
             else
                 buf.append(host.heap.gpa, c) catch return Value.undef;
         }
         buf.append(host.heap.gpa, '"') catch return Value.undef;
     }
     buf.append(host.heap.gpa, '>') catch return Value.undef;
-    buf.appendSlice(host.heap.gpa, s) catch return Value.undef;
+    common.append_capped(host, &buf, s) catch return Value.undef;
     buf.appendSlice(host.heap.gpa, "</") catch return Value.undef;
     buf.appendSlice(host.heap.gpa, tag) catch return Value.undef;
     buf.append(host.heap.gpa, '>') catch return Value.undef;

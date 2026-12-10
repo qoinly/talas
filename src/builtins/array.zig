@@ -888,7 +888,7 @@ fn array_join(ctx: *anyopaque, this: Value, args: []const Value) Value {
     var i: usize = 0;
     while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
-        if (i > 0) buf.appendSlice(host.heap.gpa, sep) catch return Value.undef;
+        if (i > 0) common.append_capped(host, &buf, sep) catch return Value.undef;
         const elem = elem_at(arr, i);
         if (elem.is(.undef) or elem.is(.nul)) continue; // null/undefined join as ""
         if (!append_element_text(host, &buf, elem)) return Value.undef;
@@ -930,7 +930,7 @@ fn array_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value 
     var i: usize = 0;
     while (i < len) : (i += 1) {
         assert(i < limits.array_len_max);
-        if (i > 0) buf.appendSlice(host.heap.gpa, ",") catch return Value.undef;
+        if (i > 0) common.append_capped(host, &buf, ",") catch return Value.undef;
         const elem = elem_at(arr, i);
         if (elem.is(.undef) or elem.is(.nul)) continue;
         if (!append_element_text(host, &buf, elem)) return Value.undef;

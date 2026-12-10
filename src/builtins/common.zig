@@ -428,6 +428,15 @@ pub fn string_too_long(host: *Host, len: usize) bool {
     return true;
 }
 
+/// Append `piece` to a native's growing text unless that takes it past the string bound, which
+/// is the staged RangeError (error.StringTooLong) before anything is allocated: one expansion
+/// that repeats a large piece ("$1" many times over a long capture) stops at the bound instead
+/// of growing a buffer far past it.
+pub fn append_capped(host: *Host, buf: *std.ArrayList(u8), piece: []const u8) error{ OutOfMemory, StringTooLong }!void {
+    if (string_too_long(host, buf.items.len + piece.len)) return error.StringTooLong;
+    try buf.appendSlice(host.heap.gpa, piece);
+}
+
 /// A native's finished text (a heap.gpa ArrayList) as a fresh String that adopts its buffer;
 /// the list is left empty. Undefined past the string bound (new_string_adopt refuses it, and the
 /// VM turns that into the RangeError after the native returns) or on OOM.

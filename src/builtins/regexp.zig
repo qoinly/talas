@@ -1014,7 +1014,7 @@ fn append_substitution(
     input: []const u8,
     caps: []const u32,
     repl: []const u8,
-) error{OutOfMemory}!void {
+) error{ OutOfMemory, StringTooLong }!void {
     assert(caps.len >= 2);
     assert(caps[1] <= input.len);
     const group_count: u32 = @intCast(caps.len / 2 - 1);
@@ -1033,15 +1033,15 @@ fn append_substitution(
                 i += 2;
             },
             '&' => {
-                try buf.appendSlice(host.heap.gpa, input[caps[0]..caps[1]]);
+                try common.append_capped(host, buf, input[caps[0]..caps[1]]);
                 i += 2;
             },
             '`' => {
-                try buf.appendSlice(host.heap.gpa, input[0..caps[0]]);
+                try common.append_capped(host, buf, input[0..caps[0]]);
                 i += 2;
             },
             '\'' => {
-                try buf.appendSlice(host.heap.gpa, input[caps[1]..]);
+                try common.append_capped(host, buf, input[caps[1]..]);
                 i += 2;
             },
             '0'...'9' => {
@@ -1058,10 +1058,10 @@ fn append_substitution(
                     const s = caps[2 * n];
                     const e = caps[2 * n + 1];
                     if (s != regexp.cap_none and e != regexp.cap_none) {
-                        try buf.appendSlice(host.heap.gpa, input[s..e]);
+                        try common.append_capped(host, buf, input[s..e]);
                     }
                 } else {
-                    try buf.appendSlice(host.heap.gpa, repl[i .. i + used]);
+                    try common.append_capped(host, buf, repl[i .. i + used]);
                 }
                 i += used;
             },
