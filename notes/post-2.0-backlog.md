@@ -25,9 +25,6 @@ record what a script sees today (both VMs agree unless noted).
 - **BigInt.** No literal (`1n`), no BigInt global.
 - **A class under an object key is unnamed.** `({ k: class {} }).k.name` is "" (the spec
   says "k"): the arrow the class expression lowers to takes the key's name hint.
-- **yield / await in a class expression's heritage or computed key.** The class expression is
-  lowered to an arrow call, so a `yield` or `await` there belongs to the arrow. Check and
-  decide: reject at parse time or lower differently.
 - **eval.** Not defined (by design for a sandbox; listed so it stays a decision).
 - **Early errors not yet reported.** A parameter and a `let` of the same name
   (`function k(p) { let p }`); a catch binding and a `let` (`catch (e) { let e }`); a loop `let`
@@ -59,6 +56,10 @@ record what a script sees today (both VMs agree unless noted).
 - **parseInt(Symbol())** should be a TypeError.
 - **Symbol-keyed reflection.** getOwnPropertySymbols and Reflect.ownKeys miss Symbol keys;
   `[Symbol(), 'x'].sort()` should throw.
+- **A single non-writable array element.** `Object.defineProperty(arr, 0, { writable: false })`
+  does not hold: a later `arr[0] = x` still writes.
+- **Class methods with computed or Symbol names** take no `name` from their key.
+- **`delete f.length`** on a function, and **getOwnPropertyNames(fn)** leaving out `prototype`.
 
 ## Engine
 
