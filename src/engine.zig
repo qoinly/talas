@@ -1668,6 +1668,16 @@ pub const Engine = struct {
         return self.heap.bytes_allocated_peak;
     }
 
+    /// The instruction budget each run (and the jobs drained after it) gets, from the next run
+    /// on: past it the run ends with error.FuelExhausted. Default limits.instruction_budget
+    /// (10M). A warm engine may change it between runs, e.g. by the size of the data a script
+    /// will see (a 50 MB JSON response parsed and iterated once takes about 27M). At most
+    /// limits.instruction_budget_max.
+    pub fn set_instruction_budget(self: *Engine, n: u64) void {
+        self.budget = std.math.clamp(n, 1, limits.instruction_budget_max);
+        self.tick_fuel = self.budget;
+    }
+
     /// The longest text JSON.stringify writes (bytes); past it the call throws a RangeError.
     /// Default limits.json_text_bytes_max (16 MiB).
     pub fn set_json_text_bytes_max(self: *Engine, n: usize) void {
@@ -7024,6 +7034,26 @@ test "accessor, computed-key and bound functions are named, and a function's own
     , &.{ "get g set g c1 nosym", "bound decl 2 bound ", "true true length,name {\"value\":2,\"writable\":false,\"enumerable\":false,\"configurable\":true}", "get p", "c1 [sy] 2 named" });
 }
 
+test "Engine.set_instruction_budget sets each later run's budget on a warm engine" {
+    const ta = std.testing.allocator;
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(ta);
+            defer e.deinit();
+            const src = "var n = 0; for (var i = 0; i < 200000; i++) n++;";
+            e.set_instruction_budget(100_000);
+            try std.testing.expectError(error.FuelExhausted, if (reg) e.run_register(src) else e.run_script(src));
+            e.set_instruction_budget(50_000_000);
+            if (reg) try e.run_register(src) else try e.run_script(src);
+            try std.testing.expect(e.fuel_used() > 100_000);
+            // Above the ceiling it clamps there, and a run still keeps the VMs' fuel bound.
+            e.set_instruction_budget(std.math.maxInt(u64));
+            try std.testing.expectEqual(limits.instruction_budget_max, e.budget);
+            if (reg) try e.run_register(src) else try e.run_script(src);
+        }
+    }
+}
+
 test "arrays grow to app scale and overflow loudly on both backends" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{
@@ -7033,11 +7063,16 @@ test "arrays grow to app scale and overflow loudly on both backends" {
             "5000:4999",
         },
         .{
-            "var a = []; var r = 'no'; try { a[2000000] = 1; } catch (e) { r = e.name; }" ++
+            "var a = []; var r = 'no'; try { a[200000] = 1; } catch (e) { r = e.name; }" ++
+                " r + ':' + String(a.length)",
+            "no:200001",
+        },
+        .{
+            "var a = []; var r = 'no'; try { a[100000000] = 1; } catch (e) { r = e.name; }" ++
                 " r + ':' + String(a.length)",
             "RangeError:0",
         },
-        .{ "String(new Array(10000).length)", "10000" },
+        .{ "String(new Array(100000).length)", "100000" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
@@ -7068,29 +7103,42 @@ test "multi declarator and destructured lets scope like single ones" {
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
 
+test "an array-like with an absurd length: lazy readers stop early, a full copy throws, a snapshot is cut" {
+    const ta = std.testing.allocator;
+    try expect_logged(ta,
+        \\function t(f) { try { return String(f()); } catch (e) { return e.name; } }
+        \\var inf = { 0: 11, 1: 12, length: 'Infinity' }, big = { 0: 'a', 4294967295: 'b', length: 4294967296 };
+        \\var P = Array.prototype, seen = 0;
+        \\console.log(P.some.call(inf, function (v) { return v > 11; }), P.every.call(inf, function (v) { return v < 12; }), t(() => P.forEach.call(inf, function () { if (++seen === 2) throw new Error('stop'); })), seen);
+        \\console.log(P.indexOf.call(big, 'a'), P.includes.call(inf, 12), t(() => P.map.call(inf, function (v) { return v; })), t(() => P.filter.call(big, function () { return true; })), t(() => P.reduce.call(inf, function (a, v) { return a + v; })));
+    , &.{ "true false Error 2", "0 true RangeError RangeError RangeError" });
+}
+
 test "array bounds are loud through every growth surface" {
     const ta = std.testing.allocator;
     const cases = [_][2][]const u8{
         .{
-            "var r = 'no'; try { new Array(70000); } catch (e) { r = e.name; } r",
+            "var r = 'no'; try { new Array(100000000); } catch (e) { r = e.name; } r",
             "RangeError",
         },
         .{
-            "var a = [1]; var r = 'no'; try { a.length = 70000; }" ++
+            "var a = [1]; var r = 'no'; try { a.length = 100000000; }" ++
                 " catch (e) { r = e.name; } r + ':' + String(a.length)",
             "RangeError:1",
         },
         .{ "var a = [1]; a.length = 300; String(a.length)", "300" },
+        // Past the old 64K cap, bounded by the heap budget now.
+        .{ "String(new Array(70000).concat(new Array(70000)).length)", "140000" },
         .{
-            "var r = 'no'; try { new Array(60000).concat(new Array(60000)); }" ++
-                " catch (e) { r = e.name; } r",
-            "RangeError",
+            "var a = []; for (var i = 0; i < 100000; i = i + 1) a.push(i);" ++
+                " String(a.length) + ':' + String(a[99999])",
+            "100000:99999",
         },
+        // 60M elements is under the length cap but past the default 256 MiB budget.
         .{
-            "var a = new Array(65530); var r = 'no';" ++
-                " try { for (var i = 0; i < 10; i = i + 1) a.push(1); }" ++
-                " catch (e) { r = e.name; } r",
-            "RangeError",
+            "var a = [1]; var r = 'no'; try { a.length = 60000000; }" ++
+                " catch (e) { r = e.name; } r + ':' + String(a.length)",
+            "RangeError:1",
         },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
@@ -8621,8 +8669,10 @@ test "a megabyte JSON round-trip and a long log run need no run-arena space" {
         \\for (var r = 0; r < 2; r++) { s = JSON.stringify(a); b = JSON.parse(s); ok = ok && JSON.stringify(b) === s; }
         \\console.log(s.length > 4500000, ok, b.length, b[11999].name, b[5].s === 'q"\né', JSON.parse(JSON.stringify(b.slice(0, 50), null, 2)).length);
         \\var t = '0,'; for (var k = 0; k < 17; k++) t = t + t;
-        \\try { JSON.parse('[' + t + '0]'); console.log('no throw'); } catch (e) { console.log('long array', e instanceof RangeError); }
-    , &.{ "true true 12000 item 11999 true 50", "long array true" });
+        \\try { console.log('long array', JSON.parse('[' + t + '0]').length); } catch (e) { console.log('threw', e.name); }
+        \\var row = 'x'.repeat(10000), rows = []; for (var k = 0; k < 2000; k++) rows.push(row);
+        \\try { console.log('20 MB text', JSON.stringify(rows).length); } catch (e) { console.log('threw', e.name); }
+    , &.{ "true true 12000 item 11999 true 50", "long array 131073", "20 MB text 20006001" });
     inline for (.{ false, true }) |reg| {
         if (!reg or build_options.register_vm) {
             var e = try Engine.init(ta);
@@ -8818,11 +8868,11 @@ test "a string past the host's length bound and a JSON text past its bound are c
             );
         }
     }
-    // The defaults: 64 MiB strings, 16 MiB JSON text.
+    // The defaults: 64 MiB strings, and JSON text up to the string bound.
     var d = try Engine.init(ta);
     defer d.deinit();
     try std.testing.expectEqual(@as(usize, 64 << 20), d.heap.string_bytes_max);
-    try std.testing.expectEqual(@as(usize, 16 << 20), d.heap.json_text_bytes_max);
+    try std.testing.expectEqual(@as(usize, 64 << 20), d.heap.json_text_bytes_max);
 }
 
 test "console output is bounded per line and per run, with a marker where it was cut" {
@@ -9522,7 +9572,7 @@ test "the heap's byte budget bounds the total of many strings each under the len
         \\try { for (var i = 0; i < 40; i++) a.push(s + i); } catch (e) { err = e; }
         \\console.log(err instanceof RangeError, err && err.message, a.length > 0 && a.length < 40);
         \\a = null; var b = []; for (var j = 0; j < 3; j++) b.push(s + j); console.log(b.length);
-        \\var o = []; try { while (true) o.push({ k: o.length, t: 'y' + o.length }); } catch (e) { console.log('objects', e instanceof RangeError); }
+        \\var o = []; try { while (true) o.push({ k: o.length, t: 'y'.repeat(200) + o.length }); } catch (e) { console.log('objects', e instanceof RangeError); }
         \\o = null; console.log('after', [1, 2, 3].join('-'));
         \\var l = null, n = 0; try { while (true) { l = [l, n]; n++; } } catch (e) { console.log('literals', e instanceof RangeError, e.message); }
         \\l = null; console.log('end');
@@ -9674,13 +9724,14 @@ test "a property key past its bound, an object count past its bound and a store 
             for (want, e.console.items) |w, g| try std.testing.expectEqualStrings(w, g);
             const u = e.atom_usage();
             try std.testing.expect(u.count > 0 and u.bytes > 0);
-            // At the default budget the object count is the bound a split loop meets.
+            // At the default budget a split loop's 2.4M strings fit: the object count bound
+            // (gc_object_max, 2^24) sits past the byte budget's reach.
             var d = try Engine.init(ta);
             defer d.deinit();
             try register_std(&d);
-            const objs = "var keep = [], n = 0; try { for (var j = 0; j < 40; j++) { keep.push('a,'.repeat(60000).split(',')); n++; } } catch (e) { console.log(e instanceof RangeError, e.message, n); }";
+            const objs = "var keep = [], n = 0; try { for (var j = 0; j < 40; j++) { keep.push('a,'.repeat(60000).split(',')); n++; } } catch (e) { console.log(e instanceof RangeError, e.message); } console.log(n);";
             if (reg) try d.run_register(objs) else try d.run_script(objs);
-            try std.testing.expectEqualStrings("true Too many objects 17", d.console.items[0]);
+            try std.testing.expectEqualStrings("40", d.console.items[d.console.items.len - 1]);
         }
     }
 }

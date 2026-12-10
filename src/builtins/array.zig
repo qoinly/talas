@@ -1079,14 +1079,25 @@ fn array_live_elem(host: *Host, recv: Value, arr: *const Array, i: usize) !?Valu
     return elem;
 }
 
-fn object_array_like_len(host: *Host, src: Value) ?usize {
+// How a method meets an array-like length past limits.array_len_max: a reader that visits
+// elements lazily and may stop early (some, every, forEach) clamps there, as the spec's own loop
+// would still be running; one whose result needs every element (map, filter, reduce) throws
+// the RangeError rather than answer from a cut-short copy.
+const PastBound = enum { clamp, throw };
+
+fn object_array_like_len(host: *Host, src: Value, past: PastBound) ?usize {
     const len_f = abstract_ops.length_of_array_like(host, src) catch |e| {
         stage_coercion_throw(host, e);
         return null;
     };
     if (!(len_f >= 1)) return 0;
     const fmax: f64 = @floatFromInt(limits.array_len_max);
-    return if (len_f >= fmax) limits.array_len_max else @intFromFloat(len_f);
+    if (len_f > fmax) {
+        if (past == .clamp) return limits.array_len_max;
+        host.throw_error(.range_error, "Array length exceeds the implementation limit");
+        return null;
+    }
+    return @intFromFloat(len_f);
 }
 
 fn object_index_atom(host: *Host, i: usize) ?u32 {
@@ -1108,7 +1119,7 @@ fn object_index_value(host: *Host, recv: Value, obj: *const Object, i: usize) !?
 fn array_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (this.is(.object) and string_wrapper_bytes(host, this) == null) {
-        const len = object_array_like_len(host, this) orelse return Value.undef;
+        const len = object_array_like_len(host, this, .clamp) orelse return Value.undef;
         const callback = common.arg_at(args, 0);
         if (!require_callable(host, callback)) return Value.undef;
         const this_arg = common.arg_at(args, 1);
@@ -1152,7 +1163,7 @@ fn array_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
 }
 
 fn object_array_map(host: *Host, this: Value, args: []const Value) Value {
-    const len = object_array_like_len(host, this) orelse return Value.undef;
+    const len = object_array_like_len(host, this, .throw) orelse return Value.undef;
     const callback = common.arg_at(args, 0);
     if (!require_callable(host, callback)) return Value.undef;
     if (len == 0) return empty_array(host.heap);
@@ -1227,7 +1238,7 @@ fn array_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
 }
 
 fn object_array_filter(host: *Host, this: Value, args: []const Value) Value {
-    const len = object_array_like_len(host, this) orelse return Value.undef;
+    const len = object_array_like_len(host, this, .throw) orelse return Value.undef;
     const callback = common.arg_at(args, 0);
     if (!require_callable(host, callback)) return Value.undef;
     if (len == 0) return empty_array(host.heap);
@@ -1320,7 +1331,7 @@ fn array_filter(ctx: *anyopaque, this: Value, args: []const Value) Value {
 }
 
 fn object_array_reduce(host: *Host, this: Value, args: []const Value) Value {
-    const len = object_array_like_len(host, this) orelse return Value.undef;
+    const len = object_array_like_len(host, this, .throw) orelse return Value.undef;
     const callback = common.arg_at(args, 0);
     if (!require_callable(host, callback)) return Value.undef;
     const obj = this.as(Object);
@@ -1414,7 +1425,7 @@ fn array_reduce(ctx: *anyopaque, this: Value, args: []const Value) Value {
 fn array_some(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (this.is(.object) and string_wrapper_bytes(host, this) == null) {
-        const len = object_array_like_len(host, this) orelse return Value.undef;
+        const len = object_array_like_len(host, this, .clamp) orelse return Value.undef;
         const callback = common.arg_at(args, 0);
         if (!require_callable(host, callback)) return Value.undef;
         const this_arg = common.arg_at(args, 1);
@@ -1464,7 +1475,7 @@ fn array_some(ctx: *anyopaque, this: Value, args: []const Value) Value {
 fn array_every(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (this.is(.object) and string_wrapper_bytes(host, this) == null) {
-        const len = object_array_like_len(host, this) orelse return Value.undef;
+        const len = object_array_like_len(host, this, .clamp) orelse return Value.undef;
         const callback = common.arg_at(args, 0);
         if (!require_callable(host, callback)) return Value.undef;
         const this_arg = common.arg_at(args, 1);
@@ -1671,7 +1682,7 @@ fn array_find_last_index(ctx: *anyopaque, this: Value, args: []const Value) Valu
 // the last element; an empty array with no initial value is the spec's TypeError (staged on the
 // host throw channel). Mirrors reduce's owned-accumulator discipline.
 fn object_array_reduce_right(host: *Host, this: Value, args: []const Value) Value {
-    const len = object_array_like_len(host, this) orelse return Value.undef;
+    const len = object_array_like_len(host, this, .throw) orelse return Value.undef;
     const callback = common.arg_at(args, 0);
     if (!require_callable(host, callback)) return Value.undef;
     const obj = this.as(Object);
@@ -2382,11 +2393,13 @@ fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value)) bool {
             return false;
         };
         if (!(len_f >= 1)) return true; // <=0 clamps to 0 -> an empty result
-        const fmax: f64 = @floatFromInt(limits.array_len_max);
-        const length: usize = if (len_f >= fmax) limits.array_len_max else @intFromFloat(len_f);
+        // A snapshot materializes every index up to the length, so an absurd one (Infinity,
+        // 2^32) is cut at the snapshot bound instead of allocating far past the heap budget.
+        const snap: f64 = @floatFromInt(limits.array_like_snapshot_max);
+        const length: usize = if (len_f >= snap) limits.array_like_snapshot_max else @intFromFloat(len_f);
         var i: usize = 0;
         while (i < length) : (i += 1) {
-            assert(i < limits.array_len_max);
+            assert(i < limits.array_like_snapshot_max);
             var buf: [24]u8 = undefined;
             const key = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return false;
             const v = if (host.heap.atoms.lookup(key)) |atom|

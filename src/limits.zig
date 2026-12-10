@@ -25,8 +25,9 @@ pub const json_depth_max: u32 = 512;
 pub const string_bytes_max: usize = 64 << 20;
 
 /// The longest text JSON.stringify writes (bytes), by default: past it the call throws a
-/// RangeError. A host may change it (Engine.set_json_text_bytes_max).
-pub const json_text_bytes_max: usize = 16 << 20;
+/// RangeError. A host may change it (Engine.set_json_text_bytes_max). The string bound, since
+/// the text becomes one string (a million-row array serializes to tens of megabytes).
+pub const json_text_bytes_max: usize = string_bytes_max;
 
 /// The most bytes an engine's heap holds at once, by default: its objects, strings and their
 /// payloads, object slots, array elements and buffers count. An allocation past it is refused
@@ -61,11 +62,14 @@ pub const native_stack_fallback_bytes: usize = 384 << 10;
 /// legal source's every literal. Bounded above by the register backend's u16
 /// constant operand.
 pub const const_pool_max: u32 = 1 << 15;
-/// The RUNTIME array length cap: app-scale lists fit (64K elements = 512KB
-/// of Values per array), and exceeding it is a REAL RangeError, never a
-/// silent saturation (the subset-era 256 quietly capped growth - an
-/// app-breaking lie).
-pub const array_len_max: u32 = 1 << 16;
+/// The RUNTIME array length cap, a sanity bound past the heap budget's reach (2^26 elements is
+/// 512 MiB of Values; the budget, charged per element as an array grows, ends real growth well
+/// before it). Exceeding it is a REAL RangeError, never a silent saturation.
+pub const array_len_max: u32 = 1 << 26;
+/// The most elements an array method copies out of a non-array receiver (an array-like
+/// object) before it runs: past it the copy is cut there (an 8 MiB snapshot), so a length like
+/// Infinity or 2^32 on an object with a few keys stays cheap.
+pub const array_like_snapshot_max: u32 = 1 << 20;
 /// The PARSE-TIME array literal cap: the register backend's r_make_array
 /// carries the element count in a u16, and megabyte source literals are a
 /// pathology, not a use case.
@@ -160,9 +164,10 @@ pub const handler_stack_max: u32 = 256;
 /// sizing a buffer from script-controlled length.
 pub const base64_input_max: u32 = 1 << 24;
 
-/// Fail-fast ceiling on live GC objects. A bound on the heap, not a target; a
-/// runaway allocation loop hits this instead of exhausting memory.
-pub const gc_object_max: u32 = 1 << 20;
+/// Fail-fast ceiling on live GC objects, a sanity bound past the heap budget's reach (every
+/// cell is charged to the budget, so a runaway allocation loop meets the budget first; at
+/// 2^24 cells the smallest still exceed the default 256 MiB). Past it a new cell is a RangeError.
+pub const gc_object_max: u32 = 1 << 24;
 
 /// Fail-fast ceiling on queued microtask jobs. A runaway job-enqueuing chain
 /// hits this instead of growing the queue without bound.
@@ -216,6 +221,9 @@ pub const json_stringify_bytes_per_work: u64 = 10; // JSON.stringify output
 /// One fuel unit per instruction. A deterministic budget bounds an infinite
 /// loop without a wall clock.
 pub const instruction_budget: u64 = 10_000_000;
+/// The most a host may raise that budget to (Engine.set_instruction_budget clamps to it): about
+/// an hour of dispatch, still a bound, and the ceiling the VMs' fuel assertions hold to.
+pub const instruction_budget_max: u64 = 1 << 40;
 
 /// One fixed scratch arena, sized once at startup and reset between runs.
 pub const arena_bytes: u32 = 4 * 1024 * 1024;

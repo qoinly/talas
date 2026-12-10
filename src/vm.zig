@@ -343,7 +343,7 @@ pub const Vm = struct {
     // common per-op path stays branch-and-error-free. Spent fuel saturated at 0, so this
     // fires within one extra iteration of the budget - deterministic and finite.
     fn check_fuel(self: *const Vm) Error!void {
-        assert(self.fuel <= limits.instruction_budget); // only ever saturates downward
+        assert(self.fuel <= limits.instruction_budget_max); // only ever saturates downward
         if (self.fuel == 0) return error.FuelExhausted;
     }
 
