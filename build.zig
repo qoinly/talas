@@ -169,4 +169,22 @@ pub fn build(b: *std.Build) void {
     });
     const test262_step = b.step("test262", "Build the test262 conformance runner");
     test262_step.dependOn(&b.addInstallArtifact(test262, .{}).step);
+
+    // The request-script corpus runner (tools/corpus): runs real-world Postman-style scripts on
+    // the backend -Dregister_vm selects (tools/corpus/run.sh runs both and compares). ReleaseSafe: corpus scripts are ordinary programs, and a
+    // safety check that fires is a finding.
+    const corpus = b.addExecutable(.{
+        .name = "corpus",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/corpus/main.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "talas", .module = mod },
+                .{ .name = "build_options", .module = build_options_mod },
+            },
+        }),
+    });
+    const corpus_step = b.step("corpus", "Build the request-script corpus runner");
+    corpus_step.dependOn(&b.addInstallArtifact(corpus, .{}).step);
 }
