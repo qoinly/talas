@@ -1691,6 +1691,9 @@ pub fn for_of_close_abrupt(host: *Host, state: Value) void {
 /// IteratorClose for a throw completion: the iterator's return() runs with the native channel
 /// clear, and whatever it throws is dropped, so the throw already staged is what propagates.
 pub fn iterator_close_abrupt(host: *Host, iter: *const IteratorRecord) void {
+    // An abrupt end with nothing staged is not a throw but the run itself ending (its fuel is
+    // spent, or a real out-of-memory): no user return() runs then, and there is no error to keep.
+    if (!host.pending_set) return;
     const staged = host.take_error();
     defer {
         host.drop_pending_error();

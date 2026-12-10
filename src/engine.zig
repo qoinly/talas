@@ -9168,6 +9168,38 @@ test "an array length the budget refuses costs no memory and is thrown once; Arr
     }
 }
 
+test "a run whose fuel ends inside an iterator's next() ends as a run does, with no return() and no crash" {
+    inline for (.{ false, true }) |reg| {
+        if (!reg or build_options.register_vm) {
+            var e = try Engine.init(std.testing.allocator);
+            defer e.deinit();
+            try register_std(&e);
+            e.set_instruction_budget(300_000);
+            // An endless iterator with a return(): Array.from and a spread drain it until the
+            // fuel is spent inside next(). That is the run ending, not a throw, so nothing is
+            // staged for the iterator's close to carry: it used to assert there (a host crash).
+            const sources = [_][]const u8{
+                \\var it = { i: 0, next: function () { return { done: false, value: 'y' + (this.i++) }; }, return: function () { globalThis.closed = true; return {}; } };
+                \\it[Symbol.iterator] = function () { return it; };
+                \\try { Array.from(it); } catch (e) {}
+                ,
+                \\var it = { i: 0, next: function () { return { done: false, value: 'y' + (this.i++) }; }, return: function () { return {}; } };
+                \\it[Symbol.iterator] = function () { return it; };
+                \\try { var a = [...it]; } catch (e) {}
+                ,
+            };
+            for (sources) |src| {
+                const r = if (reg) e.run_register(src) else e.run_script(src);
+                try std.testing.expectError(error.FuelExhausted, r);
+            }
+            // The engine is whole afterwards: the next run works.
+            const after = "console.log(Array.from('ab').join());";
+            if (reg) try e.run_register(after) else try e.run_script(after);
+            try std.testing.expectEqualStrings("a,b", e.console.items[0]);
+        }
+    }
+}
+
 test "JSON.stringify's skipped toJSON lookups and reused key lists follow what user code changes mid-way" {
     const ta = std.testing.allocator;
     try expect_logged(ta,
