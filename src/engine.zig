@@ -67,7 +67,7 @@ pub const RunError = error{
     lexer.Error || parser.Error || compiler.Error || @import("vm.zig").Error || job.Error;
 
 /// The register backend's run errors. Unimplemented marks a construct neither backend runs
-/// yet (a parsed-but-uncompiled node, a generator or async METHOD call, or call_value of a
+/// (a parsed-but-uncompiled node, a generator or async method call, or call_value of a
 /// coroutine); it already rides RunError through the compilers, so this restates the bound
 /// and covers compiler_reg.Error and vm_reg.Error.
 pub const RegRunError = RunError || error{Unimplemented};
@@ -85,14 +85,13 @@ pub const Engine = struct {
     tick_fuel: u64 = limits.instruction_budget,
     // The per-run instruction budget the fuel resets to. Production keeps the
     // full limits.instruction_budget; a fuel-bound test shrinks it so proving
-    // "an unbounded loop terminates" costs seconds, not minutes - the bound's
-    // REALITY is what the test guards, not its size.
+    // "an unbounded loop terminates" costs seconds, not minutes.
     budget: u64 = limits.instruction_budget,
-    // Set once run_register ran in a STACK build (the dual-suite cross-check): its closures
+    // Set once run_register ran in a stack build (the dual-suite cross-check): its closures
     // are register code, which the stack VM's job drain must never run (run_pending_jobs).
     oracle_register_ran: bool = false,
     globals: Globals = .{},
-    // The capture buffer console.log writes to; the console GLOBAL is opt-in (see
+    // The capture buffer console.log writes to; the console global is opt-in (see
     // register_console), but the buffer lives here so the host can read the output.
     console: std.ArrayList([]const u8) = .empty,
     // The bounds on what console.log keeps per run (reset with the console).
@@ -106,9 +105,9 @@ pub const Engine = struct {
     // The host's own bounds of the stack the engine runs on (a fiber or custom stack the OS
     // cannot report): [low, high). Null: the thread's, from the OS.
     stack_bounds: ?[2]usize = null,
-    /// What went wrong in the last failed run, call or job, or null. LIFETIME: the bytes are a
+    /// What went wrong in the last failed run, call or job, or null. Lifetime: the bytes are a
     /// static string or live in the run scratch arena, which is reset only when the next run
-    /// starts (run, run_script, run_register, run_module*, call) - and that start also sets
+    /// starts (run, run_script, run_register, run_module*, call), and that start also sets
     /// this field to null first, so the field itself never dangles. A slice a host copied out
     /// of it is valid until that next start: copy the bytes to keep them longer. A job drain
     /// (run_pending_jobs, run_one_job) gives back only what each job allocated, never a failed
@@ -116,8 +115,7 @@ pub const Engine = struct {
     /// An out-of-memory message quoting the run's own error lives in the engine (err_buf) and
     /// is likewise valid until the next start.
     err_message: ?[]const u8 = null,
-    // Exact scratch bytes the last run consumed. Free telemetry: the bump arena's
-    // end offset is the precise per-run footprint.
+    // Exact scratch bytes the last run consumed (the bump arena's end offset).
     scratch_used: usize = 0,
     // Set when an allocation from the run scratch arena failed: the run (or job drain) ends
     // with error.OutOfMemory and a message instead of carrying on with natives that quietly
@@ -134,7 +132,7 @@ pub const Engine = struct {
     on_unhandled_rejection: ?*const fn (ctx: *anyopaque, reason: Value) void = null,
     unhandled_ctx: *anyopaque = undefined,
     // Host-injected wall-clock (ms since the Unix epoch) that Date.now reads. Default 0 keeps a
-    // run deterministic and sandboxed - the engine never reads the OS clock; a host opts into
+    // run deterministic and sandboxed (the engine never reads the OS clock); a host opts into
     // real time with set_time. Threaded into the Host on every run.
     time_ms: i64 = 0,
     modules: std.StringHashMapUnmanaged(*module.Record) = .empty,
@@ -153,7 +151,7 @@ pub const Engine = struct {
             .fba = std.heap.FixedBufferAllocator.init(scratch),
             .heap = gc.Heap.init(base),
         };
-        // A fresh engine builds NO host globals: every host global (console, Math, ...)
+        // A fresh engine builds no host globals: every host global (console, Math, ...)
         // is opt-in via a registrar, so the base GC heap is empty and a sandboxed host
         // exposes only what it chooses.
         assert(engine.globals.values.items.len == 0);
@@ -203,8 +201,6 @@ pub const Engine = struct {
         try self.define_global(name, Value.from_native(function));
     }
 
-    // The Host wiring shared by a top-level run and every drained microtask: the
-    // same engine state, over the given (tick) arena.
     // The run scratch arena (self.fba) behind an allocator that remembers a failed allocation
     // in scratch_exhausted. Made on demand: the Engine moves after init, so nothing may keep a
     // pointer into it between runs.
@@ -264,7 +260,7 @@ pub const Engine = struct {
         return self.scratch_error();
     }
 
-    // A run that failed after the scratch arena ran out failed BECAUSE of it (a native answered
+    // A run that failed after the scratch arena ran out failed because of it (a native answered
     // undefined, and the script tripped over that): report the exhaustion, not the symptom.
     fn scratch_or(self: *Engine, err: anytype) @TypeOf(err) {
         if (!self.scratch_exhausted) return err;
@@ -299,6 +295,8 @@ pub const Engine = struct {
     const scratch_exhausted_message = "out of memory: the run's scratch arena (" ++
         std.fmt.comptimePrint("{d}", .{limits.arena_bytes}) ++ " bytes) is exhausted";
 
+    // The Host wiring shared by a top-level run and every drained microtask: the
+    // same engine state, over the given (tick) arena.
     fn make_host(self: *Engine, arena: std.mem.Allocator) Host {
         return .{
             .globals = &self.globals,
@@ -344,7 +342,7 @@ pub const Engine = struct {
         try self.check_scratch();
     }
 
-    /// Run `source` as a one-shot SCRIPT (a file / piped stdin): a function-free script's
+    /// Run `source` as a one-shot script (a file / piped stdin): a function-free script's
     /// top-level `var`s become frame locals (faster), since nothing persists or escapes.
     pub fn run_script(self: *Engine, source: []const u8) RunError!void {
         self.run_mode(source, true) catch |err| return self.scratch_or(err);
@@ -352,17 +350,17 @@ pub const Engine = struct {
     }
 
     // Dispatch the run through the backend the build selected: the register VM under
-    // -Dregister_vm=true, the stack VM otherwise. A COMPTIME branch, so only the selected
+    // -Dregister_vm=true, the stack VM otherwise. A comptime branch, so only the selected
     // backend's compiler+VM links (the other dead-strips). Either backend can raise
-    // Unimplemented for a not-yet-supported construct (a parsed-but-uncompiled node, a
+    // Unimplemented for an unsupported construct (a parsed-but-uncompiled node, a
     // generator/async method, or a coroutine reached via call_value); it surfaces as
     // NotCallable so the public RunError-typed API stays total and backend-independent.
     fn run_mode(self: *Engine, source: []const u8, script_mode: bool) RunError!void {
         if (build_options.register_vm) {
             self.run_reg(source, script_mode) catch |err| {
                 if (err == error.Unimplemented) {
-                    // The CODE stays NotCallable (the public set is total),
-                    // but the MESSAGE says what actually happened.
+                    // The error stays NotCallable (the public set is total),
+                    // but the message says what happened.
                     self.err_message = "unsupported construct";
                     return error.NotCallable;
                 }
@@ -402,7 +400,7 @@ pub const Engine = struct {
         // VM stack and locals have unwound.
         defer gc.maybe_collect(&self.heap);
 
-        // The front end reports WHAT and (for lex/parse) WHERE: a positioned
+        // The front end reports what and (for lex/parse) where: a positioned
         // message so the REPL/CLI shows real diagnostics, not a bare error name.
         var diag: lexer.Diagnostic = .{};
         const tokens = lexer.tokenize_diag(arena, source, &diag) catch |err| {
@@ -414,13 +412,13 @@ pub const Engine = struct {
             self.err_message = positioned_error(arena, err, source, diag.pos);
             return err;
         };
-        // A program with NO functions cannot make a closure, so nothing outlives the
-        // run: compile into the fast scratch arena, no Program (the pre-fix fast path,
-        // unchanged - no durable allocation, no name copy). A program WITH a function
-        // may store a closure in a global, so its bytecode must outlive the arena
-        // reset below: compile into a durable, refcounted Program (its own arena), the
-        // closures take refs. The AST stays transient either way. A compile error has
-        // no precise source position (the AST carries none); report WHAT only.
+        // A program with no functions cannot make a closure, so nothing outlives the
+        // run: compile into the fast scratch arena, no Program (no durable allocation, no
+        // name copy). A program with a function may store a closure in a global, so its
+        // bytecode must outlive the arena reset below: compile into a durable, refcounted
+        // Program (its own arena), the closures take refs. The AST stays transient either
+        // way. A compile error has no precise source position (the AST carries none), so
+        // only what failed is reported.
         var prog: ?*bc.Program = null;
         // The run's own ref; closures made during the run took theirs. Frees the
         // program on a compile/run error or when no closure escaped.
@@ -450,7 +448,7 @@ pub const Engine = struct {
                 arena,
                 program,
                 false,
-                script_mode, // no functions -> a SCRIPT run's top-level vars become locals
+                script_mode, // no functions -> a script run's top-level vars become locals
                 &self.heap.atoms,
                 self.heap.gpa, // atoms the compile interns live with the heap's (and count)
             ) catch |err| {
@@ -477,7 +475,7 @@ pub const Engine = struct {
         defer self.tick_fuel = vm.fuel;
         vm.run() catch |err| {
             // The VM sets a specific message for a runtime error (a ReferenceError
-            // names the variable); the resource/control errors fall back to a WHAT.
+            // names the variable); the resource/control errors fall back to the error's name.
             self.err_message = vm.err_message orelse error_what(err);
             return err;
         };
@@ -489,11 +487,11 @@ pub const Engine = struct {
         self.last_completion = vm.completion;
     }
 
-    /// Run `source` through the REGISTER backend as a one-shot SCRIPT, regardless of the build
+    /// Run `source` through the register backend as a one-shot script, regardless of the build
     /// flag. The dual-suite tests use this to cross-check the register backend against the
-    /// stack oracle (run_script) in a -Dregister_vm=false build; under -Dregister_vm=true it is
-    /// the same backend run_mode already selects, so the cross-check degenerates to an
-    /// identity (harmless). The completion lands in self.last_completion, like the stack path.
+    /// stack VM (run_script) in a -Dregister_vm=false build; under -Dregister_vm=true it is
+    /// the same backend run_mode already selects, so the cross-check compares a backend with
+    /// itself. The completion lands in self.last_completion, like the stack path.
     pub fn run_register(self: *Engine, source: []const u8) RegRunError!void {
         self.oracle_register_ran = !build_options.register_vm;
         self.run_reg(source, true) catch |err| return self.scratch_or(err);
@@ -531,9 +529,9 @@ pub const Engine = struct {
             self.err_message = positioned_error(arena, err, source, diag.pos);
             return err;
         };
-        // Mirror run_mode's function-free SCRIPT path exactly. A program with NO functions
+        // Mirror run_mode's function-free script path exactly. A program with no functions
         // makes no closure, so nothing outlives the run: compile into the scratch arena (no
-        // Program, names borrowed), top-level vars as frame locals. A program WITH a function
+        // Program, names borrowed), top-level vars as frame locals. A program with a function
         // may store a closure in a global, so its bytecode must outlive the arena reset:
         // compile into a durable, refcounted Program (its own arena, owned names), top-level
         // vars as globals; the closures take refs. Property-key atoms are interned
@@ -601,7 +599,7 @@ pub const Engine = struct {
         };
         // Take the run's completion (the register VM moved it out, so this ref is owned),
         // dropping the prior one. drop_window already released the rest of the window, so
-        // a numeric run returns the heap to its baseline (the leak oracle).
+        // a numeric run returns the heap to its baseline.
         gc.drop(&self.heap, self.last_completion);
         self.last_completion = result;
     }
@@ -693,7 +691,7 @@ pub const Engine = struct {
     ) RegRunError!*module.Record {
         var pass: u32 = 0;
         link: while (true) : (pass += 1) {
-            // Link burns no fuel, so a hook returning CHANGING sources for
+            // Link burns no fuel, so a hook returning changing sources for
             // one key would restart forever without this bound.
             if (pass >= 2) {
                 self.err_message = "the resolver returned changing sources for a module";
@@ -835,7 +833,7 @@ pub const Engine = struct {
                 };
             }
         }
-        // Adoption is the LAST fallible-free step: from here the record's
+        // Adoption is the last step and cannot fail: from here the record's
         // single owner is the registry (invalidate_all releases it once).
         gop.value_ptr.* = rec;
         return rec;
@@ -1043,7 +1041,7 @@ pub const Engine = struct {
         }
     }
 
-    /// A SNAPSHOT of the dep's exports at first touch (post-evaluation),
+    /// A snapshot of the dep's exports at first touch (post-evaluation),
     /// data properties in sorted name order.
     fn namespace_object(self: *Engine, dep: *module.Record) RegRunError!Value {
         if (!dep.namespace.is(.undef)) return dep.namespace;
@@ -1153,22 +1151,22 @@ pub const Engine = struct {
     }
 
     /// Live user GC objects (excludes internal shape cells). After a run of an acyclic
-    /// script it returns to the baseline - whatever host globals a registrar installed,
-    /// or nothing for a bare engine (init builds none) - the no-leak invariant. Leaked
+    /// script it returns to the baseline (whatever host globals a registrar installed,
+    /// or nothing for a bare engine): the no-leak invariant. Leaked
     /// shapes are caught separately by the heap's shape_count assert at deinit.
     pub fn gc_object_count(self: *const Engine) u32 {
         return self.heap.user_live_count();
     }
 
     /// The GC-heap high-water mark in bytes (cells plus owned string payloads).
-    /// The deterministic memory signal for the bench: a value moved from the
+    /// A deterministic memory signal: a value moved from the
     /// per-run arena onto the GC heap shows here even when arena bytes stay flat.
     pub fn gc_heap_peak(self: *const Engine) u64 {
         return self.heap.bytes_allocated_peak;
     }
 
-    /// Instructions the current tick consumed - the deterministic fuel cost, the
-    /// headline of the REPL `.cost` meter. The budget resets each run and is
+    /// Instructions the current tick consumed: the deterministic fuel cost the
+    /// REPL `.cost` meter shows. The budget resets each run and is
     /// decremented per instruction, so this is the budget minus what remains.
     pub fn fuel_used(self: *const Engine) u64 {
         assert(self.budget > 0); // a zero budget could never have started a run
@@ -1177,7 +1175,7 @@ pub const Engine = struct {
     }
 
     /// The last successful run's top-level completion value, for a host to render
-    /// (the REPL's echo). Borrowed - the engine owns it; the caller must not drop
+    /// (the REPL's echo). Borrowed: the engine owns it; the caller must not drop
     /// it, and must read it before the next run() replaces it.
     pub fn completion(self: *const Engine) Value {
         return self.last_completion;
@@ -1203,15 +1201,15 @@ pub const Engine = struct {
         return self.jobs.has_pending();
     }
 
-    /// Invoke a stored JS function Value with `args` outside a run - the
-    /// host-side event-dispatch primitive. `args` are BORROWED (the VM dups
-    /// what it keeps); the returned Value is OWNED by the caller. A call is
+    /// Invoke a stored JS function Value with `args` outside a run: the
+    /// host-side event-dispatch primitive. `args` are borrowed (the VM dups
+    /// what it keeps); the returned Value is owned by the caller. A call is
     /// a tick of its own: fresh fuel budget, fresh tick arena, fresh console
     /// and err_message; last_completion is untouched. Safe only between runs
     /// at a drained point (the PendingJobs check enforces the observable
-    /// half; from INSIDE a native, use the host's own re-entry instead).
+    /// half; from inside a native, use the host's own re-entry instead).
     /// Generator and async callees are NotCallable. At most call_args_max
-    /// arguments (the engine-wide call bound) - more is a REAL error, and
+    /// arguments (the engine-wide call bound); more is an error, and
     /// err_message is meaningful only when a call returns an error.
     pub fn call(self: *Engine, callee: Value, args: []const Value) RunError!Value {
         if (self.jobs.has_pending() or self.jobs.unhandled.items.len > 0)
@@ -1284,15 +1282,15 @@ pub const Engine = struct {
         return r;
     }
 
-    /// Release a Value the caller OWNS - one returned by call or
+    /// Release a Value the caller owns: one returned by call or
     /// module_export. A no-op for immediates.
     pub fn release(self: *Engine, v: Value) void {
         gc.drop(&self.heap, v);
     }
 
-    /// One export of an EVALUATED module record, or null when the module or
+    /// One export of an evaluated module record, or null when the module or
     /// the name is unknown (a half-linked record reads as unknown). The
-    /// returned Value is OWNED by the caller; each fetch re-reads the live
+    /// returned Value is owned by the caller; each fetch re-reads the live
     /// binding's cell.
     pub fn module_export(self: *Engine, module_key: []const u8, name: []const u8) ?Value {
         const rec = self.modules.get(module_key) orelse return null;
@@ -1303,30 +1301,29 @@ pub const Engine = struct {
     }
 
     /// Drop every cached module record so the next run_module relinks the
-    /// whole graph from the resolver - the lever a reloading host pulls when
-    /// a dependency changed but the entry did not (an unchanged entry
-    /// short-circuits and would otherwise re-read nothing). Records release
-    /// only their own refs, so Values a host still holds - module_export
-    /// functions, globals set through define_global - stay live. Safe
-    /// between runs at a drained point; never from inside a run or a native
-    /// (a documented precondition - void, no error channel).
+    /// whole graph from the resolver, for a reloading host when a dependency
+    /// changed but the entry did not (an unchanged entry short-circuits and
+    /// would otherwise re-read nothing). Records release only their own refs,
+    /// so Values a host still holds (module_export functions, globals set
+    /// through define_global) stay live. Safe between runs at a drained point;
+    /// never from inside a run or a native (there is no error channel).
     pub fn invalidate_modules(self: *Engine) void {
         self.invalidate_all();
     }
 
-    /// A fresh heap String owning a copy of `bytes`, OWNED by the caller
+    /// A fresh heap String owning a copy of `bytes`, owned by the caller
     /// (release it); the source may be freed after.
     pub fn make_string(self: *Engine, bytes: []const u8) gc.Error!Value {
         return Value.ref(try value.new_string(&self.heap, bytes));
     }
 
-    /// A fresh empty object, OWNED by the caller.
+    /// A fresh empty object, owned by the caller.
     pub fn make_object(self: *Engine) gc.Error!Value {
         return Value.ref(try value.new_object(&self.heap));
     }
 
-    /// A fresh array holding a dup of each element of `vals` (BORROWED in),
-    /// OWNED by the caller. More than array_len_max elements is a REAL error.
+    /// A fresh array holding a dup of each element of `vals` (borrowed in),
+    /// owned by the caller. More than array_len_max elements is an error.
     pub fn make_array(self: *Engine, vals: []const Value) RunError!Value {
         if (vals.len > limits.array_len_max) {
             self.err_message = error_what(error.TooManyElements);
@@ -1345,9 +1342,9 @@ pub const Engine = struct {
         });
     }
 
-    /// One own property of `obj` by name, BORROWED (the slot's ref - read or
+    /// One own property of `obj` by name, borrowed (the slot's ref: read or
     /// hold it before the property is overwritten). Null when `obj` is not an
-    /// object, or when the name is absent OR undefined-valued (the two are
+    /// object, or when the name is absent or undefined-valued (the two are
     /// indistinguishable). Never mints an atom.
     pub fn get_property(self: *Engine, obj: Value, name: []const u8) ?Value {
         if (!obj.is(.object)) return null;
@@ -1355,7 +1352,7 @@ pub const Engine = struct {
         return if (v.is(.undef)) null else v;
     }
 
-    /// Set `obj[name] = v`. `v` is OWNED in and TRANSFERS on success; on error
+    /// Set `obj[name] = v`. `v` is owned in and transfers on success; on error
     /// the caller still owns it. A non-object is a TypeError. The name interns,
     /// so atom_count_max (TooManyAtoms) is the real bound.
     pub fn set_property(self: *Engine, obj: Value, name: []const u8, v: Value) RunError!void {
@@ -1377,7 +1374,7 @@ pub const Engine = struct {
         const job_mark = self.fba.end_index;
         defer self.trim_scratch(job_mark);
         self.err_message = null;
-        // A refusal mark (or the budget's grace) from an earlier job or run is no longer news.
+        // A refusal mark (or the budget's grace) from an earlier job or run is stale here.
         self.heap.clear_refusals();
         if (j.coro) |c| return self.run_await_job(c, j.argument, j.is_rejection);
         if (j.combinator) |cb| {
@@ -1420,8 +1417,8 @@ pub const Engine = struct {
         defer host.drop_pending_error();
         // The reaction handler (a closure or native) runs on the build's backend through the
         // host's callback re-entry. A handler that throws rejects the promise its `then` made;
-        // only an engine fault ends the run. A COMPTIME branch, so only the selected VM links.
-        // The outcome settles the job's promise INSIDE each arm: resolving with a thenable reads
+        // only an engine fault ends the run. A comptime branch, so only the selected VM links.
+        // The outcome settles the job's promise inside each arm: resolving with a thenable reads
         // its `then`, which may re-enter the VM, so the VM must still be live.
         if (build_options.register_vm) {
             var vr = vm_reg.VmReg{
@@ -1463,7 +1460,7 @@ pub const Engine = struct {
         }
     }
 
-    // A job's handler answered `outcome` (OWNED, consumed): resolve the promise its `then` made
+    // A job's handler answered `outcome` (owned, consumed): resolve the promise its `then` made
     // with it. A thenable's `then` settles its promise through the pair, so its answer is
     // ignored, as is a finalizer's (result == null). The host's VM must still be live.
     fn settle_job(host: *Host, j: job.Job, outcome: Value) RunError!void {
@@ -1484,7 +1481,7 @@ pub const Engine = struct {
 
     // Resumes an async coroutine when an awaited promise fulfills, settling its
     // result promise once it completes; if the awaited promise rejected, rejects
-    // the result promise and abandons the coroutine (no try/catch in this subset).
+    // the result promise and abandons the coroutine.
     fn run_await_job(
         self: *Engine,
         coro: *value.Coroutine,
@@ -1502,8 +1499,8 @@ pub const Engine = struct {
         // The coroutine resumes on the build's backend: the register VM under -Dregister_vm=true
         // (every coroutine the register backend created carries reg_code), the stack VM
         // otherwise. The promise/job machinery driving the resume is backend-agnostic; only the
-        // frame save/restore differs. A COMPTIME if/else, so only the selected VM's resume code
-        // links - the unused backend dead-strips out of the drain loop.
+        // frame save/restore differs. A comptime if/else, so only the selected VM's resume code
+        // links; the unused backend dead-strips out of the drain loop.
         if (build_options.register_vm) {
             var vr = vm_reg.VmReg{
                 .heap = &self.heap,
@@ -1567,7 +1564,7 @@ pub const Engine = struct {
         }
     }
 
-    // A resumed async body stopped with `outcome` (its value OWNED, consumed): when it completed,
+    // A resumed async body stopped with `outcome` (its value owned, consumed): when it completed,
     // resolve its result promise with the value. The host's VM must still be live (a thenable's
     // `then` is read through it).
     fn settle_await(host: *Host, coro: *value.Coroutine, outcome: anytype) RunError!void {
@@ -1694,7 +1691,7 @@ pub const Engine = struct {
         assert(!self.jobs.has_pending() and self.jobs.unhandled.items.len == 0);
     }
 
-    /// Drains the microtask queue to completion - ECMAScript runs microtasks to
+    /// Drains the microtask queue to completion; ECMAScript runs microtasks to
     /// empty after each macrotask. Bounded against an unbounded then-chain.
     pub fn run_pending_jobs(self: *Engine) RunError!void {
         // In a stack build the job drain runs on the stack VM: jobs a run_register (the
@@ -1780,7 +1777,7 @@ pub const Engine = struct {
     }
 };
 
-// A plain-English WHAT for an error, so the REPL/CLI shows a real message instead
+// A plain-English description of an error, so the REPL/CLI shows a real message instead
 // of a bare name. The front-end errors get friendly text; runtime/control errors
 // either carry their own VM message (a ReferenceError) or fall back to the name.
 fn error_what(e: RunError) []const u8 {
@@ -1838,7 +1835,7 @@ fn error_what(e: RunError) []const u8 {
     };
 }
 
-// A plain-English WHAT for a register-backend error: the register-only Unimplemented
+// A plain-English description of a register-backend error: the register-only Unimplemented
 // plus everything error_what already covers.
 fn error_what_reg(e: RegRunError) []const u8 {
     return switch (e) {
@@ -1847,8 +1844,8 @@ fn error_what_reg(e: RegRunError) []const u8 {
     };
 }
 
-// "WHAT at line L, column C" in the tick arena, for a lex/parse error with a
-// source position; falls back to the bare WHAT if formatting fails (OOM).
+// "<description> at line L, column C" in the tick arena, for a lex/parse error with a
+// source position; falls back to the bare description if formatting fails (OOM).
 fn positioned_error(
     arena: std.mem.Allocator,
     e: RunError,
@@ -1893,7 +1890,7 @@ fn native_sum(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(total);
 }
 
-// A native that THROWS via the host channel: it stages a TypeError, then returns undefined. The
+// A native that throws via the host channel: it stages a TypeError, then returns undefined. The
 // VM drains the channel after the call and re-raises it as a catchable exception, so a try/catch
 // around throwTypeError() sees a real TypeError. Demonstrates the native throw channel.
 fn native_throw_type_error(ctx: *anyopaque, _: Value, args: []const Value) Value {
@@ -1906,7 +1903,7 @@ fn native_throw_type_error(ctx: *anyopaque, _: Value, args: []const Value) Value
 fn native_apply(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 2) return Value.undef;
-    // Re-enter the build's backend through call_value (a COMPTIME branch, so only the selected
+    // Re-enter the build's backend through call_value (a comptime branch, so only the selected
     // VM links): the register VM under -Dregister_vm=true, the stack VM otherwise.
     if (build_options.register_vm) {
         return host.vm_reg.?.call_value(args[0], args[1..2]) catch Value.undef;
@@ -1942,8 +1939,8 @@ fn native_deref(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return target;
 }
 
-// A fresh promise already resolved with the first argument. The script surface
-// for testing Promises until a Promise global with methods lands.
+// A fresh promise already resolved with the first argument: a test-only script
+// surface for promises that does not need the Promise global.
 fn native_promise_resolve(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const p = value.new_promise(host.heap) catch return Value.undef;
@@ -1955,7 +1952,7 @@ fn native_promise_resolve(ctx: *anyopaque, _: Value, args: []const Value) Value 
     return Value.ref(p);
 }
 
-// A fresh promise that never settles - for exercising suspended-forever async.
+// A fresh promise that never settles, for exercising suspended-forever async.
 fn native_pending(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = args;
     const host: *Host = @ptrCast(@alignCast(ctx));
@@ -2100,7 +2097,7 @@ fn native_registry_register(ctx: *anyopaque, _: Value, args: []const Value) Valu
 }
 
 // next(gen, sendValue): resumes a generator coroutine and returns a fresh
-// { value, done } object - the script surface for iterating a generator.
+// { value, done } object: the script surface for iterating a generator.
 fn native_next(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or !args[0].is(.coroutine)) return Value.undef;
@@ -2108,7 +2105,7 @@ fn native_next(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const coro = args[0].as(value.Coroutine);
     const send: Value = if (args.len > 1) args[1] else Value.undef;
     gc.dup(send); // resume_coroutine consumes the sent value
-    // Resume on the build's backend (a COMPTIME branch, so only the selected VM links): the
+    // Resume on the build's backend (a comptime branch, so only the selected VM links): the
     // register VM under -Dregister_vm=true, the stack VM otherwise. The outcome structs are
     // distinct per-backend types, so each builds its result object on its own branch.
     if (build_options.register_vm) {
@@ -2236,7 +2233,7 @@ test "engine: while, for, if/else, comparison, &&, !" {
 test "engine: script-mode top-level locals are observationally identical to REPL globals" {
     const ta = std.testing.allocator;
     // A function-free script: run_script compiles top-level `var`s as frame locals; run
-    // keeps them globals. The optimization must be INVISIBLE - identical output.
+    // keeps them globals. The optimization must not be observable: identical output.
     const src = "var x=5; var y=x+1; var s=0; for(var i=0;i<4;i=i+1){s=s+y;} console.log(s);";
     var g = try Engine.init(ta);
     defer g.deinit();
@@ -2249,7 +2246,7 @@ test "engine: script-mode top-level locals are observationally identical to REPL
     try std.testing.expectEqual(@as(usize, 1), g.console.items.len);
     try std.testing.expectEqualStrings("24", g.console.items[0]);
     try std.testing.expectEqualStrings(g.console.items[0], l.console.items[0]);
-    // A script ENDING in a declaration: the re-loaded completion value must match too
+    // A script ending in a declaration: the re-loaded completion value must match too
     // (emit_completion must load the binding the same way it was stored).
     var gc2 = try Engine.init(ta);
     defer gc2.deinit();
@@ -2328,7 +2325,7 @@ test "engine: assignment as a value keeps its result (discard optimization is sa
     var engine = try Engine.init(ta);
     defer engine.deinit();
     try register_console(&engine);
-    // A statement assignment stores without the value-form dup; but an assignment USED as
+    // A statement assignment stores without the value-form dup; but an assignment used as
     // a value (chained, or inside a larger expression) must still leave its result.
     try engine.run(
         \\var x = 0; var y = 0; x = y = 7;
@@ -2344,8 +2341,8 @@ test "engine: an unbounded loop hits the instruction budget" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
-    engine.budget = 200_000; // the bound fires in milliseconds, same REAL check
-    // The fuel bound moved off the per-op path onto the loop back-edge (the jump op);
+    engine.budget = 200_000; // the bound fires in milliseconds, same check
+    // The fuel bound is charged on the loop back-edge (the jump op), not per op;
     // an infinite loop must still terminate with FuelExhausted, not hang.
     const loop = "var i = 0; while (i < 1) { i = i; }";
     try std.testing.expectError(error.FuelExhausted, engine.run(loop));
@@ -2419,8 +2416,8 @@ test "engine: a transient heap value returns to baseline; a top-level var persis
     // Baseline is the one registered console object.
     try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
 
-    // A transient expression with NO top-level var binding the heap value
-    // unwinds to the baseline at run end - the array is freed by refcount.
+    // A transient expression with no top-level var binding the heap value
+    // unwinds to the baseline at run end: the array is freed by refcount.
     try engine.run("console.log([1, 2, 3].length);");
     try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
 
@@ -2430,7 +2427,7 @@ test "engine: a transient heap value returns to baseline; a top-level var persis
     try engine.run("console.log(arrayLen([1, 2, 3]));");
     try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
 
-    // A top-level `var` is a GLOBAL - the array it holds PERSISTS past the
+    // A top-level `var` is a global: the array it holds persists past the
     // run (count grows to 2: console + the array) and accumulates across runs.
     try engine.run("var a = [1, 2, 3]; console.log(a.length);");
     try std.testing.expectEqual(@as(u32, 2), engine.gc_object_count());
@@ -2439,13 +2436,13 @@ test "engine: a transient heap value returns to baseline; a top-level var persis
     try engine.run("var b = [4, 5]; console.log(b.length);");
     try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
 
-    // Reassigning a global to a non-heap value frees the array it held -
+    // Reassigning a global to a non-heap value frees the array it held:
     // assignment to a global emits store_global, which drops the old value.
     try engine.run("a = 0;");
     try std.testing.expectEqual(@as(u32, 2), engine.gc_object_count());
 
-    // The persisted globals are freed at engine.deinit() - the defer above
-    // asserts the heap empties, the real no-leak guarantee.
+    // The persisted globals are freed at engine.deinit(); the defer above
+    // asserts the heap empties.
 }
 
 test "engine: a top-level var persists across run() calls in one engine" {
@@ -2454,10 +2451,10 @@ test "engine: a top-level var persists across run() calls in one engine" {
     defer engine.deinit();
     try register_console(&engine);
     // A top-level `var` compiles to store_global, so it lives in the engine's
-    // globals map and survives into the next run - the REPL-line semantics.
+    // globals map and survives into the next run (the REPL-line semantics).
     try engine.run("var a = 1;");
     try std.testing.expectEqual(@as(usize, 0), engine.console.items.len);
-    // A SECOND run, sharing the same engine, reads the global set by the first.
+    // A second run, sharing the same engine, reads the global set by the first.
     try engine.run("console.log(a);");
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
     try std.testing.expectEqualStrings("1", engine.console.items[0]);
@@ -2473,8 +2470,8 @@ test "engine: a closure persists across runs and dispatches valid bytecode" {
     defer engine.deinit();
     // A closure stored as a global outlives the run that compiled it: its proto's
     // chunk lives in a refcounted Program, not the per-run scratch arena the next run
-    // resets. Before the fix, f's bytecode was clobbered by g's compile and f(g(10))
-    // returned 40 (g(20)) instead of 21 (f(20)). The per-line runs force the reset
+    // resets. If it did not, g's compile would clobber f's bytecode and f(g(10)) would
+    // return 40 (g(20)) instead of 21 (f(20)). The per-line runs force the reset
     // between define and call (a single buffered run would not).
     try engine.run("var f = (x) => x + 1;");
     try engine.run("var g = (n) => n * 2;");
@@ -2484,7 +2481,7 @@ test "engine: a closure persists across runs and dispatches valid bytecode" {
     try engine.run("var h = (a) => f(g(a));");
     try engine.run("h(5);");
     try std.testing.expectEqual(@as(f64, 11), engine.completion().as_number());
-    // The programs (and their arenas) free at deinit when the global closures drop -
+    // The programs (and their arenas) free at deinit when the global closures drop;
     // the testing allocator asserts no leak.
 }
 
@@ -2494,9 +2491,8 @@ test "engine: a heap string in a global or array survives the arena reset" {
     defer engine.deinit();
     try register_console(&engine);
     // A string is a refcounted heap value, so one stored in a global (or inside a
-    // persisted array) outlives the per-run scratch arena that produced it. Before
-    // strings became GC objects the next run's arena reset dangled the borrowed
-    // bytes - a use-after-free that read back as garbage.
+    // persisted array) outlives the per-run scratch arena that produced it; bytes
+    // borrowed from the arena would dangle after the next run's reset.
     try engine.run(
         \\var s = "hello_world";
     );
@@ -2523,11 +2519,11 @@ test "engine: a heap string in a global or array survives the arena reset" {
     try std.testing.expectEqualStrings("hello_world", engine.console.items[0]);
     try std.testing.expectEqualStrings("keepme", engine.console.items[1]);
     try std.testing.expectEqualStrings("abcdkeepme", engine.console.items[2]);
-    // Live user objects: console, the array a, c, junk = 4. The string LITERALS s and
+    // Live user objects: console, the array a, c, junk = 4. The string literals s and
     // a[0] ("hello_world", "keepme") are interned in the engine-durable pool, so they
     // are excluded from the user count (like shapes); c and junk are concatenation
     // results (fresh, not literals), so they count. Everything frees at engine.deinit()
-    // (the defer's live_count == 0 assert is the un-gameable no-leak guard).
+    // (the defer's live_count == 0 assert catches a leak).
     try std.testing.expectEqual(@as(u32, 4), engine.gc_object_count());
 }
 
@@ -2587,7 +2583,7 @@ test "engine: const rejects reassignment; let and var allow it" {
     try engine.run("const c = 10; c;");
     try std.testing.expectEqual(@as(f64, 10), engine.completion().as_number());
     // Reassigning a const declared in the same run is a compile error (the run
-    // mutates nothing - it never reaches the VM). A local const is rejected too.
+    // mutates nothing: it never reaches the VM). A local const is rejected too.
     try std.testing.expectError(error.AssignToConst, engine.run("const k = 1; k = 2;"));
     const local = "var f = async function() { const j = 1; j = 2; }; f();";
     try std.testing.expectError(error.AssignToConst, engine.run(local));
@@ -2668,7 +2664,7 @@ test "engine: object literals, property read, and property write" {
     defer engine.deinit();
     try register_console(&engine);
     // Two transient object literals: read a property from each, then they are
-    // unreachable and freed - the heap returns to the console baseline (shapes excluded).
+    // unreachable and freed: the heap returns to the console baseline (shapes excluded).
     try engine.run("({a: 1, b: 2}).a + ({a: 1, b: 2}).b;");
     try std.testing.expectEqual(@as(f64, 3), engine.completion().as_number());
     try std.testing.expectEqual(@as(u32, 1), engine.gc_object_count());
@@ -2694,7 +2690,7 @@ test "engine: the property inline cache warms, hits, and re-resolves across shap
     // A monomorphic read site in a loop: warms once, then hits.
     try engine.run("var o = {a: 5}; var s = 0; for (var i = 0; i < 4; i = i + 1) s = s + o.a; s;");
     try std.testing.expectEqual(@as(f64, 20), engine.completion().as_number());
-    // One get_prop site seeing TWO layouts must re-resolve, never false-hit: in {v} the
+    // One get_prop site seeing two layouts must re-resolve, never false-hit: in {v} the
     // key v is slot 0, in {w, v} it is slot 1. A stale slot would return w's value.
     try engine.run("var f = (x) => x.v; var a = {v: 1}; var b = {w: 0, v: 2}; f(a) + f(b) + f(a);");
     try std.testing.expectEqual(@as(f64, 4), engine.completion().as_number());
@@ -2821,7 +2817,7 @@ test "engine: bind_completion exposes the last value as a global, skipping undef
     try engine.bind_completion();
     try engine.run("_;");
     try std.testing.expectEqualStrings("keep", engine.completion().as(value.String).bytes);
-    // An undefined completion does NOT rebind `_`; it keeps its last value.
+    // An undefined completion does not rebind `_`; it keeps its last value.
     try engine.run("var u;");
     try engine.bind_completion();
     try engine.run("_;");
@@ -2909,7 +2905,7 @@ test "engine: bitwise and shift operators match both backends" {
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
 }
 
-test "engine: errors carry a positioned WHAT message, not a bare name" {
+test "engine: errors carry a positioned message, not a bare name" {
     const ta = std.testing.allocator;
     var engine = try Engine.init(ta);
     defer engine.deinit();
@@ -2918,7 +2914,7 @@ test "engine: errors carry a positioned WHAT message, not a bare name" {
             return msg != null and std.mem.indexOf(u8, msg.?, needle) != null;
         }
     }.f;
-    // A parse error: WHAT (unexpected token) + WHERE (the `)` is at column 5).
+    // A parse error: what (unexpected token) and where (the `)` is at column 5).
     try std.testing.expectError(error.UnexpectedToken, engine.run("1 + )"));
     try std.testing.expect(has(engine.err_message, "unexpected token"));
     try std.testing.expect(has(engine.err_message, "line 1, column 5"));
@@ -3136,8 +3132,8 @@ test "engine: deep expression chains hit the nesting cap, not native recursion" 
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(ta);
 
-    // 300 nested yields exceed parse_depth_max (128) at PARSE time, before the
-    // compiler's yield-outside-generator check - so the parser, not the compiler,
+    // 300 nested yields exceed parse_depth_max (128) at parse time, before the
+    // compiler's yield-outside-generator check, so the parser, not the compiler,
     // must reject it (the parser's recursion is the unbounded one).
     try buf.appendSlice(ta, "var x = ");
     var i: u32 = 0;
@@ -3153,8 +3149,8 @@ test "engine: deep expression chains hit the nesting cap, not native recursion" 
     try buf.appendSlice(ta, "1;");
     try std.testing.expectError(error.NestingTooDeep, engine.run(buf.items));
 
-    // Nested class heritage recurses OUTSIDE the expression grammar (the class
-    // tail re-enters it); it must carry the same cap - unbounded, it overflows
+    // Nested class heritage recurses outside the expression grammar (the class
+    // tail re-enters it); it must carry the same cap: unbounded, it overflows
     // the native stack instead of erroring.
     buf.clearRetainingCapacity();
     try buf.appendSlice(ta, "var z = ");
@@ -3314,7 +3310,7 @@ pub fn register_console(engine: *Engine) !void {
     try console_b.register_console(&engine.globals, &engine.heap);
 }
 
-/// Installs an intrinsic prototype for a kind into heap.kind_proto, which OWNS the one
+/// Installs an intrinsic prototype for a kind into heap.kind_proto, which owns the one
 /// ref (dropped at deinit). get_prop on a value of that kind resolves inherited methods
 /// through it. Opt-in: a host that omits a registrar leaves the slot null, so `x.foo`
 /// is a clean undefined / TypeError and the unregistered methods are DCE'd.
@@ -3335,25 +3331,25 @@ pub fn register_prototypes(engine: *Engine) !void {
     try register_string_proto(engine);
 }
 
-/// Registers the `String` global - a plain coercion function (String(x) -> a primitive
-/// string), like every host global: opt-in, dead-stripped when unused.
+/// Registers the `String` global (String(x) coerces to a primitive string, new String(x)
+/// builds a wrapper), like every host global: opt-in, dead-stripped when unused.
 pub fn register_string(engine: *Engine) !void {
     try string_b.register_string(&engine.globals, &engine.heap);
 }
 
-/// Registers the `JSON` namespace global (JSON.stringify / JSON.parse) - a native namespace
+/// Registers the `JSON` namespace global (JSON.stringify / JSON.parse), a native namespace
 /// object like Math: opt-in, so a host pays for it only when it asks.
 pub fn register_json(engine: *Engine) !void {
     try json_b.register_json(&engine.globals, &engine.heap);
 }
 
 /// Registers the `Object` constructor global (keys/values/entries/assign/create/...). Its
-/// `.prototype` IS the intrinsic Object.prototype, building it first if a host omitted it.
+/// `.prototype` is the intrinsic Object.prototype, building it first if a host omitted it.
 pub fn register_object(engine: *Engine) !void {
     try object_b.register_object(&engine.globals, &engine.heap);
 }
 
-/// Registers the `Array` constructor global (the isArray static). Its `.prototype` IS the
+/// Registers the `Array` constructor global (the isArray static). Its `.prototype` is the
 /// intrinsic Array.prototype, building it first if a host omitted it.
 pub fn register_array(engine: *Engine) !void {
     try array_b.register_array(&engine.globals, &engine.heap);
@@ -3366,7 +3362,7 @@ pub fn register_number(engine: *Engine) !void {
 }
 
 /// Registers the `Reflect` global (a namespace object: get/set/has/ownKeys/getPrototypeOf/
-/// setPrototypeOf/defineProperty - a reflective layer over the object model).
+/// setPrototypeOf/defineProperty, a reflective layer over the object model).
 pub fn register_reflect(engine: *Engine) !void {
     try reflect_b.register_reflect(&engine.globals, &engine.heap);
 }
@@ -3465,10 +3461,9 @@ pub fn register_arraybuffer(engine: *Engine) !void {
     try arraybuffer_b.register_arraybuffer(&engine.globals, &engine.heap);
 }
 
-/// The standard bundle, in registration order. Adding a built-in to the default set is now a
-/// SINGLE list entry here (no separate edit to register_std), which removes the recurring
-/// merge conflict in the function body. `register_std` iterates this list. Order matters: the
-/// intrinsic prototypes are installed before the constructors that adopt them.
+/// The standard bundle, in registration order; `register_std` iterates this list, so adding a
+/// built-in to the default set is one entry here. Order matters: the intrinsic prototypes are
+/// installed before the constructors that adopt them.
 const std_registrars = .{
     register_console,
     register_math,
@@ -3537,7 +3532,7 @@ test "engine: promiseAll rejects on the first rejection" {
     try std.testing.expectEqualStrings("boom", engine.console.items[0]);
     // The top-level var `r` (the combinator's result promise) persists as a global, and
     // promiseCatch's result is the run's completion: with console that is 3. The
-    // rejection reason "boom" is a string LITERAL, interned in the durable pool, so it is
+    // rejection reason "boom" is a string literal, interned in the durable pool, so it is
     // excluded from the user count (it still frees at deinit).
     try std.testing.expectEqual(@as(u32, 3), engine.gc_object_count());
 }
@@ -3677,7 +3672,7 @@ test "host loop: the engine queues microtasks but the host drives the drain" {
     );
     try std.testing.expect(engine.has_pending_jobs());
     try std.testing.expectEqual(@as(usize, 0), engine.console.items.len);
-    // The host drives the drain - the contract a C embedder follows via
+    // The host drives the drain: the contract a C embedder follows via
     // talas_has_pending + talas_run_pending.
     while (engine.has_pending_jobs()) try engine.run_one_job();
     try std.testing.expectEqual(@as(usize, 1), engine.console.items.len);
@@ -3686,8 +3681,7 @@ test "host loop: the engine queues microtasks but the host drives the drain" {
 
 // An unreachable async cycle is reclaimed only by the collector; refcounting
 // alone cannot. These exercise the promise/coroutine/combinator collector arms
-// mid-run via engine.collect(). (Property assignment is not in the subset, so the
-// cycles close through closure self-capture.)
+// mid-run via engine.collect(). The cycles close through closure capture.
 fn setup_async_engine(engine: *Engine) !void {
     try engine.define_native("pending", &native_pending);
     try register_promise_natives(engine);
@@ -3701,7 +3695,7 @@ test "collect frees an unreachable promise-reaction closure cycle" {
     // p -> reaction -> on_fulfilled closure -> captures p. Pending keeps it parked.
     // A top-level var is a global (reachable, never garbage), so the cycle is
     // formed inside an arrow IIFE: the inner closure `(v) => p` captures `p`, the
-    // OUTER arrow's local - a genuine cross-function capture. Nothing top-level
+    // outer arrow's local (a genuine cross-function capture). Nothing top-level
     // names the promise, so after the IIFE returns the p <-> closure cycle is
     // unreachable, and only the collector can reclaim it.
     // The trailing `0` is the run's completion value, so the IIFE's result is
@@ -3853,7 +3847,7 @@ fn expect_same_completion(oracle: Value, reg: Value) !void {
 
 // Run `src` on the stack oracle and the register backend with the std bundle, asserting the
 // completion is the number `want` and the two backends agree. Function-bearing scripts keep
-// closures in globals, so the leak oracle is the deinit assert (it drops the globals, releases
+// closures in globals, so the leak check is the deinit assert (it drops the globals, releases
 // their programs, and reclaims any clo<->prototype cycle).
 pub fn expect_fn_num(ta: std.mem.Allocator, src: []const u8, want: f64) !void {
     var oracle = try Engine.init(ta);
@@ -3878,10 +3872,10 @@ pub fn expect_fn_num(ta: std.mem.Allocator, src: []const u8, want: f64) !void {
 
 test "register backend: destructuring matches the stack oracle and is leak-clean" {
     const ta = std.testing.allocator;
-    // DESTRUCTURING battery: array/object patterns in declarations, an assignment target, and
-    // function parameters - holes, defaults, rest, rename, nesting. Each script runs the stack
-    // oracle (run_script) AND the register backend (run_register); the completions must be
-    // byte-identical, via expect_fn_num. The source is evaluated ONCE (a call counter) and a
+    // Destructuring: array/object patterns in declarations, an assignment target, and
+    // function parameters (holes, defaults, rest, rename, nesting). Each script runs the stack
+    // oracle (run_script) and the register backend (run_register); the completions must be
+    // identical, via expect_fn_num. The source is evaluated once (a call counter) and a
     // null source is a caught TypeError.
     const Case = struct { src: []const u8, want: f64 };
     const cases = [_]Case{
@@ -3915,7 +3909,7 @@ test "register backend: destructuring matches the stack oracle and is leak-clean
         },
     };
     for (cases) |c| try expect_fn_num(ta, c.src, c.want);
-    // Steady-state leak oracle for the heap-allocating cases (rest array / object): a second
+    // Steady-state leak check for the heap-allocating cases (rest array / object): a second
     // register run returns to the same live-object count.
     const leak_cases = [_][]const u8{
         "var [a,...r]=[1,2,3]; r.length",
@@ -3936,11 +3930,11 @@ test "register backend: destructuring matches the stack oracle and is leak-clean
 
 test "register backend: accessor properties match the stack oracle and are leak-clean" {
     const ta = std.testing.allocator;
-    // ACCESSOR battery: Object.defineProperty get/set, getOwnPropertyDescriptor, the get/set
+    // Accessors: Object.defineProperty get/set, getOwnPropertyDescriptor, the get/set
     // dispatch (own and inherited), a getter that reads `this`, a throwing getter caught, the
     // value-vs-accessor mutual-exclusion TypeError, and a data property left untouched. Each
-    // script runs the stack oracle (run_script) AND the register backend (run_register); the
-    // completions must be byte-identical, via expect_fn_num.
+    // script runs the stack oracle (run_script) and the register backend (run_register); the
+    // completions must be identical, via expect_fn_num.
     const Case = struct { src: []const u8, want: f64 };
     const cases = [_]Case{
         // A getter read invokes the getter and yields its result.
@@ -3960,14 +3954,14 @@ test "register backend: accessor properties match the stack oracle and are leak-
         // A getter that reads `this` (the receiver's data property).
         .{ .src = "var o={backing:9}; Object.defineProperty(o,\"x\"," ++
             "{get:function(){return this.backing;}}); o.x", .want = 9 },
-        // An accessor INHERITED from a prototype: defineProperty on the proto, read via an
+        // An accessor inherited from a prototype: defineProperty on the proto, read via an
         // instance, with `this` bound to the instance.
         .{ .src = "var p={}; Object.defineProperty(p,\"x\",{get:function(){return this.v;}});" ++
             " var o=Object.create(p); o.v=11; o.x", .want = 11 },
-        // An inherited SETTER: assigning an inherited accessor invokes its setter with this=o.
+        // An inherited setter: assigning an inherited accessor invokes its setter with this=o.
         .{ .src = "var p={}; var log=0; Object.defineProperty(p,\"x\"," ++
             "{set:function(v){log=v;}}); var o=Object.create(p); o.x=8; log", .want = 8 },
-        // A getter that THROWS propagates and is caught by try/catch.
+        // A getter that throws propagates and is caught by try/catch.
         .{ .src = "var o={}; Object.defineProperty(o,\"x\",{get:function(){throw 5;}});" ++
             " var r=0; try{r=o.x;}catch(e){r=e;} r", .want = 5 },
         // A setter-less accessor: a write is a sloppy no-op; the getter still governs the read.
@@ -3976,16 +3970,16 @@ test "register backend: accessor properties match the stack oracle and are leak-
         // A data property is unchanged: value/writable, no getter call.
         .{ .src = "var o={}; Object.defineProperty(o,\"x\",{value:3,writable:true});" ++
             " o.x=o.x+1; o.x", .want = 4 },
-        // defineProperty with BOTH value AND get is a TypeError, caught.
+        // defineProperty with both value and get is a TypeError, caught.
         .{ .src = "var o={}; var r=0; try{Object.defineProperty(o,\"x\"," ++
             "{value:1,get:function(){}});}catch(e){r=(e instanceof TypeError)?1:0;} r", .want = 1 },
-        // Redefining an accessor MERGES: a second descriptor adds a setter, keeping the getter.
+        // Redefining an accessor merges: a second descriptor adds a setter, keeping the getter.
         .{ .src = "var o={}; var b=1; Object.defineProperty(o,\"v\"," ++
             "{get:function(){return b;},configurable:true});" ++
             " Object.defineProperty(o,\"v\",{set:function(x){b=x;}}); o.v=6; o.v", .want = 6 },
     };
     for (cases) |c| try expect_fn_num(ta, c.src, c.want);
-    // Steady-state leak oracle, including an accessor CYCLE: the getter closure captures the very
+    // Steady-state leak check, including an accessor cycle: the getter closure captures the very
     // object whose property it is (o -> accessor -> getter closure -> o), reclaimable only by the
     // cycle collector. A second register run returns to the same live-object count.
     const leak_cases = [_][]const u8{
@@ -4012,29 +4006,29 @@ test "register backend: accessor properties match the stack oracle and are leak-
 
 test "register backend: mutable closure captures match the stack oracle and are leak-clean" {
     const ta = std.testing.allocator;
-    // MUTABLE-CAPTURE battery: a closure that REASSIGNS a captured outer-function local boxes
+    // Mutable captures: a closure that reassigns a captured outer-function local boxes
     // the binding into a shared heap cell, so the declaring frame and every closure see one
-    // mutable variable. Each script runs the stack oracle (run_script) AND the register backend
-    // (run_register); the completions must be byte-identical, via expect_fn_num.
+    // mutable variable. Each script runs the stack oracle (run_script) and the register backend
+    // (run_register); the completions must be identical, via expect_fn_num.
     const Case = struct { src: []const u8, want: f64 };
     const counter = "function mk(){var c=0; return function(){c=c+1; return c;};}";
     const self_cycle = "function mk(){var self; self=function(){return self;}; return self;}";
     const cases = [_]Case{
         // The canonical counter: f()+f()+f() -> 1+2+3 = 6 (one shared mutable binding).
         .{ .src = counter ++ " var f=mk(); f()+f()+f()", .want = 6 },
-        // A captured-and-assigned PARAM is boxed at frame entry.
+        // A captured-and-assigned param is boxed at frame entry.
         .{
             .src = "function mk(c){return function(){c=c+1; return c;};}" ++
                 " var f=mk(10); f()+f()",
             .want = 23,
         },
-        // A getter closure and a setter closure SHARE the same binding.
+        // A getter closure and a setter closure share the same binding.
         .{
             .src = "function mk(){var c=0; var g=function(){return c;};" ++
                 " var s=function(v){c=v;}; s(5); return g();} mk()",
             .want = 5,
         },
-        // A counter factory: each mk() call mints a FRESH cell (independent counters).
+        // A counter factory: each mk() call mints a fresh cell (independent counters).
         .{ .src = counter ++ " var a=mk(); var b=mk(); a()+a()+b()", .want = 4 },
         // An outer read sees a closure's write through the shared cell.
         .{
@@ -4042,14 +4036,14 @@ test "register backend: mutable closure captures match the stack oracle and are 
                 " g(); g(); return c;} f()",
             .want = 21,
         },
-        // The classic loop: each iteration's closure captures the SAME `var i` binding, so all
+        // The classic loop: each iteration's closure captures the same `var i` binding, so all
         // read the final value (var semantics: one binding, not per-iteration).
         .{
             .src = "function mk(){var s=0; var fns=[]; for(var i=0;i<3;i=i+1)" ++
                 "{fns.push(function(){return i;});} s=fns[0]()+fns[1]()+fns[2](); return s;} mk()",
             .want = 9,
         },
-        // A captured-but-NEVER-assigned local stays a by-value snapshot (the fast path).
+        // A captured-but-never-assigned local stays a by-value snapshot (the fast path).
         .{ .src = "function mk(){var c=7; return function(){return c;};} mk()()", .want = 7 },
         // Postfix ++ on a captured binding: 0,1,2 -> 3.
         .{
@@ -4057,7 +4051,7 @@ test "register backend: mutable closure captures match the stack oracle and are 
                 " var f=mk(); f()+f()+f()",
             .want = 3,
         },
-        // NESTED-NESTED (3 levels): a grandchild closure mutates a grandparent's local through a
+        // Three levels: a grandchild closure mutates a grandparent's local through a
         // transitive cell capture.
         .{
             .src = "function a(){var x=0; return function(){" ++
@@ -4070,13 +4064,13 @@ test "register backend: mutable closure captures match the stack oracle and are 
                 " return function(){c=c+1; return c+k;};} var f=mk(); f()+f()",
             .want = 203,
         },
-        // A cell CYCLE: the boxed `self` cell holds the closure that captures it. Refcounting
-        // alone cannot free it; the cycle collector reclaims it at deinit (the leak oracle).
+        // A cell cycle: the boxed `self` cell holds the closure that captures it. Refcounting
+        // alone cannot free it; the cycle collector reclaims it at deinit.
         .{ .src = self_cycle ++ " var f=mk(); (f()===f)?1:0", .want = 1 },
     };
     for (cases) |c| try expect_fn_num(ta, c.src, c.want);
-    // Steady-state leak oracle: a second register run of a closure-bearing script returns to the
-    // same live-object count (the cell refs balance - frame + closures own them, pop_frame and
+    // Steady-state leak check: a second register run of a closure-bearing script returns to the
+    // same live-object count (the cell refs balance: frame + closures own them, pop_frame and
     // the closure drop release them, and any cycle is collected at a run boundary).
     const leak_cases = [_][]const u8{
         counter ++ " var f=mk(); f()+f()+f()",
@@ -4098,10 +4092,10 @@ test "register backend: mutable closure captures match the stack oracle and are 
 
 test "register backend: numeric scripts match the stack oracle" {
     const ta = std.testing.allocator;
-    // A battery of FUNCTION-FREE NUMERIC scripts: arithmetic + precedence, var/assign,
+    // Function-free numeric scripts: arithmetic + precedence, var/assign,
     // while/for/if, ternary, &&/|| short-circuit, comparisons, ++/--, nested loops, unary
-    // neg/not, IEEE div/mod. Each runs through the stack oracle (run_script) AND the
-    // register backend (run_register); the completions must be byte-identical.
+    // neg/not, IEEE div/mod. Each runs through the stack oracle (run_script) and the
+    // register backend (run_register); the completions must be identical.
     const scripts = [_][]const u8{
         "1 + 2 * 3", // precedence -> 7
         "(1 + 2) * 3", // -> 9
@@ -4115,7 +4109,7 @@ test "register backend: numeric scripts match the stack oracle" {
         "var x = 0; var y = 0; x = y = 7; x", // chained assign -> 7
         // Aliasing-guard cases: a borrowed left operand whose slot the right side writes
         // must be pre-copied (may_write_local inserts an r_mov), so the result reads the
-        // OLD value - exactly as the oracle evaluates left-then-right.
+        // old value, as the oracle evaluates left-then-right.
         "var a = 0; a + (a = 5)", // old a (0) + 5 -> 5
         "var a = 0; (a = 5) + a", // 5 + updated a (5) -> 10
         "var a = 2; a + (a = 7)", // old a (2) + 7 -> 9
@@ -4155,7 +4149,7 @@ test "register backend: numeric scripts match the stack oracle" {
             std.debug.print("register/oracle mismatch on script: {s}\n", .{src});
             return err;
         };
-        // Leak oracle: a numeric register run creates no GC object, so the heap is clean.
+        // A numeric register run creates no GC object, so the heap is clean.
         try std.testing.expectEqual(@as(u32, 0), reg.gc_object_count());
     }
 }
@@ -4213,9 +4207,9 @@ test "register backend: abstract equality, relational coercion, and typeof are b
 
 test "register backend: comma, in, delete, void, exponent, continue, do-while are byte-identical" {
     const ta = std.testing.allocator;
-    // The CORE operator/statement batch. Each script runs on the stack oracle (run_script) and
-    // the register backend (run_register); the completions must be byte-identical, and a second
-    // register run returns to the same live-object count (the leak oracle). register_std supplies
+    // The core operator/statement batch. Each script runs on the stack oracle (run_script) and
+    // the register backend (run_register); the completions must be identical, and a second
+    // register run returns to the same live-object count. register_std supplies
     // the intrinsic Object.prototype so an inherited `in` ("toString") resolves on both backends.
     const Case = struct { src: []const u8, num: ?f64 = null, b: ?bool = null, undef: bool = false };
     const cases = [_]Case{
@@ -4254,7 +4248,7 @@ test "register backend: comma, in, delete, void, exponent, continue, do-while ar
         .{ .src = "var i = 0; do { i++; } while (false); i", .num = 1 }, // body runs once
         .{ .src = "var n = 0; do { n++; if (n == 2) break; } while (n < 9); n", .num = 2 },
         .{ .src = "var s=0;var i=0;do{i++;if(i==2)continue;s+=i;}while(i<4);s", .num = 8 },
-        // continue inside a switch targets the enclosing LOOP (a switch is not a continue
+        // continue inside a switch targets the enclosing loop (a switch is not a continue
         // target), while break inside the switch targets the switch.
         .{
             .src = "var s=0;for(var i=0;i<4;i++){switch(i){case 1:continue;default:s+=i;}}s",
@@ -4277,7 +4271,7 @@ test "register backend: comma, in, delete, void, exponent, continue, do-while ar
         if (c.num) |w| try std.testing.expectEqual(w, oracle.completion().as_number());
         if (c.b) |w| try std.testing.expectEqual(w, oracle.completion().as_bool());
         if (c.undef) try std.testing.expect(oracle.completion().is(.undef));
-        // Steady-state leak oracle: a second run returns to the same live-object count.
+        // Steady-state leak check: a second run returns to the same live-object count.
         const after_first = reg.gc_object_count();
         try reg.run_register(c.src);
         try std.testing.expectEqual(after_first, reg.gc_object_count());
@@ -4289,7 +4283,7 @@ test "register backend: continue outside a loop errors identically on both backe
     // A `continue` with no enclosing loop is a compile-time IllegalContinue on both backends; a
     // `continue` in a switch that has no enclosing loop is illegal too (a switch is not a continue
     // target). A loop-enclosed switch-continue is legal (it targets the loop) and is exercised
-    // in the byte-identical battery above.
+    // in the battery above.
     const bad = [_][]const u8{
         "continue;",
         "switch (1) { case 1: continue; }",
@@ -4309,12 +4303,12 @@ test "register backend: continue outside a loop errors identically on both backe
 
 test "register backend: function declarations and expressions match the stack oracle" {
     const ta = std.testing.allocator;
-    // PLAIN `function` forms (declarations + expressions): hoisting (callable before the
+    // Plain `function` forms (declarations + expressions): hoisting (callable before the
     // textual line), self-recursing named expressions (via load_self), nested and block-
     // scoped declarations, and a declaration interacting with a same-name var. Each runs the
-    // stack oracle (run_script) AND the register backend (run_register); the completion values
+    // stack oracle (run_script) and the register backend (run_register); the completion values
     // must match. A function-bearing run takes the durable Program path, so closures persist as
-    // globals - each engine's deinit asserts the heap emptied (the leak gate).
+    // globals; each engine's deinit asserts the heap emptied.
     const scripts = [_][]const u8{
         "var r = f(); function f(){ return 7; } r", // hoisted decl called before its line -> 7
         "function add(a, b){ return a + b; } add(3, 4)", // a simple declaration -> 7
@@ -4340,7 +4334,7 @@ test "register backend: function declarations and expressions match the stack or
         // top-level mutual recursion: both names are globals, resolved at call time -> true
         "function ev(n){ return n == 0 ? true : od(n-1); }" ++
             " function od(n){ return n == 0 ? false : ev(n-1); } ev(6)",
-        // a FORWARD reference to a nested sibling resolves PAST the not-yet-built local to the
+        // a forward reference to a nested sibling resolves past the not-yet-built local to the
         // global of that name (the oracle's sequential hoist order, mirrored by the register
         // backend's invisible-until-built slot) -> the global `log` (1), not the inner one (2)
         "function log(){ return 1; }" ++
@@ -4364,7 +4358,7 @@ test "register backend: function declarations and expressions match the stack or
 test "register backend: the Object builtin matches the stack oracle and leaks nothing" {
     const ta = std.testing.allocator;
     // The Object reflection methods are backend-agnostic natives, so the stack oracle
-    // (run_script) and the register backend (run_register) must produce byte-identical
+    // (run_script) and the register backend (run_register) must produce identical
     // completions. Each completion is reduced to a string/number/boolean (JSON.stringify
     // for the array/object results) so expect_same_completion can compare it.
     const scripts = [_][]const u8{
@@ -4378,7 +4372,7 @@ test "register backend: the Object builtin matches the stack oracle and leaks no
         "Object.prototype.constructor===Object", // -> true
         "JSON.stringify(Object.keys({}))", // -> []
         "JSON.stringify(Object.getOwnPropertyNames({x:1,y:2}))", // -> ["x","y"]
-        // an inherited prop is excluded - keys returns only OWN keys (-> ["own"])
+        // an inherited prop is excluded: keys returns only own keys (-> ["own"])
         "var b={i:1}; var c=Object.create(b); c.own=2; JSON.stringify(Object.keys(c))",
         "Object.setPrototypeOf({k:1}, {m:2}).k", // re-prototype keeps own slots -> 1
         "Object.is(0/0, 0/0)", // SameValue: NaN equals NaN -> true
@@ -4393,7 +4387,7 @@ test "register backend: the Object builtin matches the stack oracle and leaks no
         "var o={}; Object.defineProperties(o,{x:{value:5},y:{value:6}}); o.x+o.y",
         // getOwnPropertyDescriptors maps each own key to its data descriptor -> 1
         "Object.getOwnPropertyDescriptors({a:1}).a.value",
-        // its descriptor flags are hard-coded true (attributes unmodelled) -> true
+        // a literal key is writable -> true
         "Object.getOwnPropertyDescriptors({a:1}).a.writable",
         "JSON.stringify(Object.getOwnPropertyDescriptors({}))", // -> {}
         "Object.hasOwn({a:1},\"a\")", // own key -> true
@@ -4401,9 +4395,9 @@ test "register backend: the Object builtin matches the stack oracle and leaks no
         // a fresh object is extensible; preventExtensions flips the bit
         "Object.isExtensible({})", // -> true
         "var o={}; Object.preventExtensions(o); Object.isExtensible(o)", // -> false
-        // adding a NEW key to a non-extensible object is silently rejected -> "undefined"
+        // adding a new key to a non-extensible object is silently rejected -> "undefined"
         "var o={}; Object.preventExtensions(o); o.x=5; typeof o.x",
-        // a pre-existing key still UPDATES on a non-extensible object -> 9
+        // a pre-existing key still updates on a non-extensible object -> 9
         "var o={a:1}; Object.preventExtensions(o); o.a=9; o.a",
         // preventExtensions returns the object (so the chained read works) -> 7
         "var o={k:7}; Object.preventExtensions(o).k",
@@ -4422,9 +4416,8 @@ test "register backend: the Object builtin matches the stack oracle and leaks no
             std.debug.print("register/oracle mismatch on script: {s}\n", .{src});
             return err;
         };
-        // Steady-state leak oracle: the run's transients are freed, so a second run
-        // returns to the same live-object count - no per-run leak. (deinit's own assert
-        // catches a teardown leak.)
+        // Steady-state leak check: the run's transients are freed, so a second run
+        // returns to the same live-object count (deinit's own assert catches a teardown leak).
         const after_first = reg.gc_object_count();
         try reg.run_register(src);
         try std.testing.expectEqual(after_first, reg.gc_object_count());
@@ -4433,14 +4426,14 @@ test "register backend: the Object builtin matches the stack oracle and leaks no
 
 test "register backend: the Array builtin matches the stack oracle and leaks nothing" {
     const ta = std.testing.allocator;
-    // The Array methods include the CALLBACK iterators (map/filter/forEach/reduce/some/every),
-    // which re-enter the VM through host.call_value. Byte-identity is therefore NOT by
+    // The Array methods include the callback iterators (map/filter/forEach/reduce/some/every),
+    // which re-enter the VM through host.call_value. Identity is therefore not by
     // construction: both backends must drive the callback closure identically. Each completion
     // is reduced to a string/number/boolean (JSON.stringify for the array results) so
     // expect_same_completion can compare it; each script is also run twice on the register
     // backend to assert no per-run leak (the throwing-callback case must release its partial
     // result array on both runs).
-    // A single-parameter arrow is written with parenthesized params - (x)=>... - since the
+    // A single-parameter arrow is written with parenthesized params, (x)=>..., since the
     // subset's parser does not accept the bare-identifier arrow head.
     const scripts = [_][]const u8{
         "JSON.stringify([1,2,3].map((x)=>x*2))", // -> [2,4,6]
@@ -4461,10 +4454,10 @@ test "register backend: the Array builtin matches the stack oracle and leaks not
         "[1,2,3].every((x)=>x>0)", // -> true
         "[1,2,3].find((x)=>x>1)", // -> 2
         "[1,2,3].findIndex((x)=>x>1)", // -> 1
-        // A callback that THROWS: map releases the partial result array and the thrown value
-        // reaches the script's catch - identical on both backends, leak-clean.
+        // A callback that throws: map releases the partial result array and the thrown value
+        // reaches the script's catch, identically on both backends, leak-clean.
         "var r=0; try { [1,2,3].map((x)=>{throw 7;}); } catch (e) { r=e; } r", // -> 7
-        // A callback that FREES the found/kept element's last array slot mid-iteration:
+        // A callback that frees the found/kept element's last array slot mid-iteration:
         // find/filter own a ref across the callback, so the returned element survives the
         // drop instead of dangling (the use-after-free guard).
         "[{tag:1}].find((x,i,a)=>{a.pop();return true;}).tag", // -> 1 (element outlives a.pop())
@@ -4473,9 +4466,9 @@ test "register backend: the Array builtin matches the stack oracle and leaks not
         "JSON.stringify([3,1,2].sort())", // default ToString-ascending sort -> [1,2,3]
         "JSON.stringify([3,1,2].sort((a,b)=>b-a))", // a descending comparator -> [3,2,1]
         "JSON.stringify([10,9,1,100].sort())", // ToString order, not numeric -> [1,10,100,9]
-        // a STABLE sort keeps equal keys in original order: pair.id ties stay 1,2,3 -> [1,2,3]
+        // a stable sort keeps equal keys in original order: pair.id ties stay 1,2,3 -> [1,2,3]
         "JSON.stringify([{k:1,id:1},{k:1,id:2},{k:1,id:3}].sort((a,b)=>a.k-b.k).map((o)=>o.id))",
-        // a comparator that FREES an array element mid-sort: the snapshot owns each element, so
+        // a comparator that frees an array element mid-sort: the snapshot owns each element, so
         // reading a popped element's field does not dangle, and the result has the original
         // length -> 3 (the UAF/leak guard, identical on both backends).
         "var a=[{v:3},{v:1},{v:2}]; a.sort((x,y)=>{a.pop();return x.v-y.v;}); a.length",
@@ -4516,7 +4509,7 @@ test "register backend: the Symbol builtin matches the stack oracle and leaks no
     // The Symbol surface is a callable host object (Symbol(d) dispatches to a reserved native
     // handler) plus the global registry and the well-known symbol values. typeof, ===,
     // String() coercion, toString(), the registry round-trip, and well-known identity must be
-    // byte-identical on the stack oracle (run_script) and the register backend (run_register).
+    // identical on the stack oracle (run_script) and the register backend (run_register).
     // Each completion reduces to a string/boolean expect_same_completion can compare.
     const scripts = [_][]const u8{
         "typeof Symbol(\"x\")", // -> "symbol"
@@ -4546,7 +4539,7 @@ test "register backend: the Symbol builtin matches the stack oracle and leaks no
             std.debug.print("register/oracle mismatch on script: {s}\n", .{src});
             return err;
         };
-        // Steady-state leak oracle: a second run returns to the same live-object count (the
+        // Steady-state leak check: a second run returns to the same live-object count (the
         // registry symbol is durable and excluded from the user count, so it does not drift).
         const after_first = reg.gc_object_count();
         try reg.run_register(src);
@@ -4557,7 +4550,7 @@ test "register backend: the Symbol builtin matches the stack oracle and leaks no
 test "register backend: new Symbol() is rejected identically on both backends" {
     const ta = std.testing.allocator;
     // Symbol is not a constructor: the callable Symbol object is not a closure, so the VM's
-    // new path rejects it with NotCallable - the same clean error on both backends.
+    // new path rejects it with NotCallable, the same error on both backends.
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
     try register_std(&oracle);
@@ -4570,7 +4563,7 @@ test "register backend: new Symbol() is rejected identically on both backends" {
 
 test "register backend: nested forward sibling references resolve through hoist-shared cells" {
     const ta = std.testing.allocator;
-    // A nested function declaration's FORWARD sibling reference binds the sibling's
+    // A nested function declaration's forward sibling reference binds the sibling's
     // hoist-shared entry cell, so the call is late-bound: by call time the sibling's hoist
     // wrote its closure through that cell (the spec's hoisting), identically on both backends.
     try expect_fn_num(ta, "function run(){ function a(){ return b(); }" ++
@@ -4592,10 +4585,10 @@ test "a hoisted declaration captures the enclosing function's locals" {
     // A later assignment is observed through the same cell.
     try expect_fn_num(ta, "function run(){ var x = 5; function f(){ return x; } x = 6;" ++
         " return f(); } run()", 6);
-    // Calling BEFORE the initializer line sees the spec's hoisted undefined (0 via typeof probe).
+    // Calling before the initializer line sees the spec's hoisted undefined (0 via typeof probe).
     try expect_fn_num(ta, "function run(){ var r = f(); var x = 5; function f(){ return x; }" ++
         " return r === undefined ? 1 : 0; } run()", 1);
-    // A loop-body var shares ONE binding with the declaration (var scoping, not per-iteration).
+    // A loop-body var shares one binding with the declaration (var scoping, not per-iteration).
     try expect_fn_num(ta, "function run(){ var i = 0; while (i < 3) { var x = i; i = i + 1; }" ++
         " function f(){ return x; } return f(); } run()", 2);
     // The expression path is untouched: a function expression still captures by statement order.
@@ -4610,7 +4603,7 @@ test "a hoisted declaration captures the enclosing function's locals" {
         " return st; } return help(); } return mk(); } run()", 9);
     // A hoisted declaration referencing a catch-binding name binds the entry cell; the catch
     // entry re-cells the thrown value for its own body, so the declaration keeps observing the
-    // entry cell (undefined here) - the documented subset looseness, identical on both backends.
+    // entry cell (undefined here), a known looseness, identical on both backends.
     try expect_fn_num(ta, "function run(){ function f(){ return typeof e; } try { throw 1; }" ++
         " catch (e) { } return f() === 'undefined' ? 1 : 0; } run()", 1);
 }
@@ -4654,8 +4647,8 @@ test "register backend: top-level script var hoisting matches the oracle" {
         try reg.run_register(src);
         try expect_same_completion(oracle.completion(), reg.completion());
     }
-    // `typeof x` on an unresolvable identifier does NOT throw - typeof of an unresolvable
-    // reference is "undefined" - so it diverges from a bare forward reference, on both backends.
+    // `typeof x` on an unresolvable identifier does not throw (typeof of an unresolvable
+    // reference is "undefined"), so it diverges from a bare forward reference, on both backends.
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
     try oracle.run_script("typeof undeclaredX;");
@@ -4668,8 +4661,8 @@ test "register backend: top-level script var hoisting matches the oracle" {
 
 test "register backend: var x = x resolves x to the outer/global (declare-after-compile)" {
     const ta = std.testing.allocator;
-    // `var x = x` compiles the initializer while the new x is still INVISIBLE, so the RHS x
-    // resolves to an outer/global x - the oracle's declare-after-compile order, NOT a self-read
+    // `var x = x` compiles the initializer while the new x is still invisible, so the RHS x
+    // resolves to an outer/global x (the oracle's declare-after-compile order), not a self-read
     // of the binding being declared. With a global x set first, both backends read it.
     {
         const src = "x = 9; var x = x; x";
@@ -4682,7 +4675,7 @@ test "register backend: var x = x resolves x to the outer/global (declare-after-
         try std.testing.expectEqual(@as(f64, 9), reg.completion().as_number());
         try expect_same_completion(oracle.completion(), reg.completion());
     }
-    // With NO outer x, the RHS reads the hoisted script binding's initial undefined.
+    // With no outer x, the RHS reads the hoisted script binding's initial undefined.
     {
         var oracle = try Engine.init(ta);
         defer oracle.deinit();
@@ -4698,10 +4691,10 @@ test "register backend: var x = x resolves x to the outer/global (declare-after-
 test "register backend: an object built in a loop body keeps its shape (no cache thrash)" {
     const ta = std.testing.allocator;
     // The create-in-a-loop shape: a `var o = {a, b}` rebuilt each iteration, with the loop
-    // cond and update around it. The register backend pre-reserves o's slot ABOVE the temp
+    // cond and update around it. The register backend pre-reserves o's slot above the temp
     // floor, so the cond's compare temp and the update's scratch never land on o and drop its
-    // live object before the body rebuilds it (the shape-transition-cache thrash the perf fix
-    // removes). Output and heap cleanliness must still match the oracle. Covers nested loops, a
+    // live object before the body rebuilds it (which would thrash the shape-transition cache).
+    // Output and heap cleanliness must still match the oracle. Covers nested loops, a
     // var declared in an if, and a var declared inside the loop body.
     const scripts = [_][]const u8{
         "var s = 0; for (var i = 0; i < 50; i = i + 1)" ++
@@ -4722,7 +4715,7 @@ test "register backend: the for-update aliasing case (r_add i,i,1) counts correc
     var reg = try Engine.init(ta);
     defer reg.deinit();
     // `i = i + 1` in the for-update compiles to `r_add i, i, <1>` (dst aliases source a).
-    // R3 (read both operands before the dst drop) makes it correct.
+    // Reading both operands before the dst drop makes it correct.
     try reg.run_register("for (var i = 0; i < 5; i = i + 1) { } i");
     try std.testing.expectEqual(@as(f64, 5), reg.completion().as_number());
     try std.testing.expectEqual(@as(u32, 0), reg.gc_object_count());
@@ -4732,7 +4725,7 @@ test "register backend: fuel parity bounds an unbounded loop" {
     const ta = std.testing.allocator;
     var reg = try Engine.init(ta);
     defer reg.deinit();
-    reg.budget = 200_000; // the bound fires in milliseconds, same REAL check
+    reg.budget = 200_000; // the bound fires in milliseconds, same check
     // Determinism: fuel is spent one-per-op and checked at the back-edge, exactly as the
     // stack VM, so an infinite loop terminates with FuelExhausted rather than hanging.
     const loop = "var i = 0; while (i < 1) { i = i; }";
@@ -4744,12 +4737,12 @@ test "register backend: switch and break match the stack oracle" {
     // switch lowers to existing ops (dup/eq/jump_if_false/jump/pop on the stack; r_eq/r_jump on
     // registers), so the two backends must agree bit-for-bit. Covers per-case break,
     // fall-through accumulation (no break), default-only, break-exits-early, an empty switch, a
-    // `var` declared in a case (the register prescan edge - the slot must be pre-reserved or
+    // `var` declared in a case (the register prescan edge: the slot must be pre-reserved or
     // find_local_any panics), a switch over strings, a default clause in the middle reached by
     // no match then falling through, a nested switch each with its own break, and a switch as a
-    // function body returning per case. Each runs the stack oracle (run_script) AND the register
+    // function body returning per case. Each runs the stack oracle (run_script) and the register
     // backend (run_register); the completion and the residual heap must match, and each deinit
-    // asserts the heap emptied (the leak gate).
+    // asserts the heap emptied.
     const scripts = [_][]const u8{
         "var r=0; switch(2){ case 1: r=10; break; case 2: r=20; break; } r", // -> 20
         "var r=0; switch(2){ case 1: r=r+1; case 2: r=r+2; case 3: r=r+3; } r", // fall-through -> 5
@@ -4816,7 +4809,7 @@ fn std_setup(engine: *Engine) anyerror!void {
 }
 
 // Run `src` on both backends with `setup`, asserting the string completion equals `want` on
-// each and that the residual heaps match. String()/JSON are the SAME native on both backends,
+// each and that the residual heaps match. String()/JSON are the same native on both backends,
 // so this proves both the native's correctness (vs `want`) and that the two call paths
 // (the native-call arm, arg borrow/drop) leak nothing.
 fn expect_completion_string(
@@ -4904,7 +4897,7 @@ fn reg_async_setup(engine: *Engine) anyerror!void {
 
 // Run `src` through the stack oracle (run_script) and the register backend, draining the
 // microtask queue on each, then assert the captured console output is line-for-line
-// identical. Each engine's deinit asserts the heap emptied (the leak / no-double-free gate),
+// identical. Each engine's deinit asserts the heap emptied (no leak, no double free),
 // so a coroutine save/restore that leaked the saved window or double-freed a ref trips it.
 fn expect_register_drain_matches(
     ta: std.mem.Allocator,
@@ -4912,7 +4905,7 @@ fn expect_register_drain_matches(
     src: []const u8,
 ) !void {
     // The register coroutine drive (native_next) and async resume (the job drain) route to
-    // the active backend through a COMPTIME branch on build_options.register_vm. Under the
+    // the active backend through a comptime branch on build_options.register_vm. Under the
     // stack default those routes select the stack VM, which cannot resume a register
     // coroutine, so this register-backend drain cross-check runs only under -Dregister_vm=true
     // (where the whole suite already executes on the register backend and covers these paths).
@@ -4941,7 +4934,7 @@ fn expect_register_drain_matches(
 
 test "register backend: generators (sequence, state, sent values) match the oracle" {
     const ta = std.testing.allocator;
-    // A generator CALL builds a coroutine; next() resumes it (the register split save/restore
+    // A generator call builds a coroutine; next() resumes it (the register split save/restore
     // rebuilds the window each resume). Each script logs the iteration the same on both
     // backends; the deinit leak assert proves the saved window frees with no double-drop.
     const scripts = [_][]const u8{
@@ -5008,7 +5001,7 @@ test "bare yield returns undefined on both backends" {
 
 test "register backend: async/await resumes through the microtask drain match the oracle" {
     const ta = std.testing.allocator;
-    // An async CALL builds a coroutine + a result promise and drives it to the first await;
+    // An async call builds a coroutine + a result promise and drives it to the first await;
     // an await reaction resumes it through the job queue when the awaited promise settles.
     // run_pending_jobs drains both backends; the console must match line-for-line.
     const scripts = [_][]const u8{
@@ -5045,10 +5038,10 @@ test "register backend: async/await resumes through the microtask drain match th
 }
 
 // Run `src` through the stack oracle (run_script) and the register backend, assert the
-// completions are byte-identical, then verify the register run leaks nothing: a top-level
+// completions are identical, then verify the register run leaks nothing: a top-level
 // var is a frame local (freed at unwind), so the only heap value still live is the
 // completion. Replacing it with a number (a second run) drops it, and with no host global
-// registered the heap must return to 0 - the leak / no-double-free gate.
+// registered the heap must return to 0.
 fn expect_register_matches(ta: std.mem.Allocator, src: []const u8) !void {
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
@@ -5066,7 +5059,7 @@ fn expect_register_matches(ta: std.mem.Allocator, src: []const u8) !void {
 
 test "register backend: strings, objects, arrays, and property access match the oracle" {
     const ta = std.testing.allocator;
-    // FUNCTION-FREE scripts exercising strings, objects, arrays, and property access, each
+    // Function-free scripts exercising strings, objects, arrays, and property access, each
     // ending in a number / bool / undefined completion. Every one runs on both backends and
     // ends with the heap clean.
     const scripts = [_][]const u8{
@@ -5114,7 +5107,7 @@ test "register backend: a host global read resolves through load_global" {
     const ta = std.testing.allocator;
     // typeof Math reads the shared host global (load_global); typeof Math.floor reads a
     // property off it (get_prop) - both without a call (calls are not handled). Math is
-    // registered on BOTH engines, so load_global resolves the same slot.
+    // registered on both engines, so load_global resolves the same slot.
     const cases = [_]struct { src: []const u8, want: []const u8 }{
         .{ .src = "typeof Math", .want = "object" },
         .{ .src = "typeof Math.floor", .want = "function" },
@@ -5138,7 +5131,7 @@ test "register backend: a host global read resolves through load_global" {
 
 test "register backend: an implicit global store and read round-trip" {
     const ta = std.testing.allocator;
-    // x is undeclared, so `x = 5` is an implicit global store (r_store_global DUPs the value
+    // x is undeclared, so `x = 5` is an implicit global store (r_store_global dups the value
     // in, the register keeps owning it) and `x` is a global read - matching the stack oracle.
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
@@ -5173,13 +5166,13 @@ test "register backend: an inherited prototype method reads through the proto ch
 }
 
 // Runs `src` on the stack oracle and the register backend with the default std bundle, asserts
-// the completion String equals `want` and the two backends agree byte-for-byte, then proves the
-// two heaps retain exactly the same object count (the leak oracle). A function-free script pins
-// nothing, so both deltas are zero - the strict return-to-baseline; a function-bearing script
-// persists its top-level vars as host globals BY DESIGN (a closure may capture one, and the
-// bytecode outlives the run), so the honest invariant is backend symmetry: a dup/drop imbalance
-// in one backend shows as a delta mismatch, and a symmetric phantom ref still fails the
-// testing-allocator teardown check at deinit.
+// the completion String equals `want` and the two backends agree, then checks the two heaps
+// retain exactly the same object count. A function-free script pins nothing, so both deltas
+// are zero (a strict return to baseline); a function-bearing script persists its top-level vars
+// as host globals by design (a closure may capture one, and the bytecode outlives the run), so
+// the invariant is backend symmetry: a dup/drop imbalance in one backend shows as a delta
+// mismatch, and a symmetric phantom ref still fails the testing-allocator teardown check at
+// deinit.
 pub fn expect_str_method(ta: std.mem.Allocator, src: []const u8, want: []const u8) !void {
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
@@ -5211,10 +5204,10 @@ pub fn expect_str_method(ta: std.mem.Allocator, src: []const u8, want: []const u
 
 test "leak oracle: a function-bearing script persists symmetric globals, not a leak" {
     const ta = std.testing.allocator;
-    // A source with a function compiles top-level vars as HOST GLOBALS (a closure may
-    // capture one), so `o` and its closure legitimately outlive the run on BOTH backends;
-    // the deinit teardown then frees them. This used to fail the old return-to-baseline
-    // check as a phantom 2-object leak.
+    // A source with a function compiles top-level vars as host globals (a closure may
+    // capture one), so `o` and its closure legitimately outlive the run on both backends;
+    // the deinit teardown then frees them. A strict return-to-baseline check would report
+    // them as a 2-object leak.
     try expect_str_method(
         ta,
         "var o={}; o.x = function(s){ return s.length; }; typeof o",
@@ -5230,7 +5223,7 @@ test "register backend: an object self-cycle is reclaimed by the collector" {
     var reg = try Engine.init(ta);
     defer reg.deinit();
     // var o = {}; o.self = o builds a refcount cycle: o.self owns o, and o is a frame local.
-    // The local frees at the run unwind, leaving o held only by its own slot - an
+    // The local frees at the run unwind, leaving o held only by its own slot: an
     // unreachable cycle refcount alone cannot free. The completion is 0, so nothing pins it.
     try reg.run_register("var o = {}; o.self = o; 0");
     try std.testing.expect(reg.gc_object_count() > 0); // refcount cannot free the cycle
@@ -5242,8 +5235,8 @@ test "register backend: closure properties and function prototypes match the ora
     const ta = std.testing.allocator;
     // The OOP property layer: function statics, the auto-vivified `prototype` and its
     // `constructor` back-link, a function-valued static then called, and a missing static
-    // reading undefined. Each runs on BOTH backends with byte-identical completions; the
-    // deinit gate proves the closure<->prototype cycle collects with no leak.
+    // reading undefined. Each runs on both backends with identical completions; the deinit
+    // check proves the closure<->prototype cycle collects with no leak.
     const scripts = [_][]const u8{
         "function f(){} f.x = 7; f.x", // a function static -> 7
         "function C(){} C.prototype.m = 5; C.prototype.m", // a property on f.prototype -> 5
@@ -5261,8 +5254,8 @@ test "this/new/instanceof: the OOP runtime battery matches the stack oracle on b
     const ta = std.testing.allocator;
     // The full this/new/instanceof battery. Each is function-bearing (it defines a
     // constructor), so closures persist as globals and the per-engine deinit leak assert is the
-    // leak oracle (the instance, the receiver-transfer, and the construct-return are the
-    // refcount surface). Both backends must yield byte-identical completions.
+    // leak check (the instance, the receiver-transfer, and the construct-return are the
+    // refcount surface). Both backends must yield identical completions.
     const scripts = [_][]const u8{
         "function C(){ this.x = 1; } new C().x", // construct sets `this`, instance returned -> 1
         "function C(){ return {y: 2}; } new C().y", // a returned object supersedes the instance
@@ -5280,8 +5273,7 @@ test "this/new/instanceof: the OOP runtime battery matches the stack oracle on b
         "function C(){ this.ok = new.target === C; } new C().ok", // constructor sees itself
         "function C(){ return typeof new.target; } C()", // plain call has no new target
         "var o = { m: function(){ return typeof new.target; } }; o.m()", // methods are plain calls
-        // a deeper chain: an instance reaches a method two prototypes are irrelevant here, but the
-        // instanceof walk and the proto method both resolve through the one prototype -> 12
+        // the instanceof walk and the proto method both resolve through the one prototype -> 12
         "function C(){ this.v = 5; } C.prototype.add = function(n){ return this.v + n; };" ++
             " var c = new C(); c.add(7)",
     };
@@ -5290,9 +5282,9 @@ test "this/new/instanceof: the OOP runtime battery matches the stack oracle on b
 
 test "new: a constructor that throws frees the half-built instance exactly once (both backends)" {
     const ta = std.testing.allocator;
-    // A throw mid-`new` is the trickiest ownership edge: exec_new built the instance and
-    // transferred it to the frame's `this`, so the throw's pop_frame drops it exactly once - a
-    // double-drop trips ReleaseSafe, a missed drop trips the deinit leak oracle. The second case
+    // A throw mid-`new` is a delicate ownership edge: exec_new built the instance and
+    // transferred it to the frame's `this`, so the throw's pop_frame drops it exactly once. A
+    // double-drop trips ReleaseSafe, a missed drop trips the deinit leak check. The second case
     // gives the instance a GC-valued property so its slot is dropped too.
     const fns = [_][]const u8{
         // the bare instance is freed when the constructor frame unwinds -> caught 7
@@ -5307,7 +5299,7 @@ test "new: a constructor that throws frees the half-built instance exactly once 
 test "new: constructing a non-constructor is NotCallable on both backends" {
     const ta = std.testing.allocator;
     // `new` accepts only a plain closure; a number and a generator/async function are rejected
-    // with NotCallable (uncatchable - it is an engine error, not a user throw), the same
+    // with NotCallable (uncatchable: it is an engine error, not a user throw), the same
     // rejection set on both backends. The deinit leak assert covers the dropped args/callee.
     const cases = [_][]const u8{
         "var x = 5; new x()", // a primitive constructor
@@ -5330,7 +5322,7 @@ test "this/new/instanceof: the sta.js Test262Error identity runs identically on 
     // `if (!(this instanceof Test262Error)) return new Test262Error(message)`), exercising the
     // whole this/new/instanceof surface in one program. Both a `new` call and a plain call must
     // produce a Test262Error whose toString is "Test262Error: x". Run through the stack oracle
-    // and the register backend; the completion strings must be byte-identical.
+    // and the register backend; the completion strings must be identical.
     const sta =
         \\function Test262Error(message) {
         \\  if (!(this instanceof Test262Error)) return new Test262Error(message);
@@ -5360,7 +5352,7 @@ test "this/new/instanceof: the sta.js Test262Error identity runs identically on 
     }
 }
 
-// Build an object with a hand-wired USER prototype: `parent` carries m=5, and `o` gets a
+// Build an object with a hand-wired user prototype: `parent` carries m=5, and `o` gets a
 // non-root shape whose proto is parent. Registered as the global `o` so a script can read
 // the inherited property through object_proto_lookup.
 fn build_proto_inherit(engine: *Engine) !void {
@@ -5376,8 +5368,8 @@ fn build_proto_inherit(engine: *Engine) !void {
 
 test "register backend: an object's user prototype resolves an inherited property" {
     const ta = std.testing.allocator;
-    // object_proto_lookup must start at the RECEIVER's own prototype (parent), not the null
-    // intrinsic - the old kind_proto-only walk would read undefined here. Looping warms the
+    // object_proto_lookup must start at the receiver's own prototype (parent), not the null
+    // intrinsic; a kind_proto-only walk would read undefined here. Looping warms the
     // proto IC, exercising the holder re-derivation on the warm-hit path; both backends agree.
     const src = "var s = 0; var i = 0; while (i < 4) { s = s + o.m; i = i + 1; } s"; // 5*4 -> 20
     var oracle = try Engine.init(ta);
@@ -5393,7 +5385,7 @@ test "register backend: an object's user prototype resolves an inherited propert
 }
 
 // Run `src` through the stack oracle (run_script) and the register backend, asserting the
-// completions are byte-identical. A function-bearing script stores closures in globals (they
+// completions are identical. A function-bearing script stores closures in globals (they
 // persist across runs), so the no-leak guarantee is the deinit assert (it drops the globals,
 // releases their programs, and collects any leftover cycle) rather than a mid-engine count.
 fn expect_register_fn(ta: std.mem.Allocator, src: []const u8) !void {
@@ -5411,11 +5403,11 @@ fn expect_register_fn(ta: std.mem.Allocator, src: []const u8) !void {
 
 test "register backend: calls, recursion, and closures match the oracle" {
     const ta = std.testing.allocator;
-    // FUNCTION-BEARING scripts: a plain call, multi-arg, nested, recursion (factorial +
+    // Function-bearing scripts: a plain call, multi-arg, nested, recursion (factorial +
     // fibonacci), a capture read, a returned-and-later-called closure, a higher-order call, a
     // closure method (this dropped), and the arg-count edges (undefined fill / extras dropped,
     // the extras here are GC arrays so the deinit leak assert covers their drop). Each runs on
-    // BOTH backends; the completions must be byte-identical and the deinit must find no leak.
+    // both backends; the completions must be identical and the deinit must find no leak.
     const scripts = [_][]const u8{
         "var f = (x) => x + 1; f(41)", // plain call -> 42
         "var add = (a, b) => a + b; add(2, 3)", // multi-arg -> 5
@@ -5429,8 +5421,8 @@ test "register backend: calls, recursion, and closures match the oracle" {
         "var f = (a, b) => b; f(5)", // too-few args: b is undefined
         "var f = (a) => a; f(7, 8, 9)", // too-many args: extras dropped -> 7
         "var f = (a) => 0; f([1], [2], [3])", // GC-array extras dropped (no leak) -> 0
-        // A counter via a captured object box: assigning the captured BINDING is forbidden, so
-        // the closure mutates a property of the captured object instead.
+        // A counter via a captured object box: the closure mutates a property of the captured
+        // object rather than the binding.
         "var counter = () => { var box = {n: 0};" ++
             " return () => { box.n = box.n + 1; return box.n; }; };" ++
             " var c = counter(); c(); c()", // -> 2
@@ -5441,8 +5433,8 @@ test "register backend: calls, recursion, and closures match the oracle" {
 test "register backend: a method call passes the receiver as this (native)" {
     const ta = std.testing.allocator;
     // a.push(3) is a native method whose `this` is the array; the result is the new length.
-    // No functions, so `a` is a frame local freed at unwind and the completion is a number -
-    // the run-boundary leak oracle returns to the registered-prototype baseline.
+    // No functions, so `a` is a frame local freed at unwind and the completion is a number:
+    // the heap returns to the registered-prototype baseline.
     const src = "var a = [1, 2]; a.push(3); a.length"; // -> 3
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
@@ -5464,7 +5456,7 @@ test "register backend: deep recursion errors cleanly without a leak (per-backen
     // Unbounded recursion: the stack oracle hits CallDepthExceeded at its frame cap. The
     // register frame is wider (reg_count >= local_count), so it may instead hit LocalsOverflow
     // if the window stack fills first; this tiny window keeps it CallDepthExceeded. Either
-    // way both backends ERROR cleanly, and the deinit asserts the unwind left no leak.
+    // way both backends error cleanly, and the deinit asserts the unwind left no leak.
     const src = "var rec = (n) => rec(n + 1); rec(0)";
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
@@ -5494,11 +5486,10 @@ test "register backend: a closure-capture cycle is reclaimed by the collector" {
 
 test "register backend: set_prop evaluates the object before the value (eval order)" {
     const ta = std.testing.allocator;
-    // JS evaluates `obj.x = val` object-FIRST. With side-effecting subexpressions the order is
+    // JS evaluates `obj.x = val` object first. With side-effecting subexpressions the order is
     // observable: a() appends "a" and returns the target object, b() appends "b" and returns
     // the stored value, so the oracle log is "ab" (not "ba"). The register compiler must emit
-    // the object evaluation before the value's, not the reverse - the eval order this test
-    // guards. r is the set_prop result (the value, 5); o.x is the stored value (5). It is
+    // the object evaluation before the value's, not the reverse. r is the set_prop result (the value, 5); o.x is the stored value (5). It is
     // function-bearing, so the cross-check is run_script (oracle) vs run_register (register VM).
     const src =
         \\var log = "";
@@ -5534,13 +5525,13 @@ test "register backend: a generator method call builds a coroutine like a plain 
 
 test "register backend: GC-value aliasing, property shuffles, and the set_prop case" {
     const ta = std.testing.allocator;
-    // The aliasing hazards with HEAP values flowing through registers. Each runs on both
-    // backends; expect_register_matches proves byte-identical completions AND (after dropping
-    // the completion) a clean heap - so a missed read-before-drop reads freed bytes (a
-    // ReleaseSafe trap) and a missed/extra drop trips the leak oracle.
+    // The aliasing hazards with heap values flowing through registers. Each runs on both
+    // backends; expect_register_matches proves identical completions and (after dropping
+    // the completion) a clean heap, so a missed read-before-drop reads freed bytes (a
+    // ReleaseSafe trap) and a missed/extra drop trips the leak check.
     const scripts = [_][]const u8{
         // A heap-string left operand whose slot the right side overwrites: the left is
-        // pre-copied (may_write_local), so the concat reads the OLD "x" -> "xy".
+        // pre-copied (may_write_local), so the concat reads the old "x" -> "xy".
         "var s = \"x\"; var t = s + (s = \"y\"); t",
         // Assign-first, then read the updated binding -> "yy".
         "var s = \"x\"; (s = \"y\") + s",
@@ -5553,7 +5544,7 @@ test "register backend: GC-value aliasing, property shuffles, and the set_prop c
         // the left, then reassigned to a number on the right; the index read sees the old array.
         "var a = [10, 20, 30]; var v = a[0] + (a = 99); a == 99 ? v : -1",
         // The set_prop object borrows dst itself: `x = (x.y = 7)` hands x's slot as dst, so the
-        // object x must be copied out before the value (7) overwrites the slot - otherwise
+        // object x must be copied out before the value (7) overwrites the slot; otherwise
         // r_set_prop would set a property on the number 7 (a TypeError). The old object is set
         // and then dropped when x becomes 7; the result is 7 on both backends.
         "var x = {a: 1}; x = (x.y = 7); x",
@@ -5563,9 +5554,9 @@ test "register backend: GC-value aliasing, property shuffles, and the set_prop c
 
 test "exceptions: the catch-only throw/try battery matches the stack oracle on both backends" {
     const ta = std.testing.allocator;
-    // FUNCTION-FREE catch cases: the caught value is captured in a top-level local and read as
-    // the completion, so expect_register_matches proves byte-identical results AND, after
-    // dropping the completion, a clean heap (the leak oracle) on the register backend.
+    // Function-free catch cases: the caught value is captured in a top-level local and read as
+    // the completion, so expect_register_matches proves identical results and, after
+    // dropping the completion, a clean heap on the register backend.
     const free = [_][]const u8{
         "var r = 0; try { throw 1 } catch (e) { r = e } r", // basic throw/catch -> 1
         "var r = 0; try { throw 2 + 3 } catch (e) { r = e } r", // a thrown expression -> 5
@@ -5578,10 +5569,10 @@ test "exceptions: the catch-only throw/try battery matches the stack oracle on b
     };
     for (free) |src| try expect_register_matches(ta, src);
 
-    // A thrown STRING (a heap completion), compared by bytes; the helper drops it and checks 0.
+    // A thrown string (a heap completion), compared by bytes; the helper drops it and checks 0.
     try expect_register_matches(ta, "var r = 0; try { throw \"boom\" } catch (e) { r = e } r");
 
-    // FUNCTION-BEARING catch cases: a throw crossing function frames, a function that throws
+    // Function-bearing catch cases: a throw crossing function frames, a function that throws
     // called from inside a try, and return-through-try (the handler must be trimmed so the
     // return is not caught). The deinit leak assert covers the persisted closures.
     const fns = [_][]const u8{
@@ -5590,7 +5581,7 @@ test "exceptions: the catch-only throw/try battery matches the stack oracle on b
         // a throw across three nested frames caught at the top -> 99
         "function a(){ throw 99 } function b(){ a() } function c(){ b() }" ++
             " var r = 0; try { c() } catch (e) { r = e } r",
-        // return THROUGH a try: the handler is trimmed at the frame's return, so the catch does
+        // return through a try: the handler is trimmed at the frame's return, so the catch does
         // not swallow the returned value -> 5
         "function f(){ try { return 5 } catch (e) { return 0 } } f()",
         // a function that catches its own throw and returns the bound value -> 8
@@ -5611,7 +5602,7 @@ test "exceptions: the catch-only throw/try battery matches the stack oracle on b
 test "exceptions: an uncaught throw surfaces error.Thrown with the rendered value (both backends)" {
     const ta = std.testing.allocator;
     // An uncaught throw becomes error.Thrown with err_message = the thrown value rendered via
-    // to_string, byte-identical on both backends. The heap returns to baseline (pending_exception
+    // to_string, identical on both backends. The heap returns to baseline (pending_exception
     // dropped in unwind_all), which the deinit leak assert verifies.
     const cases = [_]struct { src: []const u8, msg: []const u8 }{
         .{ .src = "throw 1", .msg = "1" },
@@ -5636,9 +5627,9 @@ test "exceptions: an uncaught throw surfaces error.Thrown with the rendered valu
 
 test "exceptions: without the Error built-ins a semantic fault stays fatal and uncatchable" {
     const ta = std.testing.allocator;
-    // With NO Error constructors registered, a semantic fault cannot mint a JS Error, so it stays
+    // With no Error constructors registered, a semantic fault cannot mint a JS Error, so it stays
     // fatal even inside a try: a ReferenceError and a TypeError propagate past the catch as their
-    // raw error, and (the determinism law) fuel exhaustion does the same. A catch that swallowed
+    // raw error, and fuel exhaustion always does the same. A catch that swallowed
     // FuelExhausted would defeat the instruction budget. Identical on both backends.
     const ref = "try { missingGlobal } catch (e) { 0 }"; // ReferenceError, not caught
     const typ = "var x = null; try { x.field } catch (e) { 0 }"; // TypeError, not caught
@@ -5663,10 +5654,10 @@ test "exceptions: without the Error built-ins a semantic fault stays fatal and u
 // specific string (a name/message). The assertion runs while the engines are still live.
 const ThrowExpect = union(enum) { true_bool, string: []const u8 };
 
-// Run `src` on the stack oracle and the register backend, each with the std bundle AND the
-// throwTypeError native, asserting the two completions agree byte-identically AND equal `want`.
-// The deinit leak assert is the strong oracle: a caught Error must drop exactly once, or the
-// live-object count at deinit is non-zero. The completion is checked before either deinit runs.
+// Run `src` on the stack oracle and the register backend, each with the std bundle and the
+// throwTypeError native, asserting the two completions agree and equal `want`. The deinit leak
+// assert is the stronger check: a caught Error must drop exactly once, or the live-object count
+// at deinit is non-zero. The completion is checked before either deinit runs.
 fn expect_dual_throws(ta: std.mem.Allocator, src: []const u8, want: ThrowExpect) !void {
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
@@ -5695,10 +5686,10 @@ fn expect_dual_throws(ta: std.mem.Allocator, src: []const u8, want: ThrowExpect)
 test "exceptions: engine semantic faults and native throws are catchable JS Errors" {
     const ta = std.testing.allocator;
     // With the Error built-ins registered, a semantic fault (TypeError/ReferenceError/a not-
-    // callable call) and a native throw (the host channel) become CATCHABLE JS Error objects with
-    // the right class, name, and message - the negative-runtime tests' "throws a TypeError" path.
+    // callable call) and a native throw (the host channel) become catchable JS Error objects with
+    // the right class, name, and message (the negative-runtime tests' "throws a TypeError" path).
     // Each script ends in a bool/string that proves the catch saw the right error; both backends
-    // run byte-identically (expect_dual_throws) and leak-clean (the deinit assert).
+    // run identically (expect_dual_throws) and leak-clean (the deinit assert).
     const t = ThrowExpect.true_bool;
     // a null-receiver member read is a catchable TypeError, chaining to Error.prototype
     try expect_dual_throws(
@@ -5773,9 +5764,9 @@ test "exceptions: engine semantic faults and native throws are catchable JS Erro
 
 test "exceptions: determinism faults stay fatal past a catch even with the Error built-ins" {
     const ta = std.testing.allocator;
-    // The LAW: a determinism fault must NOT be catchable, even with the Error constructors
-    // registered. Fuel exhaustion inside a try propagates FATALLY past the catch - a swallow would
-    // defeat the budget. (A call-stack overflow is the catchable RangeError, as in V8: the unwind
+    // A determinism fault must not be catchable, even with the Error constructors registered.
+    // Fuel exhaustion inside a try propagates fatally past the catch; a swallow would defeat the
+    // budget. (A call-stack overflow is the catchable RangeError, as in V8: the unwind
     // pops the frames, so the depth bound holds; a script that catches and recurses again still
     // meets the fuel budget, below.) Identical on both backends.
     const retry_forever = "function f(){ try { f() } catch (e) { f() } } f()";
@@ -5799,9 +5790,9 @@ test "exceptions: determinism faults stay fatal past a catch even with the Error
 test "exceptions: yield or await inside a try region is rejected at compile on both backends" {
     const ta = std.testing.allocator;
     // The coroutine save/restore does not carry the handler stack, so a yield/await whose
-    // suspension could span an open try region is rejected at compile time - identical
-    // TryAcrossYield on both backends. A yield in the CATCH (the try's handler is already
-    // consumed) is allowed, proving the rejection is the try BLOCK only.
+    // suspension could span an open try region is rejected at compile time, with an identical
+    // TryAcrossYield on both backends. A yield in the catch (the try's handler is already
+    // consumed) is allowed, so only the try block is rejected.
     const rejected = [_][]const u8{
         "function* g(){ try { yield 1 } catch (e) {} } g()",
         "async function f(){ try { await 1 } catch (e) {} } f()",
@@ -5819,9 +5810,9 @@ test "exceptions: yield or await inside a try region is rejected at compile on b
 
 test "register backend: a string-valued property overwrite frees the old string once" {
     const ta = std.testing.allocator;
-    // set_prop overwriting a string-valued slot must drop the prior occupant EXACTLY once: the
+    // set_prop overwriting a string-valued slot must drop the prior occupant exactly once: the
     // old "hi" (a fresh concat, owned only by o.x) is freed when "bye" replaces it. A double
-    // drop trips ReleaseSafe's ref_count assert; a leak trips the deinit oracle. The concat
+    // drop trips ReleaseSafe's ref_count assert; a leak trips the deinit check. The concat
     // forms keep both strings off the literal pool, so the free is a real heap free.
     const scripts = [_][]const u8{
         "var o = {x: \"h\" + \"i\"}; o.x = \"by\" + \"e\"; o.x", // overwrite -> "bye"
@@ -5832,7 +5823,7 @@ test "register backend: a string-valued property overwrite frees the old string 
 
 test "register backend: mixed string and number concatenation matches the oracle" {
     const ta = std.testing.allocator;
-    // The `+` operator concatenates when EITHER operand is a string, coercing the other through
+    // The `+` operator concatenates when either operand is a string, coercing the other through
     // ToString. The register r_add mirrors the stack exec_add's number-fast-path-else-concat.
     const scripts = [_][]const u8{
         "\"a\" + 1", // string + number -> "a1"
@@ -5849,9 +5840,9 @@ test "register backend: object coercion (ToPrimitive) matches the oracle" {
     const ta = std.testing.allocator;
     // The `+`, `==`, the relational and the arithmetic operators ToPrimitive an object operand by
     // invoking its user valueOf/toString (re-entering the active backend), so both backends must
-    // agree byte-for-byte and leave the heap clean - including a valueOf that THROWS (the thrown
-    // value propagates to the catch on both). The Addition picks string concat vs numeric add
-    // AFTER coercion, so a primitive pair like `1 + null` now adds (-> 1), not concatenates.
+    // agree and leave the heap clean, including a valueOf that throws (the thrown value
+    // propagates to the catch on both). Addition picks string concat vs numeric add after
+    // coercion, so a primitive pair like `1 + null` adds (-> 1), not concatenates.
     const scripts = [_][]const u8{
         "var o = {valueOf: function(){ return 42; }}; o + 1", // valueOf -> 42, then 42 + 1 = 43
         "var o = {valueOf: function(){ return 42; }}; o * 2", // numeric op coerces -> 84
@@ -5867,15 +5858,15 @@ test "register backend: object coercion (ToPrimitive) matches the oracle" {
         "({}) == ({})", // distinct refs, no coercion needed -> false
         "1 + null", // primitives unchanged: numeric add -> 1
         "1 + undefined", // -> NaN
-        // A valueOf that THROWS propagates to the catch (the same thrown value on both backends).
+        // A valueOf that throws propagates to the catch (the same thrown value on both backends).
         "var o = {valueOf: function(){ throw \"boom\"; }}; var r; try { r = o + 1; }" ++
             " catch (e) { r = e; } r",
         "var o = {valueOf: function(){ throw \"boom\"; }}; var r; try { r = o < 5; }" ++
             " catch (e) { r = e; } r",
     };
     // The default toString/valueOf cases need Object.prototype, so each engine gets the std
-    // bundle; the deinit leak oracle (it drops the surviving globals, releases their programs, and
-    // reclaims any clo<->prototype cycle) is the no-leak guard - including the throwing-valueOf
+    // bundle; the deinit leak assert (it drops the surviving globals, releases their programs, and
+    // reclaims any clo<->prototype cycle) is the no-leak guard, including for the throwing-valueOf
     // re-entry, which must drop its args and the owned method result on the throwing path too.
     for (scripts) |src| {
         var oracle = try Engine.init(ta);
@@ -5898,7 +5889,7 @@ test "register backend: a polymorphic get site over three-plus shapes matches th
     // One get_prop site (o.v in the arrow body) hit with three distinct shapes rotates the
     // N-way own-property cache through ways 0,1,2; a fourth and fifth shape exercise the
     // (N+1)th fallback and the megamorphic find_slot. The same site, same PropCache, on both
-    // backends - the completions must be byte-identical.
+    // backends; the completions must be identical.
     const scripts = [_][]const u8{
         // 3 shapes: 5 * (1 + 2 + 3) = 30.
         "var f = (o) => o.v; var a = {v: 1}; var b = {w: 0, v: 2}; var c = {x: 0, y: 0, v: 3};" ++
@@ -5914,10 +5905,10 @@ test "register backend: a polymorphic get site over three-plus shapes matches th
 
 test "native functions are first-class: call/apply/bind resolve through Function.prototype" {
     const ta = std.testing.allocator;
-    // A native method (Array.prototype.indexOf/push/reduce) now resolves .call/.apply/.bind off
+    // A native method (Array.prototype.indexOf/push/reduce) resolves .call/.apply/.bind off
     // Function.prototype (the native->Function.prototype get_prop fall-through), so a host native
     // is callable with an explicit receiver exactly like a script function. Each case reduces to a
-    // number both backends must agree on; expect_fn_num's deinit oracle (live_count == 0) is the
+    // number both backends must agree on; expect_fn_num's deinit assert (live_count == 0) is the
     // no-leak guard, and a boolean predicate is folded to 1/0 so it compares format-independently.
     const cases = [_]struct { src: []const u8, want: f64 }{
         .{ .src = "Array.prototype.indexOf.call([3, 4, 5], 4)", .want = 1 }, // receiver + arg
@@ -5936,11 +5927,11 @@ test "native functions are first-class: call/apply/bind resolve through Function
 
 test "instanceof works for native and callable-object constructors on both backends" {
     const ta = std.testing.allocator;
-    // op_instanceof now accepts a callable host object (Array/Object - carrying a call or
+    // op_instanceof accepts a callable host object (Array/Object, carrying a call or
     // construct handler) as the right side, reading its own `prototype` and walking x's kind-aware
     // prototype chain (an array starts at Array.prototype, falling through to Object.prototype). A
     // bare native is callable but prototype-less, so nothing is its instance. Each relation is
-    // folded to 1/0 so both backends compare format-independently; the deinit oracle is the leak
+    // folded to 1/0 so both backends compare format-independently; the deinit assert is the leak
     // guard.
     const cases = [_]struct { src: []const u8, want: f64 }{
         .{ .src = "[] instanceof Array ? 1 : 0", .want = 1 }, // reaches Array.prototype
@@ -5957,10 +5948,10 @@ test "instanceof works for native and callable-object constructors on both backe
 test "re-entrant capture through a native method's call is leak-clean on both backends" {
     const ta = std.testing.allocator;
     // The re-entrant-capture battery: a script closure that reads a captured outer object and
-    // reassigns an outer (global) binding to a freshly built object is invoked THROUGH a native
+    // reassigns an outer (global) binding to a freshly built object is invoked through a native
     // method's re-entry (Array.prototype.forEach/reduce reached via .call, plus f.call/apply/bind),
     // so the captured ref crosses the call_value / call_with_this boundary every iteration. Each
-    // reduces to a number both backends must agree on; expect_fn_num's deinit oracle (live_count
+    // reduces to a number both backends must agree on; expect_fn_num's deinit assert (live_count
     // == 0) is the no-leak guard, proving the captured/global refs balance across the re-entry.
     const cases = [_]struct { src: []const u8, want: f64 }{
         // forEach reached via .call; the callback reassigns the global `sum` each iteration.
@@ -6581,7 +6572,7 @@ test "a let or const read before its line is a runtime ReferenceError, never a c
         try std.testing.expect(std.mem.indexOf(u8, reg.err_message.?, "before initialization") != null);
     }
     // An unreached use costs nothing, and once the line runs every closure sees the binding:
-    // a block's let captured before its line (the register backend read a global here), a
+    // a block's let captured before its line (not a global of the same name), a
     // function's let or const, a hoisted declaration, a write through the capture, and the
     // outer binding a TDZ name shadows is never what the early use reads.
     try expect_logged(ta,
@@ -7127,7 +7118,7 @@ test "array bounds are loud through every growth surface" {
             "RangeError:1",
         },
         .{ "var a = [1]; a.length = 300; String(a.length)", "300" },
-        // Past the old 64K cap, bounded by the heap budget now.
+        // Past 64K elements, bounded by the heap budget.
         .{ "String(new Array(70000).concat(new Array(70000)).length)", "140000" },
         .{
             "var a = []; for (var i = 0; i < 100000; i = i + 1) a.push(i);" ++
@@ -7208,7 +7199,7 @@ test "optional chaining short-circuits the whole chain on both backends" {
         .{ "var o = null; String(o?.a)", "undefined" },
         .{ "String(undefined?.a?.b)", "undefined" },
         .{ "var o = { a: { b: 5 } }; String(o?.a?.b)", "5" },
-        // one `?.` guards the WHOLE chain: the plain `.b` after it is skipped too.
+        // one `?.` guards the whole chain: the plain `.b` after it is skipped too.
         .{ "var o = null; String(o?.a.b)", "undefined" },
         // only null/undefined short-circuit; falsy values keep reading.
         .{ "String(''?.length) + ':' + String(0?.constructor === Number)", "0:true" },
@@ -7230,7 +7221,7 @@ test "optional chaining short-circuits the whole chain on both backends" {
         .{ "var o = { a: 0 }; String(o?.a ?? 7)", "0" },
     };
     for (cases) |c| try expect_str_method(ta, c[0], c[1]);
-    // Loud rejects: the optional CALL form, assignment into a chain, delete
+    // Loud rejects: the optional call form, assignment into a chain, delete
     // through a chain, and `new` over a chain.
     var oracle = try Engine.init(ta);
     defer oracle.deinit();
@@ -7258,7 +7249,7 @@ test "rest parameters bind the argument tail as a real array on both backends" {
         },
         // fewer actuals than declared params: the rest is empty, not undefined.
         .{ "function f(a, b, ...r) { return String(r.length); } f(1)", "0" },
-        // the rest is a REAL array (methods work), and methods can declare one.
+        // the rest is a real array (methods work), and methods can declare one.
         .{
             "function f(...r) { r.push(9); return '' + r.length + r[1]; } f(5)",
             "29",
@@ -7333,7 +7324,7 @@ test "logical assignment writes only when the read decides, on both backends" {
         .{ "var a = 0; a ||= 7; var b = 2; b ||= 7; String(a) + ':' + String(b)", "7:2" },
         // The whole expression yields the kept value.
         .{ "var a = null; String((a ??= 3) + 1)", "4" },
-        // A short-circuited target observes NO write: the setter never runs.
+        // A short-circuited target observes no write: the setter never runs.
         .{
             "var writes = 0; var o = {};" ++
                 " Object.defineProperty(o, 'x', { get: function() { return 1; }," ++
@@ -7470,7 +7461,7 @@ fn expect_module_diag(
 
 test "module diagnostics name the failing module on both backends" {
     const ta = std.testing.allocator;
-    // A runtime throw names the record being EVALUATED - the deepest dependency,
+    // A runtime throw names the record being evaluated (the deepest dependency),
     // never the intermediate that imported it nor the entry.
     try expect_module_diag(ta, &.{
         .{ "boom", "var x = null; x.y;" },
@@ -7722,7 +7713,7 @@ test "cycles evaluate once and pin the back-edge divergence" {
         .{ "self", "import { f as g } from 'self'; export function f() { return 5; }" ++
             " String(g())" },
     }, "self", "5");
-    // The back-edge module runs FIRST, so a call into the not-yet-evaluated
+    // The back-edge module runs first, so a call into the not-yet-evaluated
     // entry sees an undefined cell; after the graph drains the shared cell
     // carries the real closure.
     try expect_module_str(ta, &.{
@@ -8703,7 +8694,7 @@ test "replace and replaceAll with a string pattern call a replacement function p
 test "a megabyte JSON round-trip and a long log run need no run-arena space" {
     const ta = std.testing.allocator;
     // About 4.9 MB of JSON, more than the whole 4 MB run arena: stringify, parse and stringify
-    // again, twice over (each round used to leave its buffers in that arena).
+    // again, twice over, with no round leaving its buffers in that arena.
     try expect_logged(ta,
         \\var pad = 'x'.repeat(320), a = [];
         \\for (var i = 0; i < 12000; i++) a.push({ id: i, name: 'item ' + i, pad: pad, tags: ['a', 'b'], v: i * 1.5, s: 'q"\né' });
@@ -8863,7 +8854,7 @@ test "a long loop of string-building natives runs in constant scratch arena spac
             try std.testing.expectEqual(@as(usize, 1), e.console.items.len);
             try std.testing.expect(std.mem.endsWith(u8, e.console.items[0], " 100"));
             // Every call's temporaries were given back: the run's high-water is the compile plus
-            // one call's worth, nowhere near the 4 MB arena (it was ~100 B an iteration before).
+            // one call's worth, nowhere near the 4 MB arena (not ~100 B per iteration).
             try std.testing.expect(e.scratch_used < 64 * 1024);
         }
     }
@@ -9005,7 +8996,7 @@ test "JSON.parse follows the number and escape grammar, joins surrogate pairs, a
 
 test "string builders handle results past the scratch arena and throw a RangeError past the string bound" {
     const ta = std.testing.allocator;
-    // Past the 4 MB run arena, under the default 64 MiB string bound: these used to exhaust it.
+    // Past the 4 MB run arena, under the default 64 MiB string bound: these must not exhaust it.
     try expect_logged(ta,
         \\var big = 'abcdefghij'.repeat(500000); // 5 MB
         \\console.log(big.length, [big, big].join('').length, big.padEnd(7000000, '-').length, big.toUpperCase().length,
@@ -9084,8 +9075,8 @@ test "a long string joined once and never appended to gets no spare room" {
             var e = try Engine.init(std.testing.allocator);
             defer e.deinit();
             try register_std(&e);
-            // 20,000 kept strings of ~262 bytes: exact, they are ~6.5 MB with their cells; with
-            // room to double each they were over 11 MB, and the heap budget counted the room.
+            // 20,000 kept strings of ~262 bytes: kept exact, they are ~6.5 MB with their cells;
+            // with room to double each they would be over 11 MB against the heap budget.
             const src =
                 \\var base = 'q'.repeat(257), keep = [];
                 \\for (var i = 0; i < 20000; i++) keep.push(base + i);
@@ -9172,7 +9163,7 @@ test "one replacement that repeats a long capture or remainder stops at the stri
             try register_std(&e);
             e.set_string_bytes_max(1_000_000);
             // One expansion each, ~90 MB in full ($1 or $' a hundred times over 900 KB); the
-            // bound stops it near 1 MB, where the per-match check let it grow whole first.
+            // bound stops it near 1 MB, checked as it grows rather than once per match.
             const src =
                 \\var s = 'abcdefghij'.repeat(90000), r = [];
                 \\try { s.replace(/(.+)/, '$1'.repeat(100)); } catch (e) { r.push(e instanceof RangeError); }
@@ -9197,7 +9188,7 @@ test "a join's separator, concat, String.raw and an HTML method stop at the stri
             try register_std(&e);
             e.set_string_bytes_max(1_000_000);
             // Each ~27-180 MB in full from pieces each under the bound; the bound stops it near
-            // 1 MB (a hole array's join appended only its separator, unchecked).
+            // 1 MB (a hole array's join appends only its separator, and that is checked too).
             const src =
                 \\var s = 'abcdefghij'.repeat(90000), r = [], p = [];
                 \\for (var i = 0; i < 30; i++) p.push(s);
@@ -9242,7 +9233,7 @@ test "an array length the budget refuses costs no memory and is thrown once; Arr
             try std.testing.expectEqualStrings("after", e.console.items[1]);
             try std.testing.expect(peak.peak - before < 8_000_000);
             // One element past the snapshot bound of a receiver copy: Array.from's result holds
-            // every index, where it used to stop at 1,048,576 without a word.
+            // every index rather than stopping silently at 1,048,576.
             const whole =
                 \\var f = Array.from({ length: 1048577, 0: 'x', 1048576: 'z' });
                 \\console.log(f.length, f[0], f[1], f[1048576]);
@@ -9250,7 +9241,7 @@ test "an array length the budget refuses costs no memory and is thrown once; Arr
             if (reg) try e.run_register(whole) else try e.run_script(whole);
             try std.testing.expectEqualStrings("1048577 x undefined z", e.console.items[0]);
             // A spread or an Array.from over a string the budget cannot hold as elements: the
-            // RangeError is thrown where it happens, not an empty array now and the error later.
+            // RangeError is thrown where it happens, not an empty array first and the error later.
             const spread =
                 \\var s = 'x'.repeat(3000000), r = [];
                 \\try { var b = [...s]; r.push('returned ' + b.length); } catch (e) { r.push(e instanceof RangeError); }
@@ -9276,7 +9267,7 @@ test "a run whose fuel ends inside an iterator's next() ends as a run does, with
             e.set_instruction_budget(300_000);
             // An endless iterator with a return(): Array.from and a spread drain it until the
             // fuel is spent inside next(). That is the run ending, not a throw, so nothing is
-            // staged for the iterator's close to carry: it used to assert there (a host crash).
+            // staged for the iterator's close to carry, and nothing may assert there.
             const sources = [_][]const u8{
                 \\var it = { i: 0, next: function () { return { done: false, value: 'y' + (this.i++) }; }, return: function () { globalThis.closed = true; return {}; } };
                 \\it[Symbol.iterator] = function () { return it; };
@@ -9364,7 +9355,7 @@ test "on a big stack, callback recursion meets the call depth bound as the same 
                     var e = try Engine.init(std.testing.allocator);
                     defer e.deinit();
                     try register_std(&e);
-                    e.set_native_stack_bytes_max(48 << 20); // the depth bound comes first now
+                    e.set_native_stack_bytes_max(48 << 20); // so the depth bound comes first
                     const src =
                         \\function rec(n) { return n ? [n].map(function (x) { return rec(x - 1); })[0] + 1 : 0; }
                         \\try { rec(100000); console.log('no'); } catch (e) { console.log(e instanceof RangeError, e.message); }
@@ -9813,7 +9804,7 @@ test "getters, setters and valueOf the VM runs re-entrantly meet the native stac
                         return err;
                     };
                     // Each either finishes (a release build's frames are small) or stops with the
-                    // RangeError - never a crash.
+                    // RangeError, never a crash.
                     const line = e.console.items[0];
                     for ([_][]const u8{ "getter:", "valueOf:", "setter:" }, [_][]const u8{ "250", "250", "set" }) |name, done| {
                         const at = std.mem.indexOf(u8, line, name).? + name.len;
