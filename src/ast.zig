@@ -4,7 +4,7 @@ pub const Expr = union(enum) {
     number: f64,
     string: []const u8,
     // An untagged template literal: cooked chunks interleaved with ToString'd
-    // substitution values - strings.len == exprs.len + 1, always. A template with
+    // substitution values; strings.len == exprs.len + 1, always. A template with
     // no substitution never builds this node (it parses straight to a string).
     template: *const Template,
     boolean: bool,
@@ -19,7 +19,7 @@ pub const Expr = union(enum) {
     assign: Assign,
     // `obj.name = value`. Boxed: three fields are wider than a pointer.
     set_prop: *const SetProp,
-    // `target[key] = value` - the computed-member store.
+    // `target[key] = value`: the computed-member store.
     set_index: *const SetIndex,
     unary: Unary,
     member: Member,
@@ -27,9 +27,9 @@ pub const Expr = union(enum) {
     // A call whose argument list holds at least one `...spread` element.
     call_spread: *const CallSpread,
     // The root of a postfix chain holding at least one `?.` link: every optional
-    // read inside it short-circuits the WHOLE chain to undefined on null/undefined
+    // read inside it short-circuits the whole chain to undefined on null/undefined
     // (arguments of a skipped call are not evaluated). `(a?.b).c` parenthesizes the
-    // inner chain, so the outer read throws on undefined - per spec.
+    // inner chain, so the outer read throws on undefined, per spec.
     opt_chain: *Expr,
     call: Call,
     binary: Binary,
@@ -39,35 +39,35 @@ pub const Expr = union(enum) {
     // ToNumber'd once, the old (postfix) or new (prefix) number is the value.
     update_member: *const UpdateMember,
     // Boxed (a function node is several fields, wider than a pointer): any `function`
-    // form - a plain function, a generator, or an async function.
+    // form: a plain function, a generator, or an async function.
     func: *const Func,
     yield_: *Expr,
     await_: *Expr,
     // A comma/sequence expression `a, b, c`: each operand is evaluated left-to-right for
-    // effect, and the LAST operand's value is the result. Built only where the grammar admits
+    // effect, and the last operand's value is the result. Built only where the grammar admits
     // the comma operator (a parenthesized group, an expression statement, the for-header
-    // clauses) - never an argument list or array literal, where a comma separates elements.
+    // clauses), never an argument list or array literal, where a comma separates elements.
     // Always two or more operands.
     sequence: []const *Expr,
-    // The rest element of an ARRAY destructuring pattern (`[a, ...r]`): a fresh array of
+    // The rest element of an array destructuring pattern (`[a, ...r]`): a fresh array of
     // `source`'s elements from index `start` onward (source.slice(start)). The parser lowers a
     // pattern to plain AST and emits this for the rest binding's initializer.
     array_rest: *const ArrayRest,
-    // A `...rest` PARAMETER's initializer: a fresh array of the frame's actual
+    // A `...rest` parameter's initializer: a fresh array of the frame's actual
     // arguments from `start` on. The source is always the `arguments` binding
     // (the parser desugars the parameter to a prologue var), which also makes
     // the compiler materialize the arguments object for the frame.
     args_rest: *const ArrayRest,
-    // The rest element of an OBJECT destructuring pattern (`{a, ...r}`): a fresh object holding
+    // The rest element of an object destructuring pattern (`{a, ...r}`): a fresh object holding
     // shallow copies of `source`'s own enumerable properties. The desugaring then deletes the
     // already-bound keys from it, leaving the remaining own enumerable props.
     obj_rest: *Expr,
     // Open an array-destructuring source: an array/string/arguments source
     // passes through; anything else resolves to its iterator object (GetIterator,
-    // called even for an empty pattern - the spec-observable part).
+    // called even for an empty pattern, the spec-observable part).
     dstr_open: *Expr,
     // The start-th element of an opened source: an indexed read for an
-    // array/string source, ONE iterator step otherwise (the desugaring emits
+    // array/string source, one iterator step otherwise (the desugaring emits
     // these strictly in index order, so stepping matches indexing).
     dstr_elem: *const ArrayRest,
     // The rest of an opened source from start: a slice for an indexed source, a
@@ -79,7 +79,7 @@ pub const Expr = union(enum) {
     // Snapshot the enumerable string keys for a `for-in` source into a fresh array.
     for_in_keys: *Expr,
     // A for-of body threw: close the opened source's iterator (IteratorClose with a throw
-    // completion - return() runs and whatever it throws is dropped). Yields undefined.
+    // completion: return() runs and whatever it throws is dropped). Yields undefined.
     iter_close_abrupt: *Expr,
     // `...expr` inside an array literal: the element list splices the iterable
     // in place. Only the array-literal compiler consumes this node.
@@ -89,7 +89,7 @@ pub const Expr = union(enum) {
     super_call: []const *Expr,
     // `super.name` in a method body: read the property off the home object's
     // prototype. The call form `super.m(args)` desugars in the parser to
-    // `super.m` -> `.call(this, args)`; only the read node reaches codegen.
+    // `super.m.call(this, args)`; only the read node reaches codegen.
     super_member: []const u8,
     // The synthesized default derived constructor's body: forward the incoming
     // arguments (the carried expression reads the arguments object) to the
@@ -103,12 +103,12 @@ pub const Expr = union(enum) {
     // or the constructor), non-enumerable per spec.
     class_member: *const ClassMember,
     // A `#name` private member read `obj.#x`: the name is the parser-mangled
-    // hidden key (per-class serial). Brand-checked at runtime - a receiver
-    // whose class never declared the name is a REAL TypeError, never undefined.
+    // hidden key (per-class serial). Brand-checked at runtime: a receiver
+    // whose class never declared the name is a real TypeError, never undefined.
     private_member: Member,
     // The matching brand-checked store `obj.#x = v` (never creates the key).
     private_set: *const SetProp,
-    // `#name in obj` - the brand test: true iff obj's class declared the name
+    // `#name in obj`, the brand test: true iff obj's class declared the name
     // (never a throw). The name is the mangled hidden key.
     private_has: Member,
     // `yield* expr`: delegate to an inner iterable. Lowered to a plain-yield loop
@@ -127,7 +127,7 @@ pub const Expr = union(enum) {
     this_,
     new_target,
     // `new Callee(args)` / `new Callee`. The callee is the constructed function plus any
-    // member/index chain (but no call - the parens bind to `new`); args is empty for `new C`.
+    // member/index chain (but no call: the parens bind to `new`); args is empty for `new C`.
     new_: New,
 
     pub const New = struct { callee: *Expr, args: []const *Expr };
@@ -161,7 +161,7 @@ pub const Expr = union(enum) {
         value: *Expr,
     };
     // `optional` marks a `?.` link: inside an opt_chain the read short-circuits
-    // the WHOLE chain to undefined when its object is null/undefined.
+    // the whole chain to undefined when its object is null/undefined.
     pub const Member = struct { object: *Expr, name: []const u8, optional: bool = false };
     // The key is borrowed source bytes (an identifier or string literal); the
     // compiler interns it to an atom, so nothing here owns the key.
@@ -182,7 +182,7 @@ pub const Expr = union(enum) {
     // key null: the named property `name`; else the computed key.
     pub const UpdateMember = struct { object: *Expr, key: ?*Expr, name: []const u8, inc: bool, prefix: bool };
     pub const Call = struct { callee: *Expr, args: []const *Expr };
-    // `f(a, ...xs)`: the arguments arrive as ONE array expression (spread elements
+    // `f(a, ...xs)`: the arguments arrive as one array expression (spread elements
     // splice through the ordinary array-literal path); the call op re-expands it.
     pub const CallSpread = struct { callee: *Expr, array: *Expr };
     pub const Template = struct { strings: []const []const u8, exprs: []const *Expr };
@@ -214,10 +214,10 @@ pub const Expr = union(enum) {
         in_, // `k in obj`: true iff obj has property k (own or inherited)
         exp, // `a ** b`: exponentiation (right-associative)
     };
-    // An arrow returns its expression body (`(x) => e`), or - for a block body
-    // (`(x) => { ... }`) - via an explicit `return` or undefined off the end.
+    // An arrow returns its expression body (`(x) => e`), or, for a block body
+    // (`(x) => { ... }`), via an explicit `return` or undefined off the end.
     // is_async: an `async` arrow, a coroutine like an async function (with the arrow's this).
-    // param_exprs: a default, pattern or rest parameter lowered into a body prologue - the body's
+    // param_exprs: a default, pattern or rest parameter lowered into a body prologue; the body's
     // vars then live apart from the parameters (closures in a default don't see them).
     // prologue_len counts the body's leading statements that prologue is.
     pub const Arrow = struct {
@@ -242,7 +242,7 @@ pub const Expr = union(enum) {
         pub const arrow_args_name = " args";
     };
     pub const Body = union(enum) { expr: *Expr, block: []const Stmt };
-    // Any `function` form. A PLAIN function (neither flag) is a named or anonymous
+    // Any `function` form. A plain function (neither flag) is a named or anonymous
     // block-body arrow: same closure/capture machinery, plus an optional self-name and
     // (at statement position) hoisting. A generator (is_generator) or async function
     // (is_async) is a coroutine. `name` is the self-recursion binding of a named function
@@ -282,9 +282,9 @@ pub const Expr = union(enum) {
     pub const Update = struct { inc: bool, prefix: bool, target: []const u8 };
 };
 
-// A destructuring pattern - an array pattern `[a, b, ...r]` or an object pattern
+// A destructuring pattern: an array pattern `[a, b, ...r]` or an object pattern
 // `{x, y: z, ...r}`. The parser builds one for a declaration target, a function parameter,
-// or an assignment LHS, then LOWERS it to plain AST (var decls / assignments over indexed
+// or an assignment LHS, then lowers it to plain AST (var decls / assignments over indexed
 // or property access, ternary defaults, and the array_rest/obj_rest primitives), so the
 // compilers never see a Pattern directly. A DestructureAssign carries one until the
 // statement layer expands it. Nesting is bounded by the parser's depth cap.
@@ -292,7 +292,7 @@ pub const Pattern = union(enum) {
     array: []const ArrayElem,
     object: ObjectPattern,
 
-    // One array-pattern element. A HOLE (elision, `[, x]`) has target == null and is_rest
+    // One array-pattern element. A hole (elision, `[, x]`) has target == null and is_rest
     // false. A rest element (`...r`) is last and carries no default.
     pub const ArrayElem = struct {
         target: ?Target = null,
@@ -303,7 +303,7 @@ pub const Pattern = union(enum) {
         props: []const ObjectProp,
         rest: ?Target = null,
     };
-    // One object-pattern property. `key` is the SOURCE property name; `target` the binding /
+    // One object-pattern property. `key` is the source property name; `target` the binding /
     // nested pattern it lands in (shorthand `{x}` has key == the identifier of `target`).
     pub const ObjectProp = struct {
         key: []const u8,
@@ -311,7 +311,7 @@ pub const Pattern = union(enum) {
         default: ?*Expr = null,
     };
     // A pattern leaf: an identifier (a binding, or an assignment LHS), a member assignment LHS
-    // (`obj.x`, assignment context only), or a NESTED pattern.
+    // (`obj.x`, assignment context only), or a nested pattern.
     pub const Target = union(enum) {
         ident: []const u8,
         member: Expr.Member, // assignment LHS obj.name; the value is supplied at lowering
@@ -321,7 +321,7 @@ pub const Pattern = union(enum) {
     };
 };
 
-// A destructuring ASSIGNMENT, `[a, b] = rhs` / `({x: y} = rhs)`: held transiently by the
+// A destructuring assignment, `[a, b] = rhs` / `({x: y} = rhs)`: held transiently by the
 // parser until the statement layer lowers it to a block. The compilers reject a residual one
 // (a destructuring assignment used as a nested sub-expression value is not lowered).
 pub const DestructureAssign = struct { pattern: *const Pattern, value: *Expr };
@@ -329,36 +329,36 @@ pub const DestructureAssign = struct { pattern: *const Pattern, value: *Expr };
 pub const Stmt = union(enum) {
     var_decl: VarDecl,
     // A module import declaration. Only parse_module_diag produces these;
-    // the script compilers reject them loudly - module ASTs go through
+    // the script compilers reject them, since module ASTs go through
     // compile_module.
     import_decl: *const ImportDecl,
     export_decl: *const ExportDecl,
     expr: *Expr,
-    // A statement block. `scoped` distinguishes a SOURCE block (a lexical
+    // A statement block. `scoped` distinguishes a source block (a lexical
     // scope for let/const) from a parser-lowering wrapper (for-of, classes,
     // destructuring), which is scope-transparent.
     block: Block,
     while_: While,
     for_: For,
     if_: If,
-    // `return [expr];` - only valid inside a function (the compiler enforces it).
+    // `return [expr];`: only valid inside a function (the compiler enforces it).
     return_: ?*Expr,
     // A hoisted function declaration (`function f(){}` at statement position): bound to
-    // its name at the TOP of the enclosing function/script scope, callable before its
+    // its name at the top of the enclosing function/script scope, callable before its
     // textual line (unlike a var, whose value is not hoisted). `func.name` is non-null.
     fn_decl: *const Expr.Func,
-    // `throw expr;` - raises its value to the nearest enclosing handler.
+    // `throw expr;` raises its value to the nearest enclosing handler.
     throw_: *Expr,
     // `try { } catch (e) { } finally { }`. Boxed: several optional fields, wider than a pointer.
     try_: *const Try,
     switch_: Switch,
-    // `do { body } while (cond);` - runs the body once, then while cond stays truthy.
+    // `do { body } while (cond);` runs the body once, then while cond stays truthy.
     do_while: DoWhile,
-    // `label: stmt` - names a break target; if stmt is a loop, it also names a continue target.
+    // `label: stmt` names a break target; if stmt is a loop, it also names a continue target.
     label: Label,
-    // `break [label];` - exits the nearest enclosing loop/switch, or the named target.
+    // `break [label];` exits the nearest enclosing loop/switch, or the named target.
     break_: ?[]const u8,
-    // `continue;` - jumps to the nearest enclosing loop's continue target (its update/cond);
+    // `continue;` jumps to the nearest enclosing loop's continue target (its update/cond);
     // `continue label;` jumps to a named loop. Unlike break, a switch is not a continue target.
     continue_: ?[]const u8,
 

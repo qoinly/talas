@@ -79,7 +79,7 @@ comptime {
 /// on the representation; everything above them is written once.
 ///
 /// 64-bit layout: a finite or infinite f64 is its own bits. A non-number sets the
-/// quiet-NaN signature (the exponent all ones plus the top TWO mantissa bits) so it
+/// quiet-NaN signature (the exponent all ones plus the top two mantissa bits) so it
 /// can never collide with a real double - a NaN result is canonicalized to one
 /// quiet bit, which reads back as a number. A 3-bit tag (the sign bit, then mantissa
 /// bits 49..48) names the immediate/pointer kind; the low 48 bits hold a pointer or
@@ -116,8 +116,6 @@ pub const Value = struct {
     fn is_box(b: u64) bool {
         return b & qnan == qnan;
     }
-
-    // ---- constructors ----
 
     pub const undef: Value = if (boxed)
         .{ .bits = box(tag_undef, 0) }
@@ -197,8 +195,6 @@ pub const Value = struct {
         return @enumFromInt(@intFromEnum(ok) + @intFromEnum(Kind.object));
     }
 
-    // ---- raw accessors ----
-
     pub fn kind(self: Value) Kind {
         if (!boxed) return self.bits.tag;
         const b = self.bits;
@@ -265,8 +261,6 @@ pub const Value = struct {
         return gc.parent_of(T, self.gc_header());
     }
 
-    // ---- value methods (representation-independent) ----
-
     pub fn type_name(self: Value) []const u8 {
         return switch (self.kind()) {
             .undef => "undefined",
@@ -281,7 +275,7 @@ pub const Value = struct {
             .byte_buffer => "undefined", // internal hidden slot payload
             .cell => unreachable, // a cell is never a user-facing Value
             // An Accessor cell never escapes the property dispatch as a user value, but an
-            // enumeration/serialization path that reads a slot WITHOUT invoking the getter
+            // enumeration/serialization path that reads a slot without invoking the getter
             // (Object.values, JSON, spread) could; degrade to undefined rather than panic.
             .accessor => "undefined",
             .shape => unreachable, // a shape is never a user-facing Value
@@ -393,7 +387,7 @@ pub const Symbol = struct {
     desc: ?[]const u8 = null,
 };
 
-/// The reserved own-key under which a CALLABLE host object stores its native call handler.
+/// The reserved own-key under which a callable host object stores its native call handler.
 /// The Symbol global is the one such object: `Symbol(d)` dispatches to this handler while
 /// `Symbol.for` / `Symbol.iterator` read as ordinary properties. A leading NUL keeps the key
 /// unreachable from any identifier the lexer accepts.
@@ -408,8 +402,8 @@ pub fn object_call_handler(o: *const Object, atoms: *const atom.AtomTable) ?Nati
     return if (v.is(.native)) v.as_native() else null;
 }
 
-/// The reserved own-key under which a CONSTRUCTABLE host object stores its native construct
-/// handler. Distinct from call_handler_key so a callable object (Symbol) is NOT constructable
+/// The reserved own-key under which a constructable host object stores its native construct
+/// handler. Distinct from call_handler_key so a callable object (Symbol) is not constructable
 /// while a constructable one (Array, Object) routes `new X(...)` to this handler. A leading NUL
 /// keeps the key unreachable from any identifier the lexer accepts.
 pub const construct_handler_key = "\x00construct";
@@ -436,7 +430,7 @@ pub const attr_writable: u8 = 1;
 pub const attr_enumerable: u8 = 2;
 pub const attr_configurable: u8 = 4;
 pub const attr_default: u8 = attr_writable | attr_enumerable | attr_configurable;
-/// Marks an ACCESSOR (get/set) property: the slot holds an Accessor cell, not a data value.
+/// Marks an accessor (get/set) property: the slot holds an Accessor cell, not a data value.
 /// Mutually exclusive with attr_writable (an accessor has no writable bit). A property read
 /// dispatches the getter and a write the setter instead of touching the slot as a data value.
 pub const attr_accessor: u8 = 8;
@@ -459,17 +453,17 @@ pub const PropKey = struct { parent_id: u64, key_atom: u32, flags: u8 };
 /// transition tree) and its proto; the engine shape-hash indexes it non-owningly.
 pub const Shape = struct {
     header: gc.GCHeader align(header_align),
-    id: u64, // monotonic, never reused: the IC identity (NOT the lifetime - refcount governs that)
-    parent: ?*Shape = null, // OWNING; null only for the root empty shape
+    id: u64, // monotonic, never reused: the IC identity (not the lifetime - refcount governs that)
+    parent: ?*Shape = null, // owning; null only for the root empty shape
     parent_id: u64 = 0, // denormalized parent.id, so free_cell prunes the hash deref-free
     key_atom: u32 = 0, // the property this shape adds vs its parent (unused on the root)
     key_flags: u8 = 0, // attr_writable|attr_enumerable|attr_configurable for the added key
-    proto: ?*Object = null, // OWNING; null while the subset has no prototypes
+    proto: ?*Object = null, // owning; null while the subset has no prototypes
     slot_index: u32 = 0, // the slot this shape's key occupies
     prop_count: u32 = 0, // own-property count (== parent-chain depth in the add-only subset)
     hashed: ?std.AutoHashMapUnmanaged(u32, u32) = null, // lazy atom->slot, built past a threshold
     hashed_bytes: u32 = 0, // what `hashed` (and `dict`) is charged to the heap's byte total
-    // Dictionary mode (to_dictionary): a shape owned by ONE object past shape_props_max keys,
+    // Dictionary mode (to_dictionary): a shape owned by one object past shape_props_max keys,
     // holding every key in `hashed` and their insertion order here, mutated in place (each
     // mutation takes a fresh id, so no inline cache survives it). Null for a shared shape.
     dict: ?*DictKeys = null,
@@ -490,7 +484,7 @@ pub const Shape = struct {
         return null;
     }
 
-    /// The slot AND attribute flags for `key`, or null if absent. The flag read rides the same
+    /// The slot and attribute flags for `key`, or null if absent. The flag read rides the same
     /// walk (or lazy-table lookup) as find_slot, so the VM checks writable/configurable without
     /// a second pass. Pure + allocator-free.
     pub fn find_slot_flags(self: *const Shape, key: u32) ?SlotFlags {
@@ -528,12 +522,11 @@ pub const Object = struct {
     header: gc.GCHeader align(header_align),
     // The hidden class (owned) maps each property atom to a slot; the slots array
     // (out-of-line, gpa-owned, one Value per property) holds the values. Two objects
-    // with the same keys in the same order share one shape - the per-object hashmap is
-    // gone.
+    // with the same keys in the same order share one shape.
     shape: *Shape,
     slots: []Value = &.{},
     // Per-object extensibility (Object.preventExtensions / Object.isExtensible). True for
-    // a fresh object; set false to reject NEW property adds (existing keys still update).
+    // a fresh object; set false to reject new property adds (existing keys still update).
     // A plain bool, no refcount. The new-key guard lives on each VM's set_prop add path.
     extensible: bool = true,
 
@@ -542,9 +535,9 @@ pub const Object = struct {
         return self.slots[slot];
     }
 
-    /// Stores `v` under `key` (transferring its ref). An existing DATA key
-    /// overwrites in place KEEPING its flags (plain assignment never changes
-    /// attributes); an existing ACCESSOR slot converts to a default data
+    /// Stores `v` under `key` (transferring its ref). An existing data key
+    /// overwrites in place keeping its flags (plain assignment never changes
+    /// attributes); an existing accessor slot converts to a default data
     /// property first, because an accessor slot cannot hold a raw value (the
     /// internal builders that replace an accessor wholesale come through
     /// here). A new key transitions the shape. The caller still owns `v` on
@@ -591,7 +584,7 @@ pub const Object = struct {
         }
     }
 
-    /// Set by NAME: intern the name to an atom (owning the key) then store. The caller
+    /// Set by name: intern the name to an atom (owning the key) then store. The caller
     /// still owns `v` on the error path. For native-object builders and runtime keys
     /// (JSON, generators).
     pub fn set_named(self: *Object, heap: *gc.Heap, name: []const u8, v: Value) gc.Error!void {
@@ -605,7 +598,7 @@ pub const Object = struct {
         try define(heap, self, key, v, flags);
     }
 
-    /// Look up by NAME without minting an atom: a never-interned name is a property of
+    /// Look up by name without minting an atom: a never-interned name is a property of
     /// no object, so it returns undefined. For tests and computed-key reads, off the
     /// hot path (the bytecode hot path already carries the atom).
     pub fn get_named(self: *const Object, atoms: *const atom.AtomTable, name: []const u8) Value {
@@ -617,7 +610,7 @@ pub const Object = struct {
 /// Resolves the shape reached by adding `key` to `parent`, sharing an existing child
 /// via the engine shape-hash or minting a new one. The returned shape carries one ref
 /// for the caller (a found child is dup'd; a new child enters at ref_count 1). A new
-/// child OWNS its parent and inherited proto; the shape-hash entry is non-owning.
+/// child owns its parent and inherited proto; the shape-hash entry is non-owning.
 fn get_or_create_child(heap: *gc.Heap, parent: *Shape, key: u32, flags: u8) gc.Error!*Shape {
     const pk = PropKey{ .parent_id = parent.id, .key_atom = key, .flags = flags };
     if (heap.shape_hash.get(pk)) |existing| {
@@ -683,9 +676,7 @@ fn build_hashed(heap: *gc.Heap, shape: *Shape) void {
     shape.hashed = map;
 }
 
-
-// ---- dictionary mode ----
-// Past shape_props_max own keys an object leaves the shared-shape tree: a deep lineage would
+// Dictionary mode. Past shape_props_max own keys an object leaves the shared-shape tree: a deep lineage would
 // cost a table per shape (quadratic bytes). Its own shape then keeps every key in one hash
 // (atom -> slot | flags) plus the insertion order, and grows, reflags and shrinks in place;
 // each change takes a fresh shape id, so an inline cache keyed on the old id misses. Bounded
@@ -771,7 +762,7 @@ fn to_dictionary(heap: *gc.Heap, obj: *Object) gc.Error!void {
     assert(obj.slots.len >= obj.shape.prop_count);
 }
 
-/// Add the NEW key `key` with `flags` and value `v` to `obj` in dictionary mode (moving it
+/// Add the new key `key` with `flags` and value `v` to `obj` in dictionary mode (moving it
 /// there first when it is still on a shared shape). The caller still owns `v` on error.
 fn dict_add(heap: *gc.Heap, obj: *Object, key: u32, v: Value, flags: u8) gc.Error!void {
     if (obj.shape.dict == null) try to_dictionary(heap, obj);
@@ -915,24 +906,24 @@ pub const Closure = struct {
     // only for test closures built without a real program.
     program: ?*bc.Program = null,
     // The function's own properties (statics, plus the auto-vivified `prototype`),
-    // lazily created on first write/read. An OWNING edge dropped through the GC
+    // lazily created on first write/read. An owning edge dropped through the GC
     // children-walk, not free_cell. Null until a property is first stored.
     props: ?*Object = null,
     // The empty shape every `new f()` instance starts at: its `.proto` is this
     // function's `prototype` object. Minted once, then shared by all instances so
-    // they collapse onto one shape tree. An OWNING edge (the GC children-walk drops
+    // they collapse onto one shape tree. An owning edge (the GC children-walk drops
     // it); null until the first construction.
     proto_shape: ?*Shape = null,
     // An arrow's `this`: the `this` of the frame that made it, which each call of the arrow
-    // enters with. An OWNING edge (the GC children-walk drops it); undefined for any other
+    // enters with. An owning edge (the GC children-walk drops it); undefined for any other
     // function.
     lexical_this: Value = Value.undef,
 };
 
 /// A single-slot heap box holding one Value: the shared mutable binding model for a
-/// closure that REASSIGNS a captured outer-function local. The declaring frame's local slot
-/// and every closure that captures the variable hold a ref on the SAME cell, so a write
-/// through any of them is visible to all. `value` is an OWNING edge (the cell's one GC
+/// closure that reassigns a captured outer-function local. The declaring frame's local slot
+/// and every closure that captures the variable hold a ref on the same cell, so a write
+/// through any of them is visible to all. `value` is an owning edge (the cell's one GC
 /// child), dropped through the collector's children-walk and freed with the cell. A
 /// captured-but-never-assigned variable needs no cell - it stays a by-value snapshot.
 pub const Cell = struct {
@@ -943,7 +934,7 @@ pub const Cell = struct {
 /// A two-slot heap box holding a property's getter and setter, the storage behind an
 /// accessor (get/set) property: a property whose shape flags carry attr_accessor keeps this
 /// cell in its slot instead of a data value. `get` and `set` are each a callable Value or
-/// undefined - the two OWNING GC children, dropped through the collector's children-walk and
+/// undefined - the two owning GC children, dropped through the collector's children-walk and
 /// freed with the cell. A getter closure that captures the owning object forms a cycle the
 /// collector reclaims. The cell never escapes into a user-facing Value (the attr_accessor flag
 /// intercepts every slot read, dispatching the getter/setter), like a Cell or a Shape.
@@ -1025,7 +1016,7 @@ pub const CombinatorState = struct {
     settled: bool = false,
 };
 
-/// One registration in a FinalizationRegistry: a WEAK reference to a target (a
+/// One registration in a FinalizationRegistry: a weak reference to a target (a
 /// bare header, non-owning, like WeakRef.target) plus an owned held value handed
 /// to the cleanup callback. `target` is nulled once the target dies - on fire or
 /// when a collection reclaims it - so a reused address can never re-match it.
@@ -1047,7 +1038,7 @@ pub const FinalizationRegistry = struct {
     prev_fin: ?*FinalizationRegistry = null,
 };
 
-/// A weak reference: it points at a target GC object WITHOUT owning a ref, and is
+/// A weak reference: it points at a target GC object without owning a ref, and is
 /// nulled when that target is freed. next_weak/prev_weak thread the heap's weak
 /// list so a target's free can reach every WeakRef pointing at it. The cycle
 /// collector treats the target edge as non-owning (it neither decrefs nor marks
@@ -1234,10 +1225,6 @@ pub fn new_arguments_object(heap: *gc.Heap, args: []const Value) gc.Error!*Objec
     return obj;
 }
 
-/// A fresh array holding shallow copies of `src.items[start..]` - the array-destructuring rest
-/// element `[a, ...r]` (source.slice(start)). `start` past the end yields an empty array. Each
-/// copied element takes its own ref; on OOM the partial buffer's refs are dropped and freed.
-/// `src` is unchanged.
 /// A fresh Array holding dup'd copies of `vals` (borrowed in) - the rest-parameter
 /// builder over an arguments object's element slice.
 pub fn new_array_dup(heap: *gc.Heap, vals: []const Value) gc.Error!*Array {
@@ -1255,6 +1242,10 @@ pub fn new_array_dup(heap: *gc.Heap, vals: []const Value) gc.Error!*Array {
     };
 }
 
+/// A fresh array holding shallow copies of `src.items[start..]` - the array-destructuring rest
+/// element `[a, ...r]` (source.slice(start)). `start` past the end yields an empty array. Each
+/// copied element takes its own ref; on OOM the partial buffer's refs are dropped and freed.
+/// `src` is unchanged.
 pub fn array_rest(heap: *gc.Heap, src: *const Array, start: u32) gc.Error!*Array {
     const len: u32 = @intCast(src.items.len);
     const from = @min(start, len);
@@ -1276,7 +1267,7 @@ pub fn array_rest(heap: *gc.Heap, src: *const Array, start: u32) gc.Error!*Array
     };
 }
 
-/// A fresh object holding shallow copies of every OWN ENUMERABLE property of `src`, in
+/// A fresh object holding shallow copies of every own enumerable property of `src`, in
 /// insertion order - the object-destructuring rest `{a, ...r}` before the bound keys are
 /// deleted. Each copied value takes its own ref; on OOM the partial object is dropped and the
 /// error propagates. `src` is unchanged.
@@ -1455,7 +1446,7 @@ pub fn is_symbol_key(key: u32) bool {
 }
 
 /// The engine's symbol property keys: a Symbol cell <-> u32 key map keyed by
-/// POINTER IDENTITY, on the AtomTable pattern. Two symbols with equal
+/// pointer identity, on the AtomTable pattern. Two symbols with equal
 /// descriptions get distinct keys, and a string never aliases a symbol key.
 /// Entries hold a strong ref (engine-durable, dropped wholesale at heap deinit)
 /// and are capped by symbol_key_max so a key flood fails fast.
@@ -1482,7 +1473,7 @@ pub const SymbolKeys = struct {
         return gop.value_ptr.*;
     }
 
-    /// The key for `sym` if it was ever used as one, else null - WITHOUT
+    /// The key for `sym` if it was ever used as one, else null, without
     /// minting, so a computed read of a never-keyed symbol is a plain miss.
     pub fn lookup(self: *const SymbolKeys, sym: *Symbol) ?u32 {
         return self.map.get(sym);
@@ -1564,14 +1555,14 @@ pub fn well_known_key(heap: *gc.Heap, which: WellKnown) gc.Error!u32 {
     return key;
 }
 
-/// The singleton cell for a well-known symbol. BORROWED - the key table owns it
+/// The singleton cell for a well-known symbol, borrowed: the key table owns it
 /// for the engine's life; dup before storing it anywhere refcounted.
 pub fn well_known_symbol(heap: *gc.Heap, which: WellKnown) gc.Error!*Symbol {
     const key = try well_known_key(heap, which);
     return heap.symbol_keys.at(key);
 }
 
-/// The key of a well-known symbol IF its singleton was ever minted, else null.
+/// The key of a well-known symbol if its singleton was ever minted, else null.
 /// The read-side twin of well_known_key: nothing can live under an unminted
 /// key, so a miss is a plain property miss, never an error.
 pub fn well_known_key_lookup(heap: *const gc.Heap, which: WellKnown) ?u32 {
@@ -1601,7 +1592,7 @@ pub fn key_display_name(heap: *const gc.Heap, key: u32) []const u8 {
 }
 
 /// The global-registry Symbol for `key` (Symbol.for): the existing registered symbol, or a
-/// fresh one registered under `key`, so Symbol.for(k) === Symbol.for(k). Returns a NEW caller
+/// fresh one registered under `key`, so Symbol.for(k) === Symbol.for(k). Returns a new caller
 /// ref; the registry keeps its own (the create ref). The registry keys on the symbol's own
 /// description bytes (a registry symbol always has `desc == key`), like the string pool, so a
 /// freed symbol frees its key with it.
@@ -1623,7 +1614,7 @@ pub fn intern_symbol(heap: *gc.Heap, key: []const u8) gc.Error!*Symbol {
 
 /// The pooled heap String for `bytes`, pooling a new one if absent; null if the pool is
 /// full or a put fails (the caller then builds an uncached String). The returned String is
-/// owned by the POOL - no caller ref - and, since the pool never evicts, stays valid for
+/// owned by the pool (no caller ref) and, since the pool never evicts, stays valid for
 /// the engine's life, so a caller may cache the pointer and dup it per use.
 pub fn pooled_string(heap: *gc.Heap, bytes: []const u8) gc.Error!?*String {
     if (heap.string_pool.get(bytes)) |s| {
@@ -1669,7 +1660,7 @@ pub fn new_closure(
 /// The `this` binding of a frame entering `closure`, set up in place: any function but an arrow
 /// keeps the passed `this_val`; an arrow drops it and enters with the `this` it kept from the
 /// frame that made it (see arrow_kept_this). An arrow made in a derived constructor before
-/// super() kept that frame's this CELL: until super() fills it, the arrow's frame is locked
+/// super() kept that frame's this cell: until super() fills it, the arrow's frame is locked
 /// (reading `this` is the TDZ ReferenceError) and shares the cell with arrows it makes.
 pub inline fn enter_arrow(
     heap: *gc.Heap,
@@ -1721,7 +1712,7 @@ pub fn release_this(heap: *gc.Heap, this_val: *Value, this_cell: *?*Cell) void {
     this_cell.* = null;
 }
 
-/// What an arrow made in a frame keeps as its `this` (OWNED): the frame's `this`, or - while
+/// What an arrow made in a frame keeps as its `this` (owned): the frame's `this`, or - while
 /// the frame's `this` is locked (a derived constructor before super()) - the frame's this cell,
 /// minted on first need and owned by the frame, which super() fills (publish_this).
 pub fn arrow_kept_this(heap: *gc.Heap, this_val: Value, this_locked: bool, this_cell: *?*Cell) gc.Error!Value {
@@ -1747,7 +1738,7 @@ pub fn publish_this(heap: *gc.Heap, this_cell: ?*Cell, this_val: Value) void {
     gc.drop(heap, old);
 }
 
-/// A fresh single-slot cell (refcount 1) owning `initial` - the caller TRANSFERS one ref on
+/// A fresh single-slot cell (refcount 1) owning `initial` - the caller transfers one ref on
 /// `initial` into the cell. The boxed-local prologue wraps a captured-and-assigned local (or
 /// param) here; the declaring frame's slot then holds the cell, and every capturing closure
 /// shares it, so a write through any holder is seen by all.
@@ -1758,7 +1749,7 @@ pub fn new_cell(heap: *gc.Heap, initial: Value) gc.Error!*Cell {
     return c;
 }
 
-/// A fresh accessor cell (refcount 1) owning `get` and `set` - the caller TRANSFERS one ref on
+/// A fresh accessor cell (refcount 1) owning `get` and `set` - the caller transfers one ref on
 /// each into the cell. Either may be a callable Value or undefined. The owning property slot
 /// holds this cell (with attr_accessor set on its shape flags); the get/set dispatch reads
 /// `get`/`set` out of it and invokes the callable with the receiver as `this`.
@@ -1776,9 +1767,6 @@ pub fn new_accessor(heap: *gc.Heap, get: Value, set: Value) gc.Error!*Accessor {
 /// an inherited accessor (attr_accessor) - which it dispatches as a getter instead of caching.
 pub const ProtoHit = struct { holder: *Object, slot: u32, flags: u8 };
 
-/// The closure's own-property object, created on first use and reused after. The
-/// closure OWNS the one ref (transferred here from new_object), so the GC children-walk
-/// drops it; both VMs route every function-static write/read through this one helper.
 /// SetFunctionName for a computed key (`{ [k]: function () {} }`): an anonymous closure (no
 /// declared or inferred name) takes the key's string form, a Symbol key "[desc]". The name is an
 /// own key of the closure, like the one closure_props records.
@@ -1799,12 +1787,15 @@ pub fn name_from_key(heap: *gc.Heap, arena: std.mem.Allocator, f: Value, key: Va
     };
 }
 
+/// The closure's own-property object, created on first use and reused after. The
+/// closure owns the one ref (transferred here from new_object), so the GC children-walk
+/// drops it; both VMs route every function-static write/read through this one helper.
 pub fn closure_props(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
     if (clo.props) |p| return p;
     const p = try new_object(heap); // ref 1, transferred to the closure
     errdefer gc.drop(heap, Value.ref(p));
-    // The function's own length and name become real keys here (until now the VMs answered
-    // them from the proto): non-writable, non-enumerable, configurable, so reflection sees them
+    // The function's own length and name become real keys here (until props exist the VMs
+    // answer them from the proto): non-writable, non-enumerable, configurable, so reflection sees them
     // and a delete removes them.
     const len_key = try heap.atoms.intern(heap.gpa, "length");
     try define(heap, p, len_key, Value.num(@floatFromInt(clo.proto.length)), attr_configurable);
@@ -1831,7 +1822,7 @@ pub fn closure_prototype(heap: *gc.Heap, clo: *Closure) gc.Error!*Object {
     errdefer gc.drop(heap, Value.ref(p)); // unwinds the constructor edge too
     const ctor_atom = try heap.atoms.intern(heap.gpa, "constructor");
     gc.dup(Value.ref(clo)); // the prototype's .constructor owns a ref on the function
-    // Spec: the back-link is writable and configurable but NOT enumerable.
+    // Spec: the back-link is writable and configurable but not enumerable.
     define(heap, p, ctor_atom, Value.ref(clo), attr_writable | attr_configurable) catch |e| {
         gc.drop(heap, Value.ref(clo));
         return e;
@@ -1932,7 +1923,7 @@ pub fn own_atoms_flags(obj: *const Object, out_keys: []u32, out_flags: []u8) u32
     return n;
 }
 
-/// Fill `out[0..count]` with `obj`'s own ENUMERABLE property atoms in insertion (slot) order,
+/// Fill `out[0..count]` with `obj`'s own enumerable property atoms in insertion (slot) order,
 /// returning count (<= prop_count). The newest-first walk visits slots high-to-low; enumerable
 /// atoms are laid into the tail of `out` (which lands them in ascending slot order) then shifted
 /// to the front. For Object.keys/values/entries and JSON.stringify (enumerable own keys only).
@@ -2040,7 +2031,7 @@ pub fn instance_of_chain(x: Value, proto: *const Object) bool {
 /// The prototype object at which `x`'s instanceof chain starts, by kind, or null for a value that
 /// is no instance of anything. Only the object-like kinds have a chain: a plain object begins at
 /// its own prototype (or the intrinsic Object.prototype when it has none); an array begins at
-/// Array.prototype; a function (native or closure) begins at Function.prototype. A PRIMITIVE
+/// Array.prototype; a function (native or closure) begins at Function.prototype. A primitive
 /// (number/boolean/string/symbol) and undefined/null are never an instanceof anything (the spec's
 /// OrdinaryHasInstance returns false for a non-object left side - a primitive is not boxed here),
 /// so null. Lets the VMs' instanceof walk every object-like receiver kind, not just plain objects.
@@ -2080,7 +2071,7 @@ pub fn instance_of(heap: *gc.Heap, x: Value, target: *const Object) bool {
     }
 }
 
-/// Does object `o` have property `atom`, own OR inherited through its prototype chain (the
+/// Does object `o` have property `atom`, own or inherited through its prototype chain (the
 /// `in` operator's HasProperty)? Single-sourced so both VMs answer identically. Pure +
 /// allocator-free: own membership is a shape walk, inheritance the shared proto lookup.
 pub fn has_property(heap: *gc.Heap, o: *const Object, key: u32) bool {
@@ -2090,8 +2081,8 @@ pub fn has_property(heap: *gc.Heap, o: *const Object, key: u32) bool {
 
 /// Remove own property `atom` from `obj`, returning whether it is now absent. An already-absent
 /// key is a no-op success (true); a non-configurable key cannot be removed and reports false (it
-/// stays). REAL removal: the object transitions to a freshly built shape carrying every
-/// OTHER key in insertion order (shared via the shape-hash when an equal layout already
+/// stays). A real removal: the object transitions to a freshly built shape carrying every
+/// other key in insertion order (shared via the shape-hash when an equal layout already
 /// exists), and the removed slot's value ref is dropped exactly once. Leak-safe: on error
 /// `obj` is left exactly as it was (the new slot buffer holds only copied bit-patterns, whose
 /// real refs still live in obj.slots, so discarding it drops nothing); on success the old
@@ -2181,8 +2172,8 @@ fn reshape_one(heap: *gc.Heap, obj: *Object, target_key: u32, target_flags: u8) 
 }
 
 /// Define `key` on `obj` with explicit attribute `flags` and value `v` (the Object.defineProperty
-/// data-descriptor primitive, distinct from plain assignment). An existing key with the SAME flags
-/// overwrites its value in place; an existing key with DIFFERENT flags rebuilds the shape (slots
+/// data-descriptor primitive, distinct from plain assignment). An existing key with the same flags
+/// overwrites its value in place; an existing key with different flags rebuilds the shape (slots
 /// preserved) before the value swap; a new key transitions the shape carrying `flags`. The caller
 /// still owns `v` on the error path (the shape rebuild and slot grow fail before `v` is moved in).
 pub fn define(heap: *gc.Heap, obj: *Object, key: u32, v: Value, flags: u8) gc.Error!void {
@@ -2265,7 +2256,7 @@ pub fn clear_attrs(heap: *gc.Heap, obj: *Object, mask: u8) gc.Error!void {
     assert(obj.slots.len >= obj.shape.prop_count);
 }
 
-/// Resolve `atom` along an OBJECT receiver's prototype chain: start at the receiver's
+/// Resolve `atom` along an object receiver's prototype chain: start at the receiver's
 /// own prototype (`o.shape.proto`), walk the `.shape.proto` links, then fall through to
 /// the intrinsic Object.prototype once. Bounded by proto_chain_max. Returns the holder
 /// and slot, or null if no prototype carries the key. Single-sourced so both VMs walk
@@ -2429,7 +2420,7 @@ pub fn render_thrown(
     return to_string(arena, v);
 }
 
-// An own-then-inherited DATA slot read for the thrown-value renderer;
+// An own-then-inherited data slot read for the thrown-value renderer;
 // accessors read as absent (a getter must not run on the error path).
 fn thrown_data_prop(heap: *gc.Heap, o: *const Object, name: []const u8) ?Value {
     const key = heap.atoms.lookup(name) orelse return null;
@@ -2450,7 +2441,7 @@ pub fn to_string(arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error![]c
     return switch (v.kind()) {
         .string => v.as(String).bytes,
         // String(sym) yields "Symbol(desc)" so the explicit coercion works. The spec makes
-        // IMPLICIT string coercion (`"" + sym`) a TypeError, but a Value-returning coercion
+        // implicit string coercion (`"" + sym`) a TypeError, but a Value-returning coercion
         // cannot throw in this subset, so implicit coercion also yields this text (a divergence).
         .symbol => try symbol_to_string(arena, v.as(Symbol)),
         .array => try array_to_string(arena, v.as(Array).items),
@@ -2545,7 +2536,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
         .number => a.as_number() == b.as_number(),
         .string => std.mem.eql(u8, a.as(String).bytes, b.as(String).bytes),
         .native => a.as_native() == b.as_native(),
-        // Two symbols are === iff the SAME cell (unique identity); a symbol !== everything
+        // Two symbols are === iff the same cell (unique identity); a symbol !== everything
         // else (the kind check above already separated them).
         .symbol => a.header() == b.header(),
         // The GC kinds compare by reference identity: the same header pointer.
@@ -2564,7 +2555,7 @@ pub fn strict_equal(a: Value, b: Value) bool {
 /// numbers (ToNumber the string); a boolean operand is ToNumber'd then re-compared; a
 /// symbol equals only the same symbol (via the same-type strict path); an object vs a
 /// primitive compares ToPrimitive(object) against the primitive, and object vs object
-/// stays reference identity. ToPrimitive is best-effort: it uses to_string WITHOUT
+/// stays reference identity. ToPrimitive is best-effort: it uses to_string without
 /// invoking a user valueOf/toString (out of subset), so a plain object yields
 /// "[object Object]" and an array its joined elements. The scratch string lives in
 /// `arena` (reset per run), so this allocates only on the object-vs-primitive path.
@@ -2620,13 +2611,13 @@ pub fn is_object_like(k: Kind) bool {
     };
 }
 
-/// Whether `v` is a PRIMITIVE - a value ToPrimitive returns unchanged and a coercion accepts as
+/// Whether `v` is a primitive - a value ToPrimitive returns unchanged and a coercion accepts as
 /// its result. The complement of is_object_like.
 pub fn is_primitive(v: Value) bool {
     return !is_object_like(v.kind());
 }
 
-/// A primitive that makes abstract equality coerce the OTHER operand when it is an object: a
+/// A primitive that makes abstract equality coerce the other operand when it is an object: a
 /// number, string, boolean, or symbol. null and undefined are excluded - Object vs null/undefined
 /// is false with no coercion (the user's valueOf/toString must not even be invoked).
 pub fn is_coercible_primitive(v: Value) bool {
@@ -2677,7 +2668,7 @@ pub fn is_callable(v: Value, atoms: *const atom.AtomTable) bool {
     };
 }
 
-/// Ordering for `<` `>` `<=` `>=` (Abstract Relational Comparison). If BOTH operands are
+/// Ordering for `<` `>` `<=` `>=` (Abstract Relational Comparison). If both operands are
 /// strings they compare lexicographically by code unit; otherwise both are ToNumber'd and
 /// compared numerically. A NaN operand makes every comparison undefined, returned as null
 /// (callers read null as false), so `<= / >=` derive from the single three-way order with

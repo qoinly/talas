@@ -3,7 +3,7 @@
 //! occupy a window of a shared locals stack (locals_base + slot), so deep calls
 //! cost only the slots they use. Fuel bounds total instructions.
 //!
-//! Refcount discipline: a stack slot, a local, and a capture each OWN a
+//! Refcount discipline: a stack slot, a local, and a capture each own a
 //! reference. A value copied into the stack is dup'd (loads, dup); a value moved
 //! into storage is transferred without a dup (store_local after dropping the old
 //! value, make_array/make_closure, return); a value that leaves the stack
@@ -80,16 +80,16 @@ const Frame = struct {
     program: ?*bc.Program = null,
     // Non-null for a generator frame: yield suspends the frame back into it.
     coro: ?*value.Coroutine = null,
-    // The `this` binding, OWNED by the frame: undefined for a plain call, the receiver
+    // The `this` binding, owned by the frame: undefined for a plain call, the receiver
     // for a method call, the fresh instance for a `new`. Dropped once at pop_frame.
     this_val: Value = Value.undef,
     // Set for a `new` frame: a return of a non-object substitutes the instance.
     is_construct: bool = false,
     // A derived-class constructor frame: `this` is unreadable until super()
-    // runs (a REAL runtime check - the spec's this-TDZ ReferenceError).
+    // runs (a runtime check: the spec's this-TDZ ReferenceError).
 this_locked: bool = false,
     // A derived constructor's (or a pending arrow's) this cell, shared with the arrows made
-    // while `this` is locked; super() fills it. OWNED by the frame; null when never needed.
+    // while `this` is locked; super() fills it. Owned by the frame; null when never needed.
     this_cell: ?*value.Cell = null,
 };
 
@@ -119,11 +119,11 @@ pub const Vm = struct {
     caught_scratch: usize = 0,
     hp: u32 = 0,
     // The native re-entry depth (call_value / call_with_this). A callable-object handler
-    // dispatches on the native stack WITHOUT a frame, so the fp bound cannot catch a chain
+    // dispatches on the native stack without a frame, so the fp bound cannot catch a chain
     // of them (e.g. a bound function whose target is another bound function); this counter
     // bounds that recursion so adversarial input fails with CallDepthExceeded, not a crash.
     native_depth: u32 = 0,
-    // The in-flight thrown value during an unwind that escapes this run segment: OWNED while
+    // The in-flight thrown value during an unwind that escapes this run segment: owned while
     // set, .undef otherwise. It survives the unwind to reach a catch (then becomes .undef) or
     // is dropped when an uncaught throw tears the run down.
     pending_exception: Value = Value.undef,
@@ -178,9 +178,9 @@ pub const Vm = struct {
             return error.LocalsOverflow;
         }
         const base = self.locals_top;
-        // Zero only the locals the caller will NOT fill: enter_closure writes the param
+        // Zero only the locals the caller will not fill: enter_closure writes the param
         // slots [0..prefill) right after this, so zeroing them here is a wasted
-        // double-write. The caller MUST fill every slot below prefill before any read.
+        // double-write. The caller must fill every slot below prefill before any read.
         assert(prefill <= chunk.local_count);
         var i: u32 = prefill;
         while (i < chunk.local_count) : (i += 1) self.locals[base + i] = Value.undef;
@@ -232,7 +232,7 @@ pub const Vm = struct {
 
     // Unwinds the in-flight throw to the innermost handler above `min_fp` (this run segment).
     // Drains every abandoned value-stack temp down to the handler's watermark, drops every
-    // callee frame down to the handler's frame, then HANDS the thrown value to the catch by
+    // callee frame down to the handler's frame, then hands the thrown value to the catch by
     // pushing it (the catch block stores it). Returns false (the caller raises error.Thrown)
     // when no handler is above the segment boundary. `thrown` is owned and must reach the catch
     // or the caller exactly once - here it lands on the value stack (consumed by the catch).
@@ -274,7 +274,7 @@ pub const Vm = struct {
         }
         self.run_until(0) catch |err| {
             // An uncaught throw carries its value in pending_exception; render it into the
-            // arena BEFORE unwind_all drops it (the engine reports this message).
+            // arena before unwind_all drops it (the engine reports this message).
             if (err == error.Thrown) self.set_thrown_message();
             self.unwind_all();
             return err;
@@ -328,7 +328,7 @@ pub const Vm = struct {
 
     // The per-instruction fetch every handler ends with: spend one fuel unit and read
     // the next instruction. Infallible (no per-op error-union check on the hot path):
-    // the fuel BOUND is enforced at the jump ops (loop back-edges), so an infinite loop
+    // the fuel bound is enforced at the jump ops (loop back-edges), so an infinite loop
     // still hits it; a loop-free run is bounded by code_len_max regardless. The
     // decrement saturates so fuel cannot wrap past 0 between back-edge checks.
     fn step(self: *Vm, frame: *Frame) bc.Inst {
@@ -347,14 +347,14 @@ pub const Vm = struct {
         if (self.fuel == 0) return error.FuelExhausted;
     }
 
-    // Drives the dispatch loop, catching the CATCHABLE faults it raises and routing them
+    // Drives the dispatch loop, catching the catchable faults it raises and routing them
     // through the handler stack so try/catch sees a JS Error. A user throw, a native throw
     // (the host channel, already a JS Error in pending_exception), and the engine's semantic
     // faults (TypeError/ReferenceError/NotCallable, minted here into the matching Error object)
     // unwind to the innermost handler in this segment; when none is open the fault re-propagates
-    // unchanged. The DETERMINISM/RESOURCE faults (FuelExhausted/CallDepthExceeded/StackOverflow/
-    // LocalsOverflow/HandlerOverflow/OutOfMemory/the TooMany*) are NOT catchable: catch_value
-    // leaves them null so they propagate FATALLY past every catch (the fuel/depth bounds - LAW).
+    // unchanged. The determinism/resource faults (FuelExhausted/CallDepthExceeded/StackOverflow/
+    // LocalsOverflow/HandlerOverflow/OutOfMemory/the TooMany*) are not catchable: catch_value
+    // leaves them null so they propagate past every catch and end the run.
     fn run_until(self: *Vm, min_fp: u32) Error!void {
         while (true) {
             self.run_dispatch(min_fp) catch |err| {
@@ -399,7 +399,7 @@ pub const Vm = struct {
         return self.hp > 0 and self.handlers[self.hp - 1].fp > min_fp;
     }
 
-    // The OWNED thrown value for a CATCHABLE fault, or null for a FATAL one (no Error minted).
+    // The owned thrown value for a catchable fault, or null for a fatal one (no Error minted).
     // error.Thrown already carries its value in pending_exception (a user/native throw); a
     // semantic fault mints the matching JS Error from the VM's message. A null result (a
     // resource/determinism fault, or a mint failure when Error is unregistered) is uncatchable.
@@ -461,7 +461,7 @@ pub const Vm = struct {
 
     // Runs frames until the stack unwinds to `min_fp`. run() drives from 0; a
     // native re-enters here (via call_value) to run a script callback to return.
-    // Dispatch is THREADED: each handler jumps straight to the next via the labeled
+    // Dispatch is threaded: each handler jumps straight to the next via the labeled
     // switch (`continue :dispatch`, a computed goto), so only the frame-changing ops
     // (call/return/yield/await/halt) reload `frame` - the common ops keep it.
     fn run_dispatch(self: *Vm, min_fp: u32) Error!void {
@@ -1181,7 +1181,7 @@ pub const Vm = struct {
                 var ret = self.pop();
                 while (self.sp > frame.value_base) gc.drop(self.heap, self.pop());
                 // A derived constructor completing without super() is the spec's
-                // this-TDZ ReferenceError at return (a REAL check).
+                // this-TDZ ReferenceError at return.
                 if (frame.this_locked and frame.is_construct) {
                     gc.drop(self.heap, ret);
                     self.err_message = "must call super constructor before returning";
@@ -1239,7 +1239,7 @@ pub const Vm = struct {
                 inst = self.step(frame);
                 continue :dispatch inst.op;
             },
-            // pop TRANSFERS the value off the stack (no dup); the unwind moves it to the catch
+            // pop transfers the value off the stack (no dup); the unwind moves it to the catch
             // or, when uncaught in this segment, into pending_exception for the driver.
             .throw_ => {
                 const v = self.pop();
@@ -1348,7 +1348,7 @@ pub const Vm = struct {
             .object => {
                 const o = obj.as(value.Object);
                 const sid = o.shape.id;
-                // N-way own hit: comptime-unrolled, early-out, ALWAYS runs so the warmed
+                // N-way own hit: comptime-unrolled, early-out, always runs so the warmed
                 // ways stay hot past saturation. Empty ways hold the sentinel != any sid.
                 inline for (0..limits.ic_poly_ways) |w| {
                     if (sid == ic.own_shape[w]) {
@@ -1357,7 +1357,7 @@ pub const Vm = struct {
                     }
                 }
                 if (sid == ic.proto_shape_id) { // proto IC hit, holder at depth 1 from o
-                    // Re-derive the holder from the RECEIVER (its own proto, else the
+                    // Re-derive the holder from the receiver (its own proto, else the
                     // intrinsic), never from kind_proto directly: a per-object prototype
                     // makes the holder receiver-specific.
                     if (o.shape.proto orelse self.kind_proto(.object)) |h| {
@@ -1367,9 +1367,9 @@ pub const Vm = struct {
                         }
                     }
                 }
-                // Own miss -> resolve via the shape (the megamorphic tier IS this bounded
+                // Own miss: resolve via the shape (the megamorphic tier is this bounded
                 // find_slot_flags), then warm a free way (warm_own no-ops once the N ways fill).
-                // An ACCESSOR slot dispatches its getter and is NEVER warmed into the data IC.
+                // An accessor slot dispatches its getter and is never warmed into the data IC.
                 if (o.shape.find_slot_flags(ic.atom)) |sf| {
                     if (sf.flags & value.attr_accessor != 0) {
                         const acc = o.slots[sf.slot].as(value.Accessor);
@@ -1498,11 +1498,11 @@ pub const Vm = struct {
             },
             // A native function resolves call/apply/bind/toString through Function.prototype
             // (kind_proto[.native], the same intrinsic a closure uses). A native carries no
-            // per-native storage, so the intrinsic own-ish props are answered minimally and
-            // honestly: name is "", length is 0, and prototype is undefined (a bare native is
+            // per-native storage, so the intrinsic own-ish props are answered minimally:
+            // name is "", length is 0, and prototype is undefined (a bare native is
             // not a constructor with its own prototype). Everything else falls through.
             .native => {
-                // A DELETED virtual (name/length tombstone) is not a dead
+                // A deleted virtual (name/length tombstone) is not a dead
                 // end: the read falls through to the prototype walk, exactly
                 // like any absent own property.
                 if (self.is_named(ic.atom, "name")) {
@@ -1548,17 +1548,17 @@ pub const Vm = struct {
         self.push(v);
     }
 
-    // An accessor property READ: invoke `acc`'s getter with `receiver` as `this`, returning the
-    // OWNED result, or undefined when there is no getter (sloppy). A re-entry that throws
+    // An accessor property read: invoke `acc`'s getter with `receiver` as `this`, returning the
+    // owned result, or undefined when there is no getter (sloppy). A re-entry that throws
     // propagates (error.Thrown). The getter is borrowed - call_with_this dups it before any
     // re-entry, the same contract to_primitive relies on, so no extra dup is needed here.
     fn accessor_get(self: *Vm, acc: *value.Accessor, receiver: Value) Error!Value {
         if (!value.is_callable(acc.get, &self.heap.atoms)) return Value.undef;
-        // A getter that throws propagates its value: the property read behaves as if IT threw.
+        // A getter that throws propagates its value: the property read behaves as if it threw.
         return self.call_with_this(acc.get, receiver, &.{});
     }
 
-    // An accessor property WRITE: invoke `acc`'s setter with `receiver` as `this` and `v` as the
+    // An accessor property write: invoke `acc`'s setter with `receiver` as `this` and `v` as the
     // sole argument; a missing setter is a sloppy no-op. `v` is borrowed (call_with_this dups it);
     // the setter's return value is discarded. A re-entry that throws propagates.
     fn accessor_set(self: *Vm, acc: *value.Accessor, receiver: Value, v: Value) Error!void {
@@ -1567,7 +1567,7 @@ pub const Vm = struct {
         gc.drop(self.heap, r);
     }
 
-    // Resolve a proto-chain hit to the OWNED property value: a data slot is borrow-dup'd; an
+    // Resolve a proto-chain hit to the owned property value: a data slot is borrow-dup'd; an
     // accessor slot dispatches its getter with `receiver` (the original access target, not the
     // holder) as `this`.
     pub fn proto_get(self: *Vm, hit: ProtoHit, receiver: Value) Error!Value {
@@ -1586,7 +1586,7 @@ pub const Vm = struct {
 
     fn array_length_value(self: *Vm, v: Value) Error!usize {
         // A Symbol's TypeError or a throwing valueOf is staged on the host: raise that one value
-        // (returning the bare error made a second TypeError, or a catch saw undefined).
+        // (returning the bare error would make a second TypeError, or a catch would see undefined).
         const n = abstract_ops.to_number(self.host, v) catch |e| {
             if (self.host.pending_set) return self.raise_pending();
             return @as(Error, @errorCast(e));
@@ -1628,7 +1628,7 @@ pub const Vm = struct {
         return self.proto_lookup(obj.kind(), atom) != null;
     }
 
-    // Walks `k`'s prototype chain (kind_proto[k] -> .shape.proto -> ...), then falls through to
+    // Walks `k`'s prototype chain (kind_proto[k], then each .shape.proto), then falls through to
     // Object.prototype once, bounded by proto_chain_max. The hit carries the key's flags so the
     // caller can dispatch an inherited accessor instead of reading the slot.
     fn proto_lookup(self: *const Vm, k: value.Kind, atom: u32) ?ProtoHit {
@@ -1670,7 +1670,7 @@ pub const Vm = struct {
 
     // `obj.name = value`: stores the value and leaves it as the expression's result.
     // The current frame's stashed parent class, with every super() precondition
-    // as a REAL runtime check: a frame outside a derived constructor, a missing
+    // as a runtime check: a frame outside a derived constructor, a missing
     // or non-constructor parent, and a second super() all throw.
     fn super_parent(self: *Vm, frame: *Frame) Error!*Closure {
         const clo = frame.closure orelse {
@@ -1767,7 +1767,7 @@ pub const Vm = struct {
     }
 
     // The brand-checked private read obj.#x: the key must be branded on the
-    // receiver (a missing key is a REAL TypeError, never undefined).
+    // receiver (a missing key is a TypeError, never undefined).
     fn exec_private_get(self: *Vm) Error!void {
         const key = self.pop();
         const obj = self.pop();
@@ -1781,7 +1781,7 @@ pub const Vm = struct {
 
     // The frame's home object: the prototype (or constructor) the running
     // method was defined on, stashed at definition. Absent outside a class
-    // method (a REAL TypeError - super never resolves silently).
+    // method (a TypeError: super never resolves silently).
     fn super_home(self: *Vm, frame: *Frame) Error!*value.Object {
         const clo = frame.closure orelse {
             self.err_message = "'super' keyword unexpected here";
@@ -1950,7 +1950,7 @@ pub const Vm = struct {
                 gc.dup(v);
                 return self.push(v);
             }
-            // A function takes its own statics: store into the closure's props, MOVING the
+            // A function takes its own statics: store into the closure's props, moving the
             // popped ref in (the stack VM's ownership rule), then leave v as the result.
             if (obj.is(.closure)) {
                 const props = value.closure_props(self.heap, obj.as(Closure)) catch |e| {
@@ -2064,7 +2064,7 @@ pub const Vm = struct {
         const o = obj.as(value.Object);
         const sid = o.shape.id;
         // N-way own-write hit: a way is warmed only after find_slot succeeded, so a hit
-        // proves this exact layout HAS the key at own_slot[w] - overwrite in place.
+        // proves this exact layout has the key at own_slot[w] - overwrite in place.
         inline for (0..limits.ic_poly_ways) |w| {
             if (sid == ic.own_shape[w]) {
                 assert(ic.own_slot[w] < o.slots.len);
@@ -2080,7 +2080,7 @@ pub const Vm = struct {
         // a strict-mode TypeError is out of subset). Only a writable slot is warmed, so the
         // own-write IC hit above (which writes blind) can only ever cache a writable slot.
         if (o.shape.find_slot_flags(ic.atom)) |sf| {
-            // An own ACCESSOR dispatches its setter (or is a no-op without one); the accessor slot
+            // An own accessor dispatches its setter (or is a no-op without one); the accessor slot
             // is never warmed into the data IC. `v` is the assignment result either way.
             if (sf.flags & value.attr_accessor != 0) {
                 self.accessor_set(o.slots[sf.slot].as(value.Accessor), obj, v) catch |e| {
@@ -2098,7 +2098,7 @@ pub const Vm = struct {
             gc.dup(v); // the original ref moved into the slot; the result keeps its own
             return self.push(v);
         }
-        // An own miss consults the prototype chain for an inherited ACCESSOR: a setter is invoked
+        // An own miss consults the prototype chain for an inherited accessor: a setter is invoked
         // (receiver = o), a setter-less accessor is a no-op. A non-accessor proto hit falls through
         // to define an own (shadowing) data key. This proto walk runs only on the cold new-key
         // path - a warmed own-write hits the IC fast path above and never reaches here.
@@ -2110,7 +2110,7 @@ pub const Vm = struct {
                 };
                 return self.push(v);
             }
-            // A non-writable inherited DATA property blocks the set (no shadow); a writable one
+            // A non-writable inherited data property blocks the set (no shadow); a writable one
             // falls through to a fresh own (shadowing) key per OrdinarySetWithOwnDescriptor.
             if (hit.flags & value.attr_writable == 0) return self.push(v);
         }
@@ -2337,9 +2337,9 @@ pub const Vm = struct {
         self.push(Value.ref(arr));
     }
 
-    // `...rest` parameter: pop the frame's arguments OBJECT, push a fresh array of
+    // `...rest` parameter: pop the frame's arguments object, push a fresh array of
     // its elements from `start` on. The element count is bounded by call_args_max
-    // (the same REAL bound every call obeys), so the buffer never overflows.
+    // (the same bound every call obeys), so the buffer never overflows.
     fn exec_args_rest(self: *Vm, start: u32) Error!void {
         const src = self.pop();
         defer gc.drop(self.heap, src);
@@ -2457,7 +2457,7 @@ pub const Vm = struct {
     }
 
     // `f(...xs)`: pop the compiler-built argument array and re-push its elements,
-    // so the ordinary call path runs unchanged. Both bounds are REAL checks: the
+    // so the ordinary call path runs unchanged. Both bounds are runtime checks: the
     // arity cap is a catchable RangeError (never apply's silent clamp), and the
     // value-stack headroom errors instead of overflowing.
     fn expand_spread_args(self: *Vm) Error!u32 {
@@ -2521,7 +2521,7 @@ pub const Vm = struct {
                     return err;
                 };
             },
-            // A CALLABLE host object (the Symbol global) dispatches to its reserved native
+            // A callable host object (the Symbol global) dispatches to its reserved native
             // call handler, treated exactly like a plain native; a plain object is not callable.
             .object => {
                 const obj = callee.as(value.Object);
@@ -2626,7 +2626,7 @@ pub const Vm = struct {
             args[i] = self.pop();
         }
         const callee = self.pop();
-        // A CONSTRUCTABLE host object (Array, Object) routes `new X(...)` to its reserved
+        // A constructable host object (Array, Object) routes `new X(...)` to its reserved
         // native construct handler, which returns the instance directly (no constructor frame);
         // a callable-but-not-constructable object (Symbol) has no such handler and is rejected.
         if (callee.is(.object)) {
@@ -2684,7 +2684,7 @@ pub const Vm = struct {
     }
 
     // The instanceof relation: ctor must be callable, then x's prototype chain is walked to
-    // ctor's prototype. A script closure uses its (auto-vivified) `prototype` - the SAME object
+    // ctor's prototype. A script closure uses its (auto-vivified) `prototype` - the same object
     // get_prop("prototype") resolves, so `f.prototype` and `x instanceof f` agree on identity. A
     // callable host object (Array/Object - one carrying a call or construct handler) uses its own
     // `prototype` property; with none, nothing is an instance. A bare native is callable but has
@@ -2715,8 +2715,8 @@ pub const Vm = struct {
         return Value.from_bool(value.instance_of(self.heap, x, target));
     }
 
-    // `key in obj`: HasProperty (own OR inherited). The RHS must be an object (a non-object is
-    // a TypeError); the LHS coerces to a property key. The key is resolved to its atom WITHOUT
+    // `key in obj`: HasProperty (own or inherited). The RHS must be an object (a non-object is
+    // a TypeError); the LHS coerces to a property key. The key is resolved to its atom without
     // interning: a key that was never interned cannot be any object's property, so a lookup
     // miss is `false` directly - non-allocating for a string key, scratch-only otherwise.
     fn exec_in(self: *Vm) Error!void {
@@ -2784,7 +2784,7 @@ pub const Vm = struct {
     }
 
     fn native_has_property_name(self: *Vm, fn_ptr: value.NativeFn, name: []const u8) bool {
-        // A deleted virtual (tombstone) is only an OWN absence: `in` still
+        // A deleted virtual (tombstone) is only an own absence: `in` still
         // walks the prototype chain, like any other missing own key.
         if (gc.Heap.native_prop_from_name(name)) |prop| {
             if (self.heap.native_prop_present(fn_ptr, prop)) return true;
@@ -2819,9 +2819,9 @@ pub const Vm = struct {
         return self.heap.atoms.lookup(s);
     }
 
-    // ToPropertyKey's observable half for an OBJECT key: coerce through the
+    // ToPropertyKey's observable half for an object key: coerce through the
     // key's own valueOf/toString here at the VM boundary (user code may run;
-    // abstract_ops can never make that call). Returns an OWNED primitive.
+    // abstract_ops can never make that call). Returns an owned primitive.
     fn key_to_primitive(self: *Vm, key: Value) Error!Value {
         assert(!self.host.pending_set);
         if (!key.is(.object)) {
@@ -3027,10 +3027,10 @@ pub const Vm = struct {
         }
     }
 
-    /// Like call_value, but enters the callee with an EXPLICIT `this` (this_val) bound into the
+    /// Like call_value, but enters the callee with an explicit `this` (this_val) bound into the
     /// frame's this slot - the Function.prototype.call/apply/bind and callback re-entry. It borrows
     /// callee + this_val + args and dups what it keeps, exactly as call_value does; the result is
-    /// OWNED. A callable object (a bound function) is invoked with the OBJECT as `this` (so it
+    /// owned. A callable object (a bound function) is invoked with the object as `this` (so it
     /// reads its own slots), this_val ignored; a native receives this_val as its `this`. An
     /// uncaught throw keeps its value: a closure's rides up in pending_exception, a native's is
     /// drained from the host channel into it, so the caller (a dispatch loop, or the host bridging
@@ -3104,7 +3104,7 @@ pub const Vm = struct {
 
     // A generator or async callee re-entered from a native (a callback, call/apply): started
     // exactly as a script call starts it, its iterator or promise the result. As with a method
-    // call, `this` doesn't ride into the suspendable frame. CONSUMES the clo ref and `args`.
+    // call, `this` doesn't ride into the suspendable frame. Consumes the clo ref and `args`.
     fn call_suspendable(self: *Vm, clo: *Closure, args: []const Value) Error!Value {
         assert(clo.proto.is_async or clo.proto.is_generator);
         assert(args.len <= limits.call_args_max);
@@ -3122,11 +3122,11 @@ pub const Vm = struct {
     }
 
     // ECMAScript OrdinaryToPrimitive: coerce `v` to a primitive, invoking the object's user
-    // valueOf/toString. A non-object is returned unchanged (dup'd, so the result is OWNED on every
+    // valueOf/toString. A non-object is returned unchanged (dup'd, so the result is owned on every
     // path). For an object, `hint` orders the probe (number: valueOf then toString; string the
-    // reverse); the first CALLABLE method whose result is a primitive wins. Neither yielding a
+    // reverse); the first callable method whose result is a primitive wins. Neither yielding a
     // primitive raises a TypeError. A method that throws propagates with the thrown value intact
-    // (the re-entry preserves it). The returned primitive is OWNED by the caller.
+    // (the re-entry preserves it). The returned primitive is owned by the caller.
     pub noinline fn to_primitive(self: *Vm, v: Value, hint: value.ToPrimitiveHint) Error!Value {
         // Only a true primitive is already done; every object-like kind (object, array, a
         // function, ...) coerces through valueOf/toString, looked up kind-aware via get_property
@@ -3198,7 +3198,7 @@ pub const Vm = struct {
     }
 
     // Call an object's @@toPrimitive method with the hint's name; a non-callable method or an
-    // object result is the TypeError. The returned primitive is OWNED.
+    // object result is the TypeError. The returned primitive is owned.
     noinline fn call_to_primitive(self: *Vm, method: Value, v: Value, hint: value.ToPrimitiveHint) Error!Value {
         if (!value.is_callable(method, &self.heap.atoms)) {
             self.err_message = "Symbol.toPrimitive is not a function";
@@ -3311,8 +3311,8 @@ pub const Vm = struct {
             gc.drop(self.heap, send);
             return .{ .value = Value.undef, .done = true };
         }
-        // A generator that resumes itself (directly or transitively) is a hard
-        // error now that scripts can reach .next(), not just a debug assert.
+        // A generator that resumes itself (directly or transitively) is a runtime
+        // error, not just a debug assert: scripts can reach .next().
         if (coro.status == .running) {
             gc.drop(self.heap, send);
             return error.CoroutineRunning;
@@ -3330,7 +3330,7 @@ pub const Vm = struct {
         coro.status = .running;
         if (at_yield) self.push(send) else gc.drop(self.heap, send);
         self.run_until(base_fp) catch |err| {
-            // error.Thrown keeps pending_exception INTACT: the value crosses the
+            // error.Thrown keeps pending_exception intact: the value crosses the
             // coroutine boundary to whoever resumed (a generator .next() stages it;
             // an async drive rejects its promise with it).
             while (self.sp > base_sp) gc.drop(self.heap, self.pop());
@@ -3356,7 +3356,7 @@ pub const Vm = struct {
 
     // Suspends a generator frame back into its coroutine: the yielded value (top
     // of stack) goes to the resumer, while the rest of the value-stack segment
-    // and the locals window MOVE into the coroutine (no dup/drop, so refcounts
+    // and the locals window move into the coroutine (no dup/drop, so refcounts
     // survive suspension). The frame is popped without dropping anything.
     fn exec_yield(self: *Vm, frame: *Frame) Error!void {
         const coro = frame.coro.?;
@@ -3418,8 +3418,8 @@ pub const Vm = struct {
     fn drive_async(self: *Vm, coro: *value.Coroutine) Error!void {
         const outcome = self.resume_coroutine(coro, Value.undef) catch |err| {
             if (err != error.Thrown) return err;
-            // An async GENERATOR binds its parameters before anything starts, so a
-            // prologue throw surfaces synchronously; an async FUNCTION captures the
+            // An async generator binds its parameters before anything starts, so a
+            // prologue throw surfaces synchronously; an async function captures the
             // throw into its result promise (the call itself succeeds).
             if (coro.closure.proto.is_generator) return err;
             const reason = self.pending_exception;
@@ -3450,7 +3450,7 @@ pub const Vm = struct {
     }
 
     // The cold `+` path: ToPrimitive(default) any object operand (re-entering a user
-    // valueOf/toString), then the ECMAScript Addition - if EITHER coerced operand is a string
+    // valueOf/toString), then the ECMAScript Addition - if either coerced operand is a string
     // concatenate, else add numerically. `a`/`b` are borrowed (exec_add owns and drops them);
     // each ToPrimitive result is owned and dropped here.
     noinline fn exec_add_slow(self: *Vm, a: Value, b: Value) Error!void {
@@ -3593,7 +3593,7 @@ pub const Vm = struct {
     // `==` / `!=`: abstract equality. An object-vs-primitive pair ToPrimitive(number)s the object
     // (a re-entrant valueOf/toString call) then compares the primitives; object-vs-object stays
     // reference identity and primitive-vs-primitive uses the shared helper (whose object-vs-
-    // primitive arm now only serves the non-`.object` reference kinds - arrays, functions).
+    // primitive arm only serves the non-`.object` reference kinds - arrays, functions).
     fn exec_abstract_equal(self: *Vm, negate: bool) Error!void {
         // Scratch for the key / string / coercion text: garbage once this returns.
         const scratch_mark = self.host.scratch_mark();
@@ -3621,7 +3621,7 @@ pub const Vm = struct {
     }
 
     // `<` `>` `<=` `>=`. An object operand is ToPrimitive(number)'d (a re-entrant call) before
-    // the shared string-or-number ordering; the primitive fast path is unchanged.
+    // the shared string-or-number ordering; two primitives take the fast path with no call.
     inline fn exec_compare(self: *Vm, op: bc.Op) Error!void {
         const b = self.pop();
         const a = self.pop();
@@ -3717,7 +3717,7 @@ test "exceptions: a thrown GC value moves off the stack into the catch (leak-fre
     h.init(ta);
     defer h.deinit(ta);
 
-    // try { throw {} } catch (e) { e } - make_object pushes a GC value; throw_ MOVES it off the
+    // try { throw {} } catch (e) { e } - make_object pushes a GC value; throw_ moves it off the
     // stack (no dup) and the unwind re-pushes it for the catch, which store_locals it into slot
     // 0 and reads it back as the completion. The value crosses the unwind exactly once: a double
     // move would double-free (a ReleaseSafe trap), a lost move would leak.
@@ -3850,11 +3850,11 @@ test "coroutine: the cycle collector frees a coroutine <-> object cycle" {
     const obj = try value.new_object(&h.heap);
     var args = [_]Value{Value.ref(obj)};
     const coro = try h.vm.create_coroutine(clo, &args);
-    // obj <-> coro: the coroutine holds obj in its saved locals; obj points back.
+    // obj and coro point at each other: the coroutine holds obj in its saved locals; obj points back.
     try obj.set(&h.heap, 0, Value.ref(coro));
     gc.dup(Value.ref(coro));
     gc.drop(&h.heap, Value.ref(coro));
-    // coro <-> obj is an unreachable cycle; the closure hangs off coro inside it.
+    // coro and obj form an unreachable cycle; the closure hangs off coro inside it.
     try std.testing.expectEqual(@as(u32, 3), h.heap.user_live_count());
     gc.collect(&h.heap);
     try std.testing.expectEqual(@as(u32, 0), h.heap.user_live_count());

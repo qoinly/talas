@@ -18,9 +18,9 @@ const Object = value.Object;
 
 pub const NativeFn = value.NativeFn;
 
-/// The persistent global registry. Names resolve to stable integer SLOTS, and the
+/// The persistent global registry. Names resolve to stable integer slots, and the
 /// values live in a flat slot-indexed array. A slot, once assigned, never moves or
-/// is reused (the subset has no `delete`), so the VM caches the resolved slot per
+/// is reused, so the VM caches the resolved slot per
 /// access site (a global inline cache) and skips the name hash on the hot path.
 pub const Globals = struct {
     slots: std.StringHashMapUnmanaged(u32) = .{},
@@ -119,7 +119,7 @@ pub const Host = struct {
     persist: std.mem.Allocator,
     arena: std.mem.Allocator,
     // Host-injected wall-clock in milliseconds since the Unix epoch, read by Date.now (the
-    // engine never calls the OS clock - that would break determinism + the sandbox wedge).
+    // engine never calls the OS clock: that would break determinism and the sandbox).
     // Default 0 (the epoch); a host that wants real time sets it via Engine.set_time.
     time_ms: i64 = 0,
     random_prng: *std.Random.DefaultPrng = undefined,
@@ -127,14 +127,14 @@ pub const Host = struct {
     // The active stack VM, set when a stack-backend run drives this host; a native that
     // re-enters the VM (call_value / resume_coroutine) uses it.
     vm: *Vm = undefined,
-    // The active register VM, set ONLY by a register-backend run (run_register and the
+    // The active register VM, set only by a register-backend run (run_register and the
     // register coroutine job-drain), else null. A re-entrant native checks this first to
     // route to the register VM; the stack path leaves it null and uses `vm`.
     vm_reg: ?*VmReg = null,
     // The stack VM's fuel, set when it runs (the register VM's is reached through vm_reg).
     stack_fuel: ?*u64 = null,
     // The native throw channel: a JS Error object a native staged with throw_error, .undef when
-    // no native throw is in flight. OWNED while set. A native that needs to throw stages the
+    // no native throw is in flight. Owned while set. A native that needs to throw stages the
     // matching Error here and returns Value.undef; the VM drains this after every native dispatch
     // (the call op's native/object arms, exec_new's construct handler, call_value/call_with_this)
     // and re-raises it as a catchable exception. Drained into the VM's pending_exception at the
@@ -191,8 +191,8 @@ pub const Host = struct {
         fba.end_index = mark;
     }
 
-    /// The message of the run limit behind an out-of-memory just met - a string past its length
-    /// bound, the heap budget, or a spent scratch arena - clearing its mark; null when no limit
+    /// The message of the run limit behind an out-of-memory just met (a string past its length
+    /// bound, the heap budget, or a spent scratch arena), clearing its mark; null when no limit
     /// was met (a real out-of-memory, which stays the run's fault).
     pub fn take_limit_message(self: *Host) ?[]const u8 {
         if (self.heap.take_refusal()) |msg| return msg;
@@ -205,7 +205,7 @@ pub const Host = struct {
     /// After a native returns: a limit it met is the script's RangeError, whatever the native
     /// answered (unless it staged its own throw).
     pub inline fn settle_native_limits(self: *Host) void {
-        // The common case - no limit met - is a few flag reads, inline after every native.
+        // The common case, no limit met, is a few flag reads, inline after every native.
         const h = self.heap;
         const scratch_hit = if (self.scratch_exhausted) |ex| ex.* else false;
         if (!h.string_refused and !h.budget_refused and h.atoms.refused == null and
@@ -268,9 +268,9 @@ pub const Host = struct {
 
     /// Mint a fresh JS Error object of `kind` carrying `msg`, by invoking the registered
     /// constructor's call handler (the same path `new TypeError(msg)` takes) so the instance has
-    /// the right prototype, name, and message. The returned Value is OWNED by the caller. Null
+    /// the right prototype, name, and message. The returned Value is owned by the caller. Null
     /// when the matching Error global is not registered (a sandboxed host) or the build failed
-    /// (OOM): the caller then keeps the underlying engine error fatal. `msg` is borrowed - the
+    /// (OOM): the caller then keeps the underlying engine error fatal. `msg` is borrowed; the
     /// instance copies it into its own `message` string.
     pub fn make_error(self: *Host, kind: ErrorKind, msg: []const u8) ?Value {
         // The error is built even at the heap budget (within its grace): it is often the report
@@ -293,7 +293,7 @@ pub const Host = struct {
         return built;
     }
 
-    /// Mint a fresh JS string Value carrying `bytes` (copied into the heap), OWNED by the caller -
+    /// Mint a fresh JS string Value carrying `bytes` (copied into the heap), owned by the caller:
     /// the return value of a native builder that produces text (a hash, a uuid, an encoding). Null
     /// on OOM. The string counterpart to make_error.
     pub fn make_string(self: *Host, bytes: []const u8) ?Value {
@@ -310,14 +310,14 @@ pub const Host = struct {
         self.stage_error(self.make_error(kind, msg) orelse return);
     }
 
-    /// Stage `v` (OWNED, any value, undefined included) as the native throw.
+    /// Stage `v` (owned, any value, undefined included) as the native throw.
     pub fn stage_error(self: *Host, v: Value) void {
         assert(!self.pending_set); // one staged native throw at a time
         self.pending_error = v;
         self.pending_set = true;
     }
 
-    /// Take the staged throw's value (OWNED), clearing the channel.
+    /// Take the staged throw's value (owned), clearing the channel.
     pub fn take_error(self: *Host) Value {
         assert(self.pending_set);
         const v = self.pending_error;
@@ -341,18 +341,18 @@ pub const Host = struct {
         return self.globals.set(self.persist, self.heap, name, v);
     }
 
-    /// Re-enter the active backend to invoke `callee` with `args` - the VM re-entry a
+    /// Re-enter the active backend to invoke `callee` with `args`: the VM re-entry a
     /// callback built-in (Array.prototype.map/forEach/...) drives. Routes to the register VM
     /// when a register-backend run set vm_reg, else the stack VM (vm is set whenever a stack
-    /// run is live). `args` are BORROWED (call_value dups what it keeps); the returned Value
-    /// is OWNED by the caller. An error (a thrown callback, OOM, a non-callable callee)
+    /// run is live). `args` are borrowed (call_value dups what it keeps); the returned Value
+    /// is owned by the caller. An error (a thrown callback, OOM, a non-callable callee)
     /// propagates; the thrown value was already released at the call_value boundary.
     pub fn call_value(self: *Host, callee: Value, args: []const Value) !Value {
         return self.call_with_this(callee, Value.undef, args);
     }
 
     /// The outcome of one generator resume, backend-neutral (both VMs declare the
-    /// identical pair). `value` is OWNED by the caller.
+    /// identical pair). `value` is owned by the caller.
     pub const ResumeOutcome = struct { value: Value, done: bool };
 
     /// Resume a suspended generator coroutine on the active backend, `send`
@@ -374,9 +374,9 @@ pub const Host = struct {
         return .{ .value = r.value, .done = r.done };
     }
 
-    /// Like call_value, but binds an EXPLICIT `this` into the callee's frame (the
+    /// Like call_value, but binds an explicit `this` into the callee's frame (the
     /// Function.prototype.call/apply/bind re-entry) instead of undefined. `this_val` and `args`
-    /// are BORROWED; the returned Value is OWNED by the caller. A throw out of the callee is staged
+    /// are borrowed; the returned Value is owned by the caller. A throw out of the callee is staged
     /// on the native channel with its value (see stage_thrown), so a native that stops at the
     /// error and returns has the caller's dispatch rethrow it; an engine fault (OOM, depth, fuel)
     /// propagates as the error alone.
@@ -393,7 +393,7 @@ pub const Host = struct {
         }
     }
 
-    /// The promise resolve function's steps (27.2.1.3.2) for `p` and `val` (BORROWED): a promise
+    /// The promise resolve function's steps (27.2.1.3.2) for `p` and `val` (borrowed): a promise
     /// resolved with itself rejects with a TypeError, another promise is adopted, an object whose
     /// `then` is callable is adopted through a PromiseResolveThenableJob, and anything else
     /// fulfills. A throwing `then` getter rejects with its value. A no-op once `p` settled. An
@@ -406,7 +406,7 @@ pub const Host = struct {
             defer gc.drop(self.heap, err);
             return job.reject(self.heap, self.jobs, p, err);
         }
-        // A primitive fulfills. Every object - a native promise included, as the spec has it -
+        // A primitive fulfills. Every object (a native promise included, as the spec has it)
         // goes through its `then`: a promise is adopted by a PromiseResolveThenableJob that calls
         // its then, two ticks later than adopting it in place (the order node and V8 show).
         if (!value.is_object_like(val.kind())) {
@@ -440,7 +440,7 @@ pub const Host = struct {
         };
     }
 
-    /// await `awaited` (BORROWED) in `coro`: a promise is awaited as it is; any other object goes
+    /// await `awaited` (borrowed) in `coro`: a promise is awaited as it is; any other object goes
     /// through a fresh promise resolved with it, so a thenable is adopted (Await's PromiseResolve).
     pub fn await_value(self: *Host, awaited: Value, coro: *value.Coroutine) job.Error!void {
         if (awaited.is(.promise) or !value.is_object_like(awaited.kind())) {
@@ -453,8 +453,8 @@ pub const Host = struct {
     }
 
     /// ToPrimitive(v, hint) routed to the active backend's re-entrant coercion: it runs a user
-    /// valueOf/toString in spec order and PRESERVES a thrown value (a throwing valueOf propagates
-    /// its value, not a generic error). The returned primitive is OWNED by the caller. This is the
+    /// valueOf/toString in spec order and preserves a thrown value (a throwing valueOf propagates
+    /// its value, not a generic error). The returned primitive is owned by the caller. This is the
     /// substrate the sec.7.1 abstract operations are built on.
     pub fn to_primitive(self: *Host, v: Value, hint: value.ToPrimitiveHint) !Value {
         if (!self.stack_ok()) return error.Thrown;
@@ -484,7 +484,7 @@ pub const Host = struct {
 
     /// OrdinaryGet(O, P) routed to the active backend's kind-aware property read: own slot, the
     /// prototype chain, and accessor getters (which re-enter, with a thrown getter value bridged
-    /// onto the native channel). `atom` is the resolved property key; the result is OWNED.
+    /// onto the native channel). `atom` is the resolved property key; the result is owned.
     pub fn get_property(self: *Host, obj: Value, atom: u32) !Value {
         const r = if (self.vm_reg) |vr|
             vr.get_property(obj, atom)
@@ -548,9 +548,8 @@ pub const Host = struct {
     }
 };
 
-// ---- the built-in registration surface ----
-// A built-in registrar takes only the narrow pieces it needs - the global registry and the
-// GC heap - never the whole Engine, so a built-in file never imports engine.zig (the engine
+// The built-in registration surface. A built-in registrar takes only the narrow pieces it
+// needs (the global registry and the GC heap), never the whole Engine, so a built-in file never imports engine.zig (the engine
 // imports the built-ins, so the reverse edge would be an import cycle). heap.gpa is the
 // engine's persistent allocator, which owns the duped global name.
 
@@ -571,7 +570,7 @@ pub fn define_native(
 }
 
 /// Install `p` as kind `k`'s intrinsic prototype, dropping any prior occupant (a re-register
-/// replaces rather than leaks). heap.kind_proto OWNS the stored ref (dropped at deinit).
+/// replaces rather than leaks). heap.kind_proto owns the stored ref (dropped at deinit).
 pub fn set_kind_proto(heap: *gc.Heap, k: value.Kind, p: *Object) void {
     const slot = &heap.kind_proto[@intFromEnum(k)];
     if (slot.*) |old| gc.drop(heap, Value.ref(old));

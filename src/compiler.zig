@@ -1,4 +1,4 @@
-//! Single-pass AST -> bytecode. Locals resolve to slots at compile time, so the
+//! Single-pass compiler from AST to bytecode. Locals resolve to slots at compile time, so the
 //! VM never hashes a script variable. The tree walk is depth-capped recursion,
 //! one shot per run; the resulting execution is recursion-free.
 
@@ -79,7 +79,7 @@ const LabelRegion = struct {
 const Closer = struct { state: *const ast.Expr, level: u32, try_depth: u32 };
 
 // The capture-and-assign pre-pass. For one function it answers: which of the function's own
-// locals are BOTH captured by a nested function AND assigned somewhere (its own body or a
+// locals are both captured by a nested function and assigned somewhere (its own body or a
 // nested closure)? Such a local needs a shared heap cell so the declaring frame and every
 // closure see one mutable binding; a captured-but-never-assigned local stays a by-value
 // snapshot (the fast path). Shadowing is tracked at function granularity (var scoping): a name
@@ -90,7 +90,7 @@ const BoxScan = struct {
     own: NameSet = .{}, // this function's own local names (params + hoisted var/fn/catch)
     captured: NameSet = .{}, // own names referenced inside a nested function
     assigned: NameSet = .{}, // own names assigned (=, ++/--) in this function or a nested one
-    // Own names referenced anywhere inside a nested function DECLARATION's subtree. A hoisted
+    // Own names referenced anywhere inside a nested function declaration's subtree. A hoisted
     // declaration's closure is built at function entry, before any same-scope binding has run
     // its initializer (or a sibling its hoist write), so a by-value capture would freeze
     // undefined forever - these need a cell born at entry that every later write goes through.
@@ -100,7 +100,7 @@ const BoxScan = struct {
     // Names shadowed by the nested functions currently on the walk path (var scoping), and
     // whether the walk is inside at least one nested function. Both are saved/restored across a
     // nested-function descent (enter_nested). in_decl additionally marks a descent that passed
-    // through a function DECLARATION (sticky: anything nested deeper builds at hoist time too,
+    // through a function declaration (sticky: anything nested deeper builds at hoist time too,
     // transitively through the declaration's own closure).
     shadow: NameSet = .{},
     in_nested: bool = false,
@@ -409,7 +409,7 @@ const BoxScan = struct {
 };
 
 // Collect into `out` the names a scope declares as its own locals (var / function declaration /
-// catch binding), walking blocks/loops/if/try/switch but NOT crossing a nested function body
+// catch binding), walking blocks/loops/if/try/switch but not crossing a nested function body
 // (a separate scope). Used both for a function's own-name set and a nested function's shadow set.
 fn collect_own(
     arena: std.mem.Allocator,
@@ -456,8 +456,8 @@ fn collect_own_stmt(arena: std.mem.Allocator, stmt: ast.Stmt, out: *NameSet, d: 
 }
 
 /// Whether any lexical (non-var, non-synthetic) declaration sits inside a
-/// SCOPED region - the only case the root compiler needs boxing analysis
-/// for. `in_scope` carries scoped-ness THROUGH the parser's transparent
+/// scoped region - the only case the root compiler needs boxing analysis
+/// for. `in_scope` carries scoped-ness through the parser's transparent
 /// wrappers (a multi-declarator or destructuring list inside a block still
 /// belongs to that block's scope).
 pub fn has_block_lets(stmts: []const ast.Stmt, d: u32) Error!bool {
@@ -509,7 +509,7 @@ fn stmt_has_block_lets(stmt: ast.Stmt, d: u32, in_scope: bool) Error!bool {
 /// The boxing plan for one function. `boxed` is every name needing a shared heap cell;
 /// `hoist_shared` is the subset a hoisted declaration's closure reaches: its cell is born at
 /// function entry (before the hoist builds any closure) and every later write - the var's own
-/// initializer line, a sibling's hoist write, an assignment - goes THROUGH that one cell, so
+/// initializer line, a sibling's hoist write, an assignment - goes through that one cell, so
 /// the capture observes them all. The rest of `boxed` keeps the declaration-line re-cell.
 pub fn names_have(names: []const []const u8, name: []const u8) bool {
     for (names) |n| if (std.mem.eql(u8, n, name)) return true;
@@ -524,8 +524,8 @@ pub const Boxing = struct {
     forward_shared: []const []const u8 = &.{},
 };
 
-/// Compute the function's Boxing plan: a name is boxed when CAPTURED by a nested function AND
-/// ASSIGNED somewhere (its own body or a nested closure), or when hoist-shared; a captured-but-
+/// Compute the function's Boxing plan: a name is boxed when captured by a nested function and
+/// assigned somewhere (its own body or a nested closure), or when hoist-shared; a captured-but-
 /// never-assigned name outside any declaration subtree stays a by-value snapshot (the fast
 /// path). `body_expr` is the single expression of an arrow's expression body (null for a block
 /// body). Both compilers call this so the two backends box identically; arena-allocated.
@@ -575,7 +575,7 @@ fn analyze_boxed_owning(
 }
 
 /// Every module-scope name referenced from a nested function - captured at
-/// all, unlike analyze_boxed's captured-AND-assigned. Module functions
+/// all, unlike analyze_boxed's captured-and-assigned. Module functions
 /// hoist before any declaration runs, so an unboxed (by-value) capture of
 /// a sibling would freeze undefined forever; cells make it late-bound.
 pub fn analyze_captured(
@@ -811,7 +811,7 @@ fn plan_lexicals(pb: *PlanBuilder, stmts: []const ast.Stmt, d: u32) Error!void {
 fn plan_export_decl_names(
     pb: *PlanBuilder,
     stmt: ast.Stmt,
-    export_as: ?[]const u8, // null: export each name AS ITSELF
+    export_as: ?[]const u8, // null: export each name as itself
     d: u32,
 ) Error!void {
     if (d >= limits.parse_depth_max) return error.NestingTooDeep;
@@ -1104,8 +1104,8 @@ fn is_anonymous_fn(e: *const ast.Expr) bool {
 
 const Resolution = union(enum) { local: u32, capture: u32, self, global, tdz: u32 };
 
-// What a capture reads from the enclosing function: one of its LOCAL slots, or one of its own
-// CAPTURES (a transitive capture, so a grandchild closure can reach a grandparent's local). The
+// What a capture reads from the enclosing function: one of its local slots, or one of its own
+// captures (a transitive capture, so a grandchild closure can reach a grandparent's local). The
 // enclosing function pushes the source at make_closure time; the new closure copies it in.
 const CaptureSrc = union(enum) { local: u32, capture: u32 };
 
@@ -1134,10 +1134,10 @@ const Compiler = struct {
     enclosing: ?*Compiler = null,
     // When true the chunk must own its name bytes (it outlives the source): a
     // durable Program for a closure-bearing run. The fast scratch path (no
-    // functions, nothing escapes) leaves them borrowed - no copy, no regression.
+    // functions, nothing escapes) leaves them borrowed, with no copy.
     durable_names: bool = false,
-    // When true, a top-level `var` compiles to a frame LOCAL instead of a host global
-    // (load_local vs the global hashmap). Set only for a SCRIPT run with NO functions:
+    // When true, a top-level `var` compiles to a frame local instead of a host global
+    // (load_local vs the global hashmap). Set only for a script run with no functions:
     // no functions means no closure can capture a top-level binding, so a local is
     // observationally identical (the subset has no globalThis/this to expose it as a
     // property). A REPL run keeps globals (cross-line persistence needs them).
@@ -1149,12 +1149,11 @@ const Compiler = struct {
     // One property-IC entry per get_prop/set_prop site; the op's operand indexes it.
     prop_ic: std.ArrayList(bc.PropCache) = .empty,
     locals: std.ArrayList([]const u8) = .empty,
-    // Lexical-scope state parallel to `locals`: a DEAD entry belongs to an
+    // Lexical-scope state parallel to `locals`: a dead entry belongs to an
     // exited block (its slot stays allocated, its name never resolves again);
     // a TDZ entry is block-prescanned but not yet declared (reading it is the
     // compile-time TDZ error). scope_depth counts open lexical blocks - a
-    // let/const at depth 0 of a global-mode program keeps the historical
-    // top-level-global behavior.
+    // let/const at depth 0 of a global-mode program stays a top-level global.
     local_dead: std.ArrayList(bool) = .empty,
     local_tdz: std.ArrayList(bool) = .empty,
     // Parallel to `locals`: the slot's cell was born holding the TDZ hole (a boxed let/const
@@ -1168,7 +1167,7 @@ const Compiler = struct {
     // store_local to it). Top-level `const` names live in const_globals on the root
     // compiler instead (a global has no slot); a nested scope reaches them via root().
     local_const: std.ArrayList(bool) = .empty,
-    // Parallel to `locals`: whether each slot is BOXED (holds a shared heap cell because the
+    // Parallel to `locals`: whether each slot is boxed (holds a shared heap cell because the
     // name is captured-and-assigned). A boxed slot's reads/writes go through cell ops; a capture
     // of it captures the cell, so the declaring frame and every closure share one binding.
     local_boxed: std.ArrayList(bool) = .empty,
@@ -1177,17 +1176,17 @@ const Compiler = struct {
     boxed_names: []const []const u8 = &.{},
     // The boxed subset a hoisted declaration's closure reads (Boxing.hoist_shared): the entry
     // prologue births its slot and cell before hoist_fn_decls builds any closure, and the
-    // declaration line writes THROUGH that cell, so the hoist-time capture stays live across
+    // declaration line writes through that cell, so the hoist-time capture stays live across
     // the initializer and sibling hoist writes.
     hoist_names: []const []const u8 = &.{},
     // Boxing.forward_shared: hoist names a capture binds wherever it is made.
     forward_names: []const []const u8 = &.{},
-    // Parallel to `locals`: whether the slot is VISIBLE to name resolution. Only the entry
+    // Parallel to `locals`: whether the slot is visible to name resolution. Only the entry
     // prologue's hoist-shared slots start invisible (a straight-line read before the binding's
     // own line keeps resolving past them, the no-hoist rule); the binding's line flips it.
     local_visible: std.ArrayList(bool) = .empty,
     // Set while hoist_fn_decls builds this scope's declaration closures: capture resolution
-    // INTO this scope may then see a still-invisible prologue slot, which resolves the
+    // into this scope may then see a still-invisible prologue slot, which resolves the
     // declaration's lexical names regardless of textual position.
     in_hoist: bool = false,
     // Module compile mode: top-level bindings are cell-backed frame
@@ -1203,12 +1202,12 @@ const Compiler = struct {
     // rejects each elsewhere.
     in_generator: bool = false,
     in_async: bool = false,
-    // The name a named PLAIN function expression binds inside its own body for self-
+    // The name a named plain function expression binds inside its own body for self-
     // recursion (resolved via load_self, so it needs no capture). Null for an anonymous
     // function, a function declaration (its name is a real scope binding), and a coroutine
     // (a generator/async frame carries no closure, so load_self is unavailable there).
     self_name: ?[]const u8 = null,
-    // Nesting depth of try BLOCKS currently being compiled (not catch/finally bodies). A
+    // Nesting depth of try blocks currently being compiled (not catch/finally bodies). A
     // yield/await inside an open try region is rejected: the coroutine save/restore does not
     // carry the handler stack, so an fp-keyed handler cannot span a suspension.
     try_depth: u32 = 0,
@@ -1218,12 +1217,12 @@ const Compiler = struct {
     break_sites: std.ArrayList(u32) = .empty,
     break_depth: u32 = 0,
     // The continue-target stack: each pending jump emitted by a `continue`, patched to the
-    // nearest enclosing LOOP's continue target (a for-update, or a while/do-while cond test) -
+    // nearest enclosing loop's continue target (a for-update, or a while/do-while cond test) -
     // a switch is not a continue target, so it leaves these untouched. continue_depth counts
     // the enclosing loops; a `continue` outside one is a syntax error.
     continue_sites: std.ArrayList(u32) = .empty,
     continue_depth: u32 = 0,
-    // The count of enclosing switch discriminants currently live on the VALUE STACK (each
+    // The count of enclosing switch discriminants currently live on the value stack (each
     // switch leaves its discriminant pushed until its trailing pop). loop_switch_depth captures
     // this at the innermost enclosing loop's entry. A `continue` jumps to that loop's continue
     // target, skipping the trailing pop of every switch it crosses, so it must first pop one
@@ -1233,20 +1232,20 @@ const Compiler = struct {
     switch_depth: u32 = 0,
     loop_switch_depth: u32 = 0,
     // The try depth at the innermost breakable region / loop entry: a
-    // break/continue that jumps OUT of try regions must discard their armed
+    // break/continue that jumps out of try regions must discard their armed
     // handlers on the way (the difference from try_depth counts them).
     break_try_depth: u32 = 0,
     loop_try_depth: u32 = 0,
-    // The finalizer bodies of the ACTIVE try/finally regions, tagged with the
+    // The finalizer bodies of the active try/finally regions, tagged with the
     // try depth that owns them: a jump that exits a region runs its finalizer
     // right after popping its handler; `return` runs the whole stack.
     finalizers: std.ArrayList(Finalizer) = .empty,
     // Non-zero while compiling a finalizer body: `return` (and any jump that
-    // would EXIT the finalizer) is rejected there - a loud v1 restriction.
+    // would exit the finalizer) is rejected there.
     finalizer_depth: u32 = 0,
     // The pending `?.` short-circuit jumps of open optional chains; each opt_chain
     // patches its own slice (from its saved start) to its undefined arm, so chains
-    // nest by index discipline. opt_chain_depth is the REAL guard that an optional
+    // nest by index discipline. opt_chain_depth is the real guard that an optional
     // link never compiles outside a chain wrapper.
     opt_jumps: std.ArrayList(u32) = .empty,
     opt_chain_depth: u32 = 0,
@@ -1269,8 +1268,8 @@ const Compiler = struct {
     param_start: []const u32 = &.{},
     prologue_stmt: ?u32 = null,
     // The top-level `var` names of this program, collected before the body
-    // compiles: a LOAD of one selects load_global_or_undef, so a read before
-    // the binding's line yields undefined (the spec's hoist) with ZERO runtime
+    // compiles: a load of one selects load_global_or_undef, so a read before
+    // the binding's line yields undefined (the spec's hoist) with no runtime
     // declare work - the set is compile-time knowledge, owned by the root.
     hoisted_globals: std.StringHashMapUnmanaged(void) = .{},
     labeled_break_sites: std.ArrayList(LabeledJump) = .empty,
@@ -1289,7 +1288,7 @@ const Compiler = struct {
     // Closers below this index belong to code around a finalizer being compiled, which no jump
     // in it may leave (its break_depth restarts at 0, so their levels do not compare).
     closer_floor: usize = 0,
-    // The loop-label CHAIN pending for the next loop: every name in
+    // The loop-label chain pending for the next loop: every name in
     // `a: b: while` patches its continues to that one loop.
     pending_loop_labels: std.ArrayList([]const u8) = .empty,
 
@@ -1314,7 +1313,7 @@ const Compiler = struct {
 
     // One `?.` link: the tested object is on the stack; a nullish one jumps to the
     // enclosing chain's undefined arm (which pops it). Outside a chain wrapper the
-    // link has nowhere to land - a REAL guard, not an assert.
+    // link has nowhere to land - a real guard, not an assert.
     fn mark_opt_link(self: *Compiler) Error!void {
         assert(self.code.items.len > 0);
         if (self.opt_chain_depth == 0) return error.Unimplemented;
@@ -1327,7 +1326,7 @@ const Compiler = struct {
         self.code.items[index].operand = @intCast(self.code.items.len);
     }
 
-    // Patch a jump to a KNOWN target ip (a backward continue target, e.g. a while loop's cond
+    // Patch a jump to a known target ip (a backward continue target, e.g. a while loop's cond
     // test), rather than to the current end like patch_jump.
     fn patch_jump_to(self: *Compiler, index: u32, target: u32) void {
         assert(index < self.code.items.len);
@@ -1400,7 +1399,7 @@ const Compiler = struct {
         return slot;
     }
 
-    // The entry prologue for hoist-shared names: declare each one INVISIBLE with its cell
+    // The entry prologue for hoist-shared names: declare each one invisible with its cell
     // born, before hoist_fn_decls builds any closure - a hoisted declaration captures this
     // cell, and the binding's later writes go through it. A name already declared (a param,
     // which box_params_prologue cells) is skipped.
@@ -1431,7 +1430,7 @@ const Compiler = struct {
         return null;
     }
 
-    // One lexical block: entering prescans the block's DIRECT let/const
+    // One lexical block: entering prescans the block's direct let/const
     // declarations into TDZ slots (a fresh slot each - shadowing an outer
     // binding never overwrites it); exiting kills their names for good while
     // the slots stay allocated for the frame.
@@ -1444,10 +1443,10 @@ const Compiler = struct {
         return .{ .base = base };
     }
 
-    // Collect the scope's direct lexical declarations, looking THROUGH the
+    // Collect the scope's direct lexical declarations, looking through the
     // parser's scope-transparent wrappers (multi-declarator lists and
     // destructuring lower to scoped=false blocks whose bindings belong to
-    // the ENCLOSING scope).
+    // the enclosing scope).
     fn scope_prescan(self: *Compiler, stmts: []const ast.Stmt, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         for (stmts) |s| switch (s) {
@@ -1460,9 +1459,9 @@ const Compiler = struct {
         };
     }
 
-    // Declare a let/const in its TDZ: invisible, claimed by its declaration line. A BOXED one's
+    // Declare a let/const in its TDZ: invisible, claimed by its declaration line. A boxed one's
     // cell is born now holding the hole: a closure made before the line binds this cell (and
-    // throws reading it early); the line writes INTO it, never replaces it.
+    // throws reading it early); the line writes into it, never replaces it.
     fn declare_tdz(self: *Compiler, d: ast.Stmt.VarDecl) Error!void {
         const slot = try self.declare_local(d.name, d.is_const);
         self.local_tdz.items[slot] = true;
@@ -1531,7 +1530,7 @@ const Compiler = struct {
         while (i < self.locals.items.len) : (i += 1) self.local_dead.items[i] = true;
     }
 
-    // The block-prescanned slot a let/const declaration CLAIMS (flipping its
+    // The block-prescanned slot a let/const declaration claims (flipping its
     // TDZ off), or null when the declaration sits outside any prescan (a
     // function-body-level let, which declares flat).
     fn peek_tdz_slot(self: *const Compiler, name: []const u8) ?u32 {
@@ -1731,7 +1730,7 @@ const Compiler = struct {
             .tdz => |slot| return .{ .tdz = slot },
             .none => {},
         }
-        // A named function expression's own name binds AFTER its params/body locals (which
+        // A named function expression's own name binds after its params/body locals (which
         // shadow it) but before any enclosing scope, and loads the running closure.
         if (self.self_name) |sn| if (std.mem.eql(u8, sn, name)) return .self;
         if (try self.capture_upvalue(name)) |index| return .{ .capture = index };
@@ -1741,7 +1740,7 @@ const Compiler = struct {
 
     // Resolve `name` as a capture of some enclosing function, recording a capture in this
     // function (and, transitively, in every intervening one) so a deeply nested closure can
-    // reach an outer local. Returns the capture index in THIS function, or null if no enclosing
+    // reach an outer local. Returns the capture index in this function, or null if no enclosing
     // function declares the name (then it is a global). The is_cell flag flows down the chain so
     // a boxed (cell) binding stays a cell at every level.
     fn capture_upvalue(self: *Compiler, name: []const u8) Error!?u32 {
@@ -1763,7 +1762,7 @@ const Compiler = struct {
         return null;
     }
 
-    // The slot a nested closure's capture of `name` binds in THIS scope. Normally the visible
+    // The slot a nested closure's capture of `name` binds in this scope. Normally the visible
     // set; while this scope's own hoist pre-pass runs, also the still-invisible prologue slots
     // - a hoisted declaration's body is lexically inside the whole scope, so its names bind
     // the scope's vars/lets/siblings regardless of textual position. Those slots carry live
@@ -1926,7 +1925,7 @@ const Compiler = struct {
                     (top_local or top_global or module_root))
                 {
                     if (top_local) {
-                        // Redeclaring an EXISTING const binding must never
+                        // Redeclaring an existing const binding must never
                         // strip its const-ness (`const c; var c;` errors); a
                         // fresh declare is its own first binding.
                         if (self.resolve_local(decl.name)) |slot| {
@@ -1944,7 +1943,7 @@ const Compiler = struct {
                 }
                 // A top-level `var` is a global so it persists across REPL lines and (in
                 // the subset's spec model) is a globalThis property; a script run with no
-                // functions makes it a frame LOCAL instead (top_level_locals) for speed.
+                // functions makes it a frame local instead (top_level_locals) for speed.
                 // Inside a function it is always a frame local.
                 if (top_global) {
                     if (decl.is_const) try self.const_globals.append(self.arena, decl.name);
@@ -1976,7 +1975,7 @@ const Compiler = struct {
                         assert(last.op == .push_undef);
                         return;
                     }
-                    // A module root and a hoist-shared binding write THROUGH the cell
+                    // A module root and a hoist-shared binding write through the cell
                     // (init_cell would sever the captures a hoisted declaration took at
                     // entry); any other boxed var re-cells so a loop re-entry gets a
                     // fresh binding.
@@ -1991,7 +1990,7 @@ const Compiler = struct {
             },
             .expr => |expr| try self.compile_discard(expr, 0),
             // The engine seeds import slots before the first instruction;
-            // outside module_env reaching these arms is a bug - stay loud.
+            // outside module_env reaching these arms is a bug.
             .import_decl => if (!self.module_env) return error.Unimplemented,
             .export_decl => |e| {
                 if (!self.module_env) return error.Unimplemented;
@@ -2008,7 +2007,7 @@ const Compiler = struct {
             },
             .block => |b| {
                 // A lowering wrapper (scoped=false) is scope-transparent: its
-                // statements belong to the ENCLOSING lexical scope.
+                // statements belong to the enclosing lexical scope.
                 if (!b.scoped) {
                     for (b.stmts) |s| try self.compile_stmt(s, depth + 1);
                     return;
@@ -2030,8 +2029,8 @@ const Compiler = struct {
             .return_ => |val| {
                 // `return` is only meaningful inside a function (enclosing != null);
                 // at the top level it is a syntax error. Inside a finalizer it
-                // is a loud v1 restriction (a finally that overrides the
-                // completion is not modeled).
+                // is rejected (a finally that overrides the completion is not
+                // modeled).
                 if (self.enclosing == null) return error.ReturnOutsideFunction;
                 if (self.finalizer_depth > 0) return error.Unimplemented;
                 if (val) |v| try self.compile_expr(v, depth + 1) else try self.emit(.push_undef, 0);
@@ -2044,7 +2043,7 @@ const Compiler = struct {
             },
             // At the top level of a function/program the hoist pre-pass
             // already bound it (callable before its line); inside a lexical
-            // BLOCK it binds here, at its statement position, alongside the
+            // block it binds here, at its statement position, alongside the
             // block's let/const (forward calls within a block are a
             // documented divergence).
             .fn_decl => |func| {
@@ -2121,10 +2120,10 @@ const Compiler = struct {
 
     const Finalizer = struct { stmts: []const ast.Stmt, owner_depth: u32 };
 
-    // A jump that exits try regions discards each armed handler on the way out AND runs the
+    // A jump that exits try regions discards each armed handler on the way out and runs the
     // region's finalizer right after its pop (innermost first), so `break`/`continue`/`return`
     // through try/finally observe the spec's cleanup order. The finalizer stack itself is
-    // restored by the enclosing compile_try_finally - only CODE is emitted here.
+    // restored by the enclosing compile_try_finally; only code is emitted here.
     // A jump leaving regions down to try depth `target_try_depth` and breakable level `floor`:
     // innermost first, each for-of left (level >= floor) closes its iterator, and each try region
     // left pops its handler and runs its finalizer, so a for-of inside a try closes before the
@@ -2211,7 +2210,7 @@ const Compiler = struct {
         self.labeled_continue_sites.shrinkRetainingCapacity(write);
     }
 
-    // A `switch`: the discriminant is compiled once and LEFT on the stack for the whole
+    // A `switch`: the discriminant is compiled once and left on the stack for the whole
     // statement; a single trailing pop drops it on every normal/break/fall-through path. An
     // early return/throw unwinds the value stack to frame.value_base, which drops that
     // discriminant exactly once and skips the trailing pop - no double-drop, no leak. The
@@ -2239,7 +2238,7 @@ const Compiler = struct {
         }
         defer self.exit_scope(sc);
         try self.compile_expr(sw.disc, depth + 1);
-        // A case WITH a test gets a dispatch entry (its jump to the body is patched once the
+        // A case with a test gets a dispatch entry (its jump to the body is patched once the
         // body ip is known); a default clause has none - the default_jump after the chain
         // reaches it.
         const body_targets = try self.arena.alloc(u32, sw.cases.len);
@@ -2282,9 +2281,9 @@ const Compiler = struct {
     // A try/catch (a try with a finally clause, or a try with no catch, returns Unimplemented).
     // push_handler opens the region over the try block; pop_handler discards it on normal
     // completion, then a jump skips the catch. The catch entry binds the thrown value (the
-    // unwind pushed it): a NAMED binding is a frame local that reuses an existing same-name slot
+    // unwind pushed it): a named binding is a frame local that reuses an existing same-name slot
     // or declares a fresh one (the no-block-scope subset, matching the register backend's
-    // dedup); a BARE catch discards it with pop.
+    // dedup); a bare catch discards it with pop.
     fn compile_try(self: *Compiler, t: *const ast.Stmt.Try, depth: u32) Error!void {
         if (t.finally_block) |fin| return self.compile_try_finally(t, fin, depth);
         try self.compile_try_catch(t, depth);
@@ -2326,9 +2325,9 @@ const Compiler = struct {
         self.patch_jump(end_jump);
     }
 
-    // try/finally: an OUTER handler guards the whole try[/catch]; the
-    // finalizer compiles INLINE on the normal path and again on the outer
-    // catch path (run, then RETHROW the caught value still on the stack).
+    // try/finally: an outer handler guards the whole try[/catch]; the
+    // finalizer compiles inline on the normal path and again on the outer
+    // catch path (run, then rethrow the caught value still on the stack).
     // Jumps that exit the region get their own inline copy (unwind),
     // so every exit runs the finalizer exactly once.
     fn compile_try_finally(
@@ -2357,10 +2356,10 @@ const Compiler = struct {
         self.patch_jump(end_jump);
     }
 
-    // A finalizer body compiles with the jump surface CLOSED: bare break and
+    // A finalizer body compiles with the jump surface closed: bare break and
     // continue see no enclosing region, outer labels sit below the floor, and
     // `return` rejects - the finalizer runs to completion (or throws, which
-    // per spec REPLACES the in-flight completion) on every path it is inlined.
+    // per spec replaces the in-flight completion) on every path it is inlined.
     fn compile_finalizer(self: *Compiler, fin: []const ast.Stmt, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         self.finalizer_depth += 1;
@@ -2382,7 +2381,7 @@ const Compiler = struct {
         for (fin) |s| try self.compile_stmt(s, depth + 1);
     }
 
-    // Compiles the last direct top-level statement so it LEAVES its completion
+    // Compiles the last direct top-level statement so it leaves its completion
     // value on the stack (halt captures it; the REPL echoes it). A bare expression
     // or assignment yields its value; `var x = init` yields init re-loaded from where
     // it was stored (the global, or the script-mode frame local); a declaration without
@@ -2399,7 +2398,7 @@ const Compiler = struct {
                     return;
                 }
                 // Re-load the binding the same way compile_stmt stored it;
-                // a boxed slot derefs (load_local would surface the CELL).
+                // a boxed slot derefs (load_local would surface the cell).
                 if (self.top_level_locals or decl.is_synthetic or self.module_env) {
                     const slot = self.resolve_local(decl.name).?;
                     const boxed = self.module_env and self.local_boxed.items[slot];
@@ -2439,8 +2438,8 @@ const Compiler = struct {
         };
         self.break_depth += 1;
         self.continue_depth += 1;
-        // A continue inside this loop measures crossed switches from HERE (no switch of an
-        // OUTER loop is between this loop and a continue in it); crossed trys likewise.
+        // A continue inside this loop measures crossed switches from here (no switch of an
+        // outer loop is between this loop and a continue in it); crossed trys likewise.
         self.loop_switch_depth = self.switch_depth;
         self.break_try_depth = self.try_depth;
         self.loop_try_depth = self.try_depth;
@@ -2467,7 +2466,7 @@ const Compiler = struct {
     }
 
     // The label chain naming the loop being compiled; the caller patches its
-    // continues for EVERY name, then the chain is spent.
+    // continues for every name, then the chain is spent.
     fn consume_loop_labels(self: *Compiler) Error![]const []const u8 {
         const names = try self.arena.dupe([]const u8, self.pending_loop_labels.items);
         self.pending_loop_labels.clearRetainingCapacity();
@@ -2692,7 +2691,7 @@ const Compiler = struct {
     }
 
     // `delete operand`. A property reference removes the own key and yields true; a bare
-    // identifier is a binding (not deletable) and yields false WITHOUT evaluating it; any other
+    // identifier is a binding (not deletable) and yields false without evaluating it; any other
     // operand is not a reference, so it is evaluated for effect, discarded, and yields true.
     fn compile_delete(self: *Compiler, operand: *const ast.Expr, depth: u32) Error!void {
         switch (operand.*) {
@@ -2709,8 +2708,8 @@ const Compiler = struct {
             },
             .ident => try self.emit(.push_false, 0), // a binding cannot be deleted
             // `delete a?.b` (delete through an optional chain) is unmodeled: the
-            // generic arm below would evaluate-and-discard WITHOUT deleting, a
-            // silent lie, so it rejects loudly instead.
+            // generic arm below would evaluate-and-discard without deleting,
+            // so it is rejected instead.
             .opt_chain => return error.Unimplemented,
             else => {
                 try self.compile_expr(operand, depth + 1);
@@ -2722,7 +2721,7 @@ const Compiler = struct {
 
     // Compile an assignment. keep=true leaves the value on the stack (assignment is an
     // expression); keep=false (a statement or for-update, where the value is discarded)
-    // stores WITHOUT the dead dup the value-form needs - and the caller emits no pop, so a
+    // stores without the dead dup the value-form needs - and the caller emits no pop, so a
     // statement assignment is one store instead of dup+store+pop. A `const` rejects the store.
     fn compile_assign(self: *Compiler, a: ast.Expr.Assign, depth: u32, keep: bool) Error!void {
         self.set_name_hint(a.value, a.name);
@@ -2825,7 +2824,7 @@ const Compiler = struct {
     }
 
     // `f(a, ...xs)`: the callee shapes mirror the plain call arm; the arguments
-    // land as ONE array (spreads splice through the array-literal path) and the
+    // land as one array (spreads splice through the array-literal path) and the
     // spread op re-expands it onto the ordinary call machinery.
     fn compile_call_spread(
         self: *Compiler,
@@ -3135,7 +3134,7 @@ const Compiler = struct {
                 if (c.callee.* == .member) {
                     // Method call: keep the receiver for `this` by dup-ing it
                     // under the looked-up method. An optional receiver checks
-                    // BEFORE the dup, so the chain arm pops exactly one value.
+                    // before the dup, so the chain arm pops exactly one value.
                     const m = c.callee.member;
                     try self.compile_expr(m.object, depth + 1);
                     if (m.optional) try self.mark_opt_link();
@@ -3294,7 +3293,7 @@ const Compiler = struct {
     }
 
     // The boxed-param prologue: wrap each captured-and-assigned param's slot in a fresh cell at
-    // frame entry (params arrive as plain values), BEFORE the body or any closure that captures
+    // frame entry (params arrive as plain values), before the body or any closure that captures
     // them. A non-param boxed local is boxed at its declaration (init_cell) instead.
     fn box_params_prologue(self: *Compiler, param_count: u32) Error!void {
         self.param_slots = param_count;
@@ -3306,7 +3305,7 @@ const Compiler = struct {
 
     // Push each of `sub`'s captures so the following make_closure copies them into the new
     // closure: a local source loads the enclosing local (a boxed one's slot holds the shared
-    // cell); a capture source loads the enclosing's own capture (a transitive capture). The RAW
+    // cell); a capture source loads the enclosing's own capture (a transitive capture). The raw
     // value is pushed (never a cell-deref) so the new closure shares the same cell.
     fn emit_capture_gather(self: *Compiler, sub: *const Compiler) Error!void {
         for (sub.captures.items) |cap| switch (cap.src) {
@@ -3411,7 +3410,7 @@ const Compiler = struct {
     }
 
     // Compile any `function` form (a function expression, or a hoisted declaration's
-    // closure). A PLAIN function is a block-body arrow plus an optional self-name; a
+    // closure). A plain function is a block-body arrow plus an optional self-name; a
     // generator/async is a coroutine. The closure pushes onto the stack (the caller binds
     // or discards it). Async takes precedence over the generator flag.
     fn compile_func(self: *Compiler, func: ast.Expr.Func, depth: u32) Error!void {
@@ -3430,7 +3429,7 @@ const Compiler = struct {
             .in_generator = is_gen,
             .in_async = func.is_async,
         };
-        // A named PLAIN function binds its own name inside the body (self-recursion via
+        // A named plain function binds its own name inside the body (self-recursion via
         // load_self). A coroutine frame carries no closure, so generators/async skip it.
         if (func.name) |n| if (!is_gen and !func.is_async) {
             sub.self_name = n;
@@ -3489,7 +3488,7 @@ const Compiler = struct {
 
     // The hoist pre-pass: before a scope body's statements run, bind every function
     // declaration in it to its name (a global at top level, else a frame local) and store
-    // its closure, so the function is callable BEFORE its textual line. Walks blocks /
+    // its closure, so the function is callable before its textual line. Walks blocks /
     // loops / if-bodies (the subset has no block scoping, so a block-nested declaration
     // hoists to the enclosing function/script scope too), but never crosses into a nested
     // function body. A later same-name declaration's slot wins, matching last-declaration
@@ -3504,8 +3503,8 @@ const Compiler = struct {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
             .fn_decl => |func| try self.emit_fn_decl(func.*, depth),
-            // A block is its own lexical scope now: its fn decls hoist when
-            // the BLOCK compiles (after its let/const slots exist), so a
+            // A block is its own lexical scope: its fn decls hoist when
+            // the block compiles (after its let/const slots exist), so a
             // hoisted body can capture them.
             .block => {},
             .while_ => |w| try self.hoist_fn_stmt(w.body.*, depth + 1),
@@ -3532,7 +3531,7 @@ const Compiler = struct {
                 .default_expr, .named, .named_from => {},
             },
             // A var, an expression statement (incl. a nested function expression, its own
-            // scope), a return, a throw, a break, and a continue declare no function in THIS
+            // scope), a return, a throw, a break, and a continue declare no function in this
             // scope.
             .var_decl,
             .import_decl,
@@ -3548,7 +3547,7 @@ const Compiler = struct {
     fn emit_fn_decl(self: *Compiler, func: ast.Expr.Func, depth: u32) Error!void {
         const name = func.name.?;
         try self.compile_func(func, depth + 1); // the closure is now on the stack
-        // A module-root function writes THROUGH its predeclared slot's
+        // A module-root function writes through its predeclared slot's
         // cell: init_cell would sever every capture and export alias.
         if (self.module_env and self.enclosing == null and self.scope_depth == 0) {
             const slot = self.resolve_local(name).?;
@@ -3560,7 +3559,7 @@ const Compiler = struct {
         if (self.enclosing == null and !self.top_level_locals) {
             try self.emit(.store_global, try self.add_constant(.{ .bytes = name }));
         } else if (self.hoist_decl_slot(name)) |slot| {
-            // The hoist-shared slot: write the closure THROUGH its entry cell (the one every
+            // The hoist-shared slot: write the closure through its entry cell (the one every
             // sibling captured, so forward references are late-bound - and a later same-name
             // declaration lands in the same cell, last wins), then flip it visible (the
             // hoisted function is callable in the body).
@@ -3610,7 +3609,7 @@ pub fn compile(
     try compiler.code.ensureTotalCapacityPrecise(arena, code_cap);
     try compiler.constants.ensureTotalCapacityPrecise(arena, const_cap);
     try compiler.locals.ensureTotalCapacityPrecise(arena, local_cap);
-    // Top-level BLOCK let/const are frame locals now, so the root needs the
+    // Top-level block let/const are frame locals, so the root needs the
     // same boxing analysis a function body gets (a block's closure that
     // assigns one shares its cell). The analysis walks the whole tree, so it
     // runs only when such a binding exists at all.
@@ -3814,7 +3813,7 @@ test "compile arrow capturing an enclosing-function local records one capture" {
     const parser = @import("parser.zig");
     // Capturing happens only across function scopes, not for top-level vars
     // (those are globals, loaded via load_global, never captured). The inner
-    // arrow captures `x`, which is the OUTER arrow's param (an enclosing local).
+    // arrow captures `x`, which is the outer arrow's param (an enclosing local).
     const tokens = try lexer.tokenize(a, "var outer = (x) => (() => x);");
     const chunk = try compile(a, try parser.parse(a, tokens), false, false, &atoms, a);
     // Top chunk: protos[0] is `outer`. The outer arrow takes no captures.

@@ -1,4 +1,4 @@
-//! Tokenizer. Source bytes -> a flat token slice, bounded by token_count_max;
+//! Tokenizer: source bytes to a flat token slice, bounded by token_count_max;
 //! the caller guarantees the source fits source_bytes_max.
 
 const std = @import("std");
@@ -11,13 +11,13 @@ pub const Error = error{
     // "incomplete, ask for more" rather than a syntax error.
     UnexpectedEof,
     TooManyTokens,
-    // Template interpolations nested past the lexer's bounded `${` stack - a REAL
+    // Template interpolations nested past the lexer's bounded `${` stack, a real
     // check (the parser reports the same name for its own nesting cap).
     NestingTooDeep,
     OutOfMemory,
 };
 
-/// A token's kind and its byte span in the ORIGINAL source. Produced by the
+/// A token's kind and its byte span in the original source. Produced by the
 /// best-effort tokenize_spans pass for syntax highlighting and `.tokens`.
 pub const Span = struct { kind: TokenKind, start: u32, len: u32 };
 
@@ -28,7 +28,7 @@ pub const TokenKind = enum {
     number,
     string,
     // Template literal chunks, emitted by the mode-aware scanner: `t` (full),
-    // `t${ (head), }t${ (middle), }t` (tail). The text is the COOKED chunk.
+    // `t${ (head), }t${ (middle), }t` (tail). The text is the cooked chunk.
     template_full,
     template_head,
     template_middle,
@@ -116,7 +116,7 @@ pub const TokenKind = enum {
     assign,
     arrow,
     dot,
-    // `...` - the rest/spread marker (a destructuring rest element `[a, ...r]` / `{...r}`).
+    // `...`: the rest/spread marker (a destructuring rest element `[a, ...r]` / `{...r}`).
     dotdotdot,
     lparen,
     rparen,
@@ -134,7 +134,7 @@ pub const TokenKind = enum {
 };
 
 /// Whether `kind` is a reserved-word token (the contiguous kw_var..kw_void range). A
-/// reserved word is not an identifier, but it IS a valid property name after `.` (so
+/// reserved word is not an identifier, but it is a valid property name after `.` (so
 /// `Symbol.for` / `o.default` parse), where the parser consults this.
 pub fn is_keyword(kind: TokenKind) bool {
     return @intFromEnum(kind) >= @intFromEnum(TokenKind.kw_var) and
@@ -148,7 +148,7 @@ pub const Token = struct {
     // Byte offset of the token's start in the original source, for error positions.
     pos: u32 = 0,
     // A regex token's flag-run length; the letters sit in the source right
-    // after `text` and its closing slash, so a LENGTH recovers them without
+    // after `text` and its closing slash, so a length recovers them without
     // widening every token by another slice (16 bytes on the hot lex path).
     flags_len: u8 = 0,
     line_before: bool = false,
@@ -161,14 +161,12 @@ pub const Token = struct {
 };
 
 // Real regex flags are at most a handful of letters; the cap keeps the token's
-// u8 length honest as a REAL check (a longer run is malformed input).
+// u8 length honest as a real check (a longer run is malformed input).
 pub const regex_flags_max: u32 = 255;
 
-/// Where a tokenize/parse run failed: a byte offset into the original source. The
-/// run path passes one to tokenize_diag/parse_diag so the engine can report WHERE
-/// in its error message; it is left untouched on success.
-/// Front-end output metadata: the offending token's source offset (for a
-/// positioned error), and whether the program defines any function (an arrow or
+/// Front-end output metadata, filled by tokenize_diag/parse_diag: the offending
+/// token's byte offset in the original source (for a positioned error; untouched
+/// on success), and whether the program defines any function (an arrow or
 /// `function`). The engine uses has_functions to decide whether the run needs a
 /// durable Program (closures escaping the per-run arena) or the fast scratch path.
 pub const Diagnostic = struct { pos: u32 = 0, has_functions: bool = false };
@@ -193,7 +191,7 @@ const Lexer = struct {
     pending_body_count: u32 = 0,
     // Open template literals awaiting their next chunk: each entry is the brace
     // depth at its `${`, so the matching `}` resumes template scanning instead of
-    // closing a block. Overflow is a REAL error (push_template), not a wrap.
+    // closing a block. Overflow is a real error (push_template), not a wrap.
     template_braces: [limits.parse_depth_max]u32 = undefined,
     template_depth: u32 = 0,
     pending_async_decl: ?bool = null,
@@ -220,7 +218,7 @@ const Lexer = struct {
     // The multi-byte trivia the spec separates from identifiers: the common Zs
     // spaces (NBSP is ubiquitous in web-pasted source), the BOM, and the two
     // Unicode line terminators. Everything else >= 0x80 stays an identifier
-    // byte (the pragmatic v1 documented in the arc report).
+    // byte.
     fn unicode_space(self: *const Lexer) UniSpace {
         assert(self.pos < self.len);
         const s = self.source[self.pos..];
@@ -371,7 +369,7 @@ const Lexer = struct {
             has_line = has_line or is_line_terminator(self.source[self.pos]);
             self.pos += 1;
         }
-        // More input CAN complete a block comment, so the REPL's
+        // More input can complete a block comment, so the REPL's
         // keep-reading category applies (the regex case is the opposite).
         self.pos = start;
         return error.UnexpectedEof;
@@ -541,7 +539,7 @@ const Lexer = struct {
     // A template literal chunk: from just past the opening backtick (or the `}` that
     // resumed an interpolation) to the closing backtick (full/tail) or the next `${`
     // (head/middle). Cooked like a string (escapes decode); a literal <CR>/<CRLF>
-    // normalizes to <LF> per spec. The raw form is not kept - tagged templates,
+    // normalizes to <LF> per spec. The raw form is not kept: tagged templates,
     // the only consumer of raw chunks, reject at parse.
     fn read_template_chunk(self: *Lexer, opening: bool) Error!Token {
         if (opening) {
@@ -603,7 +601,7 @@ const Lexer = struct {
     }
 
     // Record the `${` so the matching `}` resumes the template instead of closing a
-    // block. The cap is a REAL check: deeper nesting is a loud syntax error.
+    // block. The cap is a real check: deeper nesting is a syntax error.
     fn push_template(self: *Lexer) Error!void {
         assert(self.pos + 1 < self.len);
         assert(self.source[self.pos] == '$');
@@ -619,7 +617,7 @@ const Lexer = struct {
             self.pos += 2;
             return self.trailing_eq(.question_question, .question_question_eq);
         }
-        // `?.` is optional chaining UNLESS a digit follows: `x?.5:y` stays the
+        // `?.` is optional chaining unless a digit follows: `x?.5:y` stays the
         // ternary with the number .5, per spec.
         if (self.pos + 1 < self.len and self.source[self.pos + 1] == '.' and
             (self.pos + 2 >= self.len or !std.ascii.isDigit(self.source[self.pos + 2])))
@@ -649,7 +647,7 @@ const Lexer = struct {
         var in_class = false;
         while (self.pos < self.len) {
             const c = self.source[self.pos];
-            // A regex can never span lines, so a terminator is a HARD error
+            // A regex can never span lines, so a terminator is a hard error
             // (UnexpectedEof would trap the REPL in can-never-complete reads);
             // the Unicode terminators count too.
             if (is_line_terminator(c) or
@@ -685,7 +683,7 @@ const Lexer = struct {
     }
 
     // Comptime lookup: one array read per token on the hot lex path, instead
-    // of a switch (the disambiguation runs for EVERY token).
+    // of a switch (the disambiguation runs for every token).
     const regex_allowed_table = blk: {
         var table: [@typeInfo(TokenKind).@"enum".field_names.len]bool = @splat(true);
         for ([_]TokenKind{
@@ -817,7 +815,7 @@ const Lexer = struct {
             // Just past a `${` the brace opens an object literal, not a block.
             .template_head, .template_middle => false,
             .lt_lt_eq, .gt_gt_eq, .gt_gt_gt_eq => false,
-            // A colon inside an OBJECT brace introduces a property value; in a
+            // A colon inside an object brace introduces a property value; in a
             // block context it closes a case/label, so a brace after it opens
             // a statement block.
             .colon => self.brace_depth == 0 or self.brace_is_block[self.brace_depth - 1],
@@ -971,11 +969,11 @@ const Lexer = struct {
         assert(self.pos + prefix_len <= self.len);
         assert(radix == 2 or radix == 8 or radix == 16);
         self.pos += prefix_len;
-        // The value accumulates EXACTLY in a u128 window; once a literal outgrows
+        // The value accumulates exactly in a u128 window; once a literal outgrows
         // it, later digits only scale the window by 2^bits (the radix is a power
         // of two) and any dropped nonzero digit collapses into a sticky low bit,
         // so the single conversion below still rounds correctly. Per-digit f64
-        // accumulation (the bug this replaces) rounded on every step.
+        // accumulation would round on every step.
         var acc: u128 = 0;
         var tail_bits: u32 = 0;
         var sticky = false;
@@ -1022,8 +1020,8 @@ const Lexer = struct {
         return .{ .kind = .number, .text = text, .number = n };
     }
 
-    // Walk one digit run, enforcing the separator rules; the VALUE is not
-    // computed here - the whole literal text converts once at the end
+    // Walk one digit run, enforcing the separator rules; the value is not
+    // computed here: the whole literal text converts once at the end
     // (decimal_value), so rounding happens exactly once.
     fn read_decimal_digits(self: *Lexer) Error!u32 {
         var digits: u32 = 0;
@@ -1044,14 +1042,14 @@ const Lexer = struct {
         return digits;
     }
 
-    // The literal's f64 value via std.fmt.parseFloat - the ONLY correctly
-    // rounded route (per-digit accumulation was 1 ulp off on 0.3). Separators
+    // The literal's f64 value via std.fmt.parseFloat, the only correctly
+    // rounded route (per-digit accumulation is 1 ulp off on 0.3). Separators
     // strip into a stack buffer (arena for the rare oversized literal); a bare
     // leading/trailing dot normalizes so parseFloat always sees a full form.
     fn decimal_value(self: *Lexer, text: []const u8) Error!f64 {
         assert(text.len > 0);
         // The overwhelming majority of literals are small integers: below 16
-        // digits every integer sits under 2^53, so the accumulate IS the one
+        // digits every integer sits under 2^53, so the accumulate is the one
         // correct rounding and parseFloat's general path is skipped.
         if (text.len <= 15) short: {
             var n: u64 = 0;
@@ -1192,7 +1190,7 @@ const Lexer = struct {
         return error.UnexpectedEof;
     }
 
-    // Decode the escape sequence at self.pos (which points AT the backslash),
+    // Decode the escape sequence at self.pos (which points at the backslash),
     // appending its decoded UTF-8 bytes to `buf` and advancing past the sequence.
     // A spec-invalid escape (bad \x / \u / out-of-range code point) is a syntax error
     // (UnexpectedChar); a source that ends mid-escape is UnexpectedEof (incomplete).
@@ -1213,7 +1211,7 @@ const Lexer = struct {
             '0' => {
                 // `\0` is NUL only when it is not the start of a legacy octal escape
                 // (i.e. not followed by a decimal digit). Followed by a digit it is
-                // legacy octal, which - being mode-dependent - is left as the prior
+                // legacy octal, which is mode-dependent, so it is left as a
                 // pass-through ('0') rather than decoded or hard-rejected here.
                 if (self.pos < self.len and std.ascii.isDigit(self.source[self.pos])) {
                     try buf.append(self.arena, '0');
@@ -1227,15 +1225,15 @@ const Lexer = struct {
                 try append_codepoint(self.arena, buf, cp);
             },
             'u' => try self.read_unicode_escape(buf),
-            '\n' => {}, // LineContinuation: backslash + LF -> nothing
+            '\n' => {}, // LineContinuation: backslash + LF decodes to nothing
             '\r' => {
-                // LineContinuation: backslash + CR (or CRLF) -> nothing; swallow a
+                // LineContinuation: backslash + CR (or CRLF) decodes to nothing; swallow a
                 // trailing LF so CRLF counts as one line terminator.
                 if (self.pos < self.len and self.source[self.pos] == '\n') self.pos += 1;
             },
             else => {
                 // The Unicode line terminators U+2028 / U+2029 (UTF-8 E2 80 A8/A9) also
-                // form a LineContinuation: backslash + terminator -> nothing.
+                // form a LineContinuation: backslash + terminator decodes to nothing.
                 if (e == 0xe2 and self.pos + 1 < self.len and
                     self.source[self.pos] == 0x80 and
                     (self.source[self.pos + 1] == 0xa8 or self.source[self.pos + 1] == 0xa9))
@@ -1320,7 +1318,7 @@ const Lexer = struct {
     }
 
     // Append the WTF-8 encoding of code point `cp` to `buf`. WTF-8 (not strict UTF-8)
-    // so a lone surrogate from `\uD800` encodes to its 3-byte form instead of erroring -
+    // so a lone surrogate from `\uD800` encodes to its 3-byte form instead of erroring:
     // `"\uD800"` is a valid string literal. The <= 0x10FFFF bound (asserted) is the
     // only thing wtf8Encode rejects, so the encode itself cannot fail here.
     fn append_codepoint(arena: std.mem.Allocator, buf: *std.ArrayList(u8), cp: u32) Error!void {
@@ -1338,7 +1336,7 @@ pub fn tokenize(arena: std.mem.Allocator, source: []const u8) Error![]Token {
 }
 
 /// As `tokenize`, but records the byte offset of a lexer failure into `diag` so
-/// the caller can report WHERE the run failed; `diag` is untouched on success.
+/// the caller can report where the run failed; `diag` is untouched on success.
 pub fn tokenize_diag(
     arena: std.mem.Allocator,
     source: []const u8,
@@ -1365,7 +1363,7 @@ pub fn tokenize_diag(
     return tokens.items;
 }
 
-/// Best-effort token spans over the ORIGINAL source, allocation-free, into the
+/// Best-effort token spans over the original source, allocation-free, into the
 /// caller's buffer; returns the count (<= out.len). An open string yields an
 /// in-progress span instead of an error, and an unexpected byte is skipped (a gap
 /// the caller renders in the default color). REPL-only (highlighting, `.tokens`);
@@ -1776,7 +1774,7 @@ test "tokenize reports unterminated block comments as completable input" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var diag: Diagnostic = .{};
-    // UnexpectedEof is the REPL's keep-reading category: more input CAN
+    // UnexpectedEof is the REPL's keep-reading category: more input can
     // complete a block comment (a regex, which cannot span lines, is the
     // opposite and stays a hard error).
     try std.testing.expectError(
@@ -1816,7 +1814,7 @@ test "tokenize decodes the null escape and leaves legacy octal alone" {
     try std.testing.expectEqualStrings("01", octal[0].text);
 }
 
-// `\xHH` decodes to the code point (UTF-8 encoded): \x41 -> 'A', \xff -> U+00FF.
+// `\xHH` decodes to the code point (UTF-8 encoded): \x41 is 'A', \xff is U+00FF.
 test "tokenize decodes hex escapes as UTF-8 code points" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

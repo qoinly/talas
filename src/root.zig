@@ -33,14 +33,14 @@ pub const NativeFn = value.NativeFn;
 pub const Value = value.Value;
 pub const Object = value.Object;
 
-// The value-marshaling facade for an embedder; each fn states OWNED or BORROWED.
+// The value-marshaling facade for an embedder; each fn states owned or borrowed.
 // Immediate constructors and reads (num, from_bool, as_number, is, kind, ...)
 // stay on Value; the engine-bound ones (make_string / make_object / make_array /
 // get_property / set_property / release, alongside call / module_export) are
 // Engine methods.
 
 /// A registered native casts its ctx to *Host and stages a JS error through
-/// host.throw_error - the loud-error surface an embedder's builders need.
+/// host.throw_error: the error-throwing surface an embedder's builders need.
 pub const Host = host.Host;
 
 /// Dup a Value the host keeps across ticks (a stored callback, app state); a
@@ -60,7 +60,7 @@ pub fn array_len(v: Value) ?u32 {
     return if (v.is(.array)) @intCast(v.as(value.Array).items.len) else null;
 }
 
-/// Element i of an array Value, BORROWED; null for a non-array or i past the
+/// Element i of an array Value, borrowed; null for a non-array or i past the
 /// end. Read or hold it before the array is mutated.
 pub fn array_at(v: Value, i: u32) ?Value {
     if (!v.is(.array)) return null;
@@ -68,10 +68,10 @@ pub fn array_at(v: Value, i: u32) ?Value {
     return if (i < items.len) items[i] else null;
 }
 
-// M3 register-VM spike bench (throwaway; reverted if the gate fails).
+// The register-vs-stack arithmetic bench (regspike.zig).
 pub const register_spike_compare = @import("regspike.zig").compare;
 
-/// The lexer oracle a REPL host uses for syntax highlighting and `.tokens`: the
+/// The lexer surface a REPL host uses for syntax highlighting and `.tokens`: the
 /// token kinds and a best-effort, allocation-free span pass over source bytes.
 /// Exposed here so a host never imports lexer.zig directly.
 pub const TokenKind = lexer.TokenKind;
@@ -81,7 +81,7 @@ pub const tokenize_spans = lexer.tokenize_spans;
 /// The bounded value inspector a REPL host uses to echo a completion value:
 /// render(buf, value) writes an ASCII rendering into buf (sized to
 /// inspect_bytes_max) and returns its length. Distinct from the coercive
-/// value.to_string - it quotes strings and brackets arrays.
+/// value.to_string: it quotes strings and brackets arrays.
 pub const render = inspect.render;
 pub const inspect_bytes_max: usize = limits.inspect_bytes_max;
 

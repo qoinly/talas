@@ -1,11 +1,11 @@
 //! ECMA-262 section 7 abstract operations: the spec-named coercion/testing layer that every
 //! built-in is written on top of, so one correct operation fixes the same coercion edge
-//! (an object operand, a throwing valueOf, a length clamp, the coercion ORDER) across many tests
+//! (an object operand, a throwing valueOf, a length clamp, the coercion order) across many tests
 //! at once instead of each built-in re-deriving it ad hoc. Each function mirrors its spec steps;
 //! the order and side-effect timing are the point.
 //!
 //! A re-entrant operation takes the Host, whose to_primitive runs a user valueOf/toString on the
-//! active backend and PRESERVES a thrown value - so both VM backends share one implementation and
+//! active backend and preserves a thrown value, so both VM backends share one implementation and
 //! stay byte-identical. The pure primitive conversions live in value.zig and are reused here.
 
 const std = @import("std");
@@ -22,8 +22,8 @@ const Host = host_mod.Host;
 // clamp shared by ToLength and the ToIndex range check.
 const max_safe_integer: f64 = 9007199254740991.0;
 
-/// 7.1.4 ToNumber(argument): a non-primitive first goes through ToPrimitive(number) - which may
-/// run a user valueOf/toString whose thrown value propagates - then the resulting primitive is
+/// 7.1.4 ToNumber(argument): a non-primitive first goes through ToPrimitive(number) (which may
+/// run a user valueOf/toString whose thrown value propagates), then the resulting primitive is
 /// converted. A Symbol (given, or what a valueOf returned) is the TypeError, staged here.
 pub fn to_number(host: *Host, v: Value) !f64 {
     const prim = try host.to_primitive(v, .number);
@@ -37,7 +37,7 @@ pub fn to_number(host: *Host, v: Value) !f64 {
 
 /// 7.1.17 ToString(argument): a non-object value converts directly; an object first goes through
 /// ToPrimitive(string) (running a user toString/valueOf, whose thrown value propagates). Returns
-/// an OWNED String. (A Symbol is a spec TypeError; it renders as "Symbol(desc)" until F4.)
+/// an owned String. (A Symbol is a spec TypeError; here it renders as "Symbol(desc)".)
 pub fn to_string(host: *Host, v: Value) !Value {
     if (v.is(.string)) {
         gc.dup(v);
@@ -50,8 +50,8 @@ pub fn to_string(host: *Host, v: Value) !Value {
 }
 
 /// 7.1.19 ToPropertyKey(argument): ToPrimitive(string), then a Symbol key is returned as the key
-/// itself; any other value is ToString'd. Returns an OWNED String (the string arm) or the Symbol.
-/// The caller interns the string arm to a property atom; the symbol arm awaits F4.
+/// itself; any other value is ToString'd. Returns an owned String (the string arm) or the Symbol.
+/// The caller interns the string arm to a property atom.
 pub fn to_property_key(host: *Host, v: Value) !Value {
     const key = try host.to_primitive(v, .string);
     if (key.is(.symbol)) return key; // owned; a symbol is its own property key
@@ -87,7 +87,7 @@ pub fn to_index(host: *Host, v: Value) !f64 {
     return n;
 }
 
-// ---- section 7.2: testing and comparison operations ----
+// Section 7.2: testing and comparison operations.
 
 /// 7.2.1 RequireObjectCoercible(argument): a TypeError for null or undefined, otherwise a no-op
 /// (the value is usable as a property bag). The error is staged on the host.
@@ -103,7 +103,7 @@ pub fn is_callable(host: *Host, v: Value) bool {
     return value.is_callable(v, &host.heap.atoms);
 }
 
-/// 7.2.4 IsConstructor(argument): a value with a [[Construct]] internal method - a plain closure
+/// 7.2.4 IsConstructor(argument): a value with a [[Construct]] internal method: a plain closure
 /// (a generator/async function or an arrow has none), or a host object carrying a construct handler. A bare
 /// native is callable but not a constructor.
 pub fn is_constructor(host: *Host, v: Value) bool {
@@ -145,22 +145,22 @@ pub fn is_strictly_equal(a: Value, b: Value) bool {
 }
 
 /// 7.2.15 IsLooselyEqual(x, y): the == relation, via the shared value.abstract_equal. (That path
-/// coerces an object operand WITHOUT a user valueOf/toString - the re-entrant == is the VM
+/// coerces an object operand without a user valueOf/toString; the re-entrant == is the VM
 /// operator; `arena` holds any scratch coercion string.)
 pub fn is_loosely_equal(arena: std.mem.Allocator, a: Value, b: Value) !bool {
     return value.abstract_equal(arena, a, b);
 }
 
-// ---- section 7.3: operations on objects ----
+// Section 7.3: operations on objects.
 
 /// 7.3.2 Get(O, P): the property read at the resolved key `atom` (own slot, prototype chain, or an
-/// accessor getter), returning an OWNED value; a getter's thrown value propagates.
+/// accessor getter), returning an owned value; a getter's thrown value propagates.
 pub fn get(host: *Host, obj: Value, atom: u32) !Value {
     return host.get_property(obj, atom);
 }
 
 /// 7.3.11 GetMethod(O, P): Get(O, P), where undefined or null yields no method (undefined), a
-/// present non-callable is a TypeError, and a callable is the method (OWNED).
+/// present non-callable is a TypeError, and a callable is the method (owned).
 pub fn get_method(host: *Host, obj: Value, atom: u32) !Value {
     const m = try host.get_property(obj, atom);
     if (m.is(.undef) or m.is(.nul)) {
@@ -184,13 +184,13 @@ pub fn length_of_array_like(host: *Host, obj: Value) !f64 {
 }
 
 /// 7.3.14 Call(F, thisArgument, argumentsList): F.[[Call]] with an explicit `this`. A non-callable
-/// F surfaces as the backend's not-callable error; the result is OWNED.
+/// F surfaces as the backend's not-callable error; the result is owned.
 pub fn call(host: *Host, f: Value, this_arg: Value, args: []const Value) !Value {
     return host.call_with_this(f, this_arg, args);
 }
 
 /// 7.3.18 CreateListFromArrayLike(obj): the values at indices 0..length of an array or an
-/// array-like object (an `arguments` object, `{ length: 2, 0: a, 1: b }`), written OWNED into
+/// array-like object (an `arguments` object, `{ length: 2, 0: a, 1: b }`), written owned into
 /// `buf`; the caller drops each. Null with the throw staged: a TypeError for a non-object, a
 /// RangeError past `buf`'s room, or the throw of a getter or a length's valueOf.
 pub fn create_list_from_array_like(host: *Host, obj: Value, buf: []Value) ?[]Value {
@@ -286,9 +286,9 @@ pub fn iterator_next_value(host: *Host, iter: *const IteratorRecord) !?Value {
 /// named set_prop op keeps its own inline-cache path; computed stores resolve
 /// the key each time). Mirrors the named store's semantics per kind: an array
 /// index grows the array (capped), "length" resizes, an own or inherited
-/// ACCESSOR dispatches its setter, a non-writable slot is a silent sloppy-mode
+/// accessor dispatches its setter, a non-writable slot is a silent sloppy-mode
 /// no-op, anything else stores as a plain data property. Errors are staged and
-/// nothing returned - the assignment's result value is `v`, which the caller
+/// nothing returned: the assignment's result value is `v`, which the caller
 /// already holds.
 pub fn set_computed(host: *Host, target: Value, key: Value, v: Value) void {
     assert(!host.pending_set);
@@ -320,8 +320,8 @@ pub fn set_computed(host: *Host, target: Value, key: Value, v: Value) void {
     }
 }
 
-/// An object literal's computed data entry: DEFINE target[key] = v with default
-/// attributes (never a setter dispatch - CreateDataPropertyOrThrow). The target
+/// An object literal's computed data entry: define target[key] = v with default
+/// attributes (never a setter dispatch; CreateDataPropertyOrThrow). The target
 /// is always the literal under construction (an ordinary object).
 pub fn define_computed(host: *Host, target: Value, key: Value, v: Value) void {
     assert(!host.pending_set);
@@ -338,7 +338,7 @@ pub fn define_computed(host: *Host, target: Value, key: Value, v: Value) void {
     };
 }
 
-/// A dropped write past the property cap must be LOUD: the store paths and
+/// A dropped write past the property cap must throw: the store paths and
 /// the property-building builtins route their cap failure here instead of
 /// silently no-oping (other failures keep each site's standing degrade).
 pub fn throw_if_property_flood(host: *Host, err: anyerror) void {
@@ -379,8 +379,8 @@ pub fn class_wire_heritage(host: *Host, ctor: Value, parent: Value) void {
     stash_super(host, clo, parent);
 }
 
-/// The arguments object's elements as a BORROWED slice (each value still owned
-/// by the object), clamped to the call cap - the default derived constructor's
+/// The arguments object's elements as a borrowed slice (each value still owned
+/// by the object), clamped to the call cap: the default derived constructor's
 /// forwarding source. A non-arguments value forwards nothing.
 pub fn arguments_element_slice(
     atoms: *const @import("atom.zig").AtomTable,
@@ -402,11 +402,11 @@ pub fn arguments_element_slice(
     return n;
 }
 
-/// No-throw private-name resolution on a receiver: a FIELD or a STATIC is an
-/// OWN key of the receiver (an object, or a class constructor's props); a
-/// METHOD/accessor found up the prototype chain counts only when the receiver
-/// itself carries the class's brand MARKER (an own hidden key the constructor
-/// defines) - so an object merely SHARING the prototype (Object.create) is not
+/// No-throw private-name resolution on a receiver: a field or a static is an
+/// own key of the receiver (an object, or a class constructor's props); a
+/// method/accessor found up the prototype chain counts only when the receiver
+/// itself carries the class's brand marker (an own hidden key the constructor
+/// defines), so an object merely sharing the prototype (Object.create) is not
 /// branded. Returns the key's atom, or null when the receiver is unbranded.
 pub fn private_lookup(host: *Host, obj: Value, key: Value) ?u32 {
     assert(key.is(.string));
@@ -434,7 +434,7 @@ pub fn private_has(host: *Host, obj: Value, key: Value) bool {
     return private_lookup(host, obj, key) != null;
 }
 
-/// The private-member brand CHECK: an unbranded receiver stages a REAL
+/// The private-member brand check: an unbranded receiver stages a real
 /// TypeError and returns null.
 pub fn private_brand(host: *Host, obj: Value, key: Value) ?u32 {
     assert(key.is(.string));
@@ -463,8 +463,8 @@ fn stash_super(host: *Host, clo: *value.Closure, parent: Value) void {
     };
 }
 
-// A defined class-body member remembers its HOME - the prototype (instance
-// members) or the constructor (statics) - so `super.name` inside its body can
+// A defined class-body member remembers its home, the prototype (instance
+// members) or the constructor (statics), so `super.name` inside its body can
 // read one level up the chain. A hidden slot; a non-closure member (never
 // produced by the class lowering) is a no-op, as is an OOM (super.name then
 // reports the missing home as a TypeError, the graceful degradation).
@@ -485,8 +485,8 @@ fn stash_home(host: *Host, member: Value, target: Value) void {
 
 pub const ClassMemberKind = enum { method, getter, setter };
 
-/// Define one class-body member on its target - the prototype object (instance
-/// members) or the constructor closure (statics) - NON-enumerable per spec:
+/// Define one class-body member on its target, the prototype object (instance
+/// members) or the constructor closure (statics), non-enumerable per spec:
 /// a method is {writable, configurable}, an accessor half merges into one
 /// {configurable} Accessor cell.
 pub fn define_class_member(
@@ -540,13 +540,8 @@ pub fn define_class_member(
     };
 }
 
-/// CopyDataProperties: define every own ENUMERABLE property of `source` (symbol
-/// keys included) onto the literal under construction. An object copies its
-/// slots; an array contributes its elements as index keys plus its named
-/// enumerables; a string its characters; null/undefined and other primitives
-/// contribute nothing, per spec.
-/// A native function's own ENUMERABLE keys, in creation order: only its
-/// name/length OVERRIDES qualify (the virgin virtuals are non-enumerable).
+/// A native function's own enumerable keys, in creation order: only its
+/// name/length overrides qualify (the untouched virtuals are non-enumerable).
 /// At most two entries; `count` says how many are filled.
 pub const NativeEnumKeys = struct {
     props: [2]gc.NativeProp = undefined,
@@ -577,6 +572,11 @@ fn native_prop_name(prop: gc.NativeProp) []const u8 {
     };
 }
 
+/// CopyDataProperties: define every own enumerable property of `source` (symbol
+/// keys included) onto the literal under construction. An object copies its
+/// slots; an array contributes its elements as index keys plus its named
+/// enumerables; a string its characters; null/undefined and other primitives
+/// contribute nothing, per spec.
 pub fn copy_data_properties(host: *Host, target: Value, source: Value) void {
     assert(!host.pending_set);
     if (!target.is(.object)) {
@@ -747,7 +747,7 @@ fn array_index_of(key: Value) ?u32 {
 }
 
 // An integral index at or past the cap: storing it would silently demote the
-// element to a named property, so the store throws instead - a REAL bound.
+// element to a named property, so the store throws instead.
 fn array_index_overflows(key: Value) bool {
     if (!key.is(.number)) return false;
     const n = key.as_number();
@@ -773,7 +773,7 @@ fn store_array_index(host: *Host, arr: *value.Array, idx: u32, v: Value) void {
     gc.drop(host.heap, old);
 }
 
-// Resolve a computed key to a shape key id, MINTING (a store creates the
+// Resolve a computed key to a shape key id, minting it (a store creates the
 // property): a string interns its atom, a symbol its identity key, anything
 // else coerces through its string form.
 fn computed_key_id(host: *Host, key: Value) ?u32 {
@@ -900,7 +900,7 @@ fn store_props_keyed(
     };
 }
 
-// An Accessor slot's setter, called with the ORIGINAL receiver as this; a
+// An Accessor slot's setter, called with the original receiver as this; a
 // missing setter is the sloppy silent no-op.
 fn dispatch_setter(host: *Host, slot: Value, receiver: Value, v: Value) void {
     assert(slot.is(.accessor));
@@ -918,11 +918,6 @@ const dstr_next_key = "\x00dstr_next";
 const dstr_pos_key = "\x00dstr_pos";
 const dstr_done_key = "\x00dstr_done";
 
-/// Open an array-destructuring source. Arrays and strings pass through (a fresh
-/// ref - the element reads index them directly); the arguments object
-/// materializes its index properties; anything else resolves its iterator (per
-/// spec, even for an empty pattern) into a hidden stepping state. Errors are
-/// staged on the host throw channel and undefined returned, like a native.
 /// Stage the TypeError for iterating what is not iterable, naming the value: "undefined is not
 /// iterable", "5 is not iterable", "object is not iterable".
 fn throw_not_iterable(host: *Host, v: Value) void {
@@ -940,6 +935,11 @@ fn throw_not_iterable(host: *Host, v: Value) void {
     host.throw_error(.type_error, std.fmt.bufPrint(&msg, "{s} is not iterable", .{what}) catch "value is not iterable");
 }
 
+/// Open an array-destructuring source. Arrays and strings pass through (a fresh
+/// ref; the element reads index them directly); the arguments object
+/// materializes its index properties; anything else resolves its iterator (per
+/// spec, even for an empty pattern) into a hidden stepping state. Errors are
+/// staged on the host throw channel and undefined returned, like a native.
 pub fn destructure_open(host: *Host, v: Value) Value {
     if (v.is(.array) or v.is(.string)) {
         gc.dup(v);
@@ -963,7 +963,7 @@ pub fn destructure_open(host: *Host, v: Value) Value {
 }
 
 // Wrap an iterator record into the hidden stepping-state object; the record's
-// refs MOVE into the state slots (on failure whatever remains ours is dropped).
+// refs move into the state slots (on failure whatever remains ours is dropped).
 fn wrap_iterator(host: *Host, iter: *IteratorRecord) Value {
     const state = value.new_object(host.heap) catch {
         iter.deinit(host.heap);
@@ -1002,7 +1002,7 @@ fn dstr_state_of(host: *Host, state: Value) ?*value.Object {
 
 /// The idx-th element of an opened destructuring source: an indexed read for an
 /// array or string, iterator steps up to idx otherwise (holes were skipped by
-/// the desugaring, so stepping catches up - a hole still consumes its step, per
+/// the desugaring, so stepping catches up; a hole still consumes its step, per
 /// spec). Reads past done yield undefined without stepping again.
 pub fn destructure_element(host: *Host, state: Value, idx: u32) Value {
     assert(idx < limits.array_len_max);
@@ -1098,7 +1098,7 @@ pub fn destructure_rest(host: *Host, state: Value, idx: u32) Value {
 }
 
 /// One for-of step of an opened source at `index_v` (the desugared loop's
-/// counter): a fresh {value, done} result object whatever the mode - an indexed
+/// counter): a fresh {value, done} result object whatever the mode, an indexed
 /// read for an array/string, one protocol step otherwise. Errors are staged and
 /// undefined returned, like a native.
 pub fn iterate_step(host: *Host, state: Value, index_v: Value) Value {
@@ -1329,9 +1329,9 @@ fn for_in_array(host: *Host, keys: []const u32) gc.Error!Value {
 pub fn for_in_keys(host: *Host, source: Value) gc.Error!Value {
     assert(!host.pending_set);
     if (source.is(.undef) or source.is(.nul)) return try for_in_array(host, &.{});
-    // The key lists are TRANSIENT: they live on the gpa and free here, never
-    // on the run arena - a for-in inside a loop must not consume arena per
-    // iteration (the leak this replaces exhausted 4MB in ~20k iterations).
+    // The key lists are transient: they live on the gpa and free here, never
+    // on the run arena, so a for-in inside a loop does not consume arena per
+    // iteration.
     var seen: KeyList = .empty;
     defer seen.deinit(host.heap.gpa);
     var keys: KeyList = .empty;
@@ -1366,7 +1366,7 @@ pub fn for_in_keys(host: *Host, source: Value) gc.Error!Value {
 pub fn array_extend(host: *Host, arr_v: Value, iterable: Value) void {
     array_extend_unsettled(host, arr_v, iterable);
     // A limit that refused the growth is the spread's own RangeError: left marked, the literal
-    // came out empty and the error was thrown by the next native to settle.
+    // would come out empty and the error would be thrown by the next native to settle.
     host.settle_native_limits();
 }
 
@@ -1460,7 +1460,7 @@ fn step_result(host: *Host, v: Value, done: bool) Value {
     return Value.ref(o);
 }
 
-/// Open a yield* delegate: ALWAYS through the iterator protocol (an array or
+/// Open a yield* delegate: always through the iterator protocol (an array or
 /// string resolves its own [Symbol.iterator]; the arguments object materializes
 /// first), yielding the hidden stepping state. Errors staged like a native.
 pub fn delegate_open(host: *Host, v: Value) Value {
@@ -1487,7 +1487,7 @@ pub fn delegate_open(host: *Host, v: Value) Value {
     return wrap_iterator(host, &iter);
 }
 
-/// One yield* step: a {value, done} result where the done step KEEPS the
+/// One yield* step: a {value, done} result where the done step keeps the
 /// delegate's return value (unlike destructuring, which discards it).
 pub fn delegate_step(host: *Host, state: Value) Value {
     const obj = dstr_state_of(host, state) orelse {
@@ -1526,7 +1526,7 @@ pub fn delegate_step(host: *Host, state: Value) Value {
 }
 
 // One iterator step against the state: calls the cached next, requires an
-// object result, records done, and returns the OWNED step value (undefined at
+// object result, records done, and returns the owned step value (undefined at
 // done). Null when the call or a read threw (already staged).
 fn dstr_step(host: *Host, obj: *value.Object) ?Value {
     const atoms = &host.heap.atoms;
@@ -1611,7 +1611,7 @@ fn string_rest(host: *Host, bytes: []const u8, idx: u32) Value {
 }
 
 // The arguments object predates its own [Symbol.iterator]; its brand slot marks
-// it, so destructuring materializes it from its index properties - what the
+// it, so destructuring materializes it from its index properties, which is what the
 // spec's %Array.prototype.values% would yield. Null when `obj` is not one.
 fn arguments_to_array(host: *Host, obj: *value.Object) ?Value {
     const brand = host.heap.atoms.lookup(value.arguments_data_key) orelse return null;
@@ -1709,14 +1709,14 @@ pub fn iterator_close_abrupt(host: *Host, iter: *const IteratorRecord) void {
     defer gc.drop(host.heap, result);
 }
 
-/// 7.3.12 HasProperty(O, P): the `in` relation - O carries P as an own or inherited property.
+/// 7.3.12 HasProperty(O, P): the `in` relation; O carries P as an own or inherited property.
 /// (This is the ordinary-object path; the `in` operator additionally checks an array's exotic
 /// integer indices.)
 pub fn has_property(heap: *gc.Heap, o: *const value.Object, atom: u32) bool {
     return value.has_property(heap, o, atom);
 }
 
-/// 7.3.13 HasOwnProperty(O, P): O carries P as an OWN property (not inherited).
+/// 7.3.13 HasOwnProperty(O, P): O carries P as an own property (not inherited).
 pub fn has_own_property(o: *const value.Object, atom: u32) bool {
     return o.shape.find_slot(atom) != null;
 }

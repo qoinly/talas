@@ -69,8 +69,7 @@ pub const GCHeader = struct {
 /// Recovers the owning object from a bare *GCHeader off the intrusive live list.
 /// `header` is field 0 of every object and the heap allocates each at its natural
 /// alignment, so the @alignCast is sound. It is needed because a 32-bit target
-/// types the list pointer below the object's alignment (the embeddable wedge
-/// requires wasm32 to compile).
+/// (wasm32) types the list pointer below the object's alignment.
 pub fn parent_of(comptime T: type, header: *GCHeader) *T {
     assert(@intFromPtr(header) % @alignOf(T) == 0);
     const aligned: *align(@alignOf(T)) GCHeader = @alignCast(header);
@@ -105,7 +104,7 @@ pub const gc_threshold_max: u64 = 256 << 20;
 /// A fired finalizer awaiting dispatch: the registry's callback (an owned ref)
 /// and the registered held value (moved out of the cell). Both are owned by the
 /// heap until the engine drains them into the job queue, which makes them
-/// EXTERNAL roots - the trial-deletion collector never decrements them, so a
+/// external roots: the trial-deletion collector never decrements them, so a
 /// queued finalizer's callback and held value cannot be collected mid-flight.
 pub const PendingFinalizer = struct {
     cleanup: Value,
@@ -209,29 +208,29 @@ pub const Heap = struct {
     budget_grace: bool = false,
     // The JSON.stringify text bound (builtins/json.zig).
     json_text_bytes_max: usize = limits.json_text_bytes_max,
-    // The interned property-key table (engine-durable, NOT GC-managed). Hung off the
+    // The interned property-key table (engine-durable, not GC-managed). Hung off the
     // heap because the heap is already threaded to every object-creating site; freed
     // wholesale at deinit, after the leak asserts (its bytes are not GC-charged).
     atoms: atom.AtomTable = .{},
     // collect_atoms runs at a run's start once this many data atoms are live.
     atom_sweep_at: u32 = limits.atom_sweep_min,
-    // The engine-durable string-literal pool: bytes -> the one interned heap String for
+    // The engine-durable string-literal pool: maps bytes to the one interned heap String for
     // that literal (the pool owns one ref each). A repeated literal reuses it instead of
     // rebuilding a String per execution. Keyed by the String's own bytes; freed at
     // deinit. Like shapes, these are internal/durable, so user_live_count excludes them.
     string_pool: std.StringHashMapUnmanaged(*value.String) = .{},
-    // The global symbol registry backing Symbol.for / Symbol.keyFor: a key string -> the one
-    // registered Symbol (the registry OWNS one ref each). Engine-durable like string_pool;
+    // The global symbol registry backing Symbol.for / Symbol.keyFor: maps a key string to the
+    // one registered Symbol (the registry owns one ref each). Engine-durable like string_pool;
     // keyed on each symbol's own description bytes, freed at deinit. Internal, so
     // user_live_count excludes it.
     symbol_registry: std.StringHashMapUnmanaged(*value.Symbol) = .{},
-    // Symbol property keys: pointer-identity Symbol -> tagged u32 key (the table
-    // OWNS one ref each, engine-durable like the registry above), plus the lazily
+    // Symbol property keys: maps a Symbol (by pointer identity) to a tagged u32 key (the table
+    // owns one ref each, engine-durable like the registry above), plus the lazily
     // minted well-known singleton keys. Internal, so user_live_count excludes them.
     symbol_keys: value.SymbolKeys = .{},
     well_known: [value.WellKnown.count]?u32 = @splat(null),
     // Object-model state (hung off the heap for the same reason as atoms). The
-    // shape_hash is a NON-OWNING transition index (parent_id,key_atom,flags)->child,
+    // shape_hash is a non-owning transition index from (parent_id, key_atom, flags) to child,
     // pruned in free_cell's .shape arm; next_shape_id is monotonic and never reused
     // (the IC identity); root_shape is the engine-rooted empty-object shape (lazy);
     // shape_count bounds live shape cells.
@@ -239,7 +238,7 @@ pub const Heap = struct {
     next_shape_id: u64 = 0,
     root_shape: ?*value.Shape = null,
     shape_count: u32 = 0,
-    // Intrinsic prototypes, engine-rooted and OWNING, indexed by @intFromEnum(Kind).
+    // Intrinsic prototypes, engine-rooted and owning, indexed by @intFromEnum(Kind).
     // Only .object/.array/.string are populated (their opt-in registrars); the rest
     // stay null so an unregistered proto makes `x.foo` a clean undefined / TypeError.
     // The heap owns one ref each and drops them at deinit (like root_shape); they are
@@ -261,7 +260,7 @@ pub const Heap = struct {
     // Finalizers that fired and await the engine draining them into jobs.
     pending_finalizers: std.ArrayListUnmanaged(PendingFinalizer) = .empty,
     // True during the cycle collector's free phase, when finalizers are not
-    // fired (a cycle-collected target is best-effort - see free_cell).
+    // fired (a cycle-collected target is best-effort; see free_cell).
     collecting: bool = false,
     live_count: u32 = 0,
     bytes_allocated: u64 = 0,
@@ -374,7 +373,7 @@ pub const Heap = struct {
         _ = self.native_deleted.remove(key);
     }
 
-    /// Live USER cells: the total minus internal cells - the shape cells (root + shared
+    /// Live user cells: the total minus internal cells, that is the shape cells (root + shared
     /// hidden classes) and the interned string-literal pool. Both are durable
     /// implementation detail, so the no-leak invariant the tests assert is about user
     /// objects; a leaked internal cell is caught instead by the live_count == 0 assert
@@ -417,8 +416,8 @@ pub const Heap = struct {
         }
     }
 
-    /// The message of the limit that refused the allocation behind an out-of-memory - a string
-    /// past string_bytes_max or the heap budget - clearing the mark; null when none did (a real
+    /// The message of the limit that refused the allocation behind an out-of-memory (a string
+    /// past string_bytes_max, or the heap budget), clearing the mark; null when none did (a real
     /// out-of-memory). Whoever turns the refusal into the script's RangeError takes it.
     pub fn take_refusal(self: *Heap) ?[]const u8 {
         if (self.string_refused) {
@@ -440,7 +439,6 @@ pub const Heap = struct {
         return null;
     }
 
-    /// Start a run or a job with no refusal mark left from an earlier one.
     /// Free the data atoms no live shape carries (atom.AtomTable.Kind.data): walk every
     /// live shape, mark the atoms it holds (its added key, or a dictionary's every key), and
     /// sweep the rest. Only between runs, when a data atom can sit nowhere but a shape (an
@@ -467,6 +465,7 @@ pub const Heap = struct {
         self.atom_sweep_at = @max(limits.atom_sweep_min, self.atoms.data_count * 2);
     }
 
+    /// Start a run or a job with no refusal mark left from an earlier one.
     pub fn clear_refusals(self: *Heap) void {
         self.string_refused = false;
         self.budget_refused = false;
@@ -474,7 +473,7 @@ pub const Heap = struct {
         self.count_refused = null;
     }
 
-    /// A non-empty list at teardown is a leaked object - a missing drop.
+    /// A non-empty list at teardown is a leaked object: a missing drop.
     pub fn deinit(self: *Heap) void {
         // Drop queued finalizers the host never drained. Dropping a callback or
         // held value can free more objects and fire further finalizers, so loop
@@ -491,23 +490,23 @@ pub const Heap = struct {
         while (native_overrides.next()) |entry| drop(self, entry.value);
         self.native_overrides.clearRetainingCapacity();
         // Drop the engine-rooted intrinsic prototypes (their native-fn slots are
-        // immediates; their owning shape chains release back toward root_shape). Before
-        // root_shape, since a proto's shapes own root as their chain's parent.
+        // immediates; their owning shape chains release back toward root_shape). This comes
+        // before root_shape, since a proto's shapes own root as their chain's parent.
         for (&self.kind_proto) |*slot| if (slot.*) |p| {
             slot.* = null;
             drop(self, Value.ref(p));
         };
-        // A constructor global and its prototype form a reference cycle (Object.prototype
-        // <-> prototype.constructor) rooted only through kind_proto; with those roots now
-        // released the cycle is unreachable, so a final collection reclaims it before the
-        // leak asserts. Acyclic prototypes already freed above, leaving this a no-op for them.
+        // A constructor global and its prototype form a reference cycle (through
+        // prototype.constructor) rooted only through kind_proto; with those roots released
+        // the cycle is unreachable, so a final collection reclaims it before the leak
+        // asserts. Acyclic prototypes were freed above, so this is a no-op for them.
         collect_cycles(self);
         // Drop the pool's ref on each interned literal (a leaf String); any still
         // referenced by a global was already dropped at engine.deinit, so these reach 0.
         var sit = self.string_pool.valueIterator();
         while (sit.next()) |s| drop(self, Value.ref(s.*));
         // Drop the registry's ref on each Symbol.for symbol (a leaf cell, like a pooled
-        // literal). Its key aliases the symbol's own description bytes, freed with the cell -
+        // literal). Its key aliases the symbol's own description bytes, freed with the cell and
         // not touched here; the map structure frees after the leak asserts.
         var symit = self.symbol_registry.valueIterator();
         while (symit.next()) |s| drop(self, Value.ref(s.*));
@@ -529,8 +528,8 @@ pub const Heap = struct {
         assert(self.live_count == 0);
         assert(self.bytes_allocated == 0);
         // The atom table, shape-hash, and string pool are engine-durable side tables;
-        // their structures free after the leak asserts (the pool's String VALUES were
-        // dropped above, and its keys alias those freed Strings' bytes - not freed here).
+        // their structures free after the leak asserts (the pool's String values were
+        // dropped above, and its keys alias those freed Strings' bytes, so they are not freed here).
         self.shape_hash.deinit(self.gpa);
         self.string_pool.deinit(self.gpa);
         self.symbol_registry.deinit(self.gpa);
@@ -636,7 +635,7 @@ pub const Heap = struct {
         // a collection only null the watching cells (best-effort: a callback/held
         // freed in the same pass cannot run). Either way the cell.target must stop
         // pointing at the freed header, or a reused address could spuriously match
-        // it - the same invariant null_weak_refs_to keeps for weak refs.
+        // it; the same invariant null_weak_refs_to keeps for weak refs.
         if (self.fin_list != null) {
             if (self.collecting)
                 self.clear_fin_cells_for(header)
@@ -646,7 +645,7 @@ pub const Heap = struct {
         switch (header.kind()) {
             .object => {
                 const obj: *value.Object = parent_of(value.Object, header);
-                // Deref-free: bill slots.len, NOT obj.shape.prop_count - the shape ref
+                // Deref-free: bill slots.len, not obj.shape.prop_count, since the shape ref
                 // was already decremented (drop_children / the collector) and may be
                 // freed by the time this cell is reclaimed.
                 const slots_bytes = obj.slots.len * @sizeOf(value.Value);
@@ -770,9 +769,8 @@ pub const Heap = struct {
             },
             .shape => {
                 const shp: *value.Shape = parent_of(value.Shape, header);
-                // Prune the NON-OWNING shape_hash entry DEREF-FREE via the denormalized
-                // parent_id: the parent may already be freed, so we must not read
-                // shp.parent. ids are never reused, so the key cannot false-collide.
+                // Prune the non-owning shape_hash entry without a deref, via the denormalized
+                // parent_id: the parent may already be freed, so shp.parent must not be read. ids are never reused, so the key cannot false-collide.
                 // The root (parent == null) was never inserted.
                 if (shp.parent != null) _ = self.shape_hash.remove(.{
                     .parent_id = shp.parent_id,
@@ -848,7 +846,7 @@ pub const Heap = struct {
     /// When `target` is freed on the refcount path, fire the cells watching it:
     /// queue each registry's cleanup with the cell's held value and null the cell
     /// (fire-once, and the callback is never handed the dead target). Called only
-    /// when not collecting, so the queued callback and held - now external roots -
+    /// when not collecting, so the queued callback and held (external roots once queued)
     /// cannot be collected mid-flight.
     fn fire_finalizers_for(self: *Heap, target: *GCHeader) void {
         assert(self.fin_list != null);
@@ -862,14 +860,14 @@ pub const Heap = struct {
                 if (cell.target != target) continue;
                 // Move held into the queue only if it was taken; on OOM the cell
                 // keeps held (freed when the registry frees), so nothing is freed
-                // mid-walk - a reentrant free here could free this very registry.
+                // mid-walk; a reentrant free here could free this very registry.
                 if (self.queue_finalizer(reg.cleanup, cell.held)) cell.held = Value.undef;
                 cell.target = null;
             }
         }
     }
 
-    // Nulls every cell watching `target` without firing - used during a
+    // Nulls every cell watching `target` without firing, used during a
     // collection, where the target dies but its finalizer is best-effort skipped.
     // Nulling keeps the cell from later matching a reused address (the held value
     // stays owned by the cell and is dropped when the registry frees).
@@ -888,7 +886,7 @@ pub const Heap = struct {
     }
 
     // Queues a fired finalizer (the registry's cleanup + the cell's held value),
-    // returning true once the queue OWNS held. Appends first, then dups cleanup -
+    // returning true once the queue owns held. Appends first, then dups cleanup,
     // so on OOM nothing is dropped (a drop here could reenter free_subgraph and
     // free the registry being walked). The finalizer is then lost (best-effort)
     // and held stays owned by its cell.
@@ -916,10 +914,10 @@ pub const Heap = struct {
 };
 
 /// Increment a GC value's refcount; a no-op for an immediate.
-// dup/drop run on EVERY value the VM moves, so the common case - a non-GC immediate -
+// dup/drop run on every value the VM moves, so the common case (a non-GC immediate)
 // must stay a branch-and-return with no call. drop's free-at-zero tail lives out-of-line
-// in drop_ref so drop itself inlines; inlining that free path instead kept drop
-// out-of-line and a per-op call dominated the hot loop.
+// in drop_ref so drop itself inlines; inlining the free path would keep drop
+// out-of-line, and a per-op call dominates the hot loop.
 pub inline fn dup(v: Value) void {
     if (v.header()) |header| {
         assert(header.ref_count < std.math.maxInt(u32));
@@ -1055,7 +1053,7 @@ pub fn collect(heap: *Heap) void {
 }
 
 /// Collects when the live set has grown past the threshold above its level at the
-/// last collection - the sign that unreachable cycles may be accumulating. Acyclic
+/// last collection, the sign that unreachable cycles may be accumulating. Acyclic
 /// churn returns the live set below that level and never triggers. bytes_allocated
 /// is a live gauge that frees lower, so the growth check is guarded against
 /// underflow. The caller invokes this only at a safe point (a run boundary).
@@ -1509,7 +1507,7 @@ test "collect_cycles frees a shape-proto cycle and returns to the rooted baselin
     const b = try value.new_object(&heap);
     try a.set(&heap, kx, Value.undef); // a.shape becomes SA, a distinct child of root
     try b.set(&heap, ky, Value.undef); // b.shape becomes SB, a distinct child of root
-    // scripts cannot set a prototype in this subset, so wire the shape cycle by hand:
+    // Wire the shape cycle by hand:
     // SA.proto = b, SB.proto = a (owning edges, so dup). The cycle runs through shapes:
     // a -> SA(.proto) -> b -> SB(.proto) -> a, which refcounting alone cannot free.
     a.shape.proto = b;
@@ -1780,9 +1778,9 @@ test "the cycle collector nulls a finalization cell into a collected cycle" {
     dup(Value.ref(b));
     try b.set(&heap, 0, Value.ref(a));
     dup(Value.ref(a));
-    // A registry weakly watches `a`; the registry survives the collection (we
-    // hold the only reference), so its cell must not be left dangling at a's
-    // freed address - otherwise a reused address would spuriously match it.
+    // A registry weakly watches `a`; the registry survives the collection (the
+    // test holds the only reference), so its cell must not be left dangling at a's
+    // freed address, or a reused address would spuriously match it.
     const reg = try value.new_finalization_registry(&heap, Value.undef);
     try reg.cells.append(heap.gpa, .{ .target = &a.header, .held = Value.undef });
     drop(&heap, Value.ref(a));

@@ -48,7 +48,7 @@ pub const Op = enum(u8) {
     // operand: start index -> pop a source array, push a fresh array of source[start..len]
     // (the `[a, ...r]` rest element). A non-array source is a TypeError.
     array_rest,
-    // operand: start index -> pop the frame's arguments OBJECT, push a fresh array of its
+    // operand: start index -> pop the frame's arguments object, push a fresh array of its
     // elements [start..argc] (the `...rest` parameter binding).
     args_rest,
     // pop a source object, push a fresh object holding shallow copies of its own enumerable
@@ -67,7 +67,7 @@ pub const Op = enum(u8) {
     delegate_open, // pop a yield* delegate, push its opened iterator state
     delegate_step, // pop an opened delegate, push a {value, done} step keeping the done value
     set_index, // pop value, key, target; store target[key] = value; push the value
-    define_index, // pop value, key; DEFINE target[key] on the object at the top (literal entry)
+    define_index, // pop value, key; define target[key] on the object at the top (literal entry)
     obj_extend, // pop a source, copy its own enumerables onto the object at the top
     class_define, // pop fn, key, target; define a class member (operand: 0 method, 1 get, 2 set)
     class_heritage, // pop the parent, peek the ctor: wire C.prototype onto parent.prototype
@@ -82,8 +82,8 @@ pub const Op = enum(u8) {
     make_closure, // operand: proto index -> pop captures, push a closure
     call, // operand: argc -> pop argc args + callee, push result or enter a frame
     call_method, // operand: argc -> pop args + method + receiver, call the method
-    // Spread calls: pop the compiler-built argument ARRAY, re-push its elements, and run the
-    // ordinary call path. Arity past call_args_max is a LOUD RangeError, never a clamp.
+    // Spread calls: pop the compiler-built argument array, re-push its elements, and run the
+    // ordinary call path. Arity past call_args_max is a RangeError, never a clamp.
     call_spread, // pop the args array + callee
     call_method_spread, // pop the args array + method + receiver
     new_op, // operand: argc -> pop argc args + constructor, construct an instance, enter a frame
@@ -141,7 +141,7 @@ pub const Inst = struct {
 
 // The register-backend op set: a 3-address VM whose registers form a windowed frame
 // (named locals low, temporaries above), so an op reads borrowed registers and writes
-// one - no push/pop. Field-decoded (op u8 + three u16) into an 8-byte RInst. A register
+// one, no push/pop. Field-decoded (op u8 + three u16) into an 8-byte RInst. A register
 // field (dst/a/b) is FRAME-RELATIVE (the VM adds the frame base); a non-register field is a
 // constant index, a property-IC site, a code target, a count, a proto index, or a capture
 // index.
@@ -200,7 +200,7 @@ pub const ROp = enum(u8) {
     r_arr_extend, // splice iterable reg[b]'s elements onto the array reg[a]
     r_delegate_open, // reg[dst] = the opened delegate iterator state of reg[a]
     r_delegate_step, // reg[dst] = a {value, done} step of delegate reg[a], keeping the done value
-    r_set_index, // store reg[dst][reg[a]] = reg[b] (dst is READ: the target register)
+    r_set_index, // store reg[dst][reg[a]] = reg[b] (dst is read: the target register)
     r_obj_extend, // copy source reg[a]'s own enumerables onto the object reg[dst]
     r_class_method, // define method reg[b] at key reg[a] on target reg[dst], non-enumerable
     r_class_getter, // merge getter reg[b] at key reg[a] on target reg[dst], non-enumerable
@@ -210,9 +210,9 @@ pub const ROp = enum(u8) {
     r_super_forward, // run the parent ctor forwarding the arguments object reg[a]
     r_super_get, // reg[dst] = the home-object prototype's property at key reg[a]
     r_private_get, // reg[dst] = brand-checked private read of reg[a] at key reg[b]
-    r_private_set, // brand-checked private store reg[dst][reg[a]] = reg[b] (dst is READ)
+    r_private_set, // brand-checked private store reg[dst][reg[a]] = reg[b] (dst is read)
     r_private_has, // reg[dst] = whether reg[a] carries the private brand for key reg[b]
-    r_define_index, // DEFINE reg[dst][reg[a]] = reg[b] (a literal's computed entry)
+    r_define_index, // define reg[dst][reg[a]] = reg[b] (a literal's computed entry)
     r_init_getter, // merge reg[b] as the getter of accessor reg[dst][reg[a]]
     r_init_setter, // merge reg[b] as the setter of accessor reg[dst][reg[a]]
     // Calls, returns, closures (the register-window calling convention).
@@ -220,7 +220,7 @@ pub const ROp = enum(u8) {
     r_call_method, // recv=reg[a]=this, method=reg[a+1], args=reg[a+2..a+2+b]; result -> reg[dst]
     // Spread calls: the argument ARRAY sits in the window's first arg slot; the VM re-expands
     // it in place (the compiler reserved the full call_args_max area) and runs the ordinary
-    // window call. Arity past call_args_max is a LOUD RangeError, never a clamp.
+    // window call. Arity past call_args_max is a RangeError, never a clamp.
     r_call_spread, // callee=reg[a], args array=reg[a+1]; result -> reg[dst]
     r_call_method_spread, // recv=reg[a], method=reg[a+1], args array=reg[a+2]; result -> reg[dst]
     r_new, // ctor=reg[a], args=reg[a+1..a+1+b]; the new instance is `this`; result -> reg[dst]
@@ -266,7 +266,7 @@ pub const ROp = enum(u8) {
     r_jump_if_not_nullish, // ip = (reg[a] not null/undefined) ? b : ip+1
     r_jump_if_nullish, // ip = (reg[a] null/undefined) ? b : ip+1
     r_args_rest, // reg[dst] = fresh array of arguments-object reg[a]'s elements [b..]
-    // Coroutines (generators / async). A SPLIT-SAVE suspend: the compiler materializes the
+    // Coroutines (generators / async). A split-save suspend: the compiler materializes the
     // operand into the top temp t with dst == a == t and b == seg_len (the count of live
     // registers below t), so reg[a] maps to the stack VM's value-stack top and
     // reg[param_count..][0..seg_len] to its saved value-stack segment. On resume the sent /
@@ -292,7 +292,7 @@ comptime {
 }
 
 // A compile-time constant: a number literal, or the bytes of a string literal /
-// a name (load_global/store_global/get_prop). Strings are no longer Values at
+// a name (load_global/store_global/get_prop). Strings are not Values at
 // compile time (a heap String needs the runtime heap); make_string builds one.
 pub const Constant = union(enum) {
     number: f64,
@@ -303,22 +303,22 @@ pub const Constant = union(enum) {
 /// until its first execution caches the engine slot its name resolves to.
 pub const global_ic_unresolved: u32 = std.math.maxInt(u32);
 
-/// An N-way polymorphic property inline cache: one per get_prop/set_prop SITE. `atom` is
-/// the compile-time property key (the slow-path lookup uses it). A cached id is a STABLE
+/// An N-way polymorphic property inline cache: one per get_prop/set_prop site. `atom` is
+/// the compile-time property key (the slow-path lookup uses it). A cached id is a stable
 /// never-reused shape id, not a pointer or a reusable table index, so a freed shape's
-/// retired id can only MISS and re-resolve - the refcount GC needs no IC-invalidation hook.
+/// retired id can only miss and re-resolve, so the refcount GC needs no IC-invalidation hook.
 pub const PropCache = struct {
     atom: u32,
-    // N-way OWN cache (get AND set). own_shape[w] is a stable receiver shape id; own_slot[w]
+    // N-way own-property cache (get and set). own_shape[w] is a stable receiver shape id; own_slot[w]
     // its own slot. Ways fill left-to-right over [0..own_fill); an empty way holds the
-    // sentinel, which no live id can equal, so it can only MISS. own_fill == ic_poly_ways
+    // sentinel, which no live id can equal, so it can only miss. own_fill == ic_poly_ways
     // IS the megamorphic state: warming stops, but the warmed ways keep hitting (the hit
-    // loop always runs) - only an (N+1)th distinct shape pays the bounded find_slot. Holds
+    // loop always runs); only an (N+1)th distinct shape pays the bounded find_slot. Holds
     // ids+slots only: never a *Shape, never a Value, so it adds/drops no refs.
     own_shape: [limits.ic_poly_ways]u64 = @splat(prop_ic_unresolved),
     own_slot: [limits.ic_poly_ways]u32 = @splat(0),
     own_fill: u32 = 0,
-    // Depth-1 prototype cache: when the property is INHERITED, proto_shape_id guards
+    // Depth-1 prototype cache: when the property is inherited, proto_shape_id guards
     // the receiver shape and holder_id guards the (frozen) prototype's shape; the
     // holder itself is re-derived live (never a cached pointer), so it cannot dangle.
     proto_shape_id: u64 = prop_ic_unresolved,
@@ -328,7 +328,7 @@ pub const PropCache = struct {
     // Warm a resolved (shape_id -> slot), or no-op once the N ways are full. Idempotent:
     // a set miss can re-derive a shape already cached (two objects transitioning into the
     // same layout), so dedup against the filled prefix before claiming a way. Reached only
-    // on a MISS (the cold path), so the dedup scan never touches the steady state.
+    // on a miss (the cold path), so the dedup scan never touches the steady state.
     pub fn warm_own(self: *PropCache, shape_id: u64, slot: u32) void {
         assert(shape_id != prop_ic_unresolved); // a real id, never the empty sentinel
         assert(self.own_fill <= limits.ic_poly_ways); // monotone, never past the cap
@@ -346,11 +346,11 @@ pub const prop_ic_unresolved: u64 = std.math.maxInt(u64);
 
 // A module-frame seed: the engine writes `cell` into root-frame local
 // `slot` before the first instruction (imports and exported bindings).
-// One shared type - both VMs take seed slices from the same builder.
+// One shared type: both VMs take seed slices from the same builder.
 pub const CellSeed = struct { slot: u32, cell: *value.Cell };
 
-// Bump in the SAME commit as any Inst/RInst/Constant/Chunk/Meta layout
-// change - a stale stamp silently replays incompatible cached bytecode.
+// Bump in the same commit as any Inst/RInst/Constant/Chunk/Meta layout
+// change: a stale stamp silently replays incompatible cached bytecode.
 pub const chunk_format_version: u32 = 1;
 
 /// Where a call or `new` sits in a chunk and how its callee was written, for the message of
@@ -362,7 +362,7 @@ pub const Chunk = struct {
     constants: []const Constant,
     protos: []const FnProto,
     local_count: u32,
-    // Leading local slots the ENGINE seeds with module cells before the
+    // Leading local slots the engine seeds with module cells before the
     // first instruction (imports; exported bindings ride cells too and
     // seed by slot). The compiler never emits init_cell for a seeded
     // slot. Zero for every non-module chunk.
@@ -378,14 +378,14 @@ pub const Chunk = struct {
     // Per-constant global-slot cache, sized to constants.len: global_ic[operand]
     // holds the engine slot a load_global/store_global at that name-constant
     // resolved to (slots are stable, so no invalidation). Mutable despite the
-    // const Chunk - an inline cache that warms during the run.
+    // const Chunk: an inline cache that warms during the run.
     global_ic: []u32,
     // Per-site property inline cache: a get_prop/set_prop's operand indexes this.
-    // Mutable elements despite the const Chunk - the cache warms during the run.
+    // Mutable elements despite the const Chunk: the cache warms during the run.
     prop_ic: []PropCache,
     // Per-constant interned-string cache, sized to constants.len: string_ic[operand]
     // holds the pooled heap String a make_string at that bytes-constant interned, so a
-    // repeated literal skips the string-pool hash. Non-owning - the engine string pool
+    // repeated literal skips the string-pool hash. Non-owning: the engine string pool
     // owns the ref and never evicts, so the pointer stays valid for the chunk's life.
     string_ic: []?*value.String,
     // The chunk's calls in code order (ascending pc): each callee's source text.
@@ -436,7 +436,7 @@ pub const FnProto = struct {
 
 /// A compiled program: the durable home of one run's bytecode. The whole chunk
 /// tree (code, constants and their owned name bytes, nested protos, the inline
-/// caches) lives in `arena`, NOT the per-run scratch arena that engine.run resets.
+/// caches) lives in `arena`, not the per-run scratch arena that engine.run resets.
 /// It is refcounted: the run holds one ref while executing, and every closure made
 /// during the run takes a ref, so a closure stored in a global outlives the run -
 /// the chunk it dispatches stays valid (mirroring how a heap String outlives the

@@ -1,46 +1,46 @@
 //! The register-VM backend: a 3-address register VM with call frames. One non-recursive
 //! loop drives whichever frame is on top. Every numeric/comparison/logical op, control
 //! flow, string literals and concatenation, object and array literals, property and index
-//! access, host-global access, CALLS, RETURNS, CLOSURES, and COROUTINES (generators and
-//! async/await) run here behind a flag, byte-identical to the STACK VM (src/vm.zig), the
-//! always-green ORACLE.
+//! access, host-global access, calls, returns, closures, and coroutines (generators and
+//! async/await) run here behind a flag, byte-identical to the stack VM (src/vm.zig), which
+//! is the reference.
 //!
-//! Coroutines use a SPLIT SAVE: a suspended frame's param window [0, param_count) moves into
+//! Coroutines use a split save: a suspended frame's param window [0, param_count) moves into
 //! the coroutine's saved_locals and every other live register [param_count, t) into
-//! saved_stack, so gc.zig's coroutine walk (which already visits both slices as flat lists)
-//! needs no change - the split point is free to choose, and param_count sits at or below
-//! every yield operand. The yielded value rides up via boundary_result. On resume the window
-//! is rebuilt and the sent/settled value lands in the suspend op's dst register - decoded
-//! from the bytecode (reg_code[ip-1].dst) at the resume site, never stored on the coroutine.
+//! saved_stack. gc.zig's coroutine walk visits both slices as flat lists, so the split point
+//! is free to choose, and param_count sits at or below every yield operand. The yielded
+//! value rides up via boundary_result. On resume the window is rebuilt and the sent/settled
+//! value lands in the suspend op's dst register, decoded from the bytecode
+//! (reg_code[ip-1].dst) at the resume site, never stored on the coroutine.
 //!
-//! Encoding: an 8-byte RInst with ALIGNED FIELD decode {op, dst, a, b} (in bytecode.zig) -
-//! never the mask/shift + indirect-switch that sinks op-fusion; each op is its own
+//! Encoding: an 8-byte RInst with aligned field decode {op, dst, a, b} (in bytecode.zig),
+//! not the mask/shift + indirect-switch that defeats op fusion; each op is its own
 //! labeled-switch arm. Registers form a windowed frame: a shared register file holds each
 //! frame's window at reg[reg_base + i], named locals low and temporaries above, so a deep
 //! call costs only the slots it uses (the Lua register-window calling convention).
 //!
 //! Calling convention: the caller evaluates the callee into reg[base] and the args into the
 //! contiguous reg[base+1..base+1+argc], then emits r_call{dst, a=base, b=argc}; the result
-//! is delivered to the caller's reg[dst] AFTER the callee unwinds. push_frame reserves the
-//! FULL reg_count and zeroes the non-param tail (R6); pop_frame drops every slot of the
-//! window once (R5). enter_closure_reg MOVES args into param slots and blanks the source
+//! is delivered to the caller's reg[dst] after the callee unwinds. push_frame reserves the
+//! full reg_count and zeroes the non-param tail (R6); pop_frame drops every slot of the
+//! window once (R5). enter_closure_reg moves args into param slots and blanks the source
 //! window only after push_frame succeeds, so an error path leaves the caller owning
-//! callee+args for the unwind (R8). r_return MOVES the result out (R8) and writes it to the
+//! callee+args for the unwind (R8). r_return moves the result out (R8) and writes it to the
 //! caller's recorded return register.
 //!
-//! Refcount discipline (load-bearing, GC values flow through registers): R1 an operand READ
-//! borrows (no dup); R2 a destination write DROPS its prior occupant then takes the
-//! fresh-owned result (the `write` helper); R3 both operands are READ, and a heap-payload
-//! result (string concat) is fully MATERIALIZED, BEFORE the dst drop; R4 a borrow-result op
-//! (mov, get_prop, get_index, load_capture, load_global) dups its kept-live source before
-//! the write; R5 pop_frame drops the whole window once; R6 push_frame zeroes the non-param
-//! tail; R8 a transfer-out (make_closure capture gather, enter_closure arg->param, r_return
-//! result, make_array) MOVES its source and nulls it. A property store (init_prop, set_prop)
-//! and a global store DUP the value in, since the source register keeps owning it via the
-//! window - a documented divergence from the stack VM, which moved the popped reference.
+//! Refcount rules (GC values flow through registers): R1 an operand read borrows (no dup);
+//! R2 a destination write drops its prior occupant then takes the fresh-owned result (the
+//! `write` helper); R3 both operands are read, and a heap-payload result (string concat) is
+//! fully materialized, before the dst drop; R4 a borrow-result op (mov, get_prop, get_index,
+//! load_capture, load_global) dups its kept-live source before the write; R5 pop_frame drops
+//! the whole window once; R6 push_frame zeroes the non-param tail; R8 a transfer-out
+//! (make_closure capture gather, enter_closure arg->param, r_return result, make_array) moves
+//! its source and nulls it. A property store (init_prop, set_prop) and a global store dup the
+//! value in, since the source register keeps owning it via the window; the stack VM moves the
+//! popped reference instead.
 //!
-//! Fuel: one unit per op (saturating), checked at the back-edge jumps - byte-identical
-//! determinism to the stack VM (the win is FEWER such ops, not a different budget).
+//! Fuel: one unit per op (saturating), checked at the back-edge jumps, so determinism matches
+//! the stack VM byte for byte (the register VM runs fewer such ops, not a different budget).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -68,13 +68,13 @@ const sentinel_return: u32 = std.math.maxInt(u32);
 comptime {
     // Encoding guards: a jump target is a code index that must fit RInst.a (u16), a
     // constant index RInst.a, a frame-relative register index RInst.dst/a/b, and a
-    // property-IC site index RInst.b. A site index is the cache length BEFORE an append,
+    // property-IC site index RInst.b. A site index is the cache length before an append,
     // capped below ic_site_max, so the max stored index is ic_site_max - 1; that must fit
-    // u16. An object-literal key rides a property-IC SITE (b = site, atom in
+    // u16. An object-literal key rides a property-IC site (b = site, atom in
     // prop_ic[site].atom), never the raw atom id in RInst.b - atom ids run up to
     // atom_count_max, so a site is the u16-safe handle. A frame-relative register stays
     // below reg_window_max; the VM adds the frame base to reach the shared register file.
-    // Zero u16 headroom: any future limit bump that breaks this is a compile error here.
+    // A limit raised past what u16 holds is a compile error here.
     assert(limits.code_len_max <= 1 << 16);
     assert(limits.const_pool_max <= 1 << 16);
     assert(limits.ic_site_max <= 1 << 16);
@@ -98,8 +98,8 @@ pub const Error = error{
     HandlerOverflow,
     // A generator that resumes itself (directly or transitively) while already running.
     CoroutineRunning,
-    // A path this VM does not handle: a generator/async METHOD call, or a generator/async
-    // reached through call_value (a native re-entry). The plain generator/async CALL path is
+    // A path this VM does not handle: a generator/async method call, or a generator/async
+    // reached through call_value (a native re-entry). The plain generator/async call path is
     // handled; these residual edges stop here, matching the compiler's open boundary.
     Unimplemented,
     TooManyObjects,
@@ -131,14 +131,14 @@ const RegFrame = struct {
     return_reg: u32,
     program: ?*bc.Program = null,
     coro: ?*value.Coroutine = null,
-    // The `this` binding, OWNED by the frame: undefined for a plain call, the receiver for a
+    // The `this` binding, owned by the frame: undefined for a plain call, the receiver for a
     // method call, the fresh instance for a `new`. Dropped once at pop_frame.
     this_val: Value = Value.undef,
     // A derived-class constructor frame: `this` is unreadable until super()
-    // runs (a REAL runtime check - the spec's this-TDZ ReferenceError).
+    // runs (a real runtime check: the spec's this-TDZ ReferenceError).
 this_locked: bool = false,
     // A derived constructor's (or a pending arrow's) this cell, shared with the arrows made
-    // while `this` is locked; super() fills it. OWNED by the frame; null when never needed.
+    // while `this` is locked; super() fills it. Owned by the frame; null when never needed.
     this_cell: ?*value.Cell = null,
     // Set for a `new` frame: a return of a non-object substitutes the instance.
     is_construct: bool = false,
@@ -183,11 +183,11 @@ pub const VmReg = struct {
     caught_scratch: usize = 0,
     hp: u32 = 0,
     // The native re-entry depth (call_value / call_with_this). A callable-object handler
-    // dispatches on the native stack WITHOUT a frame, so the fp bound cannot catch a chain
+    // dispatches on the native stack without a frame, so the fp bound cannot catch a chain
     // of them (e.g. a bound function whose target is another bound function); this counter
     // bounds that recursion so adversarial input fails with CallDepthExceeded, not a crash.
     native_depth: u32 = 0,
-    // The in-flight thrown value during an unwind that escapes this run segment: OWNED while
+    // The in-flight thrown value during an unwind that escapes this run segment: owned while
     // set, .undef otherwise. It survives the unwind to reach a catch (then becomes .undef) or
     // is dropped when an uncaught throw tears the run down.
     pending_exception: Value = Value.undef,
@@ -200,8 +200,8 @@ pub const VmReg = struct {
     err_message: ?[]const u8 = null,
 
     // Reserves a frame's full window (reg_count slots), zeroing every slot the caller will
-    // NOT fill (R6): enter_closure writes the param slots [0..prefill) right after this, so
-    // zeroing them here is a wasted double-write. The caller MUST fill every slot below
+    // not fill (R6): enter_closure writes the param slots [0..prefill) right after this, so
+    // zeroing them here would be a wasted double write. The caller must fill every slot below
     // prefill before any read.
     // Call a native (or a host object's call/construct handler) and give back the scratch arena
     // it used: its result and any staged throw are heap Values, so its temporaries are garbage
@@ -282,7 +282,7 @@ pub const VmReg = struct {
 
     // Unwinds the in-flight throw to the innermost handler above `boundary_fp` (this run
     // segment). Drops every callee frame (and its window) down to the handler's frame, then
-    // DELIVERS the already-owned thrown value into the catch slot via write (which drops the
+    // delivers the already-owned thrown value into the catch slot via write (which drops the
     // slot's prior occupant, so no dup). Returns false (the caller raises error.Thrown) when no
     // handler is above the segment boundary. `thrown` carries one owned ref that lands in the
     // catch slot or, on false, in pending_exception - exactly once either way.
@@ -342,7 +342,7 @@ pub const VmReg = struct {
         }
         self.run_until(0) catch |err| {
             // An uncaught throw carries its value in pending_exception; render it into the
-            // arena BEFORE unwind_all drops it (the engine reports this message).
+            // arena before unwind_all drops it (the engine reports this message).
             if (err == error.Thrown) self.set_thrown_message();
             self.unwind_all();
             return err;
@@ -379,14 +379,14 @@ pub const VmReg = struct {
         assert(self.locals_top == 0);
     }
 
-    // Drives the dispatch loop, catching the CATCHABLE faults it raises and routing them through
+    // Drives the dispatch loop, catching the catchable faults it raises and routing them through
     // the handler stack so try/catch sees a JS Error. A user throw, a native throw (the host
     // channel, already a JS Error in pending_exception), and the engine's semantic faults
     // (TypeError/ReferenceError/NotCallable, minted here into the matching Error object) unwind
     // to the innermost handler in this segment; when none is open the fault re-propagates
-    // unchanged. The DETERMINISM/RESOURCE faults (FuelExhausted/CallDepthExceeded/StackOverflow/
-    // LocalsOverflow/HandlerOverflow/OutOfMemory/Unimplemented/the TooMany*) are NOT catchable:
-    // catch_value leaves them null so they propagate FATALLY past every catch (the bounds - LAW).
+    // unchanged. The determinism/resource faults (FuelExhausted/CallDepthExceeded/StackOverflow/
+    // LocalsOverflow/HandlerOverflow/OutOfMemory/Unimplemented/the TooMany*) are not catchable:
+    // catch_value leaves them null so they propagate fatally past every catch.
     fn run_until(self: *VmReg, boundary_fp: u32) Error!void {
         while (true) {
             self.run_dispatch(boundary_fp) catch |err| {
@@ -399,7 +399,7 @@ pub const VmReg = struct {
                         const caught = self.unwind_to_handler(thrown, boundary_fp);
                         assert(caught); // handler_above proved one is open in this segment
                         self.err_message = null; // a fresh message for the next fault
-                        // The fault's message now lives in the caught Error: its scratch text
+                        // The fault's message lives in the caught Error, so its scratch text
                         // (and the try block's) is garbage.
                         self.host.scratch_trim(self.caught_scratch, null);
                         continue;
@@ -431,7 +431,7 @@ pub const VmReg = struct {
         return self.hp > 0 and self.handlers[self.hp - 1].fp > boundary_fp;
     }
 
-    // The OWNED thrown value for a CATCHABLE fault, or null for a FATAL one (no Error minted).
+    // The owned thrown value for a catchable fault, or null for a fatal one (no Error minted).
     // error.Thrown already carries its value in pending_exception (a user/native throw); a
     // semantic fault mints the matching JS Error from the VM's message. A null result (a
     // resource/determinism fault, or a mint failure when Error is unregistered) is uncatchable.
@@ -493,7 +493,7 @@ pub const VmReg = struct {
 
     // Drives frames until the stack unwinds to `boundary_fp`. run() drives from 0 (the
     // entry frame ends in r_halt); a native re-enters here (via call_value) to run a script
-    // callback to return (r_return at the boundary). Dispatch is THREADED: each handler
+    // callback to return (r_return at the boundary). Dispatch is threaded: each handler
     // jumps straight to the next via the labeled switch, so only the frame-changing ops
     // (r_call/r_call_method/r_return) reload the cached frame/base/code - the common ops
     // keep them. The owned result is left in boundary_result for the driver to read.
@@ -518,7 +518,7 @@ pub const VmReg = struct {
             .r_make_string => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                // make_string_value returns an OWNED reference, so the write takes it fresh.
+                // make_string_value returns an owned reference, so the write takes it fresh.
                 self.write(base + i.dst, try self.make_string_value(frame.chunk, i.a));
                 ip += 1;
                 continue :dispatch code[ip].op;
@@ -571,7 +571,7 @@ pub const VmReg = struct {
             },
             // Box a captured-and-assigned param at frame entry: wrap reg[dst] in a fresh cell so
             // every closure that captures the param shares one mutable binding. The value's ref
-            // moves into the cell (no drop), so the register keeps exactly one ref (now the cell).
+            // moves into the cell (no drop), so the register keeps exactly one ref (the cell).
             .r_make_cell => {
                 const i = code[ip];
                 self.fuel -|= 1;
@@ -581,7 +581,7 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
-            // A boxed `var x = e` declaration: MOVE the value out of reg[a] into a fresh cell and
+            // A boxed `var x = e` declaration: move the value out of reg[a] into a fresh cell and
             // store it in reg[dst], dropping any prior cell there (a loop re-entry).
             .r_init_cell => {
                 const i = code[ip];
@@ -735,7 +735,7 @@ pub const VmReg = struct {
             .r_load_global => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                // load_global returns a DUP'd reference (R4: the registry keeps its own).
+                // load_global returns a dup'd reference (R4: the registry keeps its own).
                 self.write(base + i.dst, try self.load_global(frame.chunk, i.a));
                 ip += 1;
                 continue :dispatch code[ip].op;
@@ -743,7 +743,7 @@ pub const VmReg = struct {
             .r_load_global_or_undef => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                // typeof's non-throwing load: a DUP'd binding (R4), or undefined if unbound.
+                // typeof's non-throwing load: a dup'd binding (R4), or undefined if unbound.
                 self.write(base + i.dst, self.load_global_or_undef(frame.chunk, i.a));
                 ip += 1;
                 continue :dispatch code[ip].op;
@@ -762,7 +762,7 @@ pub const VmReg = struct {
                     ch.global_ic[i.dst] = slot;
                 }
                 // The register keeps owning its value via the window, so the map needs its
-                // own ref - a divergence from the stack VM, which moved the popped ref in.
+                // own ref; the stack VM moves the popped ref in instead.
                 gc.dup(v);
                 self.globals.set_at(self.heap, slot, v);
                 ip += 1;
@@ -771,7 +771,7 @@ pub const VmReg = struct {
             .r_get_prop => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                // The object stays in reg[a] (borrowed); get_prop_value returns a DUP'd
+                // The object stays in reg[a] (borrowed); get_prop_value returns a dup'd
                 // result (R4), built before the write so a dst aliasing the object is safe.
                 const result = try self.get_prop_value(frame.chunk, self.reg[base + i.a], i.b);
                 self.write(base + i.dst, result);
@@ -804,7 +804,7 @@ pub const VmReg = struct {
                 assert(obj.is(.object));
                 const v = self.reg[base + i.a];
                 const atom_id = frame.chunk.prop_ic[i.b].atom;
-                // The value stays live in reg[a], so the object slot needs its own ref: DUP
+                // The value stays live in reg[a], so the object slot needs its own ref: dup
                 // before set takes it; on the error path drop the dup (set did not take it).
                 gc.dup(v);
                 obj.as(value.Object).set(self.heap, atom_id, v) catch |e| {
@@ -817,8 +817,8 @@ pub const VmReg = struct {
             .r_set_prop => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                // dst is the OBJECT register; a is the value, which stays as the expression
-                // result. set_prop DUPs the value into the object (the register keeps it).
+                // dst is the object register; a is the value, which stays as the expression
+                // result. set_prop dups the value into the object (the register keeps it).
                 try self.set_prop(frame.chunk, self.reg[base + i.dst], self.reg[base + i.a], i.b);
                 ip += 1;
                 continue :dispatch code[ip].op;
@@ -832,7 +832,7 @@ pub const VmReg = struct {
                 const items = self.heap.gpa.alloc(Value, count) catch return error.OutOfMemory;
                 var k: u32 = 0;
                 while (k < count) : (k += 1) {
-                    // R8: MOVE each element out and null its source, so the abandoned window
+                    // R8: move each element out and null its source, so the abandoned window
                     // slot is not dropped a second time. dst may == base; every source is
                     // captured here before the write below touches dst.
                     items[k] = self.reg[arr_base + k];
@@ -865,9 +865,9 @@ pub const VmReg = struct {
             .r_args_rest => {
                 const i = code[ip];
                 self.fuel -|= 1;
-                // `...rest` parameter: reg[a] is the frame's arguments OBJECT, b the
+                // `...rest` parameter: reg[a] is the frame's arguments object, b the
                 // start index. The element count is bounded by call_args_max (the
-                // same REAL bound every call obeys), so the buffer never overflows.
+                // same real bound every call obeys), so the buffer never overflows.
                 var buf: [limits.call_args_max]Value = undefined;
                 const src = self.reg[base + i.a];
                 const argc = abstract_ops.arguments_element_slice(&self.heap.atoms, src, &buf);
@@ -1009,7 +1009,7 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
-            // The computed store reg[dst][reg[a]] = reg[b] (dst is READ - the
+            // The computed store reg[dst][reg[a]] = reg[b] (dst is read: the
             // target register); the value stays in its register as the result.
             .r_set_index => {
                 const i = code[ip];
@@ -1120,7 +1120,7 @@ pub const VmReg = struct {
                 ip += 1;
                 continue :dispatch code[ip].op;
             },
-            // The literal entries with runtime keys: DEFINE (computed data) or
+            // The literal entries with runtime keys: define (computed data) or
             // accessor-half merge on the object being built in reg[dst].
             .r_define_index, .r_init_getter, .r_init_setter => |op| {
                 const i = code[ip];
@@ -1233,7 +1233,7 @@ pub const VmReg = struct {
                 var ret = self.reg[base + i.a];
                 self.reg[base + i.a] = Value.undef; // R8: move the result out before the drop
                 // A derived constructor completing without super() is the spec's
-                // this-TDZ ReferenceError at return (a REAL check).
+                // this-TDZ ReferenceError at return (a real check).
                 if (frame.this_locked and frame.is_construct) {
                     gc.drop(self.heap, ret);
                     self.err_message = "must call super constructor before returning";
@@ -1272,7 +1272,7 @@ pub const VmReg = struct {
                     self.write(base + i.dst, Value.num(va.as_number() + vb.as_number()));
                 } else {
                     // R3 heap case: r_add_slow fully materializes its result (a fresh concat
-                    // String or a number immediate) BEFORE the write drops dst, so a dst
+                    // String or a number immediate) before the write drops dst, so a dst
                     // aliasing an operand (s = s + s) cannot read freed bytes.
                     self.write(base + i.dst, try self.r_add_slow(va, vb));
                 }
@@ -1573,7 +1573,7 @@ pub const VmReg = struct {
             },
             // yield/await suspend the frame into its coroutine (fp shrinks); control returns
             // to whoever drove this run unless a caller frame remains. frame.ip is saved as
-            // (ip + 1) BEFORE the suspend, so coro.ip points just past the suspend op and the
+            // (ip + 1) before the suspend, so coro.ip points just past the suspend op and the
             // resume site decodes the dst register from reg_code[coro.ip - 1].
             .r_yield => {
                 const i = code[ip];
@@ -1660,7 +1660,7 @@ pub const VmReg = struct {
     // A plain call: callee=reg[win], args=reg[win+1..win+1+argc]. A native borrows the args
     // (this is undefined), the VM reclaims the whole call window, and the owned result lands
     // in reg[ret_reg]. A closure enters a frame; a generator/async closure is not handled.
-    // `f(...xs)`: replace the argument ARRAY at its window slot with the array's
+    // `f(...xs)`: replace the argument array at its window slot with the array's
     // elements laid into the following registers - the ordinary window call then
     // runs unchanged. The arity cap is a catchable RangeError (never apply's
     // silent clamp); the compiler reserved the full call_args_max area, so the
@@ -1714,7 +1714,7 @@ pub const VmReg = struct {
                     try self.enter_closure_reg(win, argc, callee, args, ret_reg, u, false);
                 }
             },
-            // A CALLABLE host object (the Symbol global) dispatches to its reserved native call
+            // A callable host object (the Symbol global) dispatches to its reserved native call
             // handler, treated like a plain native; a plain object leaves the window for the
             // unwind to drop and reports NotCallable.
             .object => {
@@ -1761,7 +1761,7 @@ pub const VmReg = struct {
             .closure => {
                 const clo = method.as(Closure);
                 // A generator/async method call re-shapes the window into the plain-call
-                // layout (callee at win, args following; the receiver is dropped - no this
+                // layout (callee at win, args following; the receiver is dropped, since no this
                 // binding rides into a suspendable frame) and builds the coroutine/promise.
                 if (clo.proto.is_async or clo.proto.is_generator) {
                     gc.drop(self.heap, self.reg[win]);
@@ -1803,7 +1803,7 @@ pub const VmReg = struct {
         assert(argc <= limits.call_args_max);
         const callee = self.reg[win];
         const args = self.reg[win + 1 ..][0..argc];
-        // A CONSTRUCTABLE host object (Array, Object) routes `new X(...)` to its reserved native
+        // A constructable host object (Array, Object) routes `new X(...)` to its reserved native
         // construct handler, which returns the instance directly; a callable-but-not-
         // constructable object (Symbol) has no such handler and is rejected with NotCallable.
         if (callee.is(.object)) {
@@ -1865,7 +1865,7 @@ pub const VmReg = struct {
     }
 
     // The instanceof relation: ctor must be callable, then x's prototype chain is walked to ctor's
-    // prototype. A script closure uses its (auto-vivified) `prototype` - the SAME object
+    // prototype. A script closure uses its (auto-vivified) `prototype`, the same object
     // get_prop("prototype") resolves, so `f.prototype` and `x instanceof f` agree on identity. A
     // callable host object (Array/Object - one carrying a call or construct handler) uses its own
     // `prototype` property; with none, nothing is an instance. A bare native is callable but has
@@ -1897,8 +1897,8 @@ pub const VmReg = struct {
         return Value.from_bool(value.instance_of(self.heap, x, target));
     }
 
-    // `key in obj`: HasProperty (own OR inherited). The RHS must be an object (else TypeError);
-    // the LHS coerces to a property key, resolved WITHOUT interning - a never-interned key is no
+    // `key in obj`: HasProperty (own or inherited). The RHS must be an object (else TypeError);
+    // the LHS coerces to a property key, resolved without interning - a never-interned key is no
     // object's property, so a lookup miss is false directly. Both operands are borrowed (they
     // stay in their registers), so this never drops them. Mirrors the stack VM's exec_in.
     fn op_in(self: *VmReg, key: Value, obj: Value) Error!Value {
@@ -1953,7 +1953,7 @@ pub const VmReg = struct {
     }
 
     fn native_has_property_name(self: *VmReg, fn_ptr: value.NativeFn, name: []const u8) bool {
-        // A deleted virtual (tombstone) is only an OWN absence: `in` still
+        // A deleted virtual (tombstone) is only an own absence: `in` still
         // walks the prototype chain, like any other missing own key.
         if (gc.Heap.native_prop_from_name(name)) |prop| {
             if (self.heap.native_prop_present(fn_ptr, prop)) return true;
@@ -1988,9 +1988,9 @@ pub const VmReg = struct {
         return self.heap.atoms.lookup(s);
     }
 
-    // ToPropertyKey's observable half for an OBJECT key: coerce through the
+    // ToPropertyKey's observable half for an object key: coerce through the
     // key's own valueOf/toString here at the VM boundary (user code may run;
-    // abstract_ops can never make that call). Returns an OWNED primitive.
+    // abstract_ops can never make that call). Returns an owned primitive.
     fn key_to_primitive(self: *VmReg, key: Value) Error!Value {
         assert(!self.host.pending_set);
         if (!key.is(.object)) {
@@ -2002,8 +2002,8 @@ pub const VmReg = struct {
         return prim;
     }
 
-    // Enters a closure frame: MOVE each arg into a param slot (extras dropped), then blank
-    // the source window [first, first+1+argc) ONLY after push_frame succeeds, so an error
+    // Enters a closure frame: move each arg into a param slot (extras dropped), then blank
+    // the source window [first, first+1+argc) only after push_frame succeeds, so an error
     // path leaves the caller owning callee+args for the unwind (R8). The callee ref moves
     // from reg[first] to the frame's closure (no dup); the frame drops it at pop.
     fn enter_closure_reg(
@@ -2044,7 +2044,7 @@ pub const VmReg = struct {
         }
         var i: u32 = 0;
         while (i < pc) : (i += 1) {
-            // MOVE (no dup): the callee window above is disjoint from the args below it.
+            // Move (no dup): the callee window above is disjoint from the args below it.
             self.reg[cb + i] = if (i < args.len) args[i] else Value.undef;
         }
         var j: u32 = pc;
@@ -2067,7 +2067,7 @@ pub const VmReg = struct {
         }
     }
 
-    // Builds a closure: MOVE the gathered captures (reg[cap_base..cap_base+capture_count],
+    // Builds a closure: move the gathered captures (reg[cap_base..cap_base+capture_count],
     // each a dup of an enclosing local the r_mov gather produced) into the closure and null
     // their source slots (R8); on alloc failure drop the gathered dups. The closure takes a
     // ref on the frame's program so its bytecode outlives the run.
@@ -2086,7 +2086,7 @@ pub const VmReg = struct {
             return error.OutOfMemory;
         var i: u32 = 0;
         while (i < proto.capture_count) : (i += 1) {
-            captures[i] = self.reg[cap_base + i]; // MOVE
+            captures[i] = self.reg[cap_base + i]; // move
             self.reg[cap_base + i] = Value.undef; // R8 clear
         }
         const clo = value.new_closure(self.heap, proto, captures, program) catch |err| {
@@ -2105,12 +2105,10 @@ pub const VmReg = struct {
         self.write(dst, Value.ref(clo));
     }
 
-    // ---- coroutines (generators / async) ----
-
     // Builds a suspendable coroutine from a generator/async call window instead of running
-    // the body. reg[win] is the callee, reg[win+1..win+1+argc] the args. The params MOVE into
+    // the body. reg[win] is the callee, reg[win+1..win+1+argc] the args. The params move into
     // the saved-locals window (sized to param_count, the coroutine split base; missing params
-    // padded undef, extras dropped); on success the coroutine OWNS the callee ref and the whole
+    // padded undef, extras dropped); on success the coroutine owns the callee ref and the whole
     // call window is blanked, so the run's unwind double-frees nothing. On failure every
     // consumed ref is dropped/nulled and the callee is left in reg[win] for the unwind. Mirrors
     // the stack VM's create_coroutine, register-blind, but saves only the params (the body vars
@@ -2150,7 +2148,7 @@ pub const VmReg = struct {
             self.reclaim_window(win, 1 + @as(u32, argc));
             return error.OutOfMemory;
         };
-        // MOVE each param out of the window (nulling its source, R8); pad missing ones undef.
+        // Move each param out of the window (nulling its source, R8); pad missing ones undef.
         var i: u32 = 0;
         while (i < pc) : (i += 1) {
             if (i < argc) {
@@ -2178,7 +2176,7 @@ pub const VmReg = struct {
     }
 
     // Restores a suspended coroutine's frame onto the shared register file: its saved-locals
-    // window and saved temp segment MOVE back, the buffers empty, the rest of the window
+    // window and saved temp segment move back, the buffers empty, the rest of the window
     // (including the resume slot) zeroes to undef (R7), and a frame is pushed at the saved ip.
     // The frame borrows the closure (the coroutine owns it), so suspend/return must not drop
     // it. Mirrors the stack VM's restore_frame; the resume slot needs no extra reservation
@@ -2237,8 +2235,8 @@ pub const VmReg = struct {
             gc.drop(self.heap, send);
             return .{ .value = Value.undef, .done = true };
         }
-        // A generator that resumes itself (directly or transitively) is a hard error now that
-        // scripts reach .next(), not a debug assert.
+        // A generator that resumes itself (directly or transitively) is a hard error, not a
+        // debug assert: scripts reach .next().
         if (coro.status == .running) {
             gc.drop(self.heap, send);
             return error.CoroutineRunning;
@@ -2266,7 +2264,7 @@ pub const VmReg = struct {
             gc.drop(self.heap, send); // suspended_start: no suspend expression to receive it
         }
         self.run_until(base_fp) catch |err| {
-            // error.Thrown keeps pending_exception INTACT: the value crosses the
+            // error.Thrown keeps pending_exception intact: the value crosses the
             // coroutine boundary to whoever resumed (a generator .next() stages it;
             // an async drive rejects its promise with it).
             while (self.fp > base_fp) self.pop_frame();
@@ -2284,7 +2282,7 @@ pub const VmReg = struct {
         };
         assert(self.fp == base_fp);
         assert(self.locals_top == base_top);
-        // exec_yield_reg set .suspended; a return left it .running (now complete).
+        // exec_yield_reg set .suspended; a return left it .running (it has completed).
         const done = coro.status != .suspended;
         if (done) coro.status = .completed;
         const result = self.boundary_result;
@@ -2293,9 +2291,9 @@ pub const VmReg = struct {
     }
 
     // Suspends a generator frame back into its coroutine: the yielded value (reg[base+a], the
-    // top temp) rides UP via boundary_result, while the saved-locals window and the live temp
-    // segment MOVE into the coroutine (no dup/drop, so refcounts survive suspension). The
-    // window is abandoned WITHOUT pop_frame - its refs were moved out, not dropped.
+    // top temp) rides up via boundary_result, while the saved-locals window and the live temp
+    // segment move into the coroutine (no dup/drop, so refcounts survive suspension). The
+    // window is abandoned without pop_frame: its refs were moved out, not dropped.
     fn exec_yield_reg(self: *VmReg, frame: *RegFrame, a: u16, seg_len: u16) Error!void {
         const coro = frame.coro.?;
         assert(coro.status == .running);
@@ -2310,11 +2308,11 @@ pub const VmReg = struct {
         const saved = self.heap.gpa.alloc(Value, seg_len) catch return error.OutOfMemory;
         @memcpy(saved, self.reg[base + pc ..][0..seg_len]);
         coro.saved_stack = saved;
-        @memcpy(coro.saved_locals, self.reg[base..][0..pc]); // MOVE the params out
+        @memcpy(coro.saved_locals, self.reg[base..][0..pc]); // move the params out
         coro.ip = frame.ip;
         coro.status = .suspended;
         self.reg[base + a] = Value.undef; // R8: yielded handed up; the abandoned window skips it
-        // Drop the dead temps ABOVE the operand: a sub-expression of the operand (e.g.
+        // Drop the dead temps above the operand: a sub-expression of the operand (e.g.
         // `yield f() + g()`) borrows its own operand temps and leaves them lazily freed above
         // the result. They are neither saved ([0, a)) nor yielded (a), and the resume rebuilds
         // the window fresh, so they must be dropped here or they leak across the suspension.
@@ -2322,7 +2320,7 @@ pub const VmReg = struct {
         var dead: u32 = base + a + 1;
         while (dead < top) : (dead += 1) gc.drop(self.heap, self.reg[dead]);
         value.release_this(self.heap, &frame.this_val, &frame.this_cell);
-        self.locals_top = base; // abandon the window WITHOUT pop_frame (refs moved, not dropped)
+        self.locals_top = base; // abandon the window without pop_frame (refs moved, not dropped)
         self.fp -= 1;
         self.boundary_result = yielded;
     }
@@ -2344,7 +2342,7 @@ pub const VmReg = struct {
     }
 
     // The current frame's stashed parent class, with every super() precondition
-    // as a REAL runtime check (mirrors the stack VM's super_parent).
+    // as a real runtime check (mirrors the stack VM's super_parent).
     fn super_parent_reg(self: *VmReg, frame: *RegFrame) Error!*Closure {
         const clo = frame.closure orelse {
             self.err_message = "'super' keyword unexpected here";
@@ -2415,7 +2413,7 @@ pub const VmReg = struct {
     }
 
     // The brand-checked private read reg[dst] = reg[obj].#(reg[key]): a missing
-    // key on the receiver is a REAL TypeError, never undefined.
+    // key on the receiver is a real TypeError, never undefined.
     fn exec_private_get_reg(self: *VmReg, dst: u32, obj_reg: u32, key_reg: u32) Error!void {
         assert(!self.host.pending_set);
         const obj = self.reg[obj_reg];
@@ -2440,7 +2438,7 @@ pub const VmReg = struct {
 
     // super.name: read the property one level above the frame's home object
     // (stashed on the method at definition). Absent outside a class method is
-    // a REAL TypeError; a null prototype or never-interned name reads
+    // a real TypeError; a null prototype or never-interned name reads
     // undefined, per OrdinaryGet. Mirrors the stack VM's exec_super_get.
     fn exec_super_get_reg(self: *VmReg, frame: *RegFrame, key_reg: u32, dst: u32) Error!void {
         const clo = frame.closure orelse {
@@ -2475,7 +2473,7 @@ pub const VmReg = struct {
     }
 
     // An async call builds a coroutine owning a fresh result promise, drives it to the first
-    // await (or completion - then the promise resolves), and delivers the promise to the
+    // await (or to completion, which resolves the promise), and delivers the promise to the
     // caller's result register. create_coroutine_reg consumes the call window like a generator
     // call. Mirrors the stack VM's call_async.
     fn call_async_reg(self: *VmReg, win: u32, argc: u16, clo: *Closure, ret_reg: u32) Error!void {
@@ -2488,19 +2486,19 @@ pub const VmReg = struct {
         errdefer gc.drop(self.heap, Value.ref(promise));
         try self.drive_async_reg(coro);
         self.write(ret_reg, Value.ref(promise));
-        // The coroutine is now owned by its await reaction (if suspended) or has already
+        // The coroutine is owned by its await reaction (if suspended) or has already
         // completed; drop the creation reference.
         gc.drop(self.heap, Value.ref(coro));
     }
 
     // Resumes a freshly-created async coroutine once: it runs to its first await (suspends, an
-    // await reaction now holds it) or completes (resolve its result promise). The
+    // await reaction then holds it) or completes (resolve its result promise). The
     // settled/returned value is consumed. Mirrors the stack VM's drive_async.
     fn drive_async_reg(self: *VmReg, coro: *value.Coroutine) Error!void {
         const outcome = self.resume_coroutine(coro, Value.undef) catch |err| {
             if (err != error.Thrown) return err;
-            // An async GENERATOR binds its parameters before anything starts, so a
-            // prologue throw surfaces synchronously; an async FUNCTION captures the
+            // An async generator binds its parameters before anything starts, so a
+            // prologue throw surfaces synchronously; an async function captures the
             // throw into its result promise (the call itself succeeds).
             if (coro.closure.proto.is_generator) return err;
             const reason = self.pending_exception;
@@ -2546,7 +2544,7 @@ pub const VmReg = struct {
                 const sb = self.locals_top;
                 const scratch = 1 + @as(u32, @intCast(args.len));
                 if (sb + scratch > limits.locals_total_max) return error.LocalsOverflow;
-                // Borrow -> own: dup the callee and each arg into the scratch window.
+                // Borrowed to owned: dup the callee and each arg into the scratch window.
                 gc.dup(Value.ref(clo));
                 self.reg[sb] = Value.ref(clo);
                 for (args, 0..) |a, k| {
@@ -2602,10 +2600,10 @@ pub const VmReg = struct {
         }
     }
 
-    /// Like call_value, but enters the callee with an EXPLICIT `this` (this_val) bound into the
-    /// frame's this slot - the Function.prototype.call/apply/bind and callback re-entry. It borrows
+    /// Like call_value, but enters the callee with an explicit `this` (this_val) bound into the
+    /// frame's this slot: the Function.prototype.call/apply/bind and callback re-entry. It borrows
     /// callee + this_val + args and dups what it keeps, exactly as call_value does; the result is
-    /// OWNED. A callable object (a bound function) is invoked with the OBJECT as `this` (so it
+    /// owned. A callable object (a bound function) is invoked with the object as `this` (so it
     /// reads its own slots), this_val ignored; a native receives this_val as its `this`. An
     /// uncaught throw keeps its value: a closure's rides up in pending_exception, a native's is
     /// drained from the host channel into it, so the caller (a dispatch loop, or the host bridging
@@ -2691,7 +2689,7 @@ pub const VmReg = struct {
     // A generator or async callee re-entered from a native (a callback, call/apply): started
     // exactly as a script call starts it, in a scratch window above the active frames, its
     // iterator or promise the result. As with a method call, `this` doesn't ride into the
-    // suspendable frame. Borrows clo + args; the result is OWNED.
+    // suspendable frame. Borrows clo + args; the result is owned.
     fn call_suspendable(self: *VmReg, clo: *Closure, args: []const Value) Error!Value {
         assert(clo.proto.is_async or clo.proto.is_generator);
         assert(args.len <= limits.call_args_max);
@@ -2727,11 +2725,11 @@ pub const VmReg = struct {
     }
 
     // ECMAScript OrdinaryToPrimitive: coerce `v` to a primitive, invoking the object's user
-    // valueOf/toString. A non-object is returned unchanged (dup'd, so the result is OWNED on every
+    // valueOf/toString. A non-object is returned unchanged (dup'd, so the result is owned on every
     // path). For an object, `hint` orders the probe (number: valueOf then toString; string the
-    // reverse); the first CALLABLE method whose result is a primitive wins. Neither yielding a
+    // reverse); the first callable method whose result is a primitive wins. Neither yielding a
     // primitive raises a TypeError. A method that throws propagates with the thrown value intact
-    // (the re-entry preserves it). The returned primitive is OWNED by the caller.
+    // (the re-entry preserves it). The returned primitive is owned by the caller.
     pub noinline fn to_primitive(self: *VmReg, v: Value, hint: value.ToPrimitiveHint) Error!Value {
         // Only a true primitive is already done; every object-like kind (object, array, a
         // function, ...) coerces through valueOf/toString, looked up kind-aware via get_property
@@ -2799,7 +2797,7 @@ pub const VmReg = struct {
     }
 
     // Call an object's @@toPrimitive method with the hint's name; a non-callable method or an
-    // object result is the TypeError. The returned primitive is OWNED.
+    // object result is the TypeError. The returned primitive is owned.
     noinline fn call_to_primitive(self: *VmReg, method: Value, v: Value, hint: value.ToPrimitiveHint) Error!Value {
         if (!value.is_callable(method, &self.heap.atoms)) {
             self.err_message = "Symbol.toPrimitive is not a function";
@@ -2814,10 +2812,10 @@ pub const VmReg = struct {
         return error.TypeError;
     }
 
-    // The cold `+` path: ToPrimitive(default) any object operand, then the ECMAScript Addition -
-    // if EITHER coerced operand is a string concatenate, else add numerically. `va`/`vb` are
+    // The cold `+` path: ToPrimitive(default) any object operand, then the ECMAScript Addition:
+    // if either coerced operand is a string concatenate, else add numerically. `va`/`vb` are
     // borrowed register reads; each ToPrimitive result is owned and dropped here. The result is
-    // OWNED (a fresh concat String or a number immediate).
+    // owned (a fresh concat String or a number immediate).
     noinline fn r_add_slow(self: *VmReg, va: Value, vb: Value) Error!Value {
         const pa = try self.to_primitive(va, .default);
         defer gc.drop(self.heap, pa);
@@ -2944,7 +2942,7 @@ pub const VmReg = struct {
 
     // Drop the destination's prior occupant, then store the fresh-owned result (R2).
     // Operands were already read by the caller (read-before-drop, R3), so a dst that aliases
-    // a source is safe. `dst` is an ABSOLUTE register-file index inside an active window.
+    // a source is safe. `dst` is an absolute register-file index inside an active window.
     inline fn write(self: *VmReg, dst: u32, v: Value) void {
         assert(dst < limits.locals_total_max);
         assert(dst < self.locals_top);
@@ -2961,7 +2959,7 @@ pub const VmReg = struct {
     }
 
     // The pooled (or fresh uncached) heap String for string literal `idx`, returned as an
-    // OWNED reference. A warm site dups the cached pooled String (no pool hash); a cold site
+    // owned reference. A warm site dups the cached pooled String (no pool hash); a cold site
     // pools it and caches the durable pointer, or builds an uncached String if the pool is
     // full. Mirrors the stack VM's make_string.
     fn make_string_value(self: *VmReg, chunk: *const bc.Chunk, idx: u16) Error!Value {
@@ -2990,7 +2988,7 @@ pub const VmReg = struct {
         return error.ReferenceError;
     }
 
-    // The value of global name-constant `name_index`, as an OWNED (dup'd) reference. The
+    // The value of global name-constant `name_index`, as an owned (dup'd) reference. The
     // chunk's per-name cache resolves the stable slot once; a subsequent load indexes it.
     fn load_global(self: *VmReg, chunk: *const bc.Chunk, name_index: u16) Error!Value {
         assert(name_index < chunk.global_ic.len);
@@ -3009,7 +3007,7 @@ pub const VmReg = struct {
         return v;
     }
 
-    // `typeof x` on an unresolved global: the binding's value (DUP'd, R4), or undefined when
+    // `typeof x` on an unresolved global: the binding's value (dup'd, R4), or undefined when
     // no global of that name exists - unlike load_global, an unbound name never throws. A miss
     // leaves the IC unresolved so a later definition still binds.
     fn load_global_or_undef(self: *VmReg, chunk: *const bc.Chunk, name_index: u16) Value {
@@ -3025,7 +3023,7 @@ pub const VmReg = struct {
         return v;
     }
 
-    // Concatenate two values as strings, returning a fresh OWNED heap String. The result is
+    // Concatenate two values as strings, returning a fresh owned heap String. The result is
     // built in the scratch arena then copied onto the heap, so it outlives the arena reset (a
     // global or array may keep it). Mirrors the stack VM's exec_add_concat.
     fn add_concat(self: *VmReg, a: Value, b: Value) Error!Value {
@@ -3053,7 +3051,8 @@ pub const VmReg = struct {
 
     fn array_length_value(self: *VmReg, v: Value) Error!usize {
         // A Symbol's TypeError or a throwing valueOf is staged on the host: raise that one value
-        // (returning the bare error made a second TypeError, or a catch saw undefined).
+        // (returning the bare error would make a second TypeError, or a catch would see
+        // undefined).
         const n = abstract_ops.to_number(self.host, v) catch |e| {
             if (self.host.pending_set) return self.raise_pending();
             return @as(Error, @errorCast(e));
@@ -3117,17 +3116,17 @@ pub const VmReg = struct {
         }
     }
 
-    // An accessor property READ: invoke `acc`'s getter with `receiver` as `this`, returning the
-    // OWNED result, or undefined when there is no getter (sloppy). A re-entry that throws
+    // An accessor property read: invoke `acc`'s getter with `receiver` as `this`, returning the
+    // owned result, or undefined when there is no getter (sloppy). A re-entry that throws
     // propagates. The getter is borrowed - call_with_this dups it before any re-entry, the same
     // contract to_primitive relies on. Byte-identical with the stack VM's accessor_get.
     fn accessor_get(self: *VmReg, acc: *value.Accessor, receiver: Value) Error!Value {
         if (!value.is_callable(acc.get, &self.heap.atoms)) return Value.undef;
-        // A getter that throws propagates its value: the property read behaves as if IT threw.
+        // A getter that throws propagates its value: the property read behaves as if it threw.
         return self.call_with_this(acc.get, receiver, &.{});
     }
 
-    // An accessor property WRITE: invoke `acc`'s setter with `receiver` as `this` and `v` as the
+    // An accessor property write: invoke `acc`'s setter with `receiver` as `this` and `v` as the
     // sole argument; a missing setter is a sloppy no-op. `v` is borrowed (call_with_this dups it);
     // the setter's return value is discarded. A re-entry that throws propagates.
     fn accessor_set(self: *VmReg, acc: *value.Accessor, receiver: Value, v: Value) Error!void {
@@ -3136,7 +3135,7 @@ pub const VmReg = struct {
         gc.drop(self.heap, r);
     }
 
-    // Resolve a proto-chain hit to the OWNED property value: a data slot is borrow-dup'd; an
+    // Resolve a proto-chain hit to the owned property value: a data slot is borrow-dup'd; an
     // accessor slot dispatches its getter with `receiver` (the original access target) as `this`.
     pub fn proto_get(self: *VmReg, hit: ProtoHit, receiver: Value) Error!Value {
         if (hit.flags & value.attr_accessor != 0) {
@@ -3300,7 +3299,7 @@ pub const VmReg = struct {
         }
     }
 
-    // OrdinaryGet of `obj`'s property at site `b`, returned as an OWNED (dup'd) reference: own
+    // OrdinaryGet of `obj`'s property at site `b`, returned as an owned (dup'd) reference: own
     // property (via the N-way IC), else the prototype chain, else undefined; array and string
     // carry an exotic own `length`. A non-object/array/string is a TypeError. The object is
     // borrowed (it stays in its register), so this never drops it. Mirrors the stack VM's
@@ -3319,8 +3318,8 @@ pub const VmReg = struct {
                     }
                 }
                 if (sid == ic.proto_shape_id) {
-                    // Re-derive the holder from the RECEIVER (its own proto, else the
-                    // intrinsic), never from kind_proto directly - the holder is
+                    // Re-derive the holder from the receiver (its own proto, else the
+                    // intrinsic), never from kind_proto directly: the holder is
                     // receiver-specific once objects carry per-object prototypes.
                     if (o.shape.proto orelse self.kind_proto(.object)) |h| {
                         if (h.shape.id == ic.holder_id) {
@@ -3329,7 +3328,7 @@ pub const VmReg = struct {
                         }
                     }
                 }
-                // An ACCESSOR slot dispatches its getter and is NEVER warmed into the data IC.
+                // An accessor slot dispatches its getter and is never warmed into the data IC.
                 if (o.shape.find_slot_flags(ic.atom)) |sf| {
                     if (sf.flags & value.attr_accessor != 0) {
                         return self.accessor_get(o.slots[sf.slot].as(value.Accessor), obj);
@@ -3454,8 +3453,8 @@ pub const VmReg = struct {
             },
             // A native function resolves call/apply/bind/toString through Function.prototype
             // (kind_proto[.native], the same intrinsic a closure uses). A native carries no
-            // per-native storage, so the intrinsic own-ish props are answered minimally and
-            // honestly: name is "", length is 0, and prototype is undefined (a bare native is
+            // per-native storage, so the intrinsic own-ish props get minimal answers:
+            // name is "", length is 0, and prototype is undefined (a bare native is
             // not a constructor with its own prototype). Everything else falls through.
             .native => {
                 if (self.is_named(ic.atom, "name")) {
@@ -3497,7 +3496,7 @@ pub const VmReg = struct {
     }
 
     // `obj[prop_ic[site].atom] = v`. The value stays owned by its register, so a slot store
-    // DUPs it in. The N-way own-write hit overwrites in place; a miss transitions the shape
+    // dups it in. The N-way own-write hit overwrites in place; a miss transitions the shape
     // (or overwrites) and warms the result. A non-object is a TypeError. Mirrors exec_set_prop.
     fn set_prop(self: *VmReg, chunk: *const bc.Chunk, obj: Value, v: Value, site: u16) Error!void {
         assert(site < chunk.prop_ic.len);
@@ -3560,8 +3559,8 @@ pub const VmReg = struct {
                 return;
             }
             // A function takes its own statics: store into the closure's props. The value
-            // stays owned by its register, so DUP it in (the register VM's ownership rule,
-            // copied verbatim from the own-key path below).
+            // stays owned by its register, so dup it in (the register VM's ownership rule,
+            // as on the own-key path below).
             if (obj.is(.closure)) {
                 const props = try value.closure_props(self.heap, obj.as(Closure));
                 // An accessor static dispatches its setter rather than overwriting the cell.
@@ -3657,7 +3656,7 @@ pub const VmReg = struct {
         // a strict-mode TypeError is out of subset). Only a writable slot is warmed, so the
         // own-write IC hit above (which writes blind) can only ever cache a writable slot.
         if (o.shape.find_slot_flags(ic.atom)) |sf| {
-            // An own ACCESSOR dispatches its setter (or is a no-op without one); never warmed.
+            // An own accessor dispatches its setter (or is a no-op without one); never warmed.
             if (sf.flags & value.attr_accessor != 0) {
                 return self.accessor_set(o.slots[sf.slot].as(value.Accessor), obj, v);
             }
@@ -3670,7 +3669,7 @@ pub const VmReg = struct {
             ic.warm_own(o.shape.id, sf.slot);
             return;
         }
-        // An own miss consults the prototype chain for an inherited ACCESSOR: a setter is invoked
+        // An own miss consults the prototype chain for an inherited accessor: a setter is invoked
         // (receiver = o), a setter-less accessor is a no-op. A non-accessor proto hit falls through
         // to define an own (shadowing) data key. This proto walk runs only on the cold new-key
         // path - a warmed own-write hits the IC fast path above and never reaches here.
@@ -3678,7 +3677,7 @@ pub const VmReg = struct {
             if (hit.flags & value.attr_accessor != 0) {
                 return self.accessor_set(hit.holder.slots[hit.slot].as(value.Accessor), obj, v);
             }
-            // A non-writable inherited DATA property blocks the set (no shadow); a writable one
+            // A non-writable inherited data property blocks the set (no shadow); a writable one
             // falls through to a fresh own (shadowing) key per OrdinarySetWithOwnDescriptor.
             if (hit.flags & value.attr_writable == 0) return;
         }
@@ -3713,8 +3712,6 @@ fn dup_value(v: Value) Value {
     gc.dup(v);
     return v;
 }
-
-// ---- tests ----
 
 const testing = std.testing;
 
@@ -3759,7 +3756,7 @@ test "vm_reg: r_add with dst aliasing a source increments i correctly (R3)" {
     var vr = VmReg{ .host = &no_host, .heap = &heap, .entry_chunk = &chunk };
     const r = try vr.run();
     try testing.expectEqual(@as(f64, 5), r.as_number());
-    // Leak oracle: a numeric run touches no GC object, so the heap stays empty.
+    // Leak check: a numeric run touches no GC object, so the heap stays empty.
     try testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
 
@@ -3893,9 +3890,9 @@ test "vm_reg: overwriting a string-valued property frees the old string exactly 
     var buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     // o.x = "hi"; o.x = "bye"; o.x  - the strings are built by concat (r_add), so they are
-    // FRESH heap Strings (off the literal pool), owned only through the object slot. The
+    // fresh heap Strings (off the literal pool), owned only through the object slot. The
     // overwrite's drop-old (R2) must free the old "hi" exactly once: a double-drop trips
-    // ReleaseSafe's ref_count assert, a missed drop leaks past the deinit oracle.
+    // ReleaseSafe's ref_count assert, a missed drop shows up as a leak at deinit.
     const k = try heap.atoms.intern(heap.gpa, "x");
     var prop_ic = [_]bc.PropCache{.{ .atom = k }};
     const consts = [_]bc.Constant{
@@ -4022,7 +4019,7 @@ test "vm_reg: a return through a try region trims the handler so the return is n
     defer heap.deinit();
     // try { halt 5 } catch (e) { halt 9 } - r_halt unwinds the (only) frame; pop_frame must trim
     // the still-open handler so a later throw could not jump into the dead frame. Here the halt
-    // simply must NOT be diverted to the catch: the completion is 5, and hp returns to 0.
+    // must not be diverted to the catch: the completion is 5, and hp returns to 0.
     const consts = [_]bc.Constant{ .{ .number = 5 }, .{ .number = 9 } };
     const code = [_]RInst{
         .{ .op = .r_push_handler, .dst = 0, .a = 3 }, // open a try region, catch_pc=3
@@ -4042,8 +4039,6 @@ test "vm_reg: a return through a try region trims the handler so the return is n
     try testing.expectEqual(@as(u32, 0), vr.hp); // the handler was trimmed at the frame exit
     try testing.expectEqual(@as(u32, 0), heap.user_live_count());
 }
-
-// ---- coroutine tests ----
 
 // A generator proto over a hand-built RInst body: the register split save/restore is keyed
 // on param_count (the saved-locals window) and reg_count (the full window), so a coroutine
@@ -4113,10 +4108,10 @@ test "vm_reg: a generator yields a sequence then completes" {
 test "vm_reg: a GC value survives in the saved temp segment across two yields" {
     var heap = gc.Heap.init(testing.allocator);
     defer heap.deinit();
-    // reg0 holds a fresh empty array (a TEMP, so it rides saved_stack); reg1 is the yielded
+    // reg0 holds a fresh empty array (a temp, so it rides saved_stack); reg1 is the yielded
     // number temp. seg_len = 1 at each of the first two yields, so the array is saved and
-    // restored across both suspensions, then yielded itself - proving saved_stack keeps a
-    // live GC value (a save/restore double-drop trips ReleaseSafe; a leak trips the oracle).
+    // restored across both suspensions, then yielded itself, so saved_stack must keep a
+    // live GC value (a save/restore double-drop trips ReleaseSafe; a leak trips the leak check).
     const consts = [_]bc.Constant{ .{ .number = 1 }, .{ .number = 2 } };
     const code = [_]RInst{
         .{ .op = .r_make_array, .dst = 0, .a = 0, .b = 0 }, // reg0 = []
@@ -4155,8 +4150,8 @@ test "vm_reg: dropping a suspended coroutine frees both saved_locals and saved_s
     defer heap.deinit();
     // function*(p) { var made = []; yield 1; ... } - reg0 is the param p (a GC array, in
     // saved_locals), reg1 a fresh array temp (in saved_stack), reg2 the yielded number. After
-    // the yield the coroutine holds a GC value in EACH saved slice; dropping it suspended must
-    // free both (gc.zig walks saved_locals + saved_stack), so the leak oracle returns 0.
+    // the yield the coroutine holds a GC value in each saved slice; dropping it suspended must
+    // free both (gc.zig walks saved_locals + saved_stack), so the leak count returns to 0.
     const consts = [_]bc.Constant{.{ .number = 1 }};
     const code = [_]RInst{
         .{ .op = .r_make_array, .dst = 1, .a = 1, .b = 0 }, // reg1 = [] (a temp)
@@ -4177,7 +4172,7 @@ test "vm_reg: dropping a suspended coroutine frees both saved_locals and saved_s
 
     const r = try vr.resume_coroutine(coro, Value.undef);
     try testing.expect(!r.done and r.value.as_number() == 1);
-    // Now suspended with p in saved_locals and the made array in saved_stack. Drop it without
+    // Suspended with p in saved_locals and the made array in saved_stack. Drop it without
     // finishing: free_cell frees both slices and the buffers.
     gc.drop(&heap, Value.ref(coro));
     try testing.expectEqual(@as(u32, 0), heap.user_live_count());
@@ -4200,7 +4195,7 @@ test "vm_reg: the cycle collector frees a coroutine <-> object cycle" {
     saved_locals[0] = Value.ref(obj); // the coroutine's saved-locals window owns obj
     const coro = try value.new_coroutine(&heap, clo, saved_locals);
     try obj.set(&heap, 0, Value.ref(coro)); // obj -> coro: the test's coro ref transfers in
-    // coro <-> obj is now an unreachable cycle; the closure is owned by coro inside it.
+    // coro <-> obj is an unreachable cycle; the closure is owned by coro inside it.
     try testing.expectEqual(@as(u32, 3), heap.user_live_count());
     gc.collect(&heap);
     try testing.expectEqual(@as(u32, 0), heap.user_live_count());
@@ -4275,7 +4270,7 @@ test "vm_reg: a yield drops the dead operand sub-temps above it (no leak)" {
     var buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     // function*() { yield (obj === obj); } - the compared operands are two objects in temps reg1
-    // and reg2 ABOVE the operand/result temp reg0 (the compiler reserves the operand temp
+    // and reg2 above the operand/result temp reg0 (the compiler reserves the operand temp
     // first, then evaluates its sub-expression into higher temps). r_eq borrows them, so they
     // linger lazily freed above reg0. They are neither saved ([0, 0)) nor yielded (reg0), so
     // the yield must drop them or they leak across the suspension. (Strict equality is used here,

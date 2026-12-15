@@ -1,5 +1,5 @@
-//! The engine's interned property-key table: a property name <-> u32 atom map, on
-//! the Globals slot pattern. Atoms own their key copy. A pinned atom (program text, the
+//! The engine's interned property-key table: a two-way map between property names and
+//! u32 atoms, on the Globals slot pattern. Atoms own their key copy. A pinned atom (program text, the
 //! engine's names) lives for the engine; a data atom (a key that came from data) is freed
 //! by a sweep between runs once no live shape carries it, and its id is reused. Property
 //! keys become atoms so the object model keys on a stable u32, never a borrowed byte slice.
@@ -137,7 +137,7 @@ pub const AtomTable = struct {
         try self.free_ids.ensureUnusedCapacity(gpa, self.data_count);
     }
 
-    /// The atom for `key` if already interned, else null - WITHOUT minting. A
+    /// The atom for `key` if already interned, else null, without minting. A
     /// computed key (`obj[expr]`) that was never seen is a property of no object, so
     /// it resolves to a miss here; an adversarial embed cannot grow the table this way.
     pub fn lookup(self: *const AtomTable, key: []const u8) ?u32 {

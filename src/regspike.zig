@@ -1,8 +1,6 @@
-//! M3 register-vs-stack SPIKE bench (throwaway, gated): times the SAME arithmetic
-//! workload (arith_only's 400k loop) on the register VM (hand-lowered, the obvious
-//! 3-address lowering) and the stack VM (the engine), min-of-N, reporting wall-clock and
-//! the executed-op count. The hard bar: the register VM must delete >= ~20-25% of ops AND
-//! win wall-clock; a miss is a NEGATIVE result (revert), the op-fusion discipline.
+//! Register-vs-stack bench: times the same arithmetic workload (arith_only's 400k loop)
+//! on the register VM (hand-lowered, the obvious 3-address lowering) and the stack VM
+//! (the engine), min-of-N, reporting wall-clock and the executed-op count.
 
 const std = @import("std");
 const bc = @import("bytecode.zig");

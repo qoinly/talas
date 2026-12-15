@@ -33,7 +33,7 @@ pub const Error = error{
 // is a refcounted heap String; object keys are interned to engine-durable atoms. A string
 // is decoded into the one reused `text` buffer, so it is consumed (copied into a String or
 // interned) before the next string is read. A parse failure drops whatever subtree was built.
-// A code point as UTF-8, or - for a lone surrogate, which a JS string may hold - as its
+// A code point as UTF-8, or (for a lone surrogate, which a JS string may hold) as its
 // WTF-8 three-byte form (what the engine's strings use for one). Returns the length.
 fn encode_wtf8(code: u21, out: *[4]u8) usize {
     if (code >= 0xD800 and code <= 0xDFFF) {
@@ -113,7 +113,7 @@ const Parser = struct {
             if (self.peek() != ':') return error.InvalidJson;
             self.pos += 1;
             const child = try self.parse_value(depth + 1);
-            // set MOVES child into obj; drop it only if the transfer itself fails.
+            // set moves child into obj; drop it only if the transfer itself fails.
             // An errdefer would double-drop once a separator error follows the move.
             obj.set(self.heap, key, child) catch |err| {
                 gc.drop(self.heap, child);
@@ -168,7 +168,7 @@ const Parser = struct {
         return Value.ref(arr);
     }
 
-    // The decoded string, BORROWED from the reused buffer until the next parse_string. A run of
+    // The decoded string, borrowed from the reused buffer until the next parse_string. A run of
     // plain bytes is copied in one slice.
     fn parse_string(self: *Parser) Error![]const u8 {
         assert(self.peek() == '"');
@@ -249,7 +249,7 @@ const Parser = struct {
         return code;
     }
 
-    // The JSON number grammar: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)? - so `01`, `.5`,
+    // The JSON number grammar: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?, so `01`, `.5`,
     // `1.`, `+1` and `1e` are not numbers.
     fn parse_number(self: *Parser) Error!Value {
         const start = self.pos;

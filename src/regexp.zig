@@ -1,7 +1,7 @@
-//! The regular-expression engine: pattern -> AST (parse) -> a flat NFA program
-//! (compile) -> a Pike VM (run). The matcher advances all alternatives in lockstep,
+//! The regular-expression engine: a pattern is parsed to an AST, compiled to a flat
+//! NFA program, and run on a Pike VM. The matcher advances all alternatives in lockstep,
 //! one input byte at a time, so matching is linear in program size times input
-//! length and can never backtrack - a pathological pattern cannot hang the engine.
+//! length and can never backtrack; a pathological pattern cannot hang the engine.
 //! Constructs that force backtracking (backreferences, lookaround) are rejected at
 //! parse with a clear error instead of being approximated.
 //!
@@ -511,7 +511,7 @@ const Parser = struct {
     }
 
     /// \1..\9 and beyond: a backreference when the pattern defines that many
-    /// groups (rejected - it forces backtracking), else the legacy octal or
+    /// groups (rejected: it forces backtracking), else the legacy octal or
     /// identity fallback.
     fn parse_decimal_escape(self: *Parser) Error!NodeIndex {
         const first = self.peek() orelse return error.Syntax;
@@ -843,8 +843,6 @@ fn encode_utf8(cp: u21, out: *[4]u8) u8 {
     return 4;
 }
 
-// ---- the NFA program ----
-
 /// One matcher instruction packed into a u64 word: op(8) | a(8) | b(16) | x(32).
 /// The consuming ops (byte/byte2/range/class) each eat exactly one input byte, so
 /// the Pike VM advances every live thread in lockstep; the rest are zero-width.
@@ -899,7 +897,7 @@ fn unpack_inst(word: u64) Inst {
 }
 
 /// A decoded view over a serialized program: header fields plus the instruction
-/// and class regions. Byte offsets only - valid for any alignment.
+/// and class regions. Byte offsets only, so valid for any alignment.
 pub const Program = struct {
     insts: []const u8,
     classes: []const u8,
@@ -921,7 +919,7 @@ pub const Program = struct {
 
 /// Compile a parsed pattern into a serialized program: a 16-byte header, then the
 /// instruction words, then the class bitmaps. Emission is capped by
-/// regexp_prog_max (a real check - bounded {n,m} unrolling multiplies nodes), so
+/// regexp_prog_max (a real check: bounded {n,m} unrolling multiplies nodes), so
 /// a huge pattern fails fast instead of growing without bound.
 pub fn compile(arena: std.mem.Allocator, parsed: *const Parsed) Error![]const u8 {
     assert(parsed.group_count <= limits.regexp_group_max);
@@ -953,8 +951,8 @@ pub fn compile(arena: std.mem.Allocator, parsed: *const Parsed) Error![]const u8
     return bytes;
 }
 
-/// Decode and validate a serialized program. Null on any inconsistency - length
-/// mismatches, out-of-range opcodes, jump targets, save slots, or class indices -
+/// Decode and validate a serialized program. Null on any inconsistency (length
+/// mismatches, out-of-range opcodes, jump targets, save slots, or class indices),
 /// so the matcher can trust every instruction it fetches.
 pub fn view(bytes: []const u8) ?Program {
     const prog = view_header(bytes) orelse return null;
@@ -1069,7 +1067,7 @@ const Emitter = struct {
     }
 
     /// Children are appended before their parents, so walking down any child edge
-    /// strictly decreases the index - the spine loops below terminate within
+    /// strictly decreases the index; the spine loops below terminate within
     /// nodes.len steps by construction.
     fn emit_concat_spine(self: *Emitter, index: NodeIndex) Error!void {
         assert(self.parsed.nodes[index] == .concat);
@@ -1253,8 +1251,6 @@ const Emitter = struct {
     }
 };
 
-// ---- the Pike VM ----
-
 pub const RunError = error{
     OutOfMemory,
     /// The input string is over regexp_input_max.
@@ -1279,12 +1275,12 @@ pub fn scratch_words(prog: *const Program) u32 {
 
 /// Match `prog` against `input` from byte offset `start`: unanchored (each
 /// position seeds a lowest-priority thread) unless `sticky`. On a match, returns
-/// true with `caps_out` (length prog.nsave) holding byte offsets - slots 0/1 are
+/// true with `caps_out` (length prog.nsave) holding byte offsets: slots 0/1 are
 /// the whole match, 2i/2i+1 group i, cap_none where a group did not participate.
 ///
 /// All alternatives advance in lockstep one byte at a time; a pc joins a thread
 /// list at most once per position (the seen stamp), so total work is bounded by
-/// program size times input length with no backtracking - a pathological pattern
+/// program size times input length with no backtracking; a pathological pattern
 /// returns fast instead of hanging. Scratch is `scratch` when provided (sized by
 /// scratch_words, reusable across runs) or one allocation freed on return; the
 /// per-byte loop allocates nothing either way.
@@ -1544,8 +1540,6 @@ fn is_word_byte(c: u8) bool {
         c == '_';
 }
 
-// ---- tests ----
-
 const testing = std.testing;
 
 test "parse: literals, quantifiers, alternation, groups build a bounded tree" {
@@ -1722,7 +1716,7 @@ test "run: dot is a code point, not a byte" {
 }
 
 test "run: the pathological nested quantifier stays linear and returns" {
-    // The determinism-wedge gate: a backtracking matcher goes exponential here.
+    // A backtracking matcher goes exponential here.
     const input = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!";
     const miss = try run_pattern("(a+)+$", .{}, input);
     try testing.expect(!miss.ok);

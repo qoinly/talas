@@ -1,7 +1,7 @@
 //! The current thread's real stack bounds, for the native stack check (Host.stack_floor).
 //! Darwin asks pthread_get_stackaddr_np/pthread_get_stacksize_np (libSystem is always linked),
 //! Windows GetCurrentThreadStackLimits, Linux and Android pthread_getattr_np when libc is linked
-//! (as an embedder like dover links it); anywhere else the bound is unknown and the caller falls
+//! (as most embedders do); anywhere else the bound is unknown and the caller falls
 //! back to a fixed depth below its entry. A fiber or other host-made stack is not the thread's:
 //! its host passes its bounds itself (Engine.set_stack_bounds).
 

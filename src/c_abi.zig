@@ -12,7 +12,7 @@ const RunError = engine.RunError;
 const Value = value.Value;
 
 // The C ABI fixes one allocator: the page allocator works on a hosted target and
-// on wasm32-freestanding (no libc), keeping the embeddable wedge intact.
+// on wasm32-freestanding (no libc), so the engine stays embeddable there.
 const c_allocator = std.heap.page_allocator;
 
 const CUnhandledFn = *const fn (ctx: *anyopaque, reason: [*:0]const u8) callconv(.c) void;
@@ -101,7 +101,7 @@ export fn talas_console_count(ce: *CEngine) usize {
 }
 
 // Copies a borrowed string into the caller's buffer, NUL-terminated and
-// truncated to cap, and returns the FULL length (so the caller can detect
+// truncated to cap, and returns the full length (so the caller can detect
 // truncation and resize). cap 0 writes nothing.
 fn copy_cstr(text: []const u8, buf: [*]u8, cap: usize) usize {
     if (cap != 0) {
@@ -133,7 +133,7 @@ fn unhandled_adapter(ctx: *anyopaque, reason: Value) void {
     const ce: *CEngine = @ptrCast(@alignCast(ctx));
     const cb = ce.unhandled_cb orelse return;
     // to_string borrows the GC string (a string reason), writes into tmp (a
-    // number), or returns a static literal - none alias reason_buf, so the copy
+    // number), or returns a static literal; none alias reason_buf, so the copy
     // below is non-overlapping.
     var tmp: [reason_buf_len]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&tmp);

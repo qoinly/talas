@@ -2,7 +2,7 @@
 //! linker. These are plain data types: the compilers emit them from
 //! compile_module, the engine consumes them to wire cells.
 //! Everything a Meta references lives in the module's durable Program
-//! arena - never in parser memory (compile_module deep-copies).
+//! arena, never in parser memory (compile_module deep-copies).
 
 const std = @import("std");
 const bc = @import("bytecode.zig");
@@ -12,7 +12,7 @@ const value = @import("value.zig");
 pub const Backend = enum(u8) { register, stack };
 
 pub const CacheToken = struct {
-    content_hash: u64, // Wyhash over the SOURCE bytes, never mtime
+    content_hash: u64, // Wyhash over the source bytes, never mtime
     format_version: u32,
     backend: Backend,
 
@@ -23,13 +23,13 @@ pub const CacheToken = struct {
     }
 };
 
-/// evaluating is set at PUSH onto the evaluate stack - the cycle guard;
+/// evaluating is set at push onto the evaluate stack (the cycle guard);
 /// a record enters the stack at most once.
 pub const Status = enum { linking, linked, evaluating, evaluated };
 
-/// The engine reads and copies both slices AFTER the hook returns and
+/// The engine reads and copies both slices after the hook returns and
 /// before the resolver is invoked again, so they must stay valid until
-/// the next resolver call (or the end of the run) - never in a stack
+/// the next resolver call (or the end of the run), never in a stack
 /// frame the hook unwinds.
 pub const Resolved = struct {
     key: []const u8,
@@ -77,18 +77,18 @@ pub const ImportDescriptor = struct {
     kind: ImportKind,
 };
 
-/// One EXPORTED SLOT (not one name): the local at local_slot is boxed and
+/// One exported slot (not one name): the local at local_slot is boxed and
 /// its cell is the export cell. `names` are every export name aliasing
-/// this slot - `export { a, a as b }` yields one binding with two names,
-/// ONE cell. A binding whose local_slot sits below the chunk's
-/// import_count is IMPORT-ALIASED (`export { a }` of an imported a): the
+/// this slot: `export { a, a as b }` yields one binding with two names and
+/// one cell. A binding whose local_slot sits below the chunk's
+/// import_count is import-aliased (`export { a }` of an imported a): the
 /// engine maps its names to the dep's live cell and mints nothing.
 pub const ExportBinding = struct {
     local_slot: u32,
     names: []const []const u8,
 };
 
-/// `export { source_name as export_name } from requests[request]` -
+/// `export { source_name as export_name } from requests[request]`:
 /// no local binding; the engine resolves it by fixpoint at link.
 pub const ReExport = struct {
     request: u32,
@@ -96,8 +96,8 @@ pub const ReExport = struct {
     export_name: []const u8,
 };
 
-/// Compiler output beside the Chunk. EVERY ImportDecl - including the
-/// bare side-effect `import 'spec';` - and every named_from re-export
+/// Compiler output beside the Chunk. Every ImportDecl (including the
+/// bare side-effect `import 'spec';`) and every named_from re-export
 /// contributes a requests[] entry; a bare import has zero descriptors
 /// but fully participates in link + evaluate ordering.
 pub const Meta = struct {

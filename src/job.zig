@@ -214,7 +214,7 @@ fn register(heap: *gc.Heap, queue: *Queue, p: *Promise, reaction: Reaction) Erro
 
 // Schedules every parked reaction as a job. schedule_one consumes a reaction's
 // refs on every exit (moved into the job, or dropped on enqueue failure), so on
-// a mid-loop error the consumed reaction must not stay parked - the errdefer
+// a mid-loop error the consumed reaction must not stay parked; the errdefer
 // drops the unconsumed tail and the list is cleared on all paths, which keeps a
 // subsequent GC drop of the promise from double-freeing a stale reaction.
 fn schedule_reactions(heap: *gc.Heap, queue: *Queue, p: *Promise) Error!void {
@@ -431,7 +431,7 @@ fn fulfill_with_slots(heap: *gc.Heap, queue: *Queue, state: *CombinatorState) Er
 fn make_settled_entry(heap: *gc.Heap, val: Value, is_rejection: bool) Error!Value {
     const obj = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(obj));
-    // status is a fresh heap String (refcount 1); set MOVES it into obj, so drop
+    // status is a fresh heap String (refcount 1); set moves it into obj, so drop
     // it only if the transfer itself fails (obj does not own it yet).
     const status_text = if (is_rejection) "rejected" else "fulfilled";
     const status: Value = Value.ref(try value.new_string(heap, status_text));

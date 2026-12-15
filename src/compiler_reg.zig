@@ -1,7 +1,7 @@
-//! Single-pass AST -> register bytecode: the register-backend compiler. A line-for-line
-//! mirror of src/compiler.zig's structure, but it emits 3-address RInst into a Lua-style
-//! WATERMARK-allocated register window instead of stack ops - no liveness pass. The stack
-//! compiler (compiler.zig) is the always-green ORACLE and is never touched; this file is
+//! Single-pass AST -> register bytecode: the register-backend compiler. It mirrors
+//! src/compiler.zig's structure line for line, but emits 3-address RInst into a Lua-style
+//! watermark-allocated register window instead of stack ops, with no liveness pass. The stack
+//! compiler (compiler.zig) is the reference both backends must agree with; this file is
 //! selected only by engine.run_register.
 //!
 //! Handled: every value expression (literals, idents, the binary/unary/ternary ops,
@@ -16,7 +16,7 @@
 //! The watermark allocator: free_reg is a high-water cursor - [0, local_count) are pinned
 //! named locals, [local_count, free_reg) are live temps, [free_reg, max) free. reg_count
 //! is the max free_reg ever reached (the frame window size). A named local's declare index
-//! IS its register. Freeing a temp emits NO drop: the slot keeps its value until reused
+//! is its register. Freeing a temp emits no drop: the slot keeps its value until reused
 //! (write's drop-old reclaims it) or the window unwinds (R5).
 
 const std = @import("std");
@@ -28,7 +28,7 @@ const limits = @import("limits.zig");
 const atom = @import("atom.zig");
 const vm_reg = @import("vm_reg.zig");
 // The capture-and-assign boxing pre-pass is shared with the stack compiler so both backends
-// box the SAME locals (a captured-and-assigned variable becomes a shared cell), keeping the two
+// box the same locals (a captured-and-assigned variable becomes a shared cell), keeping the two
 // backends observationally identical.
 const box_pass = @import("compiler.zig");
 
@@ -93,8 +93,8 @@ fn is_anonymous_fn(e: *const ast.Expr) bool {
 
 const Resolution = union(enum) { local: u32, capture: u32, self, global, tdz: u32 };
 
-// What a capture reads from the enclosing function: one of its LOCAL registers, or one of its
-// own CAPTURES (a transitive capture). Mirrors compiler.zig's CaptureSrc.
+// What a capture reads from the enclosing function: one of its local registers, or one of its
+// own captures (a transitive capture). Mirrors compiler.zig's CaptureSrc.
 const CaptureSrc = union(enum) { local: u32, capture: u32 };
 
 // One capture slot of a function. `is_cell` records whether the source is a shared heap cell (a
@@ -112,7 +112,7 @@ const Capture = struct {
     tdz: bool = false,
 };
 
-// The slot-reservation key for a BARE `catch {}` (no binding). The unwind always delivers the
+// The slot-reservation key for a bare `catch {}` (no binding). The unwind always delivers the
 // thrown value into a register, so a bare catch still needs a slot; this leading-space name can
 // never be a lexer identifier, so it never collides with a user binding and all bare catches in
 // one function share the one (invisible, discard-only) slot.
@@ -164,7 +164,7 @@ fn dst_is_reg(op: ROp) bool {
         .r_halt, .r_return, .r_gen_return_check => false,
         // A checked capture store carries the name constant in dst.
         .r_store_capture_cell_tdz => false,
-        // r_pop_handler/r_throw carry no dst; r_push_handler's dst IS the catch-binding register.
+        // r_pop_handler/r_throw carry no dst; r_push_handler's dst is the catch-binding register.
         .r_pop_handler, .r_throw, .r_iter_close => false,
         // The array-append ops mutate reg[a] in place and carry no dst.
         .r_arr_push, .r_arr_extend => false,
@@ -228,7 +228,7 @@ const RegCompiler = struct {
     // When true the chunk must own its name bytes (it outlives the source): a durable
     // Program for a closure-bearing run. The function-free scratch path leaves them borrowed.
     durable_names: bool = false,
-    // When true a top-level `var` is a frame LOCAL (the script-mode fast path) rather than a
+    // When true a top-level `var` is a frame local (the script-mode fast path) rather than a
     // host global. The function-free run sets this; a function-bearing run keeps top-level
     // globals (a closure may capture one through the global path).
     top_level_locals: bool = false,
@@ -244,7 +244,7 @@ const RegCompiler = struct {
     prop_ic: std.ArrayList(bc.PropCache) = .empty,
     locals: std.ArrayList([]const u8) = .empty,
     local_const: std.ArrayList(bool) = .empty,
-    // Parallel to `locals`: whether each slot is BOXED (its register holds a shared heap cell
+    // Parallel to `locals`: whether each slot is boxed (its register holds a shared heap cell
     // because the name is captured-and-assigned). A boxed slot's reads/writes go through cell
     // ops; a capture of it captures the cell, so all holders share one binding.
     local_boxed: std.ArrayList(bool) = .empty,
@@ -252,13 +252,13 @@ const RegCompiler = struct {
     // local is reserved); declare_local consults it to set local_boxed.
     boxed_names: []const []const u8 = &.{},
     // The boxed subset a hoisted declaration's closure reads (box_pass.Boxing.hoist_shared):
-    // the prescan births the cell at entry and the declaration line writes THROUGH it, so the
+    // the prescan births the cell at entry and the declaration line writes through it, so the
     // hoist-time capture stays live across the initializer and sibling hoist writes.
     hoist_names: []const []const u8 = &.{},
     // Boxing.forward_shared: hoist names a capture binds wherever it is made.
     forward_names: []const []const u8 = &.{},
     // Set while hoist_fn_decls builds this scope's declaration closures: capture resolution
-    // INTO this scope may then see a pre-reserved slot that is still invisible (a var before
+    // into this scope may then see a pre-reserved slot that is still invisible (a var before
     // its line, a not-yet-built sibling), which resolves the declaration's lexical names. The
     // straight-line no-hoist rule for this scope's own reads is untouched.
     in_hoist: bool = false,
@@ -271,20 +271,19 @@ const RegCompiler = struct {
     module_env: bool = false,
     // Parallel to `locals`: the slot binds a read-only import.
     local_import: std.ArrayList(bool) = .empty,
-    // Parallel to `locals`: whether each slot is VISIBLE to name resolution. Params start
+    // Parallel to `locals`: whether each slot is visible to name resolution. Params start
     // visible; a var slot the entry pre-scan reserves starts invisible and is flipped visible
-    // at its own declaration, so a use BEFORE the declaration resolves past it to a global -
+    // at its own declaration, so a use before the declaration resolves past it to a global -
     // the subset's no-hoist rule. The pre-scan reserves every var up front so the temp
     // watermark sits above every var slot (a loop's cond/update temps then cannot land on a
     // body-declared var and drop its live object mid-loop), but resolution stays declare-at-
     // point, matching the stack oracle.
     local_visible: std.ArrayList(bool) = .empty,
-    // Lexical-scope state parallel to `locals`: a DEAD entry belongs to an
+    // Lexical-scope state parallel to `locals`: a dead entry belongs to an
     // exited block (its slot stays allocated, its name never resolves again);
     // a TDZ entry is block-prescanned but not yet declared (reading it is the
-    // compile-time TDZ error). scope_depth counts open lexical blocks - a
-    // let/const at depth 0 of a global-mode program keeps the historical
-    // top-level-global behavior.
+    // compile-time TDZ error). scope_depth counts open lexical blocks; a
+    // let/const at depth 0 of a global-mode program stays a top-level global.
     local_dead: std.ArrayList(bool) = .empty,
     local_tdz: std.ArrayList(bool) = .empty,
     // Parallel to `locals`: the slot's cell was born holding the TDZ hole (a boxed let/const
@@ -306,7 +305,7 @@ const RegCompiler = struct {
     // each elsewhere.
     in_generator: bool = false,
     in_async: bool = false,
-    // The name a named PLAIN function expression binds inside its own body for self-
+    // The name a named plain function expression binds inside its own body for self-
     // recursion (loaded via r_load_self, so it needs no capture). Null for an anonymous
     // function, a function declaration (its name is a real scope binding), and a coroutine
     // (a generator/async frame carries no closure, so r_load_self is unavailable there).
@@ -324,7 +323,7 @@ const RegCompiler = struct {
     param_exprs: bool = false,
     // The body vars hidden while the parameter prologue compiles (see prereserve_var).
     hidden_vars: std.ArrayList(u32) = .empty,
-    // Nesting depth of try BLOCKS currently being compiled (not catch/finally bodies). A
+    // Nesting depth of try blocks currently being compiled (not catch/finally bodies). A
     // yield/await inside an open try region is rejected: the coroutine save/restore does not
     // carry the handler stack, so an fp-keyed handler cannot span a suspension.
     try_depth: u32 = 0,
@@ -334,22 +333,22 @@ const RegCompiler = struct {
     break_sites: std.ArrayList(u32) = .empty,
     break_depth: u32 = 0,
     // The continue-target stack: each pending jump emitted by a `continue`, patched to the
-    // nearest enclosing LOOP's continue target (a for-update, or a while/do-while cond test) -
+    // nearest enclosing loop's continue target (a for-update, or a while/do-while cond test) -
     // a switch is not a continue target. continue_depth counts the enclosing loops; a
     // `continue` outside one is a syntax error.
     continue_sites: std.ArrayList(u32) = .empty,
     continue_depth: u32 = 0,
     // The try depth at the innermost breakable region / loop entry: a
-    // break/continue that jumps OUT of try regions must discard their armed
+    // break/continue that jumps out of try regions must discard their armed
     // handlers on the way (the difference from try_depth counts them).
     break_try_depth: u32 = 0,
     loop_try_depth: u32 = 0,
-    // The finalizer bodies of the ACTIVE try/finally regions, tagged with the
+    // The finalizer bodies of the active try/finally regions, tagged with the
     // try depth that owns them: a jump that exits a region runs its finalizer
     // right after popping its handler; `return` runs the whole stack.
     finalizers: std.ArrayList(Finalizer) = .empty,
     // Non-zero while compiling a finalizer body: `return` (and any jump that
-    // would EXIT the finalizer) is rejected there - a loud v1 restriction.
+    // would exit the finalizer) is rejected there, a known restriction.
     finalizer_depth: u32 = 0,
     // Labels below this floor belong to enclosing code a finalizer must not
     // jump to; find_label stops here.
@@ -373,9 +372,9 @@ const RegCompiler = struct {
     // binding, dead until its catch entry and again after its catch block.
     catch_slots: std.AutoHashMapUnmanaged(*const ast.Stmt.Try, u32) = .{},
     // The top-level `var` names of this program, collected before the body
-    // compiles: a LOAD of one selects r_load_global_or_undef, so a read before
-    // the binding's line yields undefined (the spec's hoist) with ZERO runtime
-    // declare work - the set is compile-time knowledge, owned by the root.
+    // compiles: a load of one selects r_load_global_or_undef, so a read before
+    // the binding's line yields undefined (the spec's hoist) with no runtime
+    // declare work. Owned by the root.
     hoisted_globals: std.StringHashMapUnmanaged(void) = .{},
     labeled_break_sites: std.ArrayList(LabeledJump) = .empty,
     labeled_continue_sites: std.ArrayList(LabeledJump) = .empty,
@@ -384,13 +383,13 @@ const RegCompiler = struct {
     // Closers below this index belong to code around a finalizer being compiled, which no jump
     // in it may leave (its break_depth restarts at 0, so their levels do not compare).
     closer_floor: usize = 0,
-    // The loop-label CHAIN pending for the next loop: every name in
+    // The loop-label chain pending for the next loop: every name in
     // `a: b: while` patches its continues to that one loop.
     pending_loop_labels: std.ArrayList([]const u8) = .empty,
 
     // The pending `?.` short-circuit jumps of open optional chains; each opt_chain
     // patches its own slice (from its saved start) to its undefined arm, so chains
-    // nest by index discipline. opt_chain_depth is the REAL guard that an optional
+    // nest by index discipline. opt_chain_depth is the real guard that an optional
     // link never compiles outside a chain wrapper.
     opt_jumps: std.ArrayList(u32) = .empty,
     opt_chain_depth: u32 = 0,
@@ -443,7 +442,7 @@ const RegCompiler = struct {
     // An unconditional jump's target rides operand `a`.
     // One `?.` link: a nullish tested register jumps to the enclosing chain's
     // undefined arm. Outside a chain wrapper the link has nowhere to land - a
-    // REAL guard, not an assert.
+    // real guard, not an assert.
     fn mark_opt_link(self: *RegCompiler, tested: u32) Error!void {
         assert(tested < vm_reg.reg_window_max);
         if (self.opt_chain_depth == 0) return error.Unimplemented;
@@ -465,7 +464,7 @@ const RegCompiler = struct {
         self.code.items[index].a = @intCast(self.code.items.len);
     }
 
-    // Patch an unconditional jump to a KNOWN target ip (a backward continue target, e.g. a
+    // Patch an unconditional jump to a known target ip (a backward continue target, e.g. a
     // while loop's cond test), rather than to the current end like patch_jump_uncond.
     fn patch_jump_uncond_to(self: *RegCompiler, index: u32, target: u32) void {
         assert(index < self.code.items.len);
@@ -610,7 +609,7 @@ const RegCompiler = struct {
         return r;
     }
 
-    // Free the temp region back down to n. Frees emit NO drop (the slot keeps its value
+    // Free the temp region back down to n. Frees emit no drop (the slot keeps its value
     // until reused or the window unwinds, R5). Never frees below the pinned locals.
     fn free_to(self: *RegCompiler, n: u32) void {
         assert(n >= self.local_count());
@@ -626,7 +625,7 @@ const RegCompiler = struct {
     }
 
     // Statement boundary: drop every temp, pinning free_reg back to the named locals. The
-    // loop body is compiled ONCE, so each body temp gets a FIXED register >= local_count;
+    // loop body is compiled once, so each body temp gets a fixed register >= local_count;
     // at runtime write's drop-old frees the prior iteration's value.
     fn stmt_reset(self: *RegCompiler) void {
         assert(self.free_reg >= self.local_count());
@@ -677,7 +676,7 @@ const RegCompiler = struct {
         while (i > 0) {
             i -= 1;
             if (self.local_dead.items[i]) continue;
-            // Skip a pre-reserved-but-not-yet-declared var (invisible): a use BEFORE its own
+            // Skip a pre-reserved-but-not-yet-declared var (invisible): a use before its own
             // declaration resolves past it to a global, the subset's no-hoist rule.
             if (!self.local_visible.items[i]) continue;
             if (std.mem.eql(u8, self.locals.items[i], name)) return i;
@@ -710,7 +709,7 @@ const RegCompiler = struct {
         return .none;
     }
 
-    // One lexical block: entering prescans the block's DIRECT let/const
+    // One lexical block: entering prescans the block's direct let/const
     // declarations into TDZ slots (a fresh slot each - shadowing an outer
     // binding never overwrites it); exiting kills their names for good while
     // the slots stay allocated for the frame. Mirrors compiler.zig.
@@ -724,10 +723,10 @@ const RegCompiler = struct {
         return .{ .base = base };
     }
 
-    // Collect the scope's direct lexical declarations, looking THROUGH the
+    // Collect the scope's direct lexical declarations, looking through the
     // parser's scope-transparent wrappers (multi-declarator lists and
     // destructuring lower to scoped=false blocks whose bindings belong to
-    // the ENCLOSING scope). Mirrors compiler.zig.
+    // the enclosing scope). Mirrors compiler.zig.
     fn scope_prescan(self: *RegCompiler, stmts: []const ast.Stmt, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         for (stmts) |s| switch (s) {
@@ -736,8 +735,8 @@ const RegCompiler = struct {
                 const slot = try self.declare_local(d.name, d.is_const, false);
                 self.local_tdz.items[slot] = true;
                 if (self.free_reg < self.local_count()) self.free_reg = self.local_count();
-                // A BOXED binding's cell must exist before the block's nested
-                // functions capture it; the declaration later writes INTO this
+                // A boxed binding's cell must exist before the block's nested
+                // functions capture it; the declaration later writes into this
                 // same cell, never replaces it.
                 if (self.local_boxed.items[slot]) try self.init_hole_cell(slot);
             },
@@ -748,7 +747,7 @@ const RegCompiler = struct {
 
     // Birth a boxed let/const's cell at its scope's entry holding the TDZ hole: a closure made
     // before the declaration's line binds this cell (and throws reading it early); the line
-    // writes INTO it.
+    // writes into it.
     fn init_hole_cell(self: *RegCompiler, slot: u32) Error!void {
         assert(self.local_boxed.items[slot]);
         try self.emit(.r_hole, slot, 0, 0);
@@ -775,7 +774,7 @@ const RegCompiler = struct {
         return null;
     }
 
-    // Find a slot for `name` IGNORING the visible flag - the pre-scan/declaration lookup. A
+    // Find a slot for `name` ignoring the visible flag - the pre-scan/declaration lookup. A
     // pre-reserved var sits in `locals` (invisible) before its declaration is reached, so
     // resolve_local would skip it; this sees it, to dedup a reservation and to locate the slot
     // compile_var_decl writes and flips visible.
@@ -793,9 +792,9 @@ const RegCompiler = struct {
     }
 
     // Pre-reserve a fixed frame slot for every `var` this scope declares, walking the body in
-    // declaration order and recursing into block / for-init+body / while / if bodies but NOT
+    // declaration order and recursing into block / for-init+body / while / if bodies but not
     // into a nested arrow/generator body (a separate scope with its own pre-scan). Each slot
-    // starts INVISIBLE; compile_var_decl flips it visible at the declaration point. A duplicate
+    // starts invisible; compile_var_decl flips it visible at the declaration point. A duplicate
     // name (or a param name) reuses the existing slot. Reserving every var up front fixes the
     // locals region, so the temp watermark always sits above every var slot.
     fn prescan_vars(self: *RegCompiler, stmts: []const ast.Stmt, depth: u32) Error!void {
@@ -816,7 +815,7 @@ const RegCompiler = struct {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
             .var_decl => |decl| {
-                // A block-level let/const takes a FRESH scoped slot when its
+                // A block-level let/const takes a fresh scoped slot when its
                 // block compiles (enter_scope); only vars (and function-level
                 // lets) pre-pin here.
                 if (in_block and !decl.is_var and !decl.is_synthetic) return;
@@ -826,7 +825,7 @@ const RegCompiler = struct {
             // its closure and flips it visible). Skipped at the top level of a function-bearing
             // run, where the declaration is a global (no slot, no prescan).
             .fn_decl => |func| try self.prereserve_fn(func.name.?),
-            // Only a SOURCE block scopes its lets; a lowering wrapper is
+            // Only a source block scopes its lets; a lowering wrapper is
             // transparent, so its declarations pre-pin like function-level ones.
             .block => |b| try self.prescan_vars_in(b.stmts, depth + 1, in_block or b.scoped),
             .while_ => |w| try self.prescan_stmt(w.body.*, depth + 1, in_block),
@@ -842,7 +841,7 @@ const RegCompiler = struct {
             },
             // A `var` inside a try/catch/finally or a switch case hoists to the enclosing scope
             // (the subset has no block scoping), so its slot must be pre-reserved too: descend
-            // into each body. The catch BINDING slot is pre-reserved here as well (invisible
+            // into each body. The catch binding slot is pre-reserved here as well (invisible
             // until the catch entry flips it), so the temp watermark sits above it.
             .try_ => |t| {
                 if (t.catch_block) |cb| {
@@ -855,11 +854,11 @@ const RegCompiler = struct {
                     try self.prescan_vars_in(t.block, depth + 1, in_block);
                 }
                 if (t.finally_block) |fb| {
-                    // The rethrow slot for try/finally. SHARED across regions:
-                    // only one unwind value is in flight per moment, and a
-                    // finalizer's own throw REPLACES it, which is the spec.
+                    // The rethrow slot for try/finally, shared across regions:
+                    // only one unwind value is in flight at a time, and a
+                    // finalizer's own throw replaces it, as the spec says.
                     try self.prereserve_catch(finally_catch_name);
-                    // A `return` through the region needs its operand PINNED
+                    // A `return` through the region needs its operand pinned
                     // while the finalizer's statements recycle the temps.
                     try self.prereserve_catch(finally_return_name);
                     try self.prescan_vars_in(fb, depth + 1, in_block);
@@ -878,14 +877,14 @@ const RegCompiler = struct {
                 .default_expr, .named, .named_from => {},
             },
             // An expression statement (including a nested function body, its own scope), a
-            // return, a throw, a break, and a continue declare no slot in THIS scope.
+            // return, a throw, a break, and a continue declare no slot in this scope.
             .expr, .return_, .throw_, .break_, .continue_ => {},
         }
     }
 
     fn prereserve_var(self: *RegCompiler, decl: ast.Stmt.VarDecl) Error!void {
         assert(decl.name.len > 0);
-        // A top-level var in a function-bearing run is a GLOBAL, not a frame slot - it takes no
+        // A top-level var in a function-bearing run is a global, not a frame slot: it takes no
         // reservation (compile_var_decl emits r_store_global and never touches a slot). The
         // top-level prescan runs in both modes so catch slots are reserved either way, so this
         // self-skip keeps a function-bearing top level from pinning wasted global-var slots.
@@ -900,7 +899,7 @@ const RegCompiler = struct {
         const slot = try self.declare_local(decl.name, decl.is_const, visible);
         if (in_fn_var and self.param_exprs) try self.hidden_vars.append(self.arena, slot);
         const r = try self.reserve_reg();
-        assert(r == slot); // a pinned local's declare index IS its register
+        assert(r == slot); // a pinned local's declare index is its register
         // A function-level let/const is in its TDZ until its line, which claims the slot like a
         // block's (behind a parameter prologue it stays the old invisible slot: the defaults
         // must not see it).
@@ -931,7 +930,7 @@ const RegCompiler = struct {
     }
 
     // Birth the entry cell of a hoist-shared slot, before hoist_fn_decls builds any closure:
-    // a hoisted declaration captures THIS cell, and the binding's later writes (its own
+    // a hoisted declaration captures this cell, and the binding's later writes (its own
     // initializer line, a sibling's hoist write) go through it, so the capture observes them.
     fn init_hoist_cell(self: *RegCompiler, slot: u32) Error!void {
         if (!self.local_boxed.items[slot]) return;
@@ -982,8 +981,8 @@ const RegCompiler = struct {
         }
     }
 
-    // Pre-reserve the catch-binding slot for a try/catch, INVISIBLE until the catch entry flips
-    // it. Unlike a var, a catch binding is ALWAYS a frame local (even at the top level), so it
+    // Pre-reserve the catch-binding slot for a try/catch, invisible until the catch entry flips
+    // it. Unlike a var, a catch binding is always a frame local (even at the top level), so it
     // takes no global-skip. Dedup with an existing same-name local: the no-block-scope subset
     // shares the slot (and nested same-name catches share one slot), matching the stack
     // backend's resolve-or-declare at catch entry, so the two backends stay byte-identical.
@@ -1002,28 +1001,29 @@ const RegCompiler = struct {
     fn prereserve_catch(self: *RegCompiler, name: []const u8) Error!void {
         assert(name.len > 0);
         if (self.find_local_any(name) != null) return;
-        const slot = try self.declare_local(name, false, false); // reserved INVISIBLE
+        const slot = try self.declare_local(name, false, false); // reserved invisible
         const r = try self.reserve_reg();
-        assert(r == slot); // a pinned local's declare index IS its register
+        assert(r == slot); // a pinned local's declare index is its register
         try self.init_hoist_cell(slot);
     }
 
-    // Pre-reserve a frame slot for a hoisted function declaration, INVISIBLE until the hoist
+    // Pre-reserve a frame slot for a hoisted function declaration, invisible until the hoist
     // builds its closure. The watermark needs every slot reserved up front, but visibility must
-    // follow the oracle's SEQUENTIAL hoist: when one declaration's closure references a sibling,
-    // the sibling resolves to a local only if its closure is ALREADY built (a back reference),
-    // else to a global (a forward reference) - so emit_fn_decl flips the slot visible only AFTER
-    // compile_func. A name already reserved (an earlier var/param) keeps its one slot.
+    // follow the stack compiler's sequential hoist: when one declaration's closure references a
+    // sibling, the sibling resolves to a local only if its closure is already built (a back
+    // reference), else to a global (a forward reference), so emit_fn_decl flips the slot
+    // visible only after compile_func. A name already reserved (an earlier var/param) keeps
+    // its one slot.
     fn prereserve_fn(self: *RegCompiler, name: []const u8) Error!void {
         assert(name.len > 0);
-        // A top-level function declaration in a function-bearing run is a GLOBAL (no slot);
-        // emit_fn_decl stores it via r_store_global. The top-level prescan now runs in both
+        // A top-level function declaration in a function-bearing run is a global (no slot);
+        // emit_fn_decl stores it via r_store_global. The top-level prescan runs in both
         // modes (catch slots), so skip a top-level-global fn the same way prereserve_var does.
         if (self.enclosing == null and !self.top_level_locals) return;
         if (self.find_local_any(name) != null) return;
-        const slot = try self.declare_local(name, false, false); // reserved INVISIBLE
+        const slot = try self.declare_local(name, false, false); // reserved invisible
         const r = try self.reserve_reg();
-        assert(r == slot); // a pinned local's declare index IS its register
+        assert(r == slot); // a pinned local's declare index is its register
         try self.init_hoist_cell(slot);
     }
 
@@ -1036,7 +1036,7 @@ const RegCompiler = struct {
             .tdz => |slot| return .{ .tdz = slot },
             .none => {},
         }
-        // A named function expression's own name binds AFTER its params/body locals (which
+        // A named function expression's own name binds after its params/body locals (which
         // shadow it) but before any enclosing scope, and loads the running closure.
         if (self.self_name) |sn| if (std.mem.eql(u8, sn, name)) return .self;
         if (try self.capture_upvalue(name)) |index| return .{ .capture = index };
@@ -1046,7 +1046,7 @@ const RegCompiler = struct {
 
     // Resolve `name` as a capture of some enclosing function, recording a capture here (and,
     // transitively, in every intervening function) so a deeply nested closure can reach an outer
-    // local. Returns the capture index in THIS function, or null when no enclosing function
+    // local. Returns the capture index in this function, or null when no enclosing function
     // declares it (a global). The is_cell flag flows down the chain. Mirrors compiler.zig.
     fn capture_upvalue(self: *RegCompiler, name: []const u8) Error!?u32 {
         const enc = self.enclosing orelse return null;
@@ -1067,7 +1067,7 @@ const RegCompiler = struct {
         return null;
     }
 
-    // The slot a nested closure's capture of `name` binds in THIS scope. Normally the visible
+    // The slot a nested closure's capture of `name` binds in this scope. Normally the visible
     // set (the straight-line no-hoist rule); while this scope's own hoist pre-pass runs, also
     // the still-invisible pre-reserved slots - a hoisted declaration's body is lexically inside
     // the whole scope, so its names bind the scope's vars/lets/siblings regardless of textual
@@ -1130,8 +1130,8 @@ const RegCompiler = struct {
         return (self.resolve_local(name) orelse return false) == slot;
     }
 
-    // Yield a register holding `e` WITHOUT forcing a dst. A bare local -> its slot, NO code
-    // (a BORROW); else a fresh temp (OWNED). `protect` is the sibling compiled AFTER this
+    // Yield a register holding `e` without forcing a dst. A bare local yields its slot with no
+    // code (a borrow); else a fresh temp (owned). `protect` is the sibling compiled after this
     // one: if it may store into a borrowed local's slot, copy to a temp first (the aliasing
     // guard).
     fn operand_reg(
@@ -1218,7 +1218,7 @@ const RegCompiler = struct {
         self.shrink_after(tmp);
     }
 
-    // Materialize `e` so reg[dst] OWNS a fresh ref; dst is clobberable (a local being
+    // Materialize `e` so reg[dst] owns a fresh ref; dst is clobberable (a local being
     // (re)assigned, or a temp). Mirrors compiler.zig's compile_expr per AST node.
     fn compile_expr_to(self: *RegCompiler, e: *const ast.Expr, dst: u32, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
@@ -1235,7 +1235,7 @@ const RegCompiler = struct {
             .undefined_ => try self.emit(.r_undef, dst, 0, 0),
             .ident => |name| switch (try self.resolve(name)) {
                 // A boxed local derefs its cell; a plain local is a register move (a self-mov,
-                // dst == slot, is a no-op DUP, so it is skipped).
+                // dst == slot, is a no-op dup, so it is skipped).
                 .local => |slot| {
                     if (self.local_boxed.items[slot])
                         try self.emit(.r_load_cell, dst, slot, 0)
@@ -1541,7 +1541,7 @@ const RegCompiler = struct {
     }
 
     // `delete operand` into reg[dst]. A property reference removes the own key and yields true;
-    // a bare identifier is a binding (not deletable) and yields false WITHOUT evaluating it; any
+    // a bare identifier is a binding (not deletable) and yields false without evaluating it; any
     // other operand is evaluated for effect, discarded, and yields true.
     fn compile_delete_to(
         self: *RegCompiler,
@@ -1567,7 +1567,7 @@ const RegCompiler = struct {
             },
             .ident => try self.emit(.r_false, dst, 0, 0), // a binding cannot be deleted
             // `delete a?.b` is unmodeled: the generic arm below would evaluate and
-            // discard WITHOUT deleting - a silent lie - so it rejects loudly.
+            // discard without deleting, so it is rejected instead.
             .opt_chain => return error.Unimplemented,
             else => {
                 const save = self.free_reg;
@@ -1579,7 +1579,7 @@ const RegCompiler = struct {
         }
     }
 
-    // Compile a yield/await: materialize the operand into a fresh TOP temp t - the suspend
+    // Compile a yield/await: materialize the operand into a fresh top temp t - the suspend
     // op's dst == a (the resume slot the VM zeroes and the resumed value lands in), with
     // b == seg_len, the count of live registers strictly below t. The split-save invariant the
     // VM asserts is t == param_count + seg_len, which holds because t is reserved at the
@@ -1633,7 +1633,7 @@ const RegCompiler = struct {
             else => {
                 const save = self.free_reg;
                 // Protect the left from a right-side store; the op then reads both
-                // borrowed operands BEFORE writing dst (R3), so dst may alias a source.
+                // borrowed operands before writing dst (R3), so dst may alias a source.
                 const ra = try self.operand_reg(b.left, b.right, depth + 1);
                 const rb = try self.operand_reg(b.right, null, depth + 1);
                 try self.emit(rop_of(b.op), dst, ra, rb);
@@ -1672,7 +1672,7 @@ const RegCompiler = struct {
     ) Error!void {
         const save = self.free_reg;
         // Build the literal into a fresh temp, then move it to dst. This keeps dst's prior
-        // value - and its shape - alive THROUGH the build, so a reused-local loop reuses the
+        // value - and its shape - alive through the build, so a reused-local loop reuses the
         // shape transition each iteration instead of freeing it (the drop-old on dst) before the
         // new object exists and then recreating it (a shape-transition-cache thrash). Claim dst
         // first when it is at the watermark so the build temp lands strictly above it.
@@ -1712,19 +1712,19 @@ const RegCompiler = struct {
             const v = try self.reserve_reg();
             self.set_name_hint(p.value, p.key);
             try self.compile_expr_to(p.value, v, depth + 1);
-            // r_init_prop DUPs reg[v] into the object, so the value survives in reg[v] and
+            // r_init_prop dups reg[v] into the object, so the value survives in reg[v] and
             // is lazily released when the slot is reused or the window unwinds.
             try self.emit(.r_init_prop, obj, v, try self.add_prop_site(p.key));
             self.free_to(vsave);
         }
-        try self.emit(.r_mov, dst, obj, 0); // drop-old(dst) happens AFTER the build, not before
+        try self.emit(.r_mov, dst, obj, 0); // drop-old(dst) happens after the build, not before
         self.free_to(save);
     }
 
     // An array literal: compile each element into a consecutive temp, build the array into a
-    // temp ABOVE the elements, then move it to dst. r_make_array MOVEs reg[base..base+count]
+    // temp above the elements, then move it to dst. r_make_array moves reg[base..base+count]
     // into the array and nulls the sources. Building into a temp and r_mov'ing keeps dst's
-    // prior value alive THROUGH the build (drop-old happens at the r_mov, after the build) -
+    // prior value alive through the build (drop-old happens at the r_mov, after the build) -
     // the same discipline as compile_object_to, so a reused-local loop never drops dst before
     // the new array exists. Claim dst first when it is at the watermark so the element block
     // lands strictly above it.
@@ -1749,7 +1749,7 @@ const RegCompiler = struct {
         const arr = try self.reserve_reg();
         assert(arr != dst); // a distinct build register, so the closing r_mov to dst is sound
         try self.emit(.r_make_array, arr, base, @intCast(elems.len));
-        try self.emit(.r_mov, dst, arr, 0); // drop-old(dst) happens AFTER the build, not before
+        try self.emit(.r_mov, dst, arr, 0); // drop-old(dst) happens after the build, not before
         self.free_to(save);
     }
 
@@ -1781,14 +1781,14 @@ const RegCompiler = struct {
         self.free_to(save);
     }
 
-    // `obj.name = value`: OBJECT is evaluated BEFORE value - the oracle's order (compiler.zig
-    // compiles object then value; exec_set_prop pops value then object). The object lands in a
-    // register `o`, the value in reg[dst] (the expression's result), then r_set_prop DUPs
-    // reg[dst] into the object, leaving the value in reg[dst]. Two aliasing guards keep it
-    // faithful: the object operand is protected from a value-side store into its OWN local slot
-    // (`a.x = (a = e)`); and if the object borrowed dst itself (`x = (x.y = e)`, where the outer
-    // assign hands its own slot as dst), it is copied to a fresh temp before the value clobbers
-    // dst - so r_set_prop reads the object, not the just-stored value.
+    // `obj.name = value`: the object is evaluated before the value, the stack compiler's order
+    // (compiler.zig compiles object then value; exec_set_prop pops value then object). The
+    // object lands in a register `o`, the value in reg[dst] (the expression's result), then
+    // r_set_prop dups reg[dst] into the object, leaving the value in reg[dst]. Two aliasing
+    // guards keep it faithful: the object operand is protected from a value-side store into its
+    // own local slot (`a.x = (a = e)`); and if the object borrowed dst itself (`x = (x.y = e)`,
+    // where the outer assign hands its own slot as dst), it is copied to a fresh temp before the
+    // value clobbers dst, so r_set_prop reads the object, not the just-stored value.
     fn compile_set_prop_to(
         self: *RegCompiler,
         sp: ast.Expr.SetProp,
@@ -1796,7 +1796,7 @@ const RegCompiler = struct {
         depth: u32,
     ) Error!void {
         const save = self.free_reg;
-        // Claim dst if it sits at the watermark, so a fresh object temp lands STRICTLY above it
+        // Claim dst if it sits at the watermark, so a fresh object temp lands strictly above it
         // and the value (compiled into dst) is not clobbered. free_to below reopens dst without
         // dropping it (free emits no drop); the value stays in reg.
         if (dst == self.free_reg) _ = try self.reserve_reg();
@@ -1885,8 +1885,8 @@ const RegCompiler = struct {
         self.free_to(save);
     }
 
-    // Assignment is an expression: it stores into the target AND (when dst != null) yields
-    // the value. compile_expr_to lands the value DIRECTLY in the target's register, so the
+    // Assignment is an expression: it stores into the target and (when dst != null) yields
+    // the value. compile_expr_to lands the value directly in the target's register, so the
     // value form is at most one extra dup.
     fn compile_assign(self: *RegCompiler, a: ast.Expr.Assign, dst: ?u32, depth: u32) Error!void {
         assert(a.name.len > 0);
@@ -1929,7 +1929,7 @@ const RegCompiler = struct {
             .global => {
                 if (self.is_const_global(a.name)) return error.AssignToConst;
                 // An undeclared name is an implicit / host global. The value is compiled
-                // into the result register and r_store_global DUPs it into the registry,
+                // into the result register and r_store_global dups it into the registry,
                 // leaving the register holding the value as the expression's result.
                 const t = dst orelse try self.reserve_reg();
                 try self.compile_expr_to(a.value, t, depth + 1);
@@ -2021,20 +2021,20 @@ const RegCompiler = struct {
                     const k = try self.reserve_reg();
                     try self.emit_step(cur, k, delta, if (u.prefix) null else dst);
                     try self.emit(.r_store_cell, slot, cur, 0);
-                    if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // NEW value
+                    if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // new value
                     self.free_to(save);
                     return;
                 }
                 const save = self.free_reg;
                 // If dst sits at the watermark (an unreserved result slot), claim it first so
-                // the delta scratch lands STRICTLY above it - otherwise the scratch would
+                // the delta scratch lands strictly above it - otherwise the scratch would
                 // alias dst and clobber the captured old/new value.
                 if (dst) |dd| {
                     if (dd == self.free_reg) _ = try self.reserve_reg();
                 }
                 const k = try self.reserve_reg();
                 try self.emit_step(slot, k, delta, if (u.prefix) null else dst);
-                if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, slot, 0); // prefix: the NEW value
+                if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, slot, 0); // prefix: the new value
                 self.free_to(save);
             },
             // ++/-- on a captured-and-assigned binding mutates the shared cell.
@@ -2055,7 +2055,7 @@ const RegCompiler = struct {
                 const k = try self.reserve_reg();
                 try self.emit_step(cur, k, delta, if (u.prefix) null else dst);
                 try self.emit_store_capture(idx, cur, u.target);
-                if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // NEW value
+                if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // new value
                 self.free_to(save);
             },
             .global => {
@@ -2071,7 +2071,7 @@ const RegCompiler = struct {
                 try self.emit(self.load_global_op(u.target), cur, name_c, 0);
                 const k = try self.reserve_reg();
                 try self.emit_step(cur, k, delta, if (u.prefix) null else dst);
-                if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // NEW value
+                if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // new value
                 try self.emit(.r_store_global, name_c, cur, 0);
                 self.free_to(save);
             },
@@ -2086,7 +2086,7 @@ const RegCompiler = struct {
                 try self.emit(.r_load_self, cur, 0, 0);
                 const k = try self.reserve_reg();
                 try self.emit_step(cur, k, delta, if (u.prefix) null else dst);
-                if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // NEW value
+                if (dst) |dd| if (u.prefix) try self.emit(.r_mov, dd, cur, 0); // new value
                 self.free_to(save);
             },
             // ++/-- before the declaration's line reads the binding first: the ReferenceError.
@@ -2096,7 +2096,7 @@ const RegCompiler = struct {
 
     // A call lays the callee (plain) or receiver+method (method) and the args into a
     // contiguous window at the watermark, then emits r_call/r_call_method whose result lands
-    // in reg[dst] after the callee unwinds. dst is kept STRICTLY below the window (claimed if
+    // in reg[dst] after the callee unwinds. dst is kept strictly below the window (claimed if
     // it sits at the watermark), so the result register survives the call window's reuse.
     fn compile_call_to(self: *RegCompiler, c: ast.Expr.Call, dst: u32, depth: u32) Error!void {
         assert(c.args.len <= limits.call_args_max);
@@ -2170,8 +2170,8 @@ const RegCompiler = struct {
 
     // `new Callee(args)`: lay the callee and args into a contiguous window at the watermark,
     // then emit r_new whose result (the fresh instance, or the constructor's returned object)
-    // lands in reg[dst]. `new a.b()` evaluates a.b as the PLAIN callee, never a method receiver,
-    // so this clones compile_call_to's plain branch. dst is kept STRICTLY below the window so the
+    // lands in reg[dst]. `new a.b()` evaluates a.b as the plain callee, never a method receiver,
+    // so this clones compile_call_to's plain branch. dst is kept strictly below the window so the
     // result register survives the call window's reuse.
     fn compile_new_to(self: *RegCompiler, n: ast.Expr.New, dst: u32, depth: u32) Error!void {
         assert(n.args.len <= limits.call_args_max);
@@ -2190,7 +2190,7 @@ const RegCompiler = struct {
     }
 
     // `f(a, ...xs)`: the callee shapes mirror compile_call_to; the arguments land
-    // as ONE array in the window's first arg slot, and the spread op re-expands it
+    // as one array in the window's first arg slot, and the spread op re-expands it
     // in place. reserve_spread_area keeps the expansion inside the frame's window.
     fn compile_call_spread_to(
         self: *RegCompiler,
@@ -2312,7 +2312,7 @@ const RegCompiler = struct {
         sub.boxed_names = boxing.boxed;
         sub.hoist_names = boxing.hoist_shared;
         sub.forward_names = boxing.forward_shared;
-        // Params are pinned low VISIBLE registers; free_reg == reg_count == param_count now.
+        // Params are pinned low visible registers; after this free_reg == reg_count == param_count.
         for (arrow.params) |param| {
             _ = try sub.declare_local(param, false, true);
             _ = try sub.reserve_reg();
@@ -2363,8 +2363,8 @@ const RegCompiler = struct {
     }
 
     // Compile any `function` form into reg[dst] (a function expression, or a hoisted
-    // declaration's closure). A PLAIN function is a block-body arrow plus an optional self-
-    // name; a generator/async is a coroutine (its CALL path is the coroutine backend's;
+    // declaration's closure). A plain function is a block-body arrow plus an optional self-
+    // name; a generator/async is a coroutine (its call path is the coroutine backend's;
     // make_closure builds the value here). Async takes precedence over the generator flag.
     fn compile_func(self: *RegCompiler, func: ast.Expr.Func, dst: u32, depth: u32) Error!void {
         const fn_name = try self.take_name_hint(func.name orelse func.inferred_name);
@@ -2385,7 +2385,7 @@ const RegCompiler = struct {
             // window; every other live register rides saved_stack.
             .param_count = @intCast(func.params.len),
         };
-        // A named PLAIN function binds its own name inside the body (self-recursion via
+        // A named plain function binds its own name inside the body (self-recursion via
         // r_load_self). A coroutine frame carries no closure, so generators/async skip it.
         if (func.name) |n| if (!is_gen and !func.is_async) {
             sub.self_name = n;
@@ -2431,7 +2431,7 @@ const RegCompiler = struct {
             &sub,
             @intCast(func.params.len),
             arguments_slot,
-            // The proto keeps the SYNTACTIC generator flag (an async generator is
+            // The proto keeps the syntactic generator flag (an async generator is
             // both), so the runtime can tell an async generator from an async
             // function; body lowering still keys on is_gen (async wins there).
             func.is_generator,
@@ -2444,8 +2444,8 @@ const RegCompiler = struct {
         );
     }
 
-    // The hoist pre-pass: AFTER the scope's slots are pre-reserved (prescan_vars, each fn slot
-    // still invisible) and BEFORE the body statements, build each function declaration's closure
+    // The hoist pre-pass: after the scope's slots are pre-reserved (prescan_vars, each fn slot
+    // still invisible) and before the body statements, build each function declaration's closure
     // into its binding (a global at top level, else its pinned slot) and flip the slot visible,
     // so the function is callable before its textual line. Walks loops / if / try / switch
     // bodies (their declarations hoist to the enclosing function/script scope), but never
@@ -2462,7 +2462,7 @@ const RegCompiler = struct {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         switch (stmt) {
             .fn_decl => |func| try self.emit_fn_decl(func.*, depth),
-            // A block is its own lexical scope now: its fn decls bind at
+            // A block is its own lexical scope: its fn decls bind at
             // their statement position (see the .fn_decl compile arm).
             .block => {},
             .while_ => |w| try self.hoist_fn_stmt(w.body.*, depth + 1),
@@ -2501,7 +2501,7 @@ const RegCompiler = struct {
 
     fn emit_fn_decl(self: *RegCompiler, func: ast.Expr.Func, depth: u32) Error!void {
         const name = func.name.?;
-        // A module-root function writes THROUGH its predeclared slot's
+        // A module-root function writes through its predeclared slot's
         // cell: r_init_cell would sever every capture and export alias.
         if (self.module_env and self.enclosing == null and self.scope_depth == 0) {
             const slot = self.find_local_any(name).?;
@@ -2527,8 +2527,8 @@ const RegCompiler = struct {
         } else {
             const slot = self.find_local_any(name).?; // pre-reserved (invisible) by prescan
             assert(slot < self.local_count());
-            // Build the closure while the name is still INVISIBLE (straight-line reads before
-            // the hoist keep the no-hoist rule), THEN flip the slot visible. A sibling's
+            // Build the closure while the name is still invisible (straight-line reads before
+            // the hoist keep the no-hoist rule), then flip the slot visible. A sibling's
             // reference binds the hoist-shared entry cell, so this write lands where every
             // already-built closure looks - forward references are late-bound through it. A
             // boxed-but-not-shared function name still boxes into a fresh cell.
@@ -2547,8 +2547,8 @@ const RegCompiler = struct {
     }
 
     // Finalizes a sub-compiler into a proto, then emits the capture gather (one r_mov per
-    // capture, DUP'ing the enclosing local into a contiguous block) and r_make_closure, which
-    // MOVEs the block into the new closure's captures and nulls the sources. dst (kept below
+    // capture, dup'ing the enclosing local into a contiguous block) and r_make_closure, which
+    // moves the block into the new closure's captures and nulls the sources. dst (kept below
     // the gather block) holds the new closure.
     fn make_closure_for(
         self: *RegCompiler,
@@ -2582,9 +2582,9 @@ const RegCompiler = struct {
         for (sub.captures.items) |cap| {
             const r = try self.reserve_reg();
             switch (cap.src) {
-                // DUP the enclosing local (a boxed one's register holds the shared cell).
+                // Dup the enclosing local (a boxed one's register holds the shared cell).
                 .local => |slot| try self.emit(.r_mov, r, slot, 0),
-                // A transitive capture: DUP the enclosing's own capture (a cell or value).
+                // A transitive capture: dup the enclosing's own capture (a cell or value).
                 .capture => |idx| try self.emit(.r_load_capture, r, idx, 0),
             }
         }
@@ -2593,7 +2593,7 @@ const RegCompiler = struct {
     }
 
     // The boxed-param prologue: wrap each captured-and-assigned param's register in a fresh cell
-    // at frame entry (params arrive as plain values), BEFORE the body or any closure that
+    // at frame entry (params arrive as plain values), before the body or any closure that
     // captures them. A non-param boxed local is boxed at its declaration (r_init_cell) instead.
     fn box_params_prologue(self: *RegCompiler, param_count: u32) Error!void {
         self.entry_cells = param_count;
@@ -2610,7 +2610,7 @@ const RegCompiler = struct {
             .var_decl => |decl| try self.compile_var_decl(decl, depth),
             .expr => |expr| try self.compile_discard(expr, depth + 1),
             // The engine seeds import slots before the first instruction;
-            // outside module_env reaching these arms is a bug - stay loud.
+            // outside module_env reaching these arms is a bug.
             .import_decl => if (!self.module_env) return error.Unimplemented,
             .export_decl => |e| {
                 if (!self.module_env) return error.Unimplemented;
@@ -2630,7 +2630,7 @@ const RegCompiler = struct {
             },
             .block => |b| {
                 // A lowering wrapper (scoped=false) is scope-transparent: its
-                // statements belong to the ENCLOSING lexical scope.
+                // statements belong to the enclosing lexical scope.
                 if (!b.scoped) {
                     for (b.stmts) |s| try self.compile_stmt(s, depth + 1);
                     return;
@@ -2651,13 +2651,13 @@ const RegCompiler = struct {
             .if_ => |i| try self.compile_if(i, depth),
             .return_ => |val| {
                 // `return` is only meaningful inside a function; at the top level it is a
-                // syntax error (the oracle's ReturnOutsideFunction). Inside a
-                // finalizer it is a loud v1 restriction.
+                // syntax error (the stack compiler's ReturnOutsideFunction). Inside a
+                // finalizer it is a known restriction.
                 if (self.enclosing == null) return error.ReturnOutsideFunction;
                 if (self.finalizer_depth > 0) return error.Unimplemented;
                 if (self.finalizers.items.len > 0) {
                     // The finalizers' statements recycle every temp, so the
-                    // operand parks in the prescan-pinned retval LOCAL while
+                    // operand parks in the prescan-pinned retval local while
                     // they run (innermost first); the handlers die with the
                     // frame (they carry its fp).
                     const slot = self.find_local_any(finally_return_name) orelse
@@ -2683,7 +2683,7 @@ const RegCompiler = struct {
             },
             // Already bound by the scope's hoist pre-pass (callable before its line).
             // At the top level the hoist pre-pass already bound it; inside a
-            // lexical BLOCK it binds here, at its statement position (forward
+            // lexical block it binds here, at its statement position (forward
             // calls within a block are a documented divergence).
             .fn_decl => |func| {
                 if (self.scope_depth > self.switch_scopes) try self.emit_fn_decl(func.*, depth);
@@ -2738,10 +2738,10 @@ const RegCompiler = struct {
 
     const Finalizer = struct { stmts: []const ast.Stmt, owner_depth: u32 };
 
-    // A jump that exits try regions discards each armed handler on the way out AND runs the
+    // A jump that exits try regions discards each armed handler on the way out and runs the
     // region's finalizer right after its pop (innermost first), so `break`/`continue`/`return`
     // through try/finally observe the spec's cleanup order. The finalizer stack itself is
-    // restored by the enclosing compile_try_finally - only CODE is emitted here.
+    // restored by the enclosing compile_try_finally; only code is emitted here.
     // A jump leaving regions down to try depth `target_try_depth` and breakable level `floor`:
     // innermost first, each for-of left (level >= floor) closes its iterator, and each try region
     // left pops its handler and runs its finalizer, so a for-of inside a try closes before the
@@ -2859,12 +2859,12 @@ const RegCompiler = struct {
     // falls to the next test, then an unconditional default_jump reaches the default body (or
     // past every body). Bodies run in source order and fall through (a missing break is a
     // fall-through). `d` needs no explicit drop and is no UAF: the dispatch fully runs (one
-    // r_jump_if_true taken, or the r_jump to default) BEFORE any body executes, and once a body
+    // r_jump_if_true taken, or the r_jump to default) before any body executes, and once a body
     // runs its stmt_reset reopens d's slot, so a body temp reuses it (write drops the old
     // discriminant once) or unwind_all drops it (R5). Lowers to existing ops only, so the two
-    // backends stay byte-identical by construction. PATCH DISCIPLINE: a case-body jump is
-    // CONDITIONAL (patch field b via patch_jump_cond); the default and every break are
-    // UNCONDITIONAL (patch field a via patch_jump_uncond) - never cross them.
+    // backends stay byte-identical by construction. Patching: a case-body jump is conditional
+    // (patch field b via patch_jump_cond); the default and every break are unconditional
+    // (patch field a via patch_jump_uncond). Never mix them up.
     fn compile_switch(self: *RegCompiler, sw: ast.Stmt.Switch, depth: u32) Error!void {
         assert(sw.cases.len <= limits.switch_case_max);
         assert(self.free_reg == self.local_count()); // stmt_reset pinned the watermark
@@ -2917,19 +2917,19 @@ const RegCompiler = struct {
     }
 
     // A try/catch (a try with a finally clause, or a try with no catch, returns Unimplemented).
-    // r_push_handler opens the region over the try block with the PRESCAN-PINNED catch slot as
+    // r_push_handler opens the region over the try block with the prescan-pinned catch slot as
     // catch_reg; r_pop_handler discards it on normal completion, then a jump skips the catch.
-    // The unwind writes the thrown value into catch_reg, so a NAMED catch flips its slot visible
-    // at the catch entry (the binding is readable from there onward); a BARE catch leaves its
+    // The unwind writes the thrown value into catch_reg, so a named catch flips its slot visible
+    // at the catch entry (the binding is readable from there onward); a bare catch leaves its
     // shared sentinel slot invisible (the value is just discarded at frame unwind).
     fn compile_try(self: *RegCompiler, t: *const ast.Stmt.Try, depth: u32) Error!void {
         if (t.finally_block) |fin| return self.compile_try_finally(t, fin, depth);
         try self.compile_try_catch(t, depth);
     }
 
-    // try/finally: an OUTER handler guards the whole try[/catch]; the
-    // finalizer compiles INLINE on the normal path and again on the outer
-    // catch path (run, then RETHROW the value the unwind wrote into the
+    // try/finally: an outer handler guards the whole try[/catch]; the
+    // finalizer compiles inline on the normal path and again on the outer
+    // catch path (run, then rethrow the value the unwind wrote into the
     // shared finally slot). Jumps that exit the region get their own inline
     // copy (unwind), so every exit runs the finalizer exactly once.
     fn compile_try_finally(
@@ -2962,10 +2962,10 @@ const RegCompiler = struct {
         self.patch_jump_uncond(end_jump);
     }
 
-    // A finalizer body compiles with the jump surface CLOSED: bare break and
+    // A finalizer body compiles with the jump surface closed: bare break and
     // continue see no enclosing region, outer labels sit below the floor, and
     // `return` rejects - the finalizer runs to completion (or throws, which
-    // per spec REPLACES the in-flight completion) on every path it is inlined.
+    // per spec replaces the in-flight completion) on every path it is inlined.
     fn compile_finalizer(self: *RegCompiler, fin: []const ast.Stmt, depth: u32) Error!void {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
         self.finalizer_depth += 1;
@@ -3053,7 +3053,7 @@ const RegCompiler = struct {
                         try self.emit(.r_undef, t, 0, 0);
                     }
                     // The cell was pre-made at scope entry (hoisted captures
-                    // share it); write INTO it, never replace it.
+                    // share it); write into it, never replace it.
                     try self.emit(.r_store_cell, slot, t, 0);
                     self.free_to(save);
                 } else if (decl.value) |expr| {
@@ -3067,8 +3067,8 @@ const RegCompiler = struct {
                 return;
             }
         }
-        // A top-level `var` is a GLOBAL when the run keeps top-level globals (a closure-
-        // bearing run); a script run with no functions makes it a pinned frame LOCAL. Inside
+        // A top-level `var` is a global when the run keeps top-level globals (a closure-
+        // bearing run); a script run with no functions makes it a pinned frame local. Inside
         // a function it is always a frame local. A module root never routes here.
         // (Inside a catch block a var naming the catch binding writes that binding instead.)
         if (self.enclosing == null and !self.top_level_locals and !self.module_env and
@@ -3082,20 +3082,20 @@ const RegCompiler = struct {
             } else {
                 try self.emit(.r_undef, t, 0, 0);
             }
-            // r_store_global DUPs the value into the registry; the temp is left for reuse.
+            // r_store_global dups the value into the registry; the temp is left for reuse.
             try self.emit(.r_store_global, try self.add_constant(.{ .bytes = decl.name }), t, 0);
             self.shrink_after(t);
             return;
         }
-        // The slot was PRE-RESERVED at scope entry (so the temp watermark sits above every var
+        // The slot was pre-reserved at scope entry (so the temp watermark sits above every var
         // and a loop's cond/update temps cannot land on it). Locate it (visibility-blind: the
         // var is in scope here even while still invisible), compile the initializer while the
-        // name is still INVISIBLE so `var x = x` resolves x to an outer/global (the oracle's
+        // name is still invisible so `var x = x` resolves x to an outer/global (the oracle's
         // declare-after-compile order), then flip it visible. A duplicate declaration reuses the
         // one slot, and the latest declaration's const-ness wins (matching the oracle's
         // latest-shadows resolution).
         // A declaration the prescan could not see (out-of-subset input) is a
-        // REAL error, never an unchecked unwrap.
+        // real error, never an unchecked unwrap.
         const slot = self.find_local_any(decl.name) orelse return error.Unimplemented;
         assert(slot < self.local_count());
         assert(self.free_reg >= self.local_count()); // stmt_reset put the watermark above the vars
@@ -3139,7 +3139,7 @@ const RegCompiler = struct {
             } else {
                 try self.emit(.r_undef, t, 0, 0);
             }
-            // A module root and a hoist-shared binding write THROUGH the cell (r_init_cell
+            // A module root and a hoist-shared binding write through the cell (r_init_cell
             // would sever the captures a hoisted declaration took at entry); any other boxed
             // var re-cells so a loop re-entry gets a fresh binding.
             const module_root = self.module_env and self.enclosing == null;
@@ -3195,7 +3195,7 @@ const RegCompiler = struct {
         };
         self.break_depth += 1;
         self.continue_depth += 1;
-        // Crossed trys measure from HERE (no try of an OUTER region sits
+        // Crossed trys measure from here (no try of an outer region sits
         // between this loop and a break/continue in it).
         self.break_try_depth = self.try_depth;
         self.loop_try_depth = self.try_depth;
@@ -3221,7 +3221,7 @@ const RegCompiler = struct {
     }
 
     // The label chain naming the loop being compiled; the caller patches its
-    // continues for EVERY name, then the chain is spent.
+    // continues for every name, then the chain is spent.
     fn consume_loop_labels(self: *RegCompiler) Error![]const []const u8 {
         const names = try self.arena.dupe([]const u8, self.pending_loop_labels.items);
         self.pending_loop_labels.clearRetainingCapacity();
@@ -3374,7 +3374,7 @@ const RegCompiler = struct {
                     return t;
                 }
                 // Re-load the binding the same way compile_stmt stored it;
-                // a boxed slot derefs (r_mov would surface the CELL).
+                // a boxed slot derefs (r_mov would surface the cell).
                 const t = try self.reserve_reg();
                 if (self.top_level_locals or decl.is_synthetic or self.module_env) {
                     const slot = self.resolve_local(decl.name).?;
@@ -3455,7 +3455,7 @@ pub fn compile(
     try compiler.code.ensureTotalCapacityPrecise(arena, code_cap);
     try compiler.constants.ensureTotalCapacityPrecise(arena, const_cap);
     try compiler.locals.ensureTotalCapacityPrecise(arena, local_cap);
-    // Top-level BLOCK let/const are frame locals now, so the root needs the
+    // Top-level block let/const are frame locals, so the root needs the
     // same boxing analysis a function body gets (mirrors compiler.zig); the
     // full-tree walk runs only when such a binding exists at all.
     if (try box_pass.has_block_lets(program, 0)) {
@@ -3519,8 +3519,8 @@ pub fn compile_module(
     try compiler.constants.ensureTotalCapacityPrecise(arena, const_cap);
     try compiler.locals.ensureTotalCapacityPrecise(arena, local_cap);
 
-    // Every binding declares and pins BEFORE any temp: the declare index
-    // IS the register the engine seeds.
+    // Every binding declares and pins before any temp: the declare index
+    // is the register the engine seeds.
     for (plan.names, 0..) |name, i| {
         const slot = try compiler.declare_local(name, plan.is_const[i], true);
         const r = try compiler.reserve_reg();
@@ -3576,7 +3576,7 @@ test "compiler_reg: a top-level var pins a local register and r_halt reads the c
     try std.testing.expect(chunk.reg_count >= 2);
     try std.testing.expectEqual(ROp.r_halt, chunk.reg_code[chunk.reg_code.len - 1].op);
     // Every emitted op addresses registers < reg_count (the window invariant). Check dst,
-    // a, AND b: a/b carry registers for the numeric ops; the exceptions are r_const's a (a
+    // a and b: a/b carry registers for the numeric ops; the exceptions are r_const's a (a
     // constant index), r_jump's a (a code target), and the conditional jumps' b (a target).
     for (chunk.reg_code) |inst| {
         switch (inst.op) {
@@ -3601,7 +3601,7 @@ test "compiler_reg: a top-level var as a global emits r_store_global; an arrow m
     const lexer = @import("lexer.zig");
     const parser = @import("parser.zig");
     var atoms: atom.AtomTable = .{}; // arena-backed: freed with the arena
-    // top_level_locals = false routes a top-level var DECLARATION to the global path
+    // top_level_locals = false routes a top-level var declaration to the global path
     // (r_store_global), and an arrow records a proto plus an r_make_closure.
     const tokens = try lexer.tokenize(a, "var f = (x) => x + 1;");
     const program = try parser.parse(a, tokens);

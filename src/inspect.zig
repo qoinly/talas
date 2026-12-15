@@ -1,7 +1,7 @@
 //! A bounded, non-coercive value renderer for the REPL completion echo. Unlike
 //! value.to_string (which coerces to bare text), this quotes strings, brackets
-//! arrays, and labels functions, walking nested arrays through an EXPLICIT work
-//! stack - never native recursion. Every axis is capped (nesting depth, elements
+//! arrays, and labels functions, walking nested arrays through an explicit work
+//! stack, never native recursion. Every axis is capped (nesting depth, elements
 //! per array, output bytes), so a deep, wide, or huge value can never overrun the
 //! caller's fixed buffer or the work stack. Output is ASCII only.
 
@@ -12,9 +12,8 @@ const limits = @import("limits.zig");
 
 const Value = value.Value;
 
-// One open array on the current render path. The stack of these IS the path, so a
-// repeat pointer among them is a cycle (arrays cannot form one in the script
-// subset, but a host could build one through the GC API).
+// One open array on the current render path. The stack of these is the path, so a
+// repeat pointer among them is a cycle (a host can build one through the GC API).
 const Frame = struct {
     arr: *const value.Array,
     index: u32 = 0,
@@ -100,7 +99,7 @@ fn open(buf: []u8, len: *usize, v: Value, depth: u32, stack: []Frame, sp: *usize
         },
         // The console namespace is an object, and a JSON-parsed object can be a
         // completion value too; the other reference kinds (promise/coroutine and
-        // the async machinery) are not reachable as one in the current subset. A
+        // the async machinery) are not reachable as one. A
         // stable label beats a coercion that would leak engine internals.
         else => put(buf, len, "[object]"),
     }
@@ -200,7 +199,7 @@ test "inspect caps array elements with an ellipsis" {
 
 test "inspect bounds a shared array DAG instead of expanding it exponentially" {
     const w = limits.inspect_items_max;
-    // inspect_depth_max layers, each w-wide and referencing the layer below - a
+    // inspect_depth_max layers, each w-wide and referencing the layer below: a
     // shared DAG, not a cycle. A naive walk would visit w^depth (~1e16) nodes; the
     // render must terminate within the byte cap (the node-cap assert is the backstop
     // that turns any regression into a fast panic, never a hang).

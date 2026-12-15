@@ -6,8 +6,7 @@
 
 pub const source_bytes_max: u32 = 64 * 1024;
 /// Sized above one-token-per-byte of a maximal source, so the source cap is
-/// the gate a user can actually hit and this stays the backstop (a dense
-/// legal file used to die on tokens at ~49 KiB, under the advertised cap).
+/// the gate a user can actually hit and this stays the backstop.
 pub const token_count_max: u32 = 1 << 17;
 /// Expression nodes only (statements ride the token bound). Sized so any
 /// legal maximal source fits; ultra-dense expression soup still hits it as
@@ -46,8 +45,8 @@ pub const heap_grace_bytes: u64 = 1 << 20;
 pub const console_bytes_max: usize = 4 << 20;
 pub const console_line_bytes_max: usize = 64 << 10;
 
-/// Native recursion - JSON nesting, a native calling back into the VM, a getter, setter or
-/// valueOf the VM runs re-entrantly - stops this far above the thread stack's real low end
+/// Native recursion (JSON nesting, a native calling back into the VM, a getter, setter or
+/// valueOf the VM runs re-entrantly) stops this far above the thread stack's real low end
 /// (bytes), with a catchable RangeError ("Maximum call stack size exceeded") instead of a stack
 /// overflow. The reserve covers the deepest frames between two checks and the error's own work.
 /// The bounds come from the OS (see stack_bounds.zig); a host may also cap the depth below its
@@ -62,15 +61,15 @@ pub const native_stack_fallback_bytes: usize = 384 << 10;
 /// legal source's every literal. Bounded above by the register backend's u16
 /// constant operand.
 pub const const_pool_max: u32 = 1 << 15;
-/// The RUNTIME array length cap, a sanity bound past the heap budget's reach (2^26 elements is
+/// The runtime array length cap, a sanity bound past the heap budget's reach (2^26 elements is
 /// 512 MiB of Values; the budget, charged per element as an array grows, ends real growth well
-/// before it). Exceeding it is a REAL RangeError, never a silent saturation.
+/// before it). Exceeding it is a real RangeError, never a silent saturation.
 pub const array_len_max: u32 = 1 << 26;
 /// The most elements an array method copies out of a non-array receiver (an array-like
 /// object) before it runs: past it the copy is cut there (an 8 MiB snapshot), so a length like
 /// Infinity or 2^32 on an object with a few keys stays cheap.
 pub const array_like_snapshot_max: u32 = 1 << 20;
-/// The PARSE-TIME array literal cap: the register backend's r_make_array
+/// The parse-time array literal cap: the register backend's r_make_array
 /// carries the element count in a u16, and megabyte source literals are a
 /// pathology, not a use case.
 pub const array_literal_max: u32 = 4096;
@@ -101,14 +100,14 @@ pub const atom_sweep_min: u32 = 1 << 15;
 pub const atom_key_bytes_max: usize = 64 << 10;
 pub const atom_bytes_max: u64 = 16 << 20;
 
-/// Fail-fast ceiling on distinct SYMBOL property keys. Like atoms they are
+/// Fail-fast ceiling on distinct symbol property keys. Like atoms they are
 /// engine-durable (the table pins each keyed symbol), so a loop minting fresh
 /// symbol keys hits this instead of growing the table without bound.
 pub const symbol_key_max: u32 = 1 << 12;
 
 /// Ceiling on the engine-durable string-literal pool. A string literal is interned so a
 /// repeated literal reuses one heap String; past this many distinct literals a fresh
-/// uncached String is built (graceful - no error, just no dedup).
+/// uncached String is built (no error, just no dedup).
 pub const string_pool_max: u32 = 1 << 14;
 
 /// Object model (hidden classes). An object keeps a shared shape (the transition tree, its
@@ -117,40 +116,40 @@ pub const string_pool_max: u32 = 1 << 14;
 /// to_dictionary). property_count_max bounds own properties on one object in either mode; past
 /// it an add is a thrown RangeError, never a dropped write, and the heap budget usually ends
 /// growth well before it. shape_depth_max (the parent-walk assert backstop) stays >= the shared
-/// shapes' depth. shape_count_max bounds total LIVE shape cells; shapes are deduplicated by
+/// shapes' depth. shape_count_max bounds total live shape cells; shapes are deduplicated by
 /// transition, so distinct layouts hit this instead of growing without bound.
 pub const shape_props_max: u32 = 128;
 pub const property_count_max: u32 = 1 << 24;
 pub const shape_depth_max: u32 = 1024;
 pub const shape_count_max: u32 = 1 << 16;
-/// A shape past this many properties builds a lazy atom->slot table so lookup stays
+/// A shape past this many properties builds a lazy atom-to-slot table so lookup stays
 /// O(1) instead of walking the parent chain.
 pub const shape_hashed_threshold: u32 = 8;
 /// Fail-fast ceiling on property inline-cache sites in one chunk (one per
 /// get_prop/set_prop). Sites scale with code length, so this stays below the practical
 /// code_len_max site count and a pathological chunk hits it instead of growing the IC.
 pub const ic_site_max: u32 = code_len_max;
-/// N-way width of the own-property inline cache (get AND set). 4 covers the common 2-4
+/// N-way width of the own-property inline cache (get and set). 4 covers the common 2-4
 /// distinct shapes at a polymorphic site (poly_shape rotates 3, one way to spare); the
-/// (N+1)th distinct shape stops warming but the warmed ways stay hot - only the extra
+/// (N+1)th distinct shape stops warming but the warmed ways stay hot; only the extra
 /// shape falls back to the bounded shape find_slot. Comptime-unrolled in the hot path, so
 /// it is kept small. Holds only ids+slots: cross-compile-trivial, ref-free.
 pub const ic_poly_ways: u32 = 4;
 /// Bounds the prototype-chain walk in get_prop. Intrinsic prototypes have a null proto
-/// (depth 1) in this subset, so this is an asserted backstop like shape_depth_max.
+/// (depth 1), so this is an asserted backstop like shape_depth_max.
 pub const proto_chain_max: u32 = 64;
 pub const capture_max: u32 = 64;
 pub const local_slot_max: u32 = 256;
 pub const code_len_max: u32 = 64 * 1024;
 pub const value_stack_max: u32 = 2048;
 /// One bound for every way arguments reach a call: literal lists reject at
-/// parse, spread/apply/bound concat throw a REAL RangeError past it - never
+/// parse, spread/apply/bound concat throw a real RangeError past it, never
 /// a silent clamp. Sized for app-scale variadics; kept well under
 /// local_slot_max since parameters land in frame slots.
 pub const call_args_max: u32 = 64;
 /// Sized for app-scale recursion (tree walks, recursive renders). Effective
 /// depth is min(frames, locals pool / a frame's slots, value stack), and
-/// every axis fails loud - a lean frame reaches the full frame count inside
+/// every axis fails with an error; a lean frame reaches the full frame count inside
 /// the locals pool. The pool itself stays put: the register file is
 /// zero-initialized per run, so growing it taxes every small script.
 pub const call_depth_max: u32 = 256;

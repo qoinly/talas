@@ -74,7 +74,7 @@ fn binop_info(kind: TokenKind) ?BinInfo {
         .star => .{ .prec = 10, .op = .mul },
         .slash => .{ .prec = 10, .op = .div },
         .percent => .{ .prec = 10, .op = .mod },
-        // `**` binds tighter than the multiplicatives and is RIGHT-associative, so
+        // `**` binds tighter than the multiplicatives and is right-associative, so
         // `2 ** 3 ** 2` parses as `2 ** (3 ** 2)`.
         .star_star => .{ .prec = 11, .op = .exp, .right_assoc = true },
         else => null,
@@ -82,7 +82,7 @@ fn binop_info(kind: TokenKind) ?BinInfo {
 }
 
 // The short-circuit op a logical-assignment token rides: `x &&= y` is `x && (x = y)`,
-// NOT `x = x && y` - the write must not happen when the read already decides.
+// not `x = x && y` - the write must not happen when the read already decides.
 fn logical_assign_op(kind: TokenKind) ?ast.Expr.BinaryOp {
     return switch (kind) {
         .and_and_eq => .and_,
@@ -124,7 +124,7 @@ const Parser = struct {
     // advanced past it (parse_primary); other sites leave the cursor on the bad
     // token, so parse_diag falls back to peek() when this is null.
     err_pos: ?u32 = null,
-    // Monotone counter minting unique SYNTHETIC binding names for destructuring desugaring
+    // Monotone counter minting unique synthetic binding names for destructuring desugaring
     // (a source temp, a nested sub-source, an object-rest scratch). Each name leads with a
     // space, which no lexer identifier can, so it never collides with a user binding.
     synth_count: u32 = 0,
@@ -133,7 +133,7 @@ const Parser = struct {
     // builds the class and returns it; this maps that IIFE back to the class, so those places
     // still expand it in place and a naming context can name its constructor.
     class_iifes: std.AutoHashMapUnmanaged(*const ast.Expr, ClassIife) = .{},
-    // Private-name mangling: each class OCCURRENCE gets a serial at parse time;
+    // Private-name mangling: each class occurrence gets a serial at parse time;
     // private_serial is the enclosing class body's serial (0 = outside any).
     class_count: u32 = 0,
     private_serial: u32 = 0,
@@ -161,7 +161,7 @@ const Parser = struct {
     // Parse goal: module declarations are legal only in parse_module_diag.
     goal: enum { script, module } = .script,
     // The `||`/`&&`/`??` nodes that were explicitly parenthesized. The spec forbids
-    // mixing `??` with `||`/`&&` UNLESS the crossing operand is a parenthesized
+    // mixing `??` with `||`/`&&` unless the crossing operand is a parenthesized
     // group; parse_binary consults this list before rejecting a mix.
     paren_logicals: std.ArrayList(*ast.Expr) = .empty,
     // Parenthesized object/array literals: `({}) = 1` assigns to no pattern (a SyntaxError).
@@ -246,7 +246,7 @@ const Parser = struct {
         if (self.block_depth >= limits.parse_depth_max) return error.NestingTooDeep;
         self.block_depth += 1;
         defer self.block_depth -= 1;
-        // A statement-leading NAMED `function`/`function*`/`async function` is a hoisted
+        // A statement-leading named `function`/`function*`/`async function` is a hoisted
         // declaration; an anonymous one falls through as an expression statement.
         if (self.function_decl_ahead()) {
             return self.parse_fn_decl(self.peek().kind == .kw_async);
@@ -310,7 +310,7 @@ const Parser = struct {
     fn parse_label(self: *Parser) Error!ast.Stmt {
         const name = self.advance().text;
         _ = try self.expect(.colon);
-        // The peek must run BEFORE the body parses: for-of/for-in desugar to a
+        // The peek must run before the body parses: for-of/for-in desugar to a
         // block, so only the source token names the loop.
         const peek_loop = switch (self.peek().kind) {
             .kw_while, .kw_do, .kw_for => true,
@@ -322,7 +322,7 @@ const Parser = struct {
         // direct-declaration scan complete. The multi-declarator form lowers
         // to a transparent block, so look through one wrapper level.
         if (stmt_is_lexical_decl(body.*)) return error.UnexpectedToken;
-        // A label CHAIN names one loop: `a: b: while` continues to either
+        // A label chain names one loop: `a: b: while` continues to either
         // name, so loop-ness inherits through an inner label.
         const is_loop = peek_loop or switch (body.*) {
             .label => |l| l.is_loop,
@@ -703,7 +703,7 @@ const Parser = struct {
         } };
     }
 
-    // A `var/let/const PATTERN = init` destructuring declaration: evaluate `init` ONCE into a
+    // A `var/let/const PATTERN = init` destructuring declaration: evaluate `init` once into a
     // synthetic source temp, then lower the pattern against it into a block of plain var decls
     // (indexed get for arrays, property get for objects), ternary defaults, and the rest
     // primitives. An initializer is required (a bare `var [a]` has nothing to destructure).
@@ -727,8 +727,8 @@ const Parser = struct {
         return .{ .block = .{ .stmts = out.items, .scoped = false } };
     }
 
-    // The destructuring lowering target: DECLARE each leaf as a fresh binding (carrying the
-    // declaration keyword metadata), or ASSIGN it to an existing binding / member.
+    // The destructuring lowering target: declare each leaf as a fresh binding (carrying the
+    // declaration keyword metadata), or assign it to an existing binding / member.
     const DeclKind = struct { is_const: bool, is_var: bool };
     const BindKind = union(enum) { declare: DeclKind, assign };
 
@@ -797,7 +797,7 @@ const Parser = struct {
                 _ = self.advance();
                 target = try self.parse_pattern_target(depth);
             } else {
-                // Shorthand `{x}`: the key IS the binding identifier (a string key needs a `:`).
+                // Shorthand `{x}`: the key is the binding identifier (a string key needs a `:`).
                 if (key_tok.kind != .ident) {
                     self.err_pos = key_tok.pos;
                     return error.UnexpectedToken;
@@ -820,7 +820,7 @@ const Parser = struct {
         return .{ .props = props.items, .rest = rest };
     }
 
-    // A pattern leaf in a DECLARATION / parameter context: an identifier binding or a nested
+    // A pattern leaf in a declaration / parameter context: an identifier binding or a nested
     // pattern (a member target appears only in assignment patterns, built by expr_to_target).
     fn parse_pattern_target(self: *Parser, depth: u32) Error!ast.Pattern.Target {
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
@@ -882,8 +882,8 @@ const Parser = struct {
             },
             .object => |op| {
                 for (op.props) |prop| {
-                    // A canonical index key reads through the INDEX path so an
-                    // array or string source yields its ELEMENT ({0: a} =
+                    // A canonical index key reads through the index path so an
+                    // array or string source yields its element ({0: a} =
                     // ["x"]); a named read misses indexed storage.
                     var v = if (all_digit_index(prop.key)) |idx|
                         try self.mk_index(source, idx)
@@ -942,7 +942,7 @@ const Parser = struct {
                 .assign => try out.append(self.arena, .{ .expr = try self.mk_assign(name, value) }),
             },
             .member => |m| switch (kind) {
-                .declare => return error.UnexpectedToken, // cannot DECLARE into a member target
+                .declare => return error.UnexpectedToken, // cannot declare into a member target
                 .assign => try out.append(self.arena, .{
                     .expr = try self.mk_set_prop(m.object, m.name, value),
                 }),
@@ -975,7 +975,7 @@ const Parser = struct {
         }
     }
 
-    // Reinterpret an already-parsed array/object EXPRESSION as an assignment pattern (the
+    // Reinterpret an already-parsed array/object expression as an assignment pattern (the
     // destructuring-assignment LHS). Object shorthand `{x}` and array/object rest are not
     // expressible as a literal, so they are not reachable here.
     fn expr_to_pattern(self: *Parser, e: *const ast.Expr, depth: u32) Error!*const ast.Pattern {
@@ -1064,7 +1064,7 @@ const Parser = struct {
     // lowers now versus stays residual.
     fn parse_class_tail(self: *Parser, depth: u32) Error!*const ast.Expr.Class {
         // The class form recurses outside the expression grammar (heritage and
-        // member values re-enter it), so it must carry the SAME depth cap as
+        // member values re-enter it), so it must carry the same depth cap as
         // every expression - hostile `class extends class extends ...` nesting
         // is a real error, never a native-stack overflow.
         if (depth >= limits.parse_depth_max) return error.NestingTooDeep;
@@ -1325,11 +1325,6 @@ const Parser = struct {
     }
     const ClassTarget = union(enum) { discard, assign: []const u8, declare: DeclTarget };
 
-    // `class C { ... }` at statement position (a declaration, or the lowered
-    // var/assign-value form): the constructor closure binds first, then each
-    // member defines onto C.prototype (instance) or C itself (static),
-    // non-enumerable per spec; instance fields prepend `this.key = init` onto
-    // the constructor body. Heritage classes stay residual until extends lands.
     // One lowered class-body define as a statement: target[key] = value with
     // the member kind's non-enumerable flags (or the heritage wiring).
     fn mk_class_member_stmt(
@@ -1354,7 +1349,7 @@ const Parser = struct {
     }
 
     // A static field: a plain enumerable own property of the constructor
-    // (spec: writable/enumerable/configurable), except a PRIVATE static field,
+    // (spec: writable/enumerable/configurable), except a private static field,
     // which defines hidden (the brand lives on the constructor itself).
     fn expand_static_field(
         self: *Parser,
@@ -1391,6 +1386,11 @@ const Parser = struct {
         return self.new_expr(.{ .call = .{ .callee = callee, .args = args } });
     }
 
+    // `class C { ... }` at statement position (a declaration, or the lowered
+    // var/assign-value form): the constructor closure binds first, then each
+    // member defines onto C.prototype (instance) or C itself (static),
+    // non-enumerable per spec; instance fields prepend `this.key = init` onto
+    // the constructor body.
     fn expand_class(self: *Parser, cls: *const ast.Expr.Class, target: ClassTarget) Error!ast.Stmt {
         const bind_name: []const u8 = switch (target) {
             .declare => |d| d.name,
@@ -1460,7 +1460,7 @@ const Parser = struct {
     }
 
     // The instance-field initializer statements, in source order: a public
-    // field is a plain `this.key = init` store; a PRIVATE field is a hidden
+    // field is a plain `this.key = init` store; a private field is a hidden
     // non-enumerable define on the instance (the brand), never a plain store.
     fn class_field_inits(
         self: *Parser,
@@ -1468,13 +1468,13 @@ const Parser = struct {
     ) Error!std.ArrayList(ast.Stmt) {
         var inits: std.ArrayList(ast.Stmt) = .empty;
         if (try self.brand_marker_init(cls)) |marker| {
-            // The brand FIRST: a later field initializer may already call a
+            // The brand goes first: a later field initializer may already call a
             // private method on this.
             try inits.append(self.arena, marker);
         }
         for (cls.members) |m| {
             if (m.kind != .field or m.is_static) continue;
-            // residual until computed fields land fully
+            // A computed instance field is not supported.
             if (m.computed != null) return error.UnexpectedToken;
             if (m.key.len > 0 and m.key[0] == 0) {
                 try inits.append(self.arena, try self.mk_class_member_stmt(
@@ -1492,7 +1492,7 @@ const Parser = struct {
         return inits;
     }
 
-    // A class with instance private METHODS or accessors brands each instance
+    // A class with instance private methods or accessors brands each instance
     // with an own hidden marker key at construction (fields brand by their own
     // key; statics live on the constructor) - the brand check distinguishes a
     // real instance from an object merely sharing the prototype.
@@ -1582,7 +1582,7 @@ const Parser = struct {
         }
         var body: std.ArrayList(ast.Stmt) = .empty;
         if (derived) {
-            // Instance fields of a DERIVED class initialize right after super()
+            // Instance fields of a derived class initialize right after super()
             // returns (the this-TDZ unlock): splice them behind the ctor body's
             // top-level super statement (the default ctor's forward included).
             // Fields with a super() nested in control flow stay residual.
@@ -1626,7 +1626,7 @@ const Parser = struct {
     // `yield* e` at statement position (bare, an assignment's value, or a var
     // initializer): open the delegate, loop plain-yielding each stepped value,
     // then deliver the delegate's return value to the target (discarded when
-    // null). next/throw/return forwarding INTO the delegate is not modeled - a
+    // null). next/throw/return forwarding into the delegate is not modeled - a
     // sent value lands on the plain yield and is dropped, a documented
     // divergence from the spec.
     fn expand_yield_star(
@@ -1689,7 +1689,7 @@ const Parser = struct {
     }
 
     // Expand a statement-position destructuring assignment into a block: a synthetic source
-    // temp evaluated once, then the pattern lowered with each leaf an ASSIGNMENT.
+    // temp evaluated once, then the pattern lowered with each leaf an assignment.
     fn expand_destructure_assign(self: *Parser, da: *const ast.DestructureAssign) Error!ast.Stmt {
         var out: std.ArrayList(ast.Stmt) = .empty;
         const src = try self.synth_name();
@@ -1703,9 +1703,7 @@ const Parser = struct {
         return .{ .block = .{ .stmts = out.items, .scoped = false } };
     }
 
-    // A unique synthetic binding name. The leading space cannot start a lexer identifier, so
-    // it never collides with a user binding (and each call's counter keeps them distinct).
-    // The mangled hidden key for `#name` in the CURRENT class body: a NUL
+    // The mangled hidden key for `#name` in the current class body: a NUL
     // lead byte (unreachable by property lookup on ordinary string keys in
     // practice) + the per-class-occurrence serial, so two classes' #x never
     // collide. Outside a class body a private name is a syntax error.
@@ -1715,6 +1713,8 @@ const Parser = struct {
         return std.fmt.allocPrint(self.arena, "\x00#{d}:{s}", .{ self.private_serial, name });
     }
 
+    // A unique synthetic binding name. The leading space cannot start a lexer identifier, so
+    // it never collides with a user binding (and each call's counter keeps them distinct).
     fn synth_name(self: *Parser) Error![]const u8 {
         const n = self.synth_count;
         self.synth_count += 1;
@@ -1987,7 +1987,7 @@ const Parser = struct {
     fn parse_for_in(self: *Parser) Error!?ast.Stmt {
         const save = self.pos;
         // The speculative parse below may set err_pos before rewinding; a
-        // later UNRELATED error must not report this stale position.
+        // later unrelated error must not report this stale position.
         const err_save = self.err_pos;
         const head = head_decl_kind(self.peek().kind);
         var target: ForInTarget = undefined;
@@ -2396,7 +2396,7 @@ const Parser = struct {
         }
         // Logical assignment desugars to `target op (target = rhs)`: the write runs
         // only when the short-circuit read decides it must (a setter or frozen target
-        // observes NO write otherwise), and the expression yields the kept value.
+        // observes no write otherwise), and the expression yields the kept value.
         // A member/index target re-evaluates its object (and key) for the read and
         // the write - the compound-assignment divergence, documented there.
         if (logical_assign_op(self.peek().kind)) |binop| {
@@ -2439,7 +2439,7 @@ const Parser = struct {
             if (info.op == .exp and unary_left) return self.early_error_here();
             unary_left = false;
             _ = self.advance();
-            // A right-associative operator (`**`) re-enters at its OWN precedence so a
+            // A right-associative operator (`**`) re-enters at its own precedence so a
             // same-precedence operator on the right binds first; a left-associative one
             // re-enters one level tighter so it does not.
             const next_min = if (info.right_assoc) info.prec else info.prec + 1;
@@ -2601,7 +2601,7 @@ const Parser = struct {
                                 .optional = true,
                             } });
                         },
-                        // `f?.(args)` (the optional CALL) is unsupported: reject
+                        // `f?.(args)` (the optional call) is unsupported: reject
                         // loudly rather than mis-reading it as a plain call.
                         .lparen => return error.UnexpectedToken,
                         .private_name => {
@@ -2653,7 +2653,7 @@ const Parser = struct {
                     _ = try self.expect(.rbracket);
                     expr = try self.new_expr(.{ .index = .{ .object = expr, .key = key } });
                 },
-                // A template directly after an expression is a TAGGED template (the
+                // A template directly after an expression is a tagged template (the
                 // spec never inserts a semicolon before one). Unsupported: reject
                 // loudly here rather than silently splitting into two statements.
                 .template_full, .template_head => return error.UnexpectedToken,
@@ -2704,7 +2704,7 @@ const Parser = struct {
     }
 
     // `new Callee(args)` / `new Callee`. The callee is a primary plus a member/index chain but
-    // NOT a call (the parens bind to `new` as constructor arguments). The result returns to
+    // not a call (the parens bind to `new` as constructor arguments). The result returns to
     // parse_unary, which applies any further postfix chain (`new C().m()`).
     fn parse_new(self: *Parser, depth: u32) Error!*ast.Expr {
         _ = self.advance(); // new
@@ -3076,7 +3076,7 @@ const Parser = struct {
         return params.items;
     }
 
-    // `...rest`: binds the tail of the ACTUAL arguments as a fresh array. Desugars
+    // `...rest`: binds the tail of the actual arguments as a fresh array. Desugars
     // to a prologue `var rest = <arguments[start..]>` - referencing `arguments`
     // also makes the compiler materialize the frame's arguments object.
     fn parse_rest_param(
@@ -3463,8 +3463,6 @@ const Parser = struct {
         return self.new_expr(.{ .func = func });
     }
 
-    // An `async function` expression. The `async` keyword was already consumed by
-    // parse_primary; `function` follows.
     // After `async`: an async function expression, or an async arrow - `async (params) => body`
     // or `async x => body`.
     fn parse_async_expr(self: *Parser, depth: u32) Error!*ast.Expr {
@@ -3487,6 +3485,8 @@ const Parser = struct {
         return error.UnexpectedToken;
     }
 
+    // An `async function` expression. The `async` keyword was already consumed by
+    // parse_primary; `function` follows.
     fn parse_async_function_expr(self: *Parser) Error!*ast.Expr {
         self.has_functions = true;
         _ = try self.expect(.kw_function);
@@ -3537,7 +3537,7 @@ const Parser = struct {
         return inner;
     }
 
-    // A function DECLARATION statement: `[async] function [*] name (params) { body }`.
+    // A function declaration statement: `[async] function [*] name (params) { body }`.
     // Nothing is consumed yet. Always named (function_decl_ahead checked), and hoisted by
     // the compiler to the enclosing scope.
     fn parse_fn_decl(self: *Parser, is_async: bool) Error!ast.Stmt {
@@ -3549,7 +3549,7 @@ const Parser = struct {
         return .{ .fn_decl = func };
     }
 
-    // At statement position, is this a NAMED function declaration? `function [*] name`
+    // At statement position, is this a named function declaration? `function [*] name`
     // or `async function [*] name`. An anonymous `function`/`function*` (no name) is an
     // expression statement, not a declaration. The token stream is eof-terminated and each
     // matched token is non-eof, so the lookahead never indexes past the end.
@@ -3626,7 +3626,7 @@ const Parser = struct {
             .lbrace => self.parse_object(depth),
             .lparen => self.parse_group_or_arrow_expr(depth),
             // EOF where a value was expected is incomplete input, not a bad token.
-            // `token` is the offender just read; record its start for WHERE (advance
+            // `token` is the offender just read; record its start for the error position (advance
             // moves the cursor past it, except on the trailing eof where it stays).
             else => blk: {
                 self.err_pos = token.pos;
