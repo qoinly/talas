@@ -35,7 +35,7 @@ const file_read_max: usize = 4 * 1024 * 1024;
 // Hard ceiling on tests walked, a backstop against an unbounded tree, far above
 // the ~53k real corpus.
 const test_walk_max: u64 = 1 << 20;
-// No hardcoded default root: a tracked source file must embed NO machine-specific
+// No hardcoded default root: a tracked source file must embed no machine-specific
 // path. The test262 root is given as argv[1].
 
 // Per-test resource caps, so one runaway test is a recorded FAIL, never a dead machine.
@@ -1407,7 +1407,7 @@ pub fn main(init: std.process.Init) !void {
     defer key_arena.deinit();
     const ka = key_arena.allocator();
 
-    // The test262 root is given as argv[1]; there is NO hardcoded default (a tracked
+    // The test262 root is given as argv[1]; there is no hardcoded default (a tracked
     // file must disclose no local path). argv[0] is the program name.
     // Options after the root: --shard I/N runs every Nth test from the Ith (run N
     // processes for N-way parallelism), --resume-after PATH skips through PATH (the

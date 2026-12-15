@@ -99,9 +99,10 @@ A native registered with `eng.define_native(name, fn)` receives its `ctx` as
 
 ### Budgets you can read back
 
-The limits are compile-time constants a host can name
-(`talas.info.instruction_budget`, fuel per run, and `talas.info.arena_bytes`,
-scratch per run), and the spend is observable after each run:
+The defaults are compile-time constants (`talas.info.instruction_budget`, fuel
+per run, and `talas.info.arena_bytes`, scratch per run); a host changes them with
+`Engine.set_instruction_budget` and the other `set_*` calls, and the spend is
+observable after each run:
 `eng.fuel_used()`, `eng.gc_heap_peak()`, `eng.gc_object_count()`.
 
 The module resolver contract and cache semantics live in the doc comments on
