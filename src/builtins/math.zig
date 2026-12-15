@@ -15,26 +15,17 @@ const Globals = host_iface.Globals;
 
 const Host = host_iface.Host;
 
-// The argument to a Math native, coerced through the shared sec.7.1.4 ToNumber abstract op so an
-// OBJECT/array operand routes through ToPrimitive (running a user valueOf/toString in spec order)
-// and a throwing coercion propagates - the native's ctx IS the Host. A missing argument is
-// undefined, which ToNumber maps to NaN. A thrown coercion stages its value on the host; this
-// returns NaN and the calling native sees the pending throw after it returns and propagates it.
+// The argument to a Math native, coerced through coerce_number (the native's ctx is the Host).
+// A missing argument is undefined, which ToNumber maps to NaN.
 fn math_arg(ctx: *anyopaque, args: []const Value, i: usize) f64 {
     const host: *Host = @ptrCast(@alignCast(ctx));
     return coerce_number(host, if (i < args.len) args[i] else Value.undef);
 }
 
-// ToPrimitive(obj, number) for a heap OBJECT receiver: probe valueOf then toString (the number
-// hint order), invoking the first callable one through the host's VM re-entry and returning its
-// result when it is a primitive. A non-primitive (or non-callable) result falls through to the
-// next method; if neither yields a primitive the value is undefined (the spec's TypeError, which
-// this Value-returning coercion cannot raise). A method that THROWS is swallowed by the call
-// boundary (this subset cannot re-raise a callback throw), so it reads as undefined too.
-// ECMAScript ToNumber via the shared sec.7.1.4 abstract operation: an object OR array routes
+// ECMAScript ToNumber via the shared sec.7.1.4 abstract operation: an object or array routes
 // through ToPrimitive (running a user valueOf/toString in spec order), then the primitive is
-// converted. A thrown coercion stages its value on the host - this returns NaN, and the calling
-// native sees the pending throw after it returns and propagates it (instead of swallowing it).
+// converted. A thrown coercion stages its value on the host and this returns NaN; the calling
+// native's caller sees the pending throw after it returns and propagates it.
 fn coerce_number(host: *Host, v: Value) f64 {
     return abstract_ops.to_number(host, v) catch std.math.nan(f64);
 }
@@ -55,10 +46,10 @@ fn math_ceil(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(@ceil(math_arg(ctx, args, 0)));
 }
 fn math_round(ctx: *anyopaque, _: Value, args: []const Value) Value {
-    // JS rounds to the closest integer with ties going toward +Infinity. The naive `floor(x+0.5)`
-    // is WRONG at the precision edges: for x just below 0.5 the sum rounds up to 1.0 (round-half-
-    // to-even on the add), and for a large integral x the +0.5 perturbs it - so compute the
-    // fraction against `floor(x)` directly instead. NaN, the infinities, and +/-0 pass through
+    // JS rounds to the closest integer with ties going toward +Infinity. `floor(x+0.5)` is wrong
+    // at the precision edges: for x just below 0.5 the sum rounds up to 1.0 (round-half-to-even
+    // on the add), and for a large integral x the +0.5 perturbs it, so compare the fraction
+    // against `floor(x)` instead. NaN, the infinities, and +/-0 pass through
     // unchanged (Math.round(-0) stays -0); an already-integral x returns itself; an x in (-0.5, 0)
     // rounds to -0 (the general fold would yield +0, losing the sign).
     const x = math_arg(ctx, args, 0);
@@ -211,7 +202,7 @@ fn math_hypot(ctx: *anyopaque, _: Value, args: []const Value) Value {
     var any_nan = false;
     var max: f64 = 0;
     for (args, 0..) |a, i| {
-        // ToNumber each argument IN ORDER through the shared abstract op (an object re-enters
+        // ToNumber each argument in order through the shared abstract op (an object re-enters
         // valueOf/toString); a throwing coercion stages on the host and propagates after return.
         const x = coerce_number(host, a);
         coerced[i] = x;
@@ -233,10 +224,9 @@ fn math_hypot(ctx: *anyopaque, _: Value, args: []const Value) Value {
 }
 
 // Math.min()/max() are variadic; with no argument they are +/-Infinity, and any NaN argument
-// makes the result NaN. Per spec EVERY argument is ToNumber-coerced FIRST (in order, so a user
-// valueOf runs even after a NaN is seen), then the extremum is folded - a coercion abruptly
-// completing is out of subset (a callback throw is swallowed at the re-entry boundary). The
-// signed zero is honored: min treats -0 as below +0, max treats +0 as above -0.
+// makes the result NaN. Per spec every argument is ToNumber-coerced first (in order, so a user
+// valueOf runs even after a NaN is seen), then the extremum is folded. The signed zero is
+// honored: min treats -0 as below +0, max treats +0 as above -0.
 fn math_min(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -372,7 +362,7 @@ pub fn build_math(heap: *gc.Heap) gc.Error!*Object {
     return math;
 }
 
-/// Registers the `Math` namespace as a global - a native namespace object, like console:
+/// Registers the `Math` namespace as a global, a native namespace object like console:
 /// opt-in, so a host pays for it only when it asks (a bare engine builds no globals).
 pub fn register_math(globals: *Globals, heap: *gc.Heap) !void {
     const math = try build_math(heap);
@@ -440,9 +430,9 @@ test "Math native metadata matches both backends" {
 test "Math: the extended numeric battery matches the stack oracle on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // expect_fn_num drives the register backend AND the stack oracle and asserts byte-identical
-    // completions; NaN is compared by predicate. Each case has an EXACT rational result so the
-    // assertion is precision-independent.
+    // expect_fn_num drives the register backend and the stack oracle and asserts identical
+    // completions; NaN is compared by predicate. Each case has an exact result so the assertion
+    // is precision-independent.
     const Case = struct { src: []const u8, want: f64 };
     const cases = [_]Case{
         .{ .src = "Math.sin(0)", .want = 0 },

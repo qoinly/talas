@@ -3,9 +3,9 @@
 //! result resolves them without a per-instance shape. A generator is its own
 //! iterable (its [Symbol.iterator] returns the receiver).
 //!
-//! return() and throw() complete the generator WITHOUT running its pending
+//! return() and throw() complete the generator without running its pending
 //! finally blocks (the frame is discarded, its refs freed by the coroutine's
-//! GC drop) - a documented divergence from the spec.
+//! GC drop), a known divergence from the spec.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -152,9 +152,8 @@ test "generators: next drives the coroutine and the protocol on both backends" {
 test "generators: an unbounded generator is fuel-bounded, never a hang" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // The determinism gate: each resume spends shared fuel, so an infinite
-    // yield loop driven forever exhausts the budget as a clean error. A small
-    // budget fires the same REAL bound in milliseconds.
+    // Each resume spends shared fuel, so an infinite yield loop exhausts the
+    // budget as a clean error. A small budget hits the real bound in milliseconds.
     var eng = try engine_mod.Engine.init(ta);
     defer eng.deinit();
     eng.budget = 200_000;

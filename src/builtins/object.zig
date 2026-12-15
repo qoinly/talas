@@ -1,5 +1,5 @@
 //! The intrinsic `Object.prototype` (hasOwnProperty/toString) and the `Object` constructor
-//! global (the static reflection methods). The constructor's `.prototype` IS the intrinsic
+//! global (the static reflection methods). The constructor's `.prototype` is the intrinsic
 //! prototype, with a `prototype.constructor === Object` back-link (a reference cycle the
 //! cycle collector reclaims at teardown). Both opt-in.
 
@@ -17,14 +17,13 @@ const Object = value.Object;
 const Host = host_iface.Host;
 const Globals = host_iface.Globals;
 
-// ---- intrinsic Object.prototype (opt-in, like console/Math) ----
-// Each method borrows `this` (the VM owns and drops the receiver). A method that keeps
+// Each Object.prototype method borrows `this` (the VM owns and drops the receiver). A method that keeps
 // or returns a reference dups/transfers it; a fresh result is a new owned reference.
 
-// ToObject for the READ paths of the reflection methods: the property-bearing Object behind a
+// ToObject for the read paths of the reflection methods: the property-bearing Object behind a
 // value. A plain object is itself; a function (closure) exposes its lazily-built own-property
-// object when one exists (null before its first own write); any other kind - a primitive box, an
-// array's index storage - has no readable named-property Object here.
+// object when one exists (null before its first own write); any other kind (a primitive box, an
+// array's index storage) has no readable named-property Object here.
 fn reflect_object(v: Value) ?*Object {
     return switch (v.kind()) {
         .object => v.as(Object),
@@ -64,8 +63,8 @@ fn array_has_own_key(host: *Host, arr: *const value.Array, key: CoercedKey) bool
 const CoercedKey = union(enum) { name: []const u8, id: u32 };
 
 /// ToPropertyKey. `mint` on define paths (a fresh symbol key is created);
-/// lookup-only paths pass false and read null for a never-keyed symbol - the
-/// property of nothing, so the caller returns its miss default.
+/// lookup-only paths pass false and read null for a never-keyed symbol (the
+/// property of nothing), so the caller returns its miss default.
 fn to_property_key(host: *Host, key: Value, mint: bool) !?CoercedKey {
     if (key.is(.symbol)) return try symbol_coerced_key(host, key.as(value.Symbol), mint);
     if (value.is_primitive(key)) return .{ .name = try value.to_string(host.arena, key) };
@@ -141,8 +140,7 @@ fn native_virtual_key(host: *Host, fn_ptr: value.NativeFn, key: CoercedKey) bool
 // from the value's kind: undefined/null have dedicated tags, an array is "Array", a callable
 // (closure/native, or a callable host object carrying a reserved call handler) is "Function",
 // and a boxed primitive reports its wrapper tag ("Number"/"Boolean"/"String"). A
-// Symbol.toStringTag override is NOT honored - property keys are string atoms, so an object
-// cannot carry the well-known symbol key, and the default tag stands.
+// Symbol.toStringTag override is not honored; the builtin tag stands.
 fn object_tag(host: *Host, this: Value) []const u8 {
     return switch (this.kind()) {
         .undef => "[object Undefined]",
@@ -190,7 +188,7 @@ fn object_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
 fn object_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     // The spec body is `this.toString()`: a null/undefined receiver reads `toString` off
-    // undefined - a TypeError (reachable via toLocaleString.call(undefined)).
+    // undefined, a TypeError (reachable via toLocaleString.call(undefined)).
     if (this.is(.undef) or this.is(.nul)) {
         host.throw_error(
             .type_error,
@@ -203,8 +201,8 @@ fn object_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value
 }
 
 /// Object.prototype.valueOf(): ToObject(this). An object/array receiver passes through (a new
-/// owned ref); a primitive would box to its wrapper, which this subset cannot build, so a fresh
-/// empty object stands in.
+/// owned ref); a primitive would box to its wrapper, which is not built here, so a fresh empty
+/// object stands in.
 fn object_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     // ToObject(this): null/undefined throw (reachable via valueOf.call(undefined)).
@@ -225,7 +223,7 @@ fn object_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
 /// like property lookup and `instanceof`. A primitive `v` is false (no boxing here).
 fn object_is_prototype_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    // Spec order: a non-object argument V short-circuits to false BEFORE ToObject(this), so
+    // Spec order: a non-object argument V short-circuits to false before ToObject(this), so
     // isPrototypeOf.call(null, primitive) is false (not a throw); only an object V reaches the
     // ToObject(this) step, where a null/undefined receiver is the TypeError.
     const v = common.arg_at(args, 0);
@@ -238,7 +236,7 @@ fn object_is_prototype_of(ctx: *anyopaque, this: Value, args: []const Value) Val
     return Value.from_bool(value.instance_of(host.heap, v, this.as(Object)));
 }
 
-/// Object.prototype.propertyIsEnumerable(key): is `key` an OWN enumerable property of `this`?
+/// Object.prototype.propertyIsEnumerable(key): is `key` an own enumerable property of `this`?
 /// Reads the key's real enumerable bit (a non-enumerable own key, or an absent key, is false).
 /// The key is coerced to a string then looked up (not interned), so an adversarial computed key
 /// never grows the atom table. A non-object receiver is false.
@@ -468,22 +466,20 @@ pub fn build_object_proto(heap: *gc.Heap) gc.Error!*Object {
     return p;
 }
 
-// ---- the Object constructor global (Object.keys/values/entries/assign/...) ----
+// The Object constructor global (Object.keys/values/entries/assign/...).
 //
-// PROPERTY ATTRIBUTES ARE MODELLED as data-property bits (value.attr_writable/enumerable/
-// configurable) riding each shape transition. A plain assignment or object-literal key is
+// Property attributes are bits (value.attr_writable/enumerable/configurable, plus attr_accessor
+// for a get/set pair) riding each shape transition. A plain assignment or object-literal key is
 // writable + enumerable + configurable; Object.defineProperty sets explicit flags (an omitted
 // attribute defaults to false). The VM set_prop honors writable (a non-writable data key is a
 // sloppy no-op), delete honors configurable (a non-configurable key cannot be removed), and the
 // enumerators split: keys/values/entries/JSON expose enumerable own keys only, while
-// getOwnPropertyNames/getOwnPropertyDescriptors report every own key. ACCESSOR (get/set)
-// descriptors are NOT modelled: a slot holds a data value, not a {get, set} pair, so
-// defineProperty with a getter/setter is out of subset (data descriptors only).
+// getOwnPropertyNames/getOwnPropertyDescriptors report every own key.
 //
-// EXTENSIBILITY is modelled too: each Object carries a plain `extensible` bool (default true),
-// and each VM's set_prop add path rejects a NEW key on a non-extensible object. Object.freeze
-// clears writable + configurable on every own key and marks the object non-extensible;
-// Object.seal clears configurable and marks it non-extensible; isFrozen/isSealed test those.
+// Each Object also carries an `extensible` bool (default true), and each VM's set_prop add path
+// rejects a new key on a non-extensible object. Object.freeze clears writable + configurable on
+// every own key and marks the object non-extensible; Object.seal clears configurable and marks it
+// non-extensible; isFrozen/isSealed test those.
 
 /// A fresh empty array (ref 1, owned by the caller), or undefined on OOM.
 fn object_empty_array(heap: *gc.Heap) Value {
@@ -645,7 +641,7 @@ fn native_append_name(
 }
 
 // Drop the first `built` elements of a partly-filled items slice and free it, returning
-// undefined - the OOM unwind for the key/entry builders.
+// undefined: the OOM unwind for the key/entry builders.
 fn object_unwind(heap: *gc.Heap, items: []Value, built: u32) Value {
     var i: u32 = 0;
     while (i < built) : (i += 1) gc.drop(heap, items[i]);
@@ -653,7 +649,7 @@ fn object_unwind(heap: *gc.Heap, items: []Value, built: u32) Value {
     return Value.undef;
 }
 
-// The own enumerable INDEX count of an "indexed primitive" receiver: an array's element count,
+// The own enumerable index count of an "indexed primitive" receiver: an array's element count,
 // or a string's byte length (ToObject of a primitive string exposes one index per char). Null
 // for any other value, which takes the plain-object shape path (or yields nothing). The
 // Object.keys/values/entries family shares this so an array, a string, and an object enumerate
@@ -687,9 +683,9 @@ fn object_indexed_value(host: *Host, v: Value, i: usize) ?Value {
     }
 }
 
-// If `name` is a canonical array index - a decimal string with no leading zeros for an integer
-// in [0, 2^32-1) - its numeric value, else null. The ordering predicate for OwnPropertyKeys
-// (an "array index" sorts ahead of a plain string key). Pure.
+// If `name` is a canonical array index (a decimal string with no leading zeros for an integer
+// in [0, 2^32-1)), its numeric value, else null. The ordering predicate for OwnPropertyKeys
+// (an "array index" sorts ahead of a plain string key).
 fn canonical_index(name: []const u8) ?u32 {
     if (name.len == 0 or name.len > 10) return null; // "4294967294" is the 10-digit max
     if (name[0] == '0') return if (name.len == 1) 0 else null; // "0" only; "01"/"0x" are not
@@ -705,7 +701,7 @@ fn canonical_index(name: []const u8) ?u32 {
 // Reorder `atoms` (filled by own_atoms in insertion order) in place into spec OwnPropertyKeys
 // order: canonical array-index keys first in ascending numeric order, then the remaining string
 // keys in insertion order. Best-effort: if the scratch allocation fails the insertion order
-// stands (a benign divergence, never a leak). `n == atoms.len`.
+// stands (a divergence, never a leak).
 fn object_order_keys(host: *Host, atoms: []u32) void {
     const n = atoms.len;
     assert(n <= limits.property_count_max);
@@ -748,10 +744,7 @@ fn object_order_keys(host: *Host, atoms: []u32) void {
     while (j < n_rest) : (j += 1) atoms[n_idx + j] = rest[j];
 }
 
-// Own string keys of `arg` as an array of fresh heap strings in spec OwnPropertyKeys order. When
-// `enumerable_only`, non-enumerable keys are dropped (Object.keys); otherwise every own key is
-// reported (Object.getOwnPropertyNames). A non-object yields an empty array.
-// Drop reserved internal keys (NUL-prefixed sentinels - a callable object's call/construct handler,
+// Drop reserved internal keys (NUL-prefixed sentinels: a callable object's call/construct handler,
 // a boxed primitive's backing data slot) from a collected atom array in place, returning the
 // surviving count. These keys are engine internals, never valid JS property names, so the
 // reflection statics (keys/values/entries/getOwnPropertyNames/getOwnPropertyDescriptors) must not
@@ -784,6 +777,9 @@ pub fn enumerable_own_keys(host: *Host, gpa: std.mem.Allocator, obj: *const Obje
     };
 }
 
+// Own string keys of `arg` as an array of fresh heap strings in spec OwnPropertyKeys order. When
+// `enumerable_only`, non-enumerable keys are dropped (Object.keys); otherwise every own key is
+// reported (Object.getOwnPropertyNames). A non-object yields an empty array.
 fn object_own_keys(host: *Host, arg: Value, enumerable_only: bool) Value {
     const obj = reflect_object_v(host, arg) orelse return object_empty_array(host.heap);
     const n = obj.shape.prop_count;
@@ -811,8 +807,8 @@ fn object_own_keys(host: *Host, arg: Value, enumerable_only: bool) Value {
 
 // Object.keys / Object.getOwnPropertyNames over any receiver. A plain object enumerates its own
 // string keys in spec order. An array or string (ToObject of a primitive) enumerates "0".."n-1"
-// in order, plus a trailing "length" when `with_length` - getOwnPropertyNames reports the
-// non-enumerable length, keys does not. Any other value yields an empty array.
+// in order, plus a trailing "length" when `with_length` (getOwnPropertyNames reports the
+// non-enumerable length, keys does not). Any other value yields an empty array.
 fn object_string_keys(host: *Host, arg: Value, with_length: bool) Value {
     // getOwnPropertyNames (with_length) reports every own key; keys reports enumerable only. A
     // plain object or a function (its own-property object) takes the named-key path.
@@ -1010,9 +1006,8 @@ fn object_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
 /// Object.getPrototypeOf(o): the [[Prototype]] of ToObject(o). A plain object's shape carries no
 /// proto (it inherits the intrinsic Object.prototype via the kind table), so a null shape.proto
 /// reports that intrinsic. An array, a function, or a boxed primitive (string/number/boolean/
-/// symbol) reports its kind's intrinsic prototype - the ToObject wrapper's [[Prototype]]. Only
-/// undefined and null (which the spec rejects with a TypeError this native cannot raise) yield
-/// null.
+/// symbol) reports its kind's intrinsic prototype, the ToObject wrapper's [[Prototype]].
+/// undefined and null are the spec's TypeError.
 fn object_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -1028,8 +1023,8 @@ fn object_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
             assert(obj.slots.len >= obj.shape.prop_count);
             if (obj.shape.proto) |p| break :blk p;
             // No explicit [[Prototype]] link. The intrinsic Object.prototype is itself the top of
-            // every chain (its [[Prototype]] is null); a callable host object - a constructor like
-            // Object/Array/Date, or a bound function - inherits Function.prototype; any other plain
+            // every chain (its [[Prototype]] is null); a callable host object (a constructor like
+            // Object/Array/Date, or a bound function) inherits Function.prototype; any other plain
             // object inherits the intrinsic Object.prototype.
             if (obj == kp[@intFromEnum(value.Kind.object)]) break :blk null;
             if (value.object_call_handler(obj, &host.heap.atoms) != null)
@@ -1051,7 +1046,7 @@ fn object_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.nul;
 }
 
-// Return args[0] with an owned ref (the VM borrows the args), or undefined when absent -
+// Return args[0] with an owned ref (the VM borrows the args), or undefined when absent:
 // the "return the receiver unchanged" tail shared by the mutators.
 fn object_return_self(args: []const Value) Value {
     assert(args.len <= limits.call_args_max);
@@ -1061,7 +1056,7 @@ fn object_return_self(args: []const Value) Value {
 }
 
 // Does `target` lie on `start`'s prototype chain (start included)? The cycle guard for
-// setPrototypeOf - re-rooting `obj` onto a `start` whose chain already passes through `obj` would
+// setPrototypeOf: re-rooting `obj` onto a `start` whose chain already passes through `obj` would
 // form a loop, which the spec [[SetPrototypeOf]] rejects. Walks the same intrinsic fall-through as
 // a property lookup, bounded by proto_chain_max.
 fn proto_chain_contains(heap: *gc.Heap, start: *Object, target: *Object) bool {
@@ -1083,7 +1078,7 @@ fn proto_chain_contains(heap: *gc.Heap, start: *Object, target: *Object) bool {
 
 /// Object.setPrototypeOf(o, p): p must be an object or null. Re-roots o's shape chain onto p.
 /// A non-extensible o whose [[Prototype]] would actually change is a TypeError, as is a change
-/// that would make o's chain cyclic; setting the SAME prototype is always allowed.
+/// that would make o's chain cyclic; setting the same prototype is always allowed.
 fn object_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const o = common.arg_at(args, 0);
@@ -1093,7 +1088,7 @@ fn object_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     }
     // The prototype must be an object or null (checked before the O-is-object early return, per
-    // spec order); any other value - including an absent argument (undefined) - is a TypeError.
+    // spec order); any other value, including an absent argument (undefined), is a TypeError.
     const p = common.arg_at(args, 1);
     const new_proto: ?*Object = if (p.is(.object))
         p.as(Object)
@@ -1184,7 +1179,7 @@ fn object_copy_into(host: *Host, target: *Object, src: *const Object) gc.Error!v
         const slot = src.shape.find_slot(a).?;
         const v = src.slots[slot];
         // Object.assign performs Set(target, key, value, Throw=true): writing a non-writable
-        // existing data key, or adding a NEW key to a non-extensible target, fails and the whole
+        // existing data key, or adding a new key to a non-extensible target, fails and the whole
         // assign throws a TypeError. (error.OutOfMemory is the stop signal here; the staged
         // TypeError in the host channel is the value the VM actually re-raises.)
         if (target.shape.find_slot_flags(a)) |sf| {
@@ -1248,7 +1243,7 @@ fn object_assign(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return object_return_self(args);
     }
     // ToObject(target): a primitive target boxes into its wrapper; assign copies into the box and
-    // returns IT (a fresh owned object), not the original primitive.
+    // returns it (a fresh owned object), not the original primitive.
     if (!t.is(.object)) {
         const box = box_primitive(host, ctx, t);
         if (!box.is(.object)) return box; // a fresh plain object (undefined/null wrapper) or OOM
@@ -1286,7 +1281,7 @@ fn assign_sources(host: *Host, target: *Object, args: []const Value) gc.Error!vo
             const keys = abstract_ops.native_enum_keys(host, src.as_native());
             for (keys.props[0..keys.count]) |prop| {
                 const own = host.heap.native_override(src.as_native(), prop).?;
-                // Intern BEFORE the dup, so no fallible step sits between the
+                // Intern before the dup, so no fallible step sits between the
                 // dup and the ownership transfer.
                 const atom_id = try prop_atom(host, prop);
                 gc.dup(own.value);
@@ -1416,8 +1411,8 @@ fn object_create(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(obj);
 }
 
-// Is `v` a primitive (the values ToObject rejects with a TypeError)? Everything else - a plain
-// object, an array, a function (closure/native), a promise, or another exotic heap object - is an
+// Is `v` a primitive (the values ToObject rejects with a TypeError)? Everything else (a plain
+// object, an array, a function (closure/native), a promise, or another exotic heap object) is an
 // object for the reflection statics, even though only a plain `.object` carries definable slots.
 fn is_primitive(v: Value) bool {
     return switch (v.kind()) {
@@ -1494,10 +1489,9 @@ fn array_define_property(
     return common.validate_and_apply_descriptor(host.heap, props, atom, dd);
 }
 
-/// Object.defineProperty(o, key, desc): define `key` as a data property from `desc` (its value
-/// plus the writable/enumerable/configurable bits). For a NEW key an unspecified attribute is
-/// false; a REDEFINE keeps each unspecified attribute (and value) as it was. Accessor (get/set)
-/// descriptors are out of subset.
+/// Object.defineProperty(o, key, desc): define `key` from `desc` (a value or get/set plus the
+/// writable/enumerable/configurable bits). For a new key an unspecified attribute is false; a
+/// redefine keeps each unspecified attribute (and value) as it was.
 fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -1559,7 +1553,7 @@ fn object_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value 
     return object_return_self(args);
 }
 
-// Object.defineProperty on a NATIVE function: a live override redefines under
+// Object.defineProperty on a native function: a live override redefines under
 // its own flags; a tombstoned or never-registered virtual defines fresh; a
 // still-virtual name/length only accepts a descriptor compatible with the
 // default virtual shape (then restores it). Reports success; the caller
@@ -1590,8 +1584,8 @@ fn define_on_native(
 // specifies a `get` or `set` may not also specify `value` or `writable` (the spec's "cannot both
 // specify accessors and a value or writable attribute" TypeError), and each `get`/`set` must be
 // callable or undefined. Stages the TypeError and returns false on a violation; true when the
-// descriptor is well-formed (a pure data descriptor always passes). Mirror this in any other
-// defineProperty surface so the two agree.
+// descriptor is well-formed (a pure data descriptor always passes). Every defineProperty
+// surface must use the same check so they agree.
 fn validate_descriptor(host: *Host, dd: common.DataDescriptor) bool {
     return common.validate_property_descriptor(host, dd);
 }
@@ -1657,7 +1651,7 @@ fn native_define_override(
     return true;
 }
 
-// A fresh property descriptor for the slot value `v` with attribute bits `flags`. An ACCESSOR key
+// A fresh property descriptor for the slot value `v` with attribute bits `flags`. An accessor key
 // (attr_accessor: `v` is the Accessor cell) yields {get, set, enumerable, configurable}; a data key
 // yields {value, writable, enumerable, configurable}. Returns ref 1; errdefer unwinds on any
 // allocation failure (this helper returns an error union, unlike the Value-returning native).
@@ -1837,12 +1831,10 @@ fn object_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Val
         host.throw_error(.type_error, "Object.getOwnPropertyDescriptor called on null");
         return Value.undef;
     }
-    // An `undefined` receiver is the spec ToObject TypeError, but it is ALSO how this subset
-    // spells top-level `this` (no global object exists, so `this` is undefined). Reporting "no
-    // such own property" (undefined) rather than throwing keeps
-    // Object.getOwnPropertyDescriptor(this, k) working at top level; once a global object lands,
-    // this should rejoin the null branch and throw. A primitive likewise boxes to a wrapper with
-    // no readable own DATA property here (string index slots are unmodelled): undefined.
+    // An `undefined` receiver is the spec ToObject TypeError, but it is also how top-level `this`
+    // reads here (there is no global object). Reporting "no such own property" (undefined)
+    // rather than throwing keeps Object.getOwnPropertyDescriptor(this, k) working at top level.
+    // A number/boolean primitive likewise has no readable own data property: undefined.
     // ToPropertyKey: coerce a non-string key (object via toString...) to its string form.
     const ck = (to_property_key(host, common.arg_at(args, 1), false) catch
         return Value.undef) orelse return Value.undef;
@@ -1921,7 +1913,7 @@ fn object_get_own_descriptors(ctx: *anyopaque, _: Value, args: []const Value) Va
     return Value.ref(out);
 }
 
-/// Object.hasOwn(o, key): true iff `o` has `key` as an OWN property (the static form of
+/// Object.hasOwn(o, key): true iff `o` has `key` as an own property (the static form of
 /// Object.prototype.hasOwnProperty). A non-object receiver or non-string key is false; the key
 /// is looked up (not interned), since a never-seen key is a property of no object and an
 /// adversarial computed key must not grow the atom table.
@@ -1945,7 +1937,7 @@ fn object_has_own_static(ctx: *anyopaque, _: Value, args: []const Value) Value {
 }
 
 /// Object.preventExtensions(o): mark `o` non-extensible so its set_prop add path rejects every
-/// NEW key (existing keys still update), then return o. A non-object passes through unchanged.
+/// new key (existing keys still update), then return o. A non-object passes through unchanged.
 fn object_prevent_extensions(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len >= 1 and args[0].is(.object)) args[0].as(Object).extensible = false;
@@ -2027,10 +2019,8 @@ fn object_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.from_bool(a.as(Object).extensible);
 }
 
-/// Object.getOwnPropertySymbols(o): the own symbol-keyed property names of `o`. Property keys
-/// are string atoms in this subset, so NO object ever carries a symbol key, and the answer is
-/// always a fresh empty array (spec-correct here, not backed by stored symbol keys). A non-object
-/// yields an empty array too (the spec ToObject of a primitive likewise has no symbol keys).
+/// Object.getOwnPropertySymbols(o): the own symbol-keyed property names of `o`. This always
+/// answers a fresh empty array; symbol-keyed own properties are not reported.
 fn object_get_own_symbols(ctx: *anyopaque, _: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     return object_empty_array(host.heap);
@@ -2110,7 +2100,7 @@ fn object_seal(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return object_return_self(args);
 }
 
-/// Object.freeze(o): SetIntegrityLevel(frozen) clears every own key's writable AND configurable
+/// Object.freeze(o): SetIntegrityLevel(frozen) clears every own key's writable and configurable
 /// bit and marks `o` non-extensible, then returns o. A non-object passes through unchanged.
 fn object_freeze(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
@@ -2153,7 +2143,7 @@ fn all_keys_locked(o: *const Object, also_non_writable: bool) bool {
     return true;
 }
 
-/// Object.isSealed(o): TestIntegrityLevel(sealed). A non-object is sealed (true) - a primitive
+/// Object.isSealed(o): TestIntegrityLevel(sealed). A non-object is sealed (true): a primitive
 /// has no own properties to reconfigure. An object is sealed iff it is non-extensible and every
 /// own key is non-configurable (an empty non-extensible object is vacuously sealed).
 fn object_is_sealed(ctx: *anyopaque, _: Value, args: []const Value) Value {
@@ -2167,7 +2157,7 @@ fn object_is_sealed(ctx: *anyopaque, _: Value, args: []const Value) Value {
 }
 
 /// Object.isFrozen(o): TestIntegrityLevel(frozen). A non-object is frozen (true). An object is
-/// frozen iff it is non-extensible and every own key is non-configurable AND non-writable (an
+/// frozen iff it is non-extensible and every own key is non-configurable and non-writable (an
 /// empty non-extensible object is vacuously frozen).
 fn object_is_frozen(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
@@ -2179,7 +2169,7 @@ fn object_is_frozen(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.from_bool(!o.extensible and all_keys_locked(o, true));
 }
 
-// SameValue(a, b): like `===`, except NaN equals NaN and +0 does NOT equal -0. Pure.
+// SameValue(a, b): like `===`, except NaN equals NaN and +0 does not equal -0. Pure.
 fn same_value(a: Value, b: Value) bool {
     return abstract_ops.same_value(a, b); // sec.7.2.10, the shared definition
 }
@@ -2291,8 +2281,8 @@ fn object_from_entries(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(obj);
 }
 
-/// Object.defineProperties(o, descs): apply each own property of `descs` to `o` as a data
-/// descriptor (only the `value` is honored - attributes are not modelled), then return o.
+/// Object.defineProperties(o, descs): apply each own enumerable property of `descs` to `o` as a
+/// property descriptor, then return o.
 fn object_define_properties(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const o = common.arg_at(args, 0);
@@ -2332,10 +2322,10 @@ fn box_ctor_name(k: value.Kind) ?[]const u8 {
     };
 }
 
-// ToObject(v) for a value that is NOT already object-like: box a boolean/number/string primitive
+// ToObject(v) for a value that is not already object-like: box a boolean/number/string primitive
 // into its wrapper by invoking the registered Boolean/Number/String [[Construct]] handler (so the
 // box has the right brand, prototype, and valueOf), else (undefined/null, or an unregistered
-// wrapper) a fresh plain object. The returned value is OWNED (ref 1), or undefined on OOM. `ctx` is
+// wrapper) a fresh plain object. The returned value is owned (ref 1), or undefined on OOM. `ctx` is
 // the *Host pointer the wrapper constructor expects.
 fn box_primitive(host: *Host, ctx: *anyopaque, v: Value) Value {
     if (box_ctor_name(v.kind())) |name| {
@@ -2411,7 +2401,7 @@ fn register_object_static_meta(heap: *gc.Heap) gc.Error!void {
 }
 
 /// Builds the `Object` constructor object on the GC heap: the static reflection methods as
-/// natives, plus a `prototype` property that IS the intrinsic Object.prototype (`proto`) and
+/// natives, plus a `prototype` property that is the intrinsic Object.prototype (`proto`) and
 /// the matching `prototype.constructor === Object` back-link. That back-link forms an
 /// Object <-> prototype reference cycle the cycle collector reclaims at teardown.
 pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
@@ -2467,7 +2457,7 @@ pub fn build_object(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
         gc.drop(heap, Value.ref(proto)); // the orphaned dup; obj's errdefer drops obj
         return e;
     };
-    // The `prototype.constructor` back-link is writable + configurable but NON-enumerable.
+    // The `prototype.constructor` back-link is writable + configurable but non-enumerable.
     const ctor_key = try heap.atoms.intern(heap.gpa, "constructor");
     gc.dup(Value.ref(obj)); // the back-link's `constructor` slot owns a ref on Object
     value.define(
@@ -2491,7 +2481,7 @@ pub fn register_object_proto(heap: *gc.Heap) !void {
 }
 
 /// Registers the `Object` constructor global (keys/values/entries/assign/create/...). Its
-/// `.prototype` IS the intrinsic Object.prototype, so register_object_proto must have run
+/// `.prototype` is the intrinsic Object.prototype, so register_object_proto must have run
 /// first; this builds it if a host omitted it, keeping Object.prototype and `o`'s inherited
 /// prototype one identity.
 pub fn register_object(globals: *Globals, heap: *gc.Heap) !void {
@@ -2503,10 +2493,9 @@ pub fn register_object(globals: *Globals, heap: *gc.Heap) !void {
 }
 
 test "build_object frees every partial allocation and leaks nothing under OOM" {
-    // Sweep an injected allocation failure across the whole build. Each partial build must
-    // unwind to no live user object, and on success the Object <-> prototype.constructor
-    // cycle (rooted only through kind_proto) must be reclaimed by heap.deinit's collection -
-    // every case is the leak oracle (heap.deinit asserts live_count == 0).
+    // Fail each allocation in turn. A partial build must unwind to no live user object; on
+    // success the Object <-> prototype.constructor cycle, rooted only through kind_proto, must
+    // be reclaimed by heap.deinit's collection (which asserts live_count == 0).
     var fail_index: usize = 0;
     while (fail_index < 200) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(
@@ -2564,7 +2553,7 @@ test "engine: the Object constructor global - reflection, prototype, and cycle t
     // create sets the prototype; getPrototypeOf reads it back by identity.
     try engine.run("var p = {tag: 7}; Object.getPrototypeOf(Object.create(p)) === p;");
     try std.testing.expect(engine.completion().as_bool());
-    // a created object inherits through its prototype but reports only OWN keys.
+    // a created object inherits through its prototype but reports only own keys.
     try engine.run("var pp = {inh: 1}; var ch = Object.create(pp); ch.own = 2; ch.inh;");
     try std.testing.expectEqual(@as(f64, 1), engine.completion().as_number());
     try engine.run("JSON.stringify(Object.keys(ch));");
@@ -2599,9 +2588,7 @@ test "engine: Object prototype methods, key ordering, symbols, and integrity" {
             return e.completion().as(value.String).bytes;
         }
     };
-    // toString/toLocaleString report the builtin tag for the receiver (a plain object here;
-    // the non-object tags need Function.prototype.call on a native, which this subset's native
-    // values do not yet inherit, so they are exercised by the unit logic only).
+    // toString/toLocaleString report the builtin tag for the receiver (a plain object here).
     try engine.run("({}).toString();");
     try std.testing.expectEqualStrings("[object Object]", S.str(&engine));
     try engine.run("({}).toLocaleString();");
@@ -2618,7 +2605,7 @@ test "engine: Object prototype methods, key ordering, symbols, and integrity" {
     try std.testing.expect(engine.completion().as_bool());
     try engine.run("({a: 1}).propertyIsEnumerable('z');");
     try std.testing.expect(!engine.completion().as_bool());
-    // getOwnPropertySymbols is always empty (property keys are string atoms).
+    // getOwnPropertySymbols is always empty.
     try engine.run("Object.getOwnPropertySymbols({a: 1}).length;");
     try std.testing.expectEqual(@as(f64, 0), engine.completion().as_number());
     // Integrity on the extensibility model: empty + non-extensible reads sealed/frozen.
@@ -2653,8 +2640,6 @@ test "engine: Object prototype methods, key ordering, symbols, and integrity" {
     try engine.run("JSON.stringify(Object.assign({}, 'xy'));");
     try std.testing.expectEqualStrings("{\"0\":\"x\",\"1\":\"y\"}", S.str(&engine));
     // getPrototypeOf reports each kind's intrinsic prototype (the ToObject wrapper proto).
-    // (The String global is a bare coercion native with no reachable `.prototype` here, so the
-    // string case is covered by the unit logic rather than an in-engine identity comparison.)
     try engine.run("Object.getPrototypeOf([]) === Array.prototype;");
     try std.testing.expect(engine.completion().as_bool());
     try engine.run("Object.getPrototypeOf(0) === Number.prototype;");
@@ -2832,8 +2817,8 @@ test "Object statics throw a catchable TypeError where the spec demands one (bot
     const ta = std.testing.allocator;
     // Each snippet must raise a TypeError the VM re-raises as a catchable JS exception (the
     // host.throw_error channel). The wrapper records whether the staged throw is an `instanceof
-    // TypeError`, so the completion is "true" iff the right error reached the catch on BOTH
-    // backends byte-for-byte. A non-throwing native would leave ok false and fail the case.
+    // TypeError`, so the completion is "true" iff the right error reached the catch on both
+    // backends. A non-throwing native would leave ok false and fail the case.
     const W = struct {
         fn wrap(comptime body: []const u8) []const u8 {
             return "var ok=false;try{" ++ body ++
@@ -2863,12 +2848,12 @@ test "Object statics throw a catchable TypeError where the spec demands one (bot
     };
     for (throwers) |src| try engine_mod.expect_str_method(ta, src, "true");
 
-    // Cases that must NOT throw: a redefine that changes nothing, key coercion to a string, and a
+    // Cases that must not throw: a redefine that changes nothing, key coercion to a string, and a
     // primitive receiver that ToObject merely coerces (keys/values of a number -> empty).
     const ok_cases = [_][2][]const u8{
         .{ "var o={};Object.defineProperty(o,'x',{value:1});" ++
             "Object.defineProperty(o,'x',{value:1});String(o.x)", "1" },
-        // a NUMBER key coerces to its string form for the lookup ("1" own property).
+        // a number key coerces to its string form for the lookup ("1" own property).
         .{ "String(Object.getOwnPropertyDescriptor({\"1\":7},1).value)", "7" },
         .{ "String(Object.keys(42).length)", "0" }, // a primitive coerces, does not throw
         .{ "var o={a:1};String(Object.hasOwn(o,'a'))+String(Object.hasOwn(o,'b'))", "truefalse" },

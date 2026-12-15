@@ -1,16 +1,16 @@
 //! The `WeakMap` global: the constructable `new WeakMap([entries])` and WeakMap.prototype (set/get/
-//! has/delete). A WeakMap instance is a plain object whose keys and values live in two PARALLEL
+//! has/delete). A WeakMap instance is a plain object whose keys and values live in two parallel
 //! ordered Arrays under reserved leading-NUL keys the lexer cannot produce, with its prototype set
 //! to WeakMap.prototype. Opt-in, like Map.
 //!
-//! A WeakMap key MUST be able to be held weakly (an object-like value or symbol); any other
-//! primitive key is the defining invariant violation and `set` throws a TypeError.
+//! A WeakMap key must be able to be held weakly (an object-like value or symbol); for any other
+//! primitive key `set` throws a TypeError.
 //!
-//! The backing is a STRONG reference (the keys array owns each key), so this models the API surface
-//! and the throws, not true weakness: GC-driven key collection needs collector integration and is
-//! deferred. Key identity is reference identity (objects compare by header), and insertion order is
+//! The backing is a strong reference (the keys array owns each key), so this models the API surface
+//! and the throws, not true weakness: key collection needs collector integration and is not done.
+//! Key identity is reference identity (objects compare by header), and insertion order is
 //! preserved. `WeakMap(...)` without `new` is rejected (NotCallable) since the constructor carries
-//! no call handler - the same core gap Map/Set/Date have.
+//! no call handler, like Map and Set.
 //!
 const std = @import("std");
 const assert = std.debug.assert;
@@ -350,7 +350,7 @@ pub fn build_weakmap_proto(heap: *gc.Heap) gc.Error!*Object {
 
 /// Builds the `WeakMap` constructor object: the reserved construct handler (so `new WeakMap(...)`
 /// builds an instance), a `prototype` property (WeakMap.prototype), and the
-/// `prototype.constructor === WeakMap` back-link (a cycle the collector reclaims). NOT callable: no
+/// `prototype.constructor === WeakMap` back-link (a cycle the collector reclaims). Not callable: no
 /// call handler, so `WeakMap()` without `new` is rejected (NotCallable), as the spec's TypeError
 /// approximation.
 pub fn build_weakmap(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
@@ -390,10 +390,9 @@ pub fn register_weakmap(globals: *Globals, heap: *gc.Heap) !void {
 }
 
 test "build_weakmap frees every partial allocation and leaks nothing under OOM" {
-    // Sweep an injected allocation failure across the whole build. Each partial build must unwind
-    // to no live user object, and on success the WeakMap <-> prototype.constructor cycle (rooted
-    // only through the dropped builder refs) must be reclaimed by heap.deinit's collection - every
-    // case is the leak oracle (heap.deinit asserts live_count == 0).
+    // Fail each allocation in turn. A partial build must unwind to no live user object; on
+    // success the WeakMap <-> prototype.constructor cycle, rooted only through the dropped builder
+    // refs, must be reclaimed by heap.deinit's collection (which asserts live_count == 0).
     var fail_index: usize = 0;
     while (fail_index < 80) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(

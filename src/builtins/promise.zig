@@ -1,26 +1,24 @@
 //! The `Promise` global: the JS-facing surface over the engine's existing Promise machinery
-//! (value.Promise + the job.zig microtask queue + reactions). This file builds NO new settlement
-//! logic - it exposes the already-present primitives as a constructor, a prototype, and the
+//! (value.Promise + the job.zig microtask queue + reactions). This file adds no settlement
+//! logic of its own; it exposes those primitives as a constructor, a prototype, and the
 //! static combinators a script reaches.
 //!
 //! `new Promise(executor)` calls executor(resolve, reject) synchronously: resolve/reject are
-//! CALLABLE host objects (an object carrying a reserved native call handler, like the Symbol
+//! callable host objects (an object carrying a reserved native call handler, like the Symbol
 //! global) that each box the target promise in a reserved slot and settle it through job.resolve
 //! / job.reject. A throw escaping the executor rejects the promise instead of propagating at the
-//! `new` site (a native throw's value is recovered from the host channel; a swallowed closure
-//! throw rejects with undefined - the one value divergence, documented at the call site).
+//! `new` site.
 //!
 //! `Promise.prototype.then/catch/finally` register reactions (job.then) and return the chained
 //! result promise; the kind prototype is wired into heap.kind_proto[.promise] so `p.then(...)`
 //! resolves the method off a bare promise value (the get_prop `.promise` arm) and `p instanceof
 //! Promise` walks from it. `Promise.resolve/reject` mint a settled promise (a promise argument to
-//! resolve passes through). `all/allSettled/race/any` accept an ARRAY argument (generic iterables
+//! resolve passes through). `all/allSettled/race/any` accept an array argument (generic iterables
 //! are out of subset), Promise.resolve each element, and drive a shared combinator state.
 //!
-//! LIMITATIONS (engine-wide, not promise-specific): `typeof Promise` is "object" not "function"
-//! (a callable host object reports object); Symbol.species / Symbol.toStringTag are unreachable
-//! (property keys are string atoms, so a symbol cannot key a property). Both are noted for the
-//! core owner; neither is fixable from this file.
+//! Engine-wide limits that show here: `typeof Promise` is "object" not "function" (a callable
+//! host object reports object), and Symbol.species / Symbol.toStringTag are unreachable
+//! (property keys are string atoms, so a symbol cannot key a property).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -54,8 +52,8 @@ const done_key = "\x00done";
 const data_attrs: u8 = value.attr_configurable;
 
 // The receiver promise of a Prototype method, or a staged TypeError. `Promise.prototype.then`
-// (and catch/finally) require an actual promise `this`; a foreign receiver is a TypeError, raised
-// natively. The caller threads the null through `orelse return Value.undef`.
+// (and catch/finally) require an actual promise `this`; a foreign receiver is a TypeError. The
+// caller threads the null through `orelse return Value.undef`.
 fn this_promise_or_throw(host: *Host, this: Value) ?*Promise {
     if (this.is(.promise)) return this.as(Promise);
     host.throw_error(.type_error, "Promise.prototype method called on a non-promise");
@@ -68,8 +66,6 @@ fn this_promise_or_throw(host: *Host, this: Value) ?*Promise {
 fn callable_or_undef(host: *Host, v: Value) Value {
     return if (value.is_callable(v, &host.heap.atoms)) v else Value.undef;
 }
-
-// ---- the resolve / reject functions handed to an executor ----
 
 // resolve(value): resolve the boxed promise with `value` (Host.resolve_promise: a thenable is
 // adopted), a no-op once this pair was used. Returns undefined per spec.
@@ -102,7 +98,7 @@ fn claim_pair(host: *Host, fn_obj: Value) bool {
     return true;
 }
 
-/// A fresh resolve/reject pair for `p` sharing one [[AlreadyResolved]] record, each OWNED by the
+/// A fresh resolve/reject pair for `p` sharing one [[AlreadyResolved]] record, each owned by the
 /// caller (ref 1); `p` keeps its caller ref. The executor's pair and a thenable job's pair.
 pub const Resolvers = struct {
     resolve: *Object,
@@ -134,7 +130,7 @@ fn boxed_promise(host: *Host, this: Value) ?*Promise {
 
 // Build one resolve/reject function: a callable host object whose reserved call handler is
 // `fn_ptr`, whose `length` is 1, and which boxes `p` (a fresh dup) under the reserved slot. The
-// returned object is OWNED by the caller (ref 1). `p` keeps its caller ref on every path.
+// returned object is owned by the caller (ref 1). `p` keeps its caller ref on every path.
 fn make_resolver(heap: *gc.Heap, p: *Promise, fn_ptr: value.NativeFn, rec: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
@@ -156,8 +152,7 @@ fn make_resolver(heap: *gc.Heap, p: *Promise, fn_ptr: value.NativeFn, rec: *Obje
 
 // new Promise(executor): a fresh pending promise; executor(resolve, reject) runs synchronously and
 // may settle it. A non-callable executor is a TypeError. A throw escaping the executor rejects the
-// promise (recovering a native throw's value from the host channel; a closure throw is swallowed
-// by the call_value boundary, so it rejects with undefined) rather than propagating at `new`.
+// promise with the value staged on the host channel rather than propagating at `new`.
 fn promise_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -187,7 +182,7 @@ fn promise_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(p);
 }
 
-/// Call a pair's reject function with `reason` (BORROWED) without re-entering the VM: a throw out
+/// Call a pair's reject function with `reason` (borrowed) without re-entering the VM: a throw out
 /// of an executor or a thenable's `then` rejects unless the pair was already used.
 pub fn reject_through(host: *Host, reject: *Object, reason: Value) void {
     _ = js_reject(host, Value.ref(reject), &.{reason});
@@ -199,8 +194,6 @@ fn take_pending_error(host: *Host) Value {
     if (!host.pending_set) return Value.undef;
     return host.take_error();
 }
-
-// ---- Promise.prototype methods ----
 
 // p.then(onFulfilled, onRejected): register the reactions and return the chained result promise.
 fn promise_then(ctx: *anyopaque, this: Value, args: []const Value) Value {
@@ -221,11 +214,10 @@ fn promise_catch(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return Value.ref(result);
 }
 
-// p.finally(onFinally): a dependent promise that runs onFinally on settle. APPROXIMATION: the
-// subset cannot synthesize the value-threading wrapper closures the spec uses, so this registers
-// onFinally as both reactions (then(onFinally, onFinally)); the result therefore settles with
-// onFinally's outcome rather than passing the original value/reason through. A non-callable
-// onFinally degrades to a pass-through. The shape (a method returning a promise) is exact.
+// p.finally(onFinally): a dependent promise that runs onFinally on settle. An approximation: the
+// spec's value-threading wrapper closures are not synthesized, so this registers onFinally as both
+// reactions (then(onFinally, onFinally)) and the result settles with onFinally's outcome rather
+// than passing the original value/reason through. A non-callable onFinally is a pass-through.
 fn promise_finally(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const p = this_promise_or_throw(host, this) orelse return Value.undef;
@@ -234,8 +226,6 @@ fn promise_finally(ctx: *anyopaque, this: Value, args: []const Value) Value {
         return Value.undef;
     return Value.ref(result);
 }
-
-// ---- Promise statics: resolve / reject ----
 
 // Promise.resolve(x): x unchanged when it is already a promise (the spec's same-constructor
 // pass-through, single-Promise here), else a fresh promise resolved with x (Host.resolve_promise:
@@ -266,9 +256,7 @@ fn promise_reject(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(p);
 }
 
-// ---- Promise combinators (all / allSettled / race / any) ----
-
-// The shared driver: take an ARRAY of inputs, Promise.resolve each element, and register it on a
+// The shared driver of all / allSettled / race / any: take an array of inputs, Promise.resolve each element, and register it on a
 // fresh combinator state that settles `result` per `kind`. A non-array argument is a TypeError
 // (generic iterables are out of subset). Mirrors the engine's combinator natives, plus the
 // per-element Promise.resolve so a plain value (`Promise.all([1, 2])`) is accepted.
@@ -334,7 +322,7 @@ fn combinator(host: *Host, args: []const Value, kind: value.CombinatorKind) Valu
     return Value.ref(result);
 }
 
-// Settle a combinator over an EMPTY input array: all/allSettled fulfill with [], any rejects with
+// Settle a combinator over an empty input array: all/allSettled fulfill with [], any rejects with
 // [] (the spec's AggregateError of reasons is out of subset), race never settles.
 fn settle_empty(host: *Host, result: *Promise, kind: value.CombinatorKind) !void {
     if (kind == .race) return; // race([]) never settles
@@ -365,8 +353,6 @@ fn promise_any(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return combinator(@ptrCast(@alignCast(ctx)), args, .any);
 }
 
-// ---- builders ----
-
 pub fn build_promise_proto(heap: *gc.Heap) gc.Error!*Object {
     const p = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(p));
@@ -381,7 +367,7 @@ pub fn build_promise_proto(heap: *gc.Heap) gc.Error!*Object {
 
 // Builds the `Promise` constructor object: the reserved construct handler (so `new Promise(...)`
 // builds a promise), `length` 1 and `name` "Promise" (built-in arity/name attributes), a
-// `prototype` link to `proto` (non-writable/enumerable/configurable, dup'd - kind_proto owns the
+// `prototype` link to `proto` (non-writable/enumerable/configurable, dup'd; kind_proto owns the
 // other ref), the resolve/reject/all/allSettled/race/any statics, and the
 // `prototype.constructor` back-link. Structurally like the Boolean namespace plus the statics.
 pub fn build_promise(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
@@ -432,20 +418,16 @@ pub fn register_promise(globals: *Globals, heap: *gc.Heap) !void {
     host_iface.set_kind_proto(heap, .promise, proto);
 }
 
-// ----------------------------------------------------------------------------
-// tests
-// ----------------------------------------------------------------------------
-
 const engine_mod = @import("../engine.zig");
 const build_options = @import("build_options");
 
-// Drain `src` and assert the captured console matches `want` line for line. The oracle path
-// (run_script) runs on whichever backend the build selects, so the WHOLE suite under
-// -Dregister_vm=false exercises the stack VM here and the default register build exercises the
-// register VM. The register cross-check (run_register) runs ONLY under a register build: the job
-// drain dispatches reaction handlers through the comptime backend branch, so a register-compiled
-// reaction cannot be drained on the stack VM (exactly why expect_register_drain_matches gates the
-// same way). Each engine's deinit asserts the heap emptied - the leak / promise-cycle oracle.
+// Drain `src` and assert the captured console matches `want` line for line. run_script runs on
+// whichever backend the build selects, so -Dregister_vm=false exercises the stack VM here and
+// the default build the register VM. The run_register cross-check runs only under a register
+// build: the job drain dispatches reaction handlers through the comptime backend branch, so a
+// register-compiled reaction cannot be drained on the stack VM (expect_register_drain_matches
+// gates the same way). Each engine's deinit asserts the heap emptied, catching leaks and
+// uncollected promise cycles.
 fn expect_drain(ta: std.mem.Allocator, src: []const u8, want: []const []const u8) !void {
     {
         var e = try engine_mod.Engine.init(ta);
@@ -480,10 +462,9 @@ fn expect_console(got: []const []const u8, want: []const []const u8, src: []cons
 
 test "Promise: the synchronous shape battery matches the oracle on both backends" {
     const ta = std.testing.allocator;
-    // Every case leaves NO pending job and NO unhandled rejection (a settled promise with no
+    // Every case leaves no pending job and no unhandled rejection (a settled promise with no
     // reaction, a pass-through Promise.resolve, a synchronous throw, or pure shape reads), so
-    // expect_str_method's heap-baseline follow-up run holds. Both backends must agree
-    // byte-for-byte.
+    // expect_str_method's heap-baseline follow-up run holds. Both backends must agree.
     const cases = [_][2][]const u8{
         // constructor arity / name (built-in data attributes).
         .{ "String(Promise.length)", "1" },
@@ -621,7 +602,7 @@ test "Promise: settlement, chaining, and combinators drain to the right values o
 
 test "Promise: a throw escaping the executor rejects instead of propagating at new" {
     const ta = std.testing.allocator;
-    // The `new` must NOT throw - it returns a rejected promise the catch observes, its reason
+    // The `new` must not throw: it returns a rejected promise the catch observes, its reason
     // the thrown value, on both backends.
     try expect_drain(
         ta,
@@ -665,10 +646,9 @@ test "Promise: a thenable is adopted through a job wherever a promise is resolve
 }
 
 test "build_promise frees every partial allocation and leaks nothing under OOM" {
-    // Sweep an injected allocation failure across the whole build. Each partial build must unwind
-    // to no live user object; on success the Promise <-> prototype.constructor cycle (rooted only
-    // through the dropped builder refs) must be reclaimed by heap.deinit's collection. Every case
-    // is the leak oracle (heap.deinit asserts live_count == 0). Mirrors the Boolean OOM sweep.
+    // Fail each allocation in turn. A partial build must unwind to no live user object; on
+    // success the Promise <-> prototype.constructor cycle, rooted only through the dropped builder
+    // refs, must be reclaimed by heap.deinit's collection (which asserts live_count == 0).
     var fail_index: usize = 0;
     while (fail_index < 60) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(

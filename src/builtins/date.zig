@@ -1,14 +1,12 @@
 //! The `Date` global: the statics (now/UTC/parse), the callable/constructable `Date(...)` /
-//! `new Date(...)`, and Date.prototype (getTime/valueOf, the field getters, toISOString,
-//! getTimezoneOffset, setTime). Date.now reads the host-injected time, never the OS clock, so a
+//! `new Date(...)`, and Date.prototype (getTime/valueOf, the field getters and setters, the
+//! string forms, getTimezoneOffset). Date.now reads the host-injected time, never the OS clock, so a
 //! run stays deterministic and sandboxed. Opt-in, like Math.
 //!
 //! A Date instance is a plain object whose time value (epoch ms) lives under a reserved
 //! leading-NUL key the lexer cannot produce, with its prototype set to Date.prototype. There is
 //! no local time zone, so the local getters equal the UTC getters and getTimezoneOffset is 0;
-//! `new Date(fields)` therefore interprets the fields as UTC. The field SETTERS beyond setTime
-//! (setFullYear/setMonth/...) are not provided. `d instanceof Date` is false: op_instanceof
-//! requires a closure right-hand side, so an object constructor does not satisfy it (a core gap).
+//! `new Date(fields)` therefore interprets the fields as UTC.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -41,7 +39,7 @@ fn days_from_civil(y_in: i64, m: i64, d: i64) i64 {
     assert(m >= 1);
     assert(m <= 12);
     const y = if (m <= 2) y_in - 1 else y_in;
-    // @divFloor already floors, so this is floor(y/400) directly - no truncating-division
+    // @divFloor already floors, so this is floor(y/400) directly with no truncating-division
     // adjustment (Hinnant's `y - 399` trick is for languages whose `/` truncates).
     const era = @divFloor(y, 400);
     const yoe = y - era * 400;
@@ -77,19 +75,19 @@ fn fi(n: i64) f64 {
     return @floatFromInt(n);
 }
 
-// Surface an aborted coercion onto the native throw channel: a user valueOf/toString that THREW
+// Surface an aborted coercion onto the native throw channel: a user valueOf/toString that threw
 // was already bridged to pending_error by host.to_primitive, so it is left untouched. The
-// abstract op's OWN no-primitive abort surfaces as a bare error.TypeError, so stage that spec
-// TypeError natively when nothing is pending yet. A genuine OOM / determinism error stays fatal.
+// abstract op's own no-primitive abort surfaces as a bare error.TypeError, so stage that spec
+// TypeError when nothing is pending yet. An OOM or resource-bound error stays fatal.
 fn stage_coercion_abort(host: *Host, e: anyerror) void {
     if (e == error.TypeError and !host.pending_set) {
         host.throw_error(.type_error, "Cannot convert object to primitive value");
     }
 }
 
-// Re-entrant ToNumber routed through the shared sec.7.1.4 abstract op - the coercion every
+// Re-entrant ToNumber routed through the shared sec.7.1.4 abstract op, the coercion every
 // Date.UTC / `new Date` field / setter argument begins with. A non-primitive goes through
-// ToPrimitive(number), then the primitive is converted. Returns null to ABORT.
+// ToPrimitive(number), then the primitive is converted. Returns null to abort.
 fn arg_to_number(host: *Host, v: Value) ?f64 {
     return abstract_ops.to_number(host, v) catch |e| {
         stage_coercion_abort(host, e);
@@ -97,9 +95,9 @@ fn arg_to_number(host: *Host, v: Value) ?f64 {
     };
 }
 
-// The epoch ms for a set of UTC calendar fields (month 0-based, year taken literally - NO
+// The epoch ms for a set of UTC calendar fields (month 0-based, year taken literally with no
 // two-digit remap). Any NaN field, or a year past the Date range, yields NaN. The shared core
-// of fields_to_ms (Date.UTC / new Date) and every field SETTER (which must NOT remap the year).
+// of fields_to_ms (Date.UTC / new Date) and every field setter (which must not remap the year).
 fn make_time_value(
     year: f64,
     month: f64,
@@ -152,7 +150,7 @@ fn fields_to_ms(
 /// fields. month is 0-based and defaults to 0, day defaults to 1, the rest to 0.
 fn date_utc(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    // ToNumber each PRESENT argument IN ORDER (objects re-enter; a throwing coercion aborts to
+    // ToNumber each present argument in order (objects re-enter; a throwing coercion aborts to
     // undefined and the VM re-raises any staged throw). An absent field takes its default: an
     // absent year is NaN (an invalid Date), month 0, day 1, and the time fields 0.
     var f = [7]f64{ std.math.nan(f64), 0, 1, 0, 0, 0, 0 };
@@ -281,7 +279,7 @@ fn parse_zone(s: []const u8, i: *usize) ?i64 {
 
 fn date_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
-    // ToString(arg) routed through the shared abstract op (an OBJECT re-enters valueOf/toString, a
+    // ToString(arg) routed through the shared abstract op (an object re-enters valueOf/toString, a
     // throwing coercion propagates). A string argument is dup'd through, so the parse path is one.
     const str_val = abstract_ops.to_string(host, arg_at(args, 0)) catch |e| {
         stage_coercion_abort(host, e);
@@ -301,7 +299,7 @@ const Civil = struct { y: i64, m: i64, d: i64 };
 // days_from_civil (Howard Hinnant), exact across the whole Date range.
 fn civil_from_days(z_in: i64) Civil {
     const z = z_in + 719468;
-    const era = @divFloor(z, 146097); // @divFloor floors directly - no truncating adjustment
+    const era = @divFloor(z, 146097); // @divFloor floors directly, no truncating adjustment
     const doe = z - era * 146097;
     assert(doe >= 0);
     assert(doe <= 146096);
@@ -361,9 +359,9 @@ fn instance_time(host: *Host, this: Value) ?i64 {
     return @intFromFloat(t);
 }
 
-// thisTimeValue or a staged TypeError: the RAW stored time (NaN included) of a Date instance,
+// thisTimeValue or a staged TypeError: the raw stored time (NaN included) of a Date instance,
 // or null after staging a TypeError when `this` is not a Date (a primitive, or a plain object
-// with no [[DateValue]] slot - e.g. Date.prototype itself). Every Date.prototype method begins
+// with no [[DateValue]] slot, e.g. Date.prototype itself). Every Date.prototype method begins
 // with this abstract op; the caller threads null through `orelse return Value.undef` and the VM
 // re-raises the staged error after the native returns.
 fn this_time_or_throw(host: *Host, this: Value) ?f64 {
@@ -373,7 +371,7 @@ fn this_time_or_throw(host: *Host, this: Value) ?f64 {
 }
 
 // getTime / valueOf: the raw stored time value (a number, NaN for an invalid Date). A non-Date
-// receiver is a TypeError (thisTimeValue), now raised natively.
+// receiver is a TypeError (thisTimeValue).
 fn date_get_time(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const t = this_time_or_throw(host, this) orelse return Value.undef;
@@ -422,7 +420,7 @@ fn date_get_millis(ctx: *anyopaque, this: Value, _: []const Value) Value {
 }
 
 // getTimezoneOffset: the engine has no local time zone, so the offset is 0 (NaN for an invalid
-// Date). A non-Date receiver is a TypeError (thisTimeValue), now raised natively.
+// Date). A non-Date receiver is a TypeError (thisTimeValue).
 fn date_get_tz_offset(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const raw = this_time_or_throw(host, this) orelse return Value.undef;
@@ -431,8 +429,7 @@ fn date_get_tz_offset(ctx: *anyopaque, this: Value, _: []const Value) Value {
 }
 
 // setTime(ms): store TimeClip(ms) as the instance's time and return it. thisTimeValue validates
-// the receiver FIRST (a non-Date is a TypeError, now raised natively), before coercing the
-// argument - so the validation precedes any input coercion.
+// the receiver (a non-Date is a TypeError) before the argument is coerced.
 fn date_set_time(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     _ = this_time_or_throw(host, this) orelse return Value.undef;
@@ -442,9 +439,9 @@ fn date_set_time(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return Value.num(t);
 }
 
-// The RAW stored time value of a Date instance as an f64 (NaN included), or null when `this`
+// The raw stored time value of a Date instance as an f64 (NaN included), or null when `this`
 // is not a Date instance (no reserved time slot). Unlike instance_time, an invalid (NaN) Date
-// is NOT folded into null - the setters must distinguish "not a Date" from "a Date holding NaN".
+// is not folded into null: the setters must tell "not a Date" from "a Date holding NaN".
 fn date_time_raw(host: *Host, this: Value) ?f64 {
     if (!this.is(.object)) return null;
     const v = this.as(Object).get_named(&host.heap.atoms, date_value_key);
@@ -460,10 +457,10 @@ fn store_time(host: *Host, this: Value, t: f64) Value {
     return Value.num(t);
 }
 
-// A setter's current calendar fields as f64, captured ONCE from the receiver's stored time before
+// A setter's current calendar fields as f64, captured once from the receiver's stored time before
 // any argument coercion (a re-entering valueOf must not observe a partially-updated Date). A finite
 // Date decomposes into its real fields. An invalid (NaN) Date is all-NaN for a non-reviving setter,
-// so any KEPT field forces make_time_value back to NaN (the Date stays invalid); a reviving setter
+// so any kept field forces make_time_value back to NaN (the Date stays invalid); a reviving setter
 // (setFullYear/setYear, `revive` true) instead seeds the kept fields from the epoch, so a year
 // argument alone resurrects the Date.
 const Cur = struct {
@@ -510,12 +507,12 @@ fn cur_from(f: Fields) Cur {
 
 // setFullYear(year[, month[, date]]) / setUTCFullYear (no local zone, so identical): replace the
 // year (and optionally month/date), keeping the time-of-day, and revive an invalid Date from the
-// epoch. A non-Date receiver is a TypeError (thisTimeValue), now raised natively.
+// epoch. A non-Date receiver is a TypeError (thisTimeValue).
 fn date_set_full_year(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const raw = this_time_or_throw(host, this) orelse return Value.undef;
     const cur = current_fields(raw, true); // setFullYear revives an invalid Date from the epoch
-    // ToNumber the PROVIDED args in order (objects re-enter; a throwing coercion aborts to
+    // ToNumber the provided args in order (objects re-enter; a throwing coercion aborts to
     // undefined and the VM re-raises). An absent month/date keeps the current (or epoch) field.
     const y = arg_to_number(host, arg_at(args, 0)) orelse return Value.undef;
     const mo = if (args.len > 1)
@@ -799,7 +796,7 @@ fn format_iso(arena: std.mem.Allocator, t: i64) std.mem.Allocator.Error![]const 
 }
 
 // toISOString(): the instance time as "YYYY-MM-DDTHH:mm:ss.sssZ". A non-Date receiver is a
-// TypeError (thisTimeValue) and an invalid (NaN) Date is a RangeError - both now raised natively.
+// TypeError (thisTimeValue) and an invalid (NaN) Date is a RangeError.
 fn date_to_iso_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const raw = date_time_raw(host, this) orelse {
@@ -817,9 +814,9 @@ fn date_to_iso_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return Value.ref(s);
 }
 
-// toJSON(key): the spec-GENERIC serializer. It ToPrimitive(this, number)s for a non-finite time
-// value (which serializes as JSON null) and otherwise returns Invoke(this, "toISOString") - so it
-// works on ANY object carrying a callable toISOString, not just a Date. A nullish receiver, or one
+// toJSON(key): the spec's generic serializer. It ToPrimitive(this, number)s for a non-finite time
+// value (which serializes as JSON null) and otherwise returns Invoke(this, "toISOString"), so it
+// works on any object carrying a callable toISOString, not just a Date. A nullish receiver, or one
 // whose toISOString is absent/non-callable, is the spec TypeError.
 fn date_to_json(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
@@ -836,8 +833,8 @@ fn date_to_json(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const non_finite = tv.is(.number) and !std.math.isFinite(tv.as_number());
     gc.drop(host.heap, tv);
     if (non_finite) return Value.nul;
-    // 5. return Invoke(O, "toISOString"). A boxed-primitive receiver (this subset does not box) has
-    // no toISOString, so a non-object receiver is the spec's eventual Invoke TypeError.
+    // 5. return Invoke(O, "toISOString"). A primitive receiver has no toISOString here, so a
+    // non-object receiver is the spec's eventual Invoke TypeError.
     if (!this.is(.object)) {
         host.throw_error(.type_error, "Date.prototype.toJSON: receiver has no toISOString method");
         return Value.undef;
@@ -853,7 +850,7 @@ fn date_to_json(ctx: *anyopaque, this: Value, _: []const Value) Value {
 
 // The epoch ms for `new Date(...)`: no args is the host clock; one string parses; one Date copies
 // its time; any other single value is ToPrimitive then (string -> parse, else ToNumber) + TimeClip;
-// two or more are UTC calendar fields coerced in order. Returns null to ABORT when an argument's
+// two or more are UTC calendar fields coerced in order. Returns null to abort when an argument's
 // coercion throws (the caller returns undefined and the VM re-raises the staged throw).
 fn construct_time(host: *Host, args: []const Value) ?f64 {
     // TimeClip the host clock too: set_time takes any i64, so a far-future value must clamp to
@@ -869,7 +866,7 @@ fn construct_time(host: *Host, args: []const Value) ?f64 {
         }
         // ToPrimitive(a, number) through the shared substrate (an object/array re-enters
         // valueOf/toString; a throwing coercion is bridged and propagates). A String result is
-        // PARSED as a date; anything else is ToNumber'd.
+        // parsed as a date; anything else is ToNumber'd.
         const prim = host.to_primitive(a, .number) catch |e| {
             stage_coercion_abort(host, e);
             return null;
@@ -878,7 +875,7 @@ fn construct_time(host: *Host, args: []const Value) ?f64 {
         if (prim.is(.string)) return date_parse_impl(prim.as(value.String).bytes);
         return time_clip(value.to_number(prim));
     }
-    // ToNumber each field IN ORDER (objects re-enter; a throwing coercion aborts). An absent date
+    // ToNumber each field in order (objects re-enter; a throwing coercion aborts). An absent date
     // defaults to 1, the absent time fields to 0.
     const y = arg_to_number(host, args[0]) orelse return null;
     const mo = arg_to_number(host, args[1]) orelse return null;
@@ -986,7 +983,7 @@ pub fn build_date_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "getUTCSeconds", Value.from_native(&date_get_seconds));
     try p.set_named(heap, "getMilliseconds", Value.from_native(&date_get_millis));
     try p.set_named(heap, "getUTCMilliseconds", Value.from_native(&date_get_millis));
-    // The field SETTERS. No local time zone, so each local setter equals its UTC counterpart.
+    // The field setters. No local time zone, so each local setter equals its UTC counterpart.
     try p.set_named(heap, "setFullYear", Value.from_native(&date_set_full_year));
     try p.set_named(heap, "setUTCFullYear", Value.from_native(&date_set_full_year));
     try p.set_named(heap, "setMonth", Value.from_native(&date_set_month));
@@ -1074,10 +1071,9 @@ pub fn register_date(globals: *Globals, heap: *gc.Heap) !void {
 }
 
 test "build_date frees every partial allocation and leaks nothing under OOM" {
-    // Sweep an injected allocation failure across the whole build. Each partial build must unwind
-    // to no live user object, and on success the Date <-> prototype.constructor cycle (rooted only
-    // through the dropped builder refs) must be reclaimed by heap.deinit's collection - every case
-    // is the leak oracle (heap.deinit asserts live_count == 0).
+    // Fail each allocation in turn. A partial build must unwind to no live user object; on
+    // success the Date <-> prototype.constructor cycle, rooted only through the dropped builder
+    // refs, must be reclaimed by heap.deinit's collection (which asserts live_count == 0).
     var fail_index: usize = 0;
     while (fail_index < 360) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(
@@ -1164,7 +1160,7 @@ test "Date.prototype: instances + getters + toISOString match the oracle on both
         // (where toISOString is a RangeError).
         .{ "new Date(0).toJSON()", "1970-01-01T00:00:00.000Z" },
         .{ "String(new Date(Number.NaN).toJSON())", "null" },
-        // toJSON is GENERIC: it invokes the receiver's own toISOString (any object, not just Date).
+        // toJSON is generic: it invokes the receiver's own toISOString (any object, not just Date).
         .{ "Date.prototype.toJSON.call({toISOString:function(){return \"X\";}})", "X" },
         .{
             "var r=''; try { Date.prototype.toJSON.call(undefined) }" ++
@@ -1202,7 +1198,7 @@ test "Date.prototype: instances + getters + toISOString match the oracle on both
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
 }
 
-test "Date.prototype: the field SETTERS match the oracle on both backends" {
+test "Date.prototype: the field setters match the oracle on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
     // Each setter mutates the instance and returns the new time value; a getter or toISOString
@@ -1218,7 +1214,7 @@ test "Date.prototype: the field SETTERS match the oracle on both backends" {
         },
         // setFullYear returns the new time value (the epoch ms).
         .{ "String(new Date(0).setFullYear(1970))", "0" },
-        // a two-digit year is taken LITERALLY by setFullYear (no 1900 remap).
+        // a two-digit year is taken literally by setFullYear (no 1900 remap).
         .{ "var d=new Date(0); d.setFullYear(99); String(d.getUTCFullYear())", "99" },
         // setMonth rolls over into the next year; setDate past the month length rolls forward.
         .{
@@ -1233,7 +1229,7 @@ test "Date.prototype: the field SETTERS match the oracle on both backends" {
         .{ "var d=new Date(0); d.setMilliseconds(123); String(d.getUTCMilliseconds())", "123" },
         // the UTC variants resolve to the same native (no local zone).
         .{ "var d=new Date(0); d.setUTCFullYear(2010); String(d.getUTCFullYear())", "2010" },
-        // setFullYear REVIVES an invalid Date from the epoch; setMonth on a NaN Date stays NaN.
+        // setFullYear revives an invalid Date from the epoch; setMonth on a NaN Date stays NaN.
         .{
             "var d=new Date(Number.NaN); d.setFullYear(1999); d.toISOString()",
             "1999-01-01T00:00:00.000Z",
@@ -1254,13 +1250,12 @@ test "Date.prototype: the field SETTERS match the oracle on both backends" {
 test "Date: an object argument re-enters ToNumber/ToPrimitive on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // An OBJECT argument to Date.UTC / new Date / a setter re-enters the active backend through
-    // ToPrimitive(number) - the user's valueOf (then toString) runs and its primitive result flows
-    // into the field math. Each case reduces to a NUMBER, so expect_fn_num compares the completion
-    // format-independently on BOTH backends and the per-engine deinit collector is the leak oracle
-    // (it reclaims the valueOf closures' prototype cycles). The spec's
-    // left-to-right coercion ORDER is covered by the built-ins/Date *coercion-order* conformance
-    // tests; each case here pins the coerced VALUE that flowed through the re-entry.
+    // An object argument to Date.UTC / new Date / a setter re-enters the active backend through
+    // ToPrimitive(number): the user's valueOf (then toString) runs and its primitive result flows
+    // into the field math. Each case reduces to a number, so expect_fn_num compares the completion
+    // format-independently on both backends, and the per-engine deinit catches leaks (it reclaims
+    // the valueOf closures' prototype cycles). The left-to-right coercion order is covered by the
+    // built-ins/Date coercion-order conformance tests; each case here pins the coerced value.
     const cases = [_]struct { src: []const u8, want: f64 }{
         // Date.UTC coerces each object field (1970-01-02 -> one day past the epoch).
         .{
@@ -1292,10 +1287,10 @@ test "Date: an object argument re-enters ToNumber/ToPrimitive on both backends" 
                 "{valueOf:function(){return 2;}}); d.getTime()",
             .want = std.math.nan(f64),
         },
-        // new Date(obj): ToPrimitive(number) - valueOf wins when it yields a primitive number.
+        // new Date(obj): ToPrimitive(number); valueOf wins when it yields a primitive number.
         .{ .src = "new Date({valueOf:function(){return 0;}}).getTime()", .want = 0 },
         // when valueOf yields a non-primitive (inherited Object.prototype.valueOf -> the object),
-        // toString wins; a String result is PARSED as a date rather than ToNumber'd.
+        // toString wins; a String result is parsed as a date rather than ToNumber'd.
         .{
             .src = "new Date({toString:function(){return \"1970-01-01\";}}).getTime()",
             .want = 0,
@@ -1339,9 +1334,9 @@ test "Date.prototype: thisTimeValue throws a TypeError on a non-Date receiver on
     const ta = std.testing.allocator;
     // Every Date.prototype method begins with thisTimeValue: a primitive receiver, or a plain
     // object / Date.prototype itself (no [[DateValue]] slot), is a TypeError. Each is caught and
-    // its `name` taken (a string completion), so both backends agree byte-for-byte and the heap
-    // returns to baseline. An INVALID (NaN) Date is still a Date, so its getters yield NaN and its
-    // string forms yield "Invalid Date" (no throw) - the throw is reserved for a foreign `this`.
+    // its `name` taken (a string completion), so both backends agree and the heap returns to
+    // baseline. An invalid (NaN) Date is still a Date, so its getters yield NaN and its string
+    // forms yield "Invalid Date" (no throw); the throw is reserved for a foreign `this`.
     const cases = [_][2][]const u8{
         // getters reached through the first-class native via .call on a primitive `this`.
         .{

@@ -1,12 +1,11 @@
 //! The `Map` global: the constructable `new Map([entries])` and Map.prototype (set/get/has/
 //! delete/clear/size/forEach). A Map instance is a plain object whose keys and values live in two
-//! PARALLEL ordered Arrays under reserved leading-NUL keys the lexer cannot produce, with its
+//! parallel ordered Arrays under reserved leading-NUL keys the lexer cannot produce, with its
 //! prototype set to Map.prototype. Opt-in, like Math.
 //!
 //! Key identity is SameValueZero (NaN matches NaN, -0 is stored as +0), and insertion order is
 //! preserved. `Map(...)` without `new` is rejected (NotCallable) since the constructor carries
-//! no call handler, and `m instanceof Map` is false (op_instanceof needs a closure right-hand
-//! side) - the same core gaps Date has.
+//! no call handler.
 //!
 
 const std = @import("std");
@@ -128,7 +127,7 @@ fn map_put(heap: *gc.Heap, ka: *Array, va: *Array, key: Value, val: Value) gc.Er
 }
 
 // Map.prototype.set(key, value): insert or update the entry and return the receiver. A non-Map
-// receiver is undefined (a spec TypeError this subset cannot throw).
+// receiver is a TypeError.
 fn map_set(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const ka = keys_or_throw(host, this) orelse return Value.undef;
@@ -227,10 +226,6 @@ fn define_data(
     };
 }
 
-// Map.prototype.forEach(cb[, thisArg]): call cb(value, key, map) for each entry in insertion
-// order, re-entering the VM through call_with_this. The iterated index re-reads the (possibly
-// mutated) parallel arrays each step - the honest array semantics, identical on both backends. A
-// callback that THROWS stops iteration (the held key/value refs are released).
 const iter_target_key = "__talas_map_iter_target";
 const iter_index_key = "__talas_map_iter_index";
 const iter_kind_key = "__talas_map_iter_kind";
@@ -336,6 +331,10 @@ fn map_entries(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return make_map_iterator(host.heap, this, iter_kind_entries);
 }
 
+// Map.prototype.forEach(cb[, thisArg]): call cb(value, key, map) for each entry in insertion
+// order, re-entering the VM through call_with_this. Each step re-reads the (possibly mutated)
+// parallel arrays by index. A callback that throws stops iteration (the held key/value refs are
+// released).
 fn map_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const ka = keys_or_throw(host, this) orelse return Value.undef;
@@ -520,7 +519,7 @@ pub fn build_map_proto(heap: *gc.Heap) gc.Error!*Object {
 
 /// Builds the `Map` constructor object: the reserved construct handler (so `new Map(...)` builds
 /// an instance), a `prototype` property (Map.prototype), and the `prototype.constructor === Map`
-/// back-link (a cycle the collector reclaims). NOT callable: no call handler, so `Map()` without
+/// back-link (a cycle the collector reclaims). Not callable: no call handler, so `Map()` without
 /// `new` is rejected (NotCallable), as the spec's TypeError approximation.
 pub fn build_map(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
@@ -558,10 +557,9 @@ pub fn register_map(globals: *Globals, heap: *gc.Heap) !void {
 }
 
 test "build_map frees every partial allocation and leaks nothing under OOM" {
-    // Sweep an injected allocation failure across the whole build. Each partial build must unwind
-    // to no live user object, and on success the Map <-> prototype.constructor cycle (rooted only
-    // through the dropped builder refs) must be reclaimed by heap.deinit's collection - every case
-    // is the leak oracle (heap.deinit asserts live_count == 0).
+    // Fail each allocation in turn. A partial build must unwind to no live user object; on
+    // success the Map <-> prototype.constructor cycle, rooted only through the dropped builder
+    // refs, must be reclaimed by heap.deinit's collection (which asserts live_count == 0).
     var fail_index: usize = 0;
     while (fail_index < 90) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(
@@ -637,7 +635,6 @@ test "Map: the constructor + core methods match the oracle on both backends" {
         // set returns the receiver, so the calls chain.
         .{ "String(new Map().set(1,2).set(3,4).size)", "2" },
         .{ "String(new Map().set(1,2).set(1,9).get(1))", "9" }, // chained replace
-        // generic receivers via Function.prototype.call on the now-first-class native methods:
         // a prototype method invoked with an explicit Map `this` (Map.prototype.set.call(m, k, v)).
         .{ "var m=new Map(); Map.prototype.set.call(m,1,2); String(m.get(1))", "2" },
         .{ "var m=new Map([[1,10]]); String(Map.prototype.get.call(m,1))", "10" },
@@ -652,9 +649,9 @@ test "Map: the constructor + core methods match the oracle on both backends" {
 test "Map.prototype.forEach matches the stack oracle on both backends" {
     const ta = std.testing.allocator;
     const engine_mod = @import("../engine.zig");
-    // forEach re-enters the VM through call_with_this. Each script ends in a NUMBER so the public
+    // forEach re-enters the VM through call_with_this. Each script ends in a number so
     // expect_fn_num drives both backends and compares the completions; the per-engine deinit's
-    // live_count assert is the leak oracle (a per-run ref leak would fail teardown).
+    // live_count assert catches a per-run ref leak.
     const cases = [_]struct { src: []const u8, want: f64 }{
         // sum the values in insertion order -> 60
         .{

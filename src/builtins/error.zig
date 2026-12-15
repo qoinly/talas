@@ -4,10 +4,6 @@
 //! is a plain object whose prototype is the type's prototype, with an own `message` set from the
 //! first argument. A subclass prototype chains to Error.prototype (inheriting toString), and each
 //! constructor has a `prototype.constructor` back-link. Opt-in, like Math.
-//!
-//! `e instanceof Error` is false: op_instanceof requires a closure right-hand side, so an object
-//! constructor does not satisfy it (a core gap, shared with Object/Array/Date). The engine's
-//! internal throw values are not these Error objects either (that mapping is core).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -50,14 +46,12 @@ fn has_in_chain(host: *Host, obj: *Object, name: []const u8) bool {
 }
 
 // ToString on a value the spec coerces with ToString (the Error message, the toString
-// name/message): routed through the shared sec.7.1.17 abstract op, so an object
-// re-enters its user toString/valueOf
-// in spec order and a throwing one PROPAGATES (the old local ToPrimitive raised a generic TypeError
-// instead of the real thrown value). A symbol is the spec's ToString TypeError, guarded explicitly
-// (the abstract op renders a symbol as text until F4). Returns null on a thrown / staged coercion
-// (the caller propagates its default and the VM re-raises) or on OOM. The returned bytes are arena
-// scratch (copied off the owned coercion string), valid for the rest of the native call - the arena
-// spans the whole tick, so they survive a later coercion's VM re-entry.
+// name/message): routed through the shared sec.7.1.17 abstract op, so an object re-enters its
+// user toString/valueOf in spec order and a throwing one propagates its thrown value. A symbol is
+// the spec's ToString TypeError, checked here because the abstract op renders a symbol as text.
+// Returns null on a thrown / staged coercion (the caller propagates its default and the VM
+// re-raises) or on OOM. The returned bytes are arena scratch copied off the owned coercion
+// string; the arena spans the whole tick, so they survive a later coercion's VM re-entry.
 fn coerce_to_string(host: *Host, v: Value) ?[]const u8 {
     if (v.is(.symbol)) {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a string");
@@ -66,7 +60,7 @@ fn coerce_to_string(host: *Host, v: Value) ?[]const u8 {
     const str = abstract_ops.to_string(host, v) catch |e| {
         // A non-coercible object (no callable toString/valueOf) is the spec's ToPrimitive
         // TypeError; the VM returns error.TypeError, which the host's stage_thrown (it bridges only
-        // a user error.Thrown) does NOT put on the native channel, so stage it here. A user throw
+        // a user error.Thrown) does not put on the native channel, so stage it here. A user throw
         // is already staged; an OOM / resource bound degrades to undefined (no fabricated throw).
         if (e == error.TypeError and !host.pending_set)
             host.throw_error(.type_error, "Cannot convert object to primitive value");
@@ -128,7 +122,7 @@ fn build_instance(host: *Host, type_name: []const u8, args: []const Value) gc.Er
     }
     const a = arg_at(args, 0);
     if (!a.is(.undef)) {
-        // ToString(message) - a symbol or an un-coercible object is the spec's TypeError; on a
+        // ToString(message): a symbol or an un-coercible object is the spec's TypeError. On a
         // staged throw, drop the partial instance (errdefer fires only on an error return, not this
         // normal null return) and report it so the VM re-raises the staged error.
         const msg = coerce_to_string(host, a) orelse {
@@ -138,7 +132,7 @@ fn build_instance(host: *Host, type_name: []const u8, args: []const Value) gc.Er
         try set_own_string(host, obj, "message", msg);
     }
     // The `cause` option (`new Error(msg, { cause })`): honored when args[1] is an object that
-    // HAS a `cause` property, even if its value is undefined. The value is moved into the slot.
+    // has a `cause` property, even if its value is undefined. The value is moved into the slot.
     const opts = arg_at(args, 1);
     if (opts.is(.object) and has_in_chain(host, opts.as(Object), "cause")) {
         const cause = get_in_chain(host, opts.as(Object), "cause");
@@ -301,10 +295,9 @@ pub fn register_error(globals: *Globals, heap: *gc.Heap) !void {
 }
 
 test "build_error_ctor frees every partial allocation and leaks nothing under OOM" {
-    // Sweep an injected allocation failure across the base Error proto+ctor build. Each partial
-    // build must unwind to no live user object, and on success the Error <-> prototype.constructor
-    // cycle (rooted only through the dropped builder refs) is reclaimed by heap.deinit's
-    // collection - the leak oracle (heap.deinit asserts live_count == 0).
+    // Fail each allocation of the base Error proto+ctor build in turn. A partial build must unwind
+    // to no live user object; on success the Error <-> prototype.constructor cycle is reclaimed by
+    // heap.deinit's collection (which asserts live_count == 0).
     var fail_index: usize = 0;
     while (fail_index < 96) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(
@@ -330,10 +323,8 @@ test "build_error_ctor frees every partial allocation and leaks nothing under OO
 }
 
 test "build_error subclass proto+ctor frees every partial allocation under OOM" {
-    // Sweep injected OOM across a SUBCLASS build (a prototype chained to a base Error.prototype
-    // via set_proto, plus its constructor). The base is built failure-free first so the subclass
-    // has a parent; the injected failure then sweeps the subclass path. Each partial build unwinds
-    // to no live user object, and the surviving cycles are reclaimed by heap.deinit's collection.
+    // The same sweep over a subclass build (a prototype chained to Error.prototype, plus its
+    // constructor). The base is built without failures first so the subclass has a parent.
     var fail_index: usize = 0;
     while (fail_index < 96) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(
@@ -365,9 +356,8 @@ test "build_error subclass proto+ctor frees every partial allocation under OOM" 
 test "Error: the constructor + subclass battery matches the oracle on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // new Error / new TypeError(...) build instances with an own message and an inherited name;
-    // toString joins them; subclass prototypes chain to Error.prototype. Every case ends in a
-    // string; both backends must agree and the heap returns to baseline.
+    // Instances carry an own message and an inherited name, toString joins them, and subclass
+    // prototypes chain to Error.prototype. Both backends must agree; the heap returns to baseline.
     const cases = [_][2][]const u8{
         .{ "new Error(\"boom\").message", "boom" },
         .{ "new Error(\"boom\").name", "Error" }, // inherited from Error.prototype

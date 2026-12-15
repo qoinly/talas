@@ -4,15 +4,13 @@
 //! heap.kind_proto so an array value resolves its methods through it.
 //!
 //! The callback methods (forEach/map/filter/reduce/some/every/find/findIndex) re-enter the VM
-//! through host.call_value - the first built-in to do so. The element passed to the callback
-//! is BORROWED (call_value dups it before any user code runs); the returned Value is OWNED
-//! (dropped or transferred exactly once). A callback may MUTATE the receiver mid-iteration, so
-//! arr.items is re-read every step and an index past the current (possibly shrunk) length
-//! yields undefined rather than an out-of-bounds read; the iterated length is captured once at
-//! entry. A callback that THROWS surfaces as a call_value error: the partial result array and
-//! any in-flight reference are released and the method returns undefined (the thrown value was
-//! already dropped at the call_value boundary, so this subset cannot re-raise it from a
-//! Value-returning native - the honest behavior, identical on both backends).
+//! through host.call_value. The element passed to the callback is borrowed (call_value dups it
+//! before any user code runs); the returned Value is owned (dropped or transferred exactly once).
+//! A callback may mutate the receiver mid-iteration, so arr.items is re-read every step and an
+//! index past the current (possibly shrunk) length yields undefined rather than an out-of-bounds
+//! read; the iterated length is captured once at entry. A callback that throws surfaces as a
+//! call_value error: the partial result array and any in-flight reference are released and the
+//! method returns undefined, leaving the staged throw for the VM to re-raise.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -31,15 +29,13 @@ const Globals = host_iface.Globals;
 const string_data_key = "\x00string_data";
 
 // The recursion bound for flat(): a requested depth past this is clamped, so the flatten
-// recursion is statically bounded (TigerStyle) without an unbounded user-supplied depth.
+// recursion is statically bounded whatever depth the user asks for.
 const flat_depth_max: u32 = 64;
 const array_like_len_max: u64 = 9007199254740991; // 2^53 - 1, ECMA-262's safe integer cap.
 
 // Each method borrows `this` (the VM owns and drops the receiver for the method's whole life)
 // and borrows its args. A method that keeps or returns a reference dups/transfers it; a fresh
 // result array is a new owned reference.
-
-// ---- shared helpers ----
 
 // Wrap an owned (gpa-allocated) items slice in a fresh array, or free the slice and drop every
 // element on OOM. The slice's element refs transfer into the array.
@@ -59,17 +55,15 @@ fn empty_array(heap: *gc.Heap) Value {
 }
 
 // A generic (array-like) receiver normalized to an Array value the prototype methods can index
-// directly. A real array is BORROWED unchanged (owned == false); any other receiver - a string,
-// an array-like object, or a primitive - is MATERIALIZED into a fresh snapshot array
+// directly. A real array is borrowed unchanged (owned == false); any other receiver (a string,
+// an array-like object, or a primitive) is materialized into a fresh snapshot array
 // (owned == true) the caller drops. The snapshot mirrors Array.from's gather: a string spreads
 // its bytes as one-char strings, an object reads `length` (ToLength) then its 0..length indices,
-// and a non-nullish primitive (number/boolean) yields an EMPTY array - the spec's
+// and a non-nullish primitive (number/boolean) yields an empty array, the spec's
 // ToObject-then-no-indices. A null or undefined receiver is the ToObject TypeError the spec
 // raises before any other work: it is staged on the host throw channel and `null` is returned,
 // so the caller's `orelse` default returns and the VM re-raises the throw as a catchable
-// exception. (OOM also returns `null`, but with the channel clear, so it still degrades to
-// undefined.) So `Array.prototype.slice.call(x)` for a non-nullish non-array `x` reaches the real
-// per-method logic on a faithful index snapshot, while a nullish `x` throws as the spec mandates.
+// exception. OOM also returns `null`, but with the channel clear, so it degrades to undefined.
 const Recv = struct {
     val: Value,
     owned: bool,
@@ -194,8 +188,8 @@ fn require_callable(host: *Host, cb: Value) bool {
 // ToObject for the index-mutator methods that operate on a real array directly (push/pop/sort/...
 // take `this` without going through array_receiver): a null or undefined receiver is the spec's
 // ToObject TypeError, staged on the host throw channel. Returns true when it staged the throw, so
-// the caller returns undefined and the VM re-raises it. Any OTHER non-array receiver is out of this
-// subset and stays a degraded undefined (no throw), matching the prior behavior.
+// the caller returns undefined and the VM re-raises it. Any other non-array receiver is out of this
+// subset and yields undefined (no throw).
 fn nullish_throws(host: *Host, this: Value) bool {
     if (this.is(.undef) or this.is(.nul)) {
         host.throw_error(.type_error, "Array.prototype method called on null or undefined");
@@ -233,26 +227,22 @@ fn object_delete_index_if_present(host: *Host, obj: *Object, idx: u64) bool {
     return value.delete_key(host.heap, obj, key) catch false;
 }
 
-// ---- re-entrant coercion routed through the sec.7.1 abstract operations ----
-//
 // The index/length/element arguments the spec coerces with ToInteger/ToLength/ToString route
-// through abstract_ops, so each built-in INHERITS the shared coercion edges fixed once there: an
-// object/array argument re-enters its user valueOf/toString via the active backend's ToPrimitive,
-// a THROWN valueOf/toString now PROPAGATES its real value (no longer swallowed into a generic
-// TypeError), ToNumber(String) reads 0b/0o, and a number renders with JS exponential notation
-// outside [1e-6, 1e21). A Symbol argument is still staged as the spec's ToNumber/ToString
-// TypeError HERE: the abstract ToNumber/ToString yield NaN/"Symbol(desc)" until symbols land, so
-// the throw must originate in this subset (an object whose valueOf RETURNS a symbol is the same
-// spec TypeError, likewise left here until the abstract layer learns to throw on symbols).
+// through the sec.7.1 abstract operations: an object/array argument re-enters its user
+// valueOf/toString via the active backend's ToPrimitive, a thrown valueOf/toString propagates its
+// value, ToNumber(String) reads 0b/0o, and a number renders with JS exponential notation outside
+// [1e-6, 1e21). A Symbol argument is staged as the spec's ToNumber/ToString TypeError here,
+// because the abstract ToNumber/ToString yield NaN/"Symbol(desc)" for it (an object whose valueOf
+// returns a symbol does not throw yet).
 
 // Bridge a coercion error from an abstract op onto the host throw channel, so the native's
-// "return its default" path is re-raised by the VM as a CATCHABLE exception. host.to_primitive /
-// host.get_property already stage a user valueOf/toString throw (error.Thrown) - the channel is
-// then set, so this is a no-op. A SEMANTIC fault the abstract op itself raises (the "Cannot
+// "return its default" path is re-raised by the VM as a catchable exception. host.to_primitive /
+// host.get_property already stage a user valueOf/toString throw (error.Thrown); the channel is
+// then set, so this is a no-op. A semantic fault the abstract op itself raises (the "Cannot
 // convert object to primitive value" TypeError when neither valueOf nor toString yields a
 // primitive, a not-callable, a reference fault) arrives as a bare Zig error with the channel
-// CLEAR; mirror the VM's catch_value mapping and stage the matching Error here. A resource /
-// determinism / OOM fault leaves the channel clear and degrades to the native's default.
+// clear; mirror the VM's catch_value mapping and stage the matching Error here. A resource or
+// OOM fault leaves the channel clear and degrades to the native's default.
 fn stage_coercion_throw(host: *Host, e: anyerror) void {
     if (host.pending_set) return; // a user throw (error.Thrown) is already staged
     switch (e) {
@@ -268,11 +258,11 @@ fn stage_coercion_throw(host: *Host, e: anyerror) void {
     }
 }
 
-// ToIntegerOrInfinity on an ARGUMENT (an index / count / length / depth): a symbol is the spec's
+// ToIntegerOrInfinity on an argument (an index / count / length / depth): a symbol is the spec's
 // ToNumber TypeError; everything else routes through abstract_ops.to_integer_or_infinity, whose
 // ToPrimitive re-entry runs a user valueOf/toString (a thrown value propagates) and reduces an
-// array to its comma join. Null - the caller returns its no-arg default and the VM re-raises any
-// staged throw - on a thrown / staged coercion or OOM.
+// array to its comma join. Null on a thrown / staged coercion or OOM: the caller returns its
+// no-arg default and the VM re-raises any staged throw.
 fn arg_to_integer(host: *Host, v: Value) ?f64 {
     if (v.is(.symbol)) {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
@@ -284,9 +274,9 @@ fn arg_to_integer(host: *Host, v: Value) ?f64 {
     };
 }
 
-// ToString on an ARGUMENT / element: a symbol is the spec's ToString TypeError; everything else
+// ToString on an argument / element: a symbol is the spec's ToString TypeError; everything else
 // routes through abstract_ops.to_string, whose ToPrimitive re-entry runs a user toString/valueOf
-// (a thrown value propagates). The abstract op returns an OWNED heap String; its bytes are copied
+// (a thrown value propagates). The abstract op returns an owned heap String; its bytes are copied
 // into the arena scratch the callers expect, then the String is released. Null on a thrown /
 // staged coercion or OOM.
 fn arg_to_string(host: *Host, v: Value) ?[]const u8 {
@@ -301,8 +291,6 @@ fn arg_to_string(host: *Host, v: Value) ?[]const u8 {
     defer gc.drop(host.heap, sval);
     return host.arena.dupe(u8, sval.as(value.String).bytes) catch null;
 }
-
-// ---- mutators (push/pop and friends) ----
 
 // A mutating built-in on a non-extensible, sealed or frozen array (when the call would change
 // something): the TypeError the spec's throwing Set/Delete raise. `.add` grows the array, `.remove`
@@ -424,7 +412,7 @@ fn array_pop(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const last = arr.items[n]; // its ref transfers out to the caller
     arr.items[n] = Value.undef; // remove it from the array first, so no slot still owns it
     // Shrink to fit (a shrink realloc keeps the live length exact for free_cell). If the
-    // allocator declines - which std allocators never do for a shrink - the array keeps
+    // allocator declines (std allocators never do for a shrink), the array keeps
     // its length with a trailing undef, which is memory-safe (the popped ref is out).
     if (host.heap.gpa.realloc(arr.items, n)) |shrunk| arr.items = shrunk else |_| {}
     value.recharge_items(host.heap, arr);
@@ -643,9 +631,9 @@ fn array_fill(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const arr = this.as(Array);
     if (!integrity_allows(host, arr, .write, arr.items.len > 0)) return Value.undef;
     const v = common.arg_at(args, 0);
-    // Coerce both indices BEFORE reading length: a user valueOf may re-enter and mutate the array.
-    // An ABSENT or explicitly `undefined` end is the spec's `len` (relativeEnd default), NOT
-    // ToIntegerOrInfinity(undefined)==0 - so `[0,0].fill(1, 0, undefined)` fills to the end.
+    // Coerce both indices before reading length: a user valueOf may re-enter and mutate the array.
+    // An absent or explicitly `undefined` end is the spec's `len` (relativeEnd default), not
+    // ToIntegerOrInfinity(undefined)==0, so `[0,0].fill(1, 0, undefined)` fills to the end.
     const have_end = args.len >= 3 and !args[2].is(.undef);
     const start_n: f64 = if (args.len >= 2)
         (arg_to_integer(host, args[1]) orelse return Value.undef)
@@ -674,8 +662,8 @@ fn array_fill(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // is clamped to [0, len - start]. Returns the [start, count) the operation removes.
 const Span = struct { start: usize, count: usize };
 
-// `start_rel` and `delete_count` are the ALREADY-COERCED args (null when the arg was absent), so
-// the re-entrant ToInteger fires at the call site - before any element is touched and against the
+// `start_rel` and `delete_count` are the already-coerced args (null when the arg was absent), so
+// the re-entrant ToInteger fires at the call site, before any element is touched and against the
 // post-coercion length the caller reads. start_rel == null means no args (delete nothing);
 // delete_count == null with a start means delete to the end.
 fn splice_span(start_rel: ?f64, delete_count: ?f64, len: usize) Span {
@@ -697,7 +685,7 @@ fn splice_span(start_rel: ?f64, delete_count: ?f64, len: usize) Span {
 
 // Coerce splice's start + deleteCount (each may re-enter a user valueOf) into the optional pair
 // splice_span takes. Null result means a coercion threw (the caller returns its default and the
-// VM re-raises). Read the receiver length only AFTER this returns.
+// VM re-raises). Read the receiver length only after this returns.
 fn splice_args(host: *Host, args: []const Value) ?struct { start: ?f64, count: ?f64 } {
     const start: ?f64 = if (args.len >= 1)
         (arg_to_integer(host, args[0]) orelse return null)
@@ -711,10 +699,10 @@ fn splice_args(host: *Host, args: []const Value) ?struct { start: ?f64, count: ?
 }
 
 // splice(start, deleteCount, ...items): remove `count` elements at `start`, insert the trailing
-// args in their place, and return the removed elements as a fresh array - mutating the receiver.
-// Every old slot ref either moves into the removed array (the deleted span), moves into the new
-// backing store (the kept prefix/suffix), or - for inserted args - is dup'd in, so no element is
-// dropped or double-owned. Returns the removed array.
+// args in their place, and return the removed elements as a fresh array, mutating the receiver.
+// Every old slot ref either moves into the removed array (the deleted span) or into the new
+// backing store (the kept prefix/suffix); inserted args are dup'd in, so no element is dropped
+// or double-owned.
 fn array_splice(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!this.is(.array)) {
@@ -723,7 +711,7 @@ fn array_splice(ctx: *anyopaque, this: Value, args: []const Value) Value {
     }
     const arr = this.as(Array);
     if (!integrity_allows(host, arr, .add, args.len > 0)) return Value.undef;
-    // Coerce start + deleteCount BEFORE reading length (a user valueOf may re-enter and mutate).
+    // Coerce start + deleteCount before reading length (a user valueOf may re-enter and mutate).
     const sa = splice_args(host, args) orelse return Value.undef;
     const len = arr.items.len;
     const span = splice_span(sa.start, sa.count, len);
@@ -764,14 +752,12 @@ fn array_splice(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return array_of(host.heap, removed);
 }
 
-// ---- accessors (no VM re-entry) ----
-
 fn array_at(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const recv = array_receiver(host, this, false) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
-    // Coerce the index BEFORE reading length: a user valueOf may re-enter and mutate the array.
+    // Coerce the index before reading length: a user valueOf may re-enter and mutate the array.
     const rel = arg_to_integer(host, common.arg_at(args, 0)) orelse return Value.undef;
     const len = arr.items.len;
     const flen: f64 = @floatFromInt(len);
@@ -788,7 +774,7 @@ fn array_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value {
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
     const search = common.arg_at(args, 0);
-    // Spec: a length of 0 returns -1 BEFORE ToInteger(fromIndex) - the fromIndex coercion (which
+    // Spec: a length of 0 returns -1 before ToInteger(fromIndex); the fromIndex coercion (which
     // may re-enter a user valueOf) must not run on an empty array.
     if (arr.items.len == 0) return Value.num(-1);
     var k: usize = 0;
@@ -815,7 +801,7 @@ fn array_last_index_of(ctx: *anyopaque, this: Value, args: []const Value) Value 
     const arr = recv.val.as(Array);
     if (arr.items.len == 0) return Value.num(-1);
     const search = common.arg_at(args, 0);
-    // Coerce fromIndex BEFORE reading length: a user valueOf may re-enter and mutate the array.
+    // Coerce fromIndex before reading length: a user valueOf may re-enter and mutate the array.
     var from_arg: ?f64 = null;
     if (args.len >= 2) from_arg = arg_to_integer(host, args[1]) orelse return Value.num(-1);
     const len = arr.items.len;
@@ -846,7 +832,7 @@ fn array_includes(ctx: *anyopaque, this: Value, args: []const Value) Value {
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
     const search = common.arg_at(args, 0);
-    // Spec: a length of 0 returns false BEFORE ToInteger(fromIndex) - the fromIndex coercion
+    // Spec: a length of 0 returns false before ToInteger(fromIndex); the fromIndex coercion
     // (which may re-enter a user valueOf) must not run on an empty array.
     if (arr.items.len == 0) return Value.from_bool(false);
     var k: usize = 0;
@@ -897,7 +883,7 @@ fn array_join(ctx: *anyopaque, this: Value, args: []const Value) Value {
 }
 
 // Append an element's string form to a join buffer (gpa), bounded by the engine's string
-// length (the RangeError past it). A string element's bytes are copied straight from it - no
+// length (the RangeError past it). A string element's bytes are copied straight from it with no
 // scratch copy, so a multi-megabyte element joins as easily as a short one; any other element
 // coerces (a re-entrant toString may run). False with the throw staged, or on OOM.
 fn append_element_text(host: *Host, buf: *std.ArrayList(u8), elem: Value) bool {
@@ -908,17 +894,17 @@ fn append_element_text(host: *Host, buf: *std.ArrayList(u8), elem: Value) bool {
 }
 
 // toString(): the elements joined with "," (the spec delegates to join, falling back to
-// Object.prototype.toString only when join is not callable - always callable here). A non-array
-// receiver yields undefined. Identical to join() with no separator.
+// Object.prototype.toString only when join is not callable, which it always is here). Identical
+// to join() with no separator.
 fn array_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     // join() already normalizes a generic (array-like) receiver, so delegate unconditionally;
     // a primitive receiver joins its (empty) snapshot to "".
     return array_join(ctx, this, &.{});
 }
 
-// toLocaleString(): the elements joined with ",", each coerced via String() (an APPROXIMATION -
-// the spec calls each element's own toLocaleString; this subset's native cannot re-enter per
-// element through a property lookup, so it coerces like toString). null/undefined join as "".
+// toLocaleString(): the elements joined with ",", each coerced via String(). An approximation:
+// the spec calls each element's own toLocaleString, which this does not look up, so it coerces
+// like toString. null/undefined join as "".
 fn array_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const recv = array_receiver(host, this, false) orelse return Value.undef;
@@ -945,7 +931,7 @@ fn array_slice(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const recv = array_receiver(host, this, false) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
-    // Coerce both indices BEFORE reading length: a user valueOf may re-enter and mutate the array.
+    // Coerce both indices before reading length: a user valueOf may re-enter and mutate the array.
     const have_end = args.len >= 2 and !args[1].is(.undef);
     const start_n: f64 = if (args.len >= 1)
         (arg_to_integer(host, args[0]) orelse return Value.undef)
@@ -1054,8 +1040,6 @@ fn array_flat(ctx: *anyopaque, this: Value, args: []const Value) Value {
     };
     return array_of(host.heap, slice);
 }
-
-// ---- callback iterators (re-enter the VM) ----
 
 // The element at index i, re-reading the (possibly reallocated/shrunk) backing store: an index
 // the array no longer covers is a hole, read as undefined rather than out of bounds.
@@ -1571,9 +1555,9 @@ fn array_find_index(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return Value.num(-1);
 }
 
-// flatMap(cb): map each element through cb then flatten the result one level - an array result
+// flatMap(cb): map each element through cb then flatten the result one level: an array result
 // is spread (each of its elements dup'd into the output), any other result is appended as one
-// element. Like map, the callback's RESULT (owned) is what is kept, so no element ref is held
+// element. Like map, the callback's result (owned) is what is kept, so no element ref is held
 // across the callback; the spread dups each sub-element and drops the mapped array after.
 fn array_flat_map(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
@@ -1781,11 +1765,10 @@ fn array_reduce_right(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return acc; // transfers out to the caller
 }
 
-// copyWithin(target, start?, end?): copy the block [start, end) onto position target IN PLACE,
-// length unchanged, with negative-index normalization. The source and destination overlap, so
-// the source block is first snapshotted into an owned scratch buffer (each value dup'd), then
-// written into the destination (dropping each old occupant) - overlap-safe with no dup/drop
-// ordering hazard. Returns the receiver.
+// copyWithin(target, start?, end?): copy the block [start, end) onto position target in place,
+// length unchanged, with negative-index normalization. The source and destination may overlap,
+// so the source block is first snapshotted into an owned scratch buffer (each value dup'd), then
+// written into the destination (dropping each old occupant). Returns the receiver.
 fn array_copy_within(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!this.is(.array)) {
@@ -1794,7 +1777,7 @@ fn array_copy_within(ctx: *anyopaque, this: Value, args: []const Value) Value {
     }
     const arr = this.as(Array);
     if (!integrity_allows(host, arr, .write, arr.items.len > 0)) return Value.undef;
-    // Coerce all indices BEFORE reading length (a user valueOf may re-enter and mutate the array).
+    // Coerce all indices before reading length (a user valueOf may re-enter and mutate the array).
     const have_end = args.len >= 3 and !args[2].is(.undef);
     const to_n = arg_to_integer(host, common.arg_at(args, 0)) orelse return Value.undef;
     const from_n: f64 = if (args.len >= 2)
@@ -1833,18 +1816,16 @@ fn array_copy_within(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return this;
 }
 
-// ---- sort (stable; the comparator re-enters the VM) ----
-
 // Should `x` sort before `y`? With a comparator, x precedes y iff cmp(x, y) < 0 (a NaN result
-// is treated as 0 - equal). With no comparator, the default is ToString ascending (byte order).
-// The comparator can MUTATE or FREE array elements, but x and y are held by the sort's private
+// is treated as 0, equal). With no comparator, the default is ToString ascending (byte order).
+// The comparator can mutate or free array elements, but x and y are held by the sort's private
 // snapshot buffer (one owned ref each), so they cannot dangle here; only the comparator's owned
 // result is dropped.
 fn sort_before(host: *Host, cmp: ?Value, x: Value, y: Value) anyerror!bool {
     if (cmp) |c| {
         const r = try host.call_value(c, &.{ x, y }); // x, y borrowed; call_value dups them
         // 7.1.4 ToNumber(comparator result): an object result re-enters its valueOf (a thrown
-        // value PROPAGATES) instead of degrading to NaN; a number is returned unchanged.
+        // value propagates) instead of degrading to NaN; a number is returned unchanged.
         const n = abstract_ops.to_number(host, r) catch |e| {
             gc.drop(host.heap, r);
             return e;
@@ -1853,7 +1834,7 @@ fn sort_before(host: *Host, cmp: ?Value, x: Value, y: Value) anyerror!bool {
         return n < 0;
     }
     // The default comparator is ToString ascending: each element re-enters its user toString via
-    // 7.1.17 ToString (a thrown toString PROPAGATES, aborting the sort). The owned String holds
+    // 7.1.17 ToString (a thrown toString propagates, aborting the sort). The owned String holds
     // its bytes across the compare; both are released at return. The snapshot owns x and y, so a
     // re-entrant toString that mutates the original array cannot dangle them.
     const sx = try abstract_ops.to_string(host, x);
@@ -1923,7 +1904,7 @@ fn sort_items(host: *Host, cmp: ?Value, buf: []Value) anyerror!void {
     }
 }
 
-// The default sort: ToString ascending by bytes, stable. Each element converts ONCE into a heap
+// The default sort: ToString ascending by bytes, stable. Each element converts once into a heap
 // String (its scratch given back after each, so a long array does not exhaust the arena; the
 // number and order of conversions is implementation-defined, and V8 converts once too), then an
 // index permutation is sorted by those keys and applied. A throwing toString propagates with
@@ -1956,9 +1937,9 @@ fn sort_by_string_keys(host: *Host, buf: []Value) anyerror!void {
     @memcpy(buf, sorted); // a permutation: the refs move, none is dup'd or dropped
 }
 
-// sort([cmp]): a STABLE sort, in place, returning the receiver. The elements are snapshotted
+// sort([cmp]): a stable sort, in place, returning the receiver. The elements are snapshotted
 // into an owned buffer first (each dup'd), so a comparator that mutates or frees array elements
-// mid-sort cannot cause a use-after-free - the buffer holds an independent ref on every element.
+// mid-sort cannot cause a use-after-free: the buffer holds an independent ref on every element.
 // After sorting, the (possibly mutated) array's current contents are dropped and replaced by the
 // sorted snapshot, so the result is deterministic and identical on both backends.
 fn array_sort(ctx: *anyopaque, this: Value, args: []const Value) Value {
@@ -2007,8 +1988,6 @@ fn array_sort(ctx: *anyopaque, this: Value, args: []const Value) Value {
     return this;
 }
 
-// ---- the array iterators (entries / keys / values) ----
-
 // The iterator's kind, stored as a number on the iterator object so a single `next` native can
 // serve all three. keys -> the index, values -> the element, entries -> the [index, element] pair.
 const iter_kind_keys: f64 = 0;
@@ -2016,8 +1995,8 @@ const iter_kind_values: f64 = 1;
 const iter_kind_entries: f64 = 2;
 
 // The hidden state an array iterator carries as own properties: the backing array, the next
-// index, and the kind. Leading-underscore names that no spec method observes (the subset has no
-// for-in over these in the tested paths). A real %ArrayIteratorPrototype% is out of subset.
+// index, and the kind, under leading-underscore names that no spec method observes. A real
+// %ArrayIteratorPrototype% is out of subset.
 const iter_array_key = "__talas_iter_array";
 const iter_index_key = "__talas_iter_index";
 const iter_kind_key = "__talas_iter_kind";
@@ -2122,8 +2101,6 @@ fn array_values(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return make_array_iterator(host.heap, recv.val, iter_kind_values);
 }
 
-// ---- the ES2023 copying methods (toReversed / toSorted / with / toSpliced) ----
-
 // toReversed(): a fresh array with the receiver's elements in reverse order; the receiver is
 // unchanged. Each copied element is dup'd into the result.
 fn array_to_reversed(ctx: *anyopaque, this: Value, _: []const Value) Value {
@@ -2151,7 +2128,7 @@ fn array_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const recv = array_receiver(host, this, false) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
-    // Coerce the index BEFORE reading length: a user valueOf may re-enter and mutate the array.
+    // Coerce the index before reading length: a user valueOf may re-enter and mutate the array.
     const rel = arg_to_integer(host, common.arg_at(args, 0)) orelse return Value.undef;
     const len = arr.items.len;
     const flen: f64 = @floatFromInt(len);
@@ -2208,7 +2185,7 @@ fn array_to_spliced(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const recv = array_receiver(host, this, false) orelse return Value.undef;
     defer drop_receiver(host, recv);
     const arr = recv.val.as(Array);
-    // Coerce start + deleteCount BEFORE reading length (a user valueOf may re-enter and mutate).
+    // Coerce start + deleteCount before reading length (a user valueOf may re-enter and mutate).
     const sa = splice_args(host, args) orelse return Value.undef;
     const len = arr.items.len;
     const span = splice_span(sa.start, sa.count, len);
@@ -2241,8 +2218,6 @@ fn array_to_spliced(ctx: *anyopaque, this: Value, args: []const Value) Value {
     assert(idx == new_len);
     return array_of(host.heap, out);
 }
-
-// ---- the Array constructor global ----
 
 fn array_is_array(ctx: *anyopaque, _: Value, args: []const Value) Value {
     _ = ctx;
@@ -2293,9 +2268,8 @@ fn define_getter(
 // The callable `Array(...)` / `new Array(...)` handler. A single numeric argument is a length:
 // a fresh array of that many undefined holes. A length that is negative, fractional, or beyond
 // the 2^32-1 array bound is the spec's RangeError (staged on the host throw channel); a length
-// within the spec bound but past this engine's cap is ALSO a RangeError - a
-// loud real bound. Any other argument list becomes the element list, each
-// element dup'd in. `new Array(n)` and `Array(n)` behave identically.
+// within the spec bound but past this engine's cap is also a RangeError. Any other argument
+// list becomes the element list, each element dup'd in. `new Array(n)` and `Array(n)` behave identically.
 fn js_array(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (args.len == 1 and args[0].is(.number)) {
@@ -2308,8 +2282,7 @@ fn js_array(ctx: *anyopaque, _: Value, args: []const Value) Value {
             return Value.undef;
         }
         if (n > fmax) {
-            // Within spec but past the engine cap: a LOUD real bound, never a
-            // silent degrade.
+            // Within spec but past the engine cap: throw rather than degrade silently.
             host.throw_error(.range_error, "array length exceeds the implementation limit");
             return Value.undef;
         }
@@ -2391,7 +2364,7 @@ fn from_gather(host: *Host, src: Value, list: *std.ArrayList(Value), past: PastB
             return true;
         }
         // 7.3.20 LengthOfArrayLike = ToLength(Get(O,"length")): the read is getter-aware and the
-        // length coerces through the shared ToPrimitive (a thrown valueOf PROPAGATES; a symbol or
+        // length coerces through the shared ToPrimitive (a thrown valueOf propagates; a symbol or
         // no-primitive length is the spec's TypeError; ToLength clamps to [0, 2^53-1]).
         const len_f = abstract_ops.length_of_array_like(host, src) catch |e| {
             stage_coercion_throw(host, e);
@@ -2650,10 +2623,10 @@ fn register_array_static_meta(heap: *gc.Heap) gc.Error!void {
 }
 
 /// Builds the `Array` constructor object: the `isArray` static, plus a `prototype` property
-/// that IS the intrinsic Array.prototype (`proto`) and the matching
+/// that is the intrinsic Array.prototype (`proto`) and the matching
 /// `prototype.constructor === Array` back-link. That back-link forms an Array <-> prototype
-/// reference cycle the cycle collector reclaims at teardown. The object is also CALLABLE and
-/// CONSTRUCTABLE via reserved call/construct handlers, so `Array(n)` and `new Array(n)` build
+/// reference cycle the cycle collector reclaims at teardown. The object is also callable and
+/// constructable via reserved call/construct handlers, so `Array(n)` and `new Array(n)` build
 /// arrays while `Array.isArray` / `Array.prototype` read as ordinary properties.
 pub fn build_array(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const obj = try value.new_object(heap);
@@ -2690,7 +2663,7 @@ pub fn register_array_proto(heap: *gc.Heap) !void {
     host_iface.set_kind_proto(heap, .array, try build_array_proto(heap));
 }
 
-/// Registers the `Array` constructor global (the `isArray` static). Its `.prototype` IS the
+/// Registers the `Array` constructor global (the `isArray` static). Its `.prototype` is the
 /// intrinsic Array.prototype, so register_array_proto must have run first; this builds it if a
 /// host omitted it, keeping Array.prototype and an array's inherited prototype one identity.
 pub fn register_array(globals: *Globals, heap: *gc.Heap) !void {
@@ -2702,10 +2675,9 @@ pub fn register_array(globals: *Globals, heap: *gc.Heap) !void {
 }
 
 test "build_array frees every partial allocation and leaks nothing under OOM" {
-    // Sweep an injected allocation failure across the whole build. Each partial build must
-    // unwind to no live user object, and on success the Array <-> prototype.constructor cycle
-    // (rooted only through kind_proto) must be reclaimed by heap.deinit's collection - every
-    // case is the leak oracle (heap.deinit asserts live_count == 0).
+    // Fail each allocation in turn. A partial build must unwind to no live user object; on
+    // success the Array <-> prototype.constructor cycle, rooted only through kind_proto, must be
+    // reclaimed by heap.deinit's collection (which asserts live_count == 0).
     var fail_index: usize = 0;
     while (fail_index < 400) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(
@@ -2733,8 +2705,8 @@ test "build_array frees every partial allocation and leaks nothing under OOM" {
 test "Array: the prototype + static battery matches the oracle on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // Each case ends in a STRING completion (the harness compares completion strings); both
-    // backends must agree byte-for-byte and the heap must return to baseline (the leak oracle).
+    // Each case ends in a string completion (the harness compares completion strings); both
+    // backends must agree and the heap must return to baseline.
     const cases = [_][2][]const u8{
         // thisArg threading on the callback iterators (the second argument binds the callback's
         // `this`): every / some / map / filter / find / findIndex all honor it.
@@ -2744,8 +2716,8 @@ test "Array: the prototype + static battery matches the oracle on both backends"
         .{ "String([1,2,3].every(function(v){return v<this.t}, {t:9}))", "true" },
         .{ "String([1,2,3].find(function(v){return v>this.t}, {t:1}))", "2" },
         .{ "String([1,2,3].findIndex(function(v){return v>this.t}, {t:1}))", "1" },
-        // forEach threads thisArg the same way; observed via some() to avoid a pre-existing
-        // capture-reassign-across-re-entry leak (unrelated to Array) a forEach accumulator hits.
+        // forEach threads thisArg the same way; observed via some() because a forEach accumulator
+        // that reassigns a captured variable across re-entry leaks (unrelated to Array).
         .{ "String([0,0,1].some(function(v){return v===this.t}, {t:1}))", "true" },
         // splice mutates in place and returns the removed run.
         .{
@@ -2856,13 +2828,13 @@ test "Array: statics and iterators match both backends" {
             "0:x",
         },
         // A values() iterator reflects a push made before it is exhausted, then stays done even
-        // after a later push (the exhausted iterator must not resurrect - [[IteratedArrayLike]]).
+        // after a later push (an exhausted iterator drops its [[IteratedArrayLike]]).
         .{
             "(function(){var a=[];var it=a.values();a.push(7);var r=it.next();it.next();" ++
                 "a.push(9);var d=it.next();return String(r.value)+String(d.done)})()",
             "7true",
         },
-        // A comparator that sorts numerically still sorts in place (the existing path).
+        // A comparator that sorts numerically sorts in place.
         .{ "[5,3,8,1].sort(function(a,b){return a-b}).join(\",\")", "1,3,5,8" },
     };
     for (cases) |c| try engine_mod.expect_str_method(ta, c[0], c[1]);
@@ -2932,10 +2904,10 @@ test "Array: generic array-like receivers match both backends" {
 test "Array: object arguments re-enter valueOf/toString on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // An index / length / element argument the spec coerces with ToInteger/ToLength/ToString now
+    // An index / length / element argument the spec coerces with ToInteger/ToLength/ToString
     // re-enters the object's user valueOf/toString through the active VM. Every case ends in a
-    // STRING completion both backends must produce byte-identically while the heap returns to the
-    // registered baseline (the leak oracle).
+    // string completion both backends must produce identically while the heap returns to the
+    // registered baseline.
     const cases = [_][2][]const u8{
         // A fromIndex / start / end object argument coerces via valueOf.
         .{ "String([0,1,2].indexOf(0,{valueOf:function(){return 1}}))", "-1" },
@@ -2954,7 +2926,7 @@ test "Array: object arguments re-enter valueOf/toString on both backends" {
         // fill: an explicitly-undefined `end` is the spec `len` default (relativeEnd), not 0.
         .{ "[0,0].fill(1,0,undefined).join(\",\")", "1,1" },
         .{ "[0,0].fill(1,0,null).join(\",\")", "0,0" }, // null end -> ToInteger(null)==0 (not len)
-        // an ARRAY index argument coerces via its comma join.
+        // an array index argument coerces via its comma join.
         .{ "String([0,0,1].indexOf(1,[\"1\"]))", "2" }, // ["1"] -> "1" -> 1; search from index 1
         .{ "[0,1,2,3].slice([\"1\"],[3]).join(\",\")", "1,2" }, // ["1"]->1, [3]->3
         // join / toString coerce an object element through its user toString.
@@ -2991,10 +2963,10 @@ test "Array: object arguments re-enter valueOf/toString on both backends" {
 test "Array: the spec throws are catchable Errors, byte-identical on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // Each native the spec says must throw now stages the matching Error on the host channel; the
+    // Each native the spec says must throw stages the matching Error on the host channel; the
     // VM re-raises it as a catchable JS exception. Every case catches the throw and ends in the
-    // error's `.name` (or a sentinel when no throw fires), a STRING completion both backends must
-    // produce byte-identically while the heap returns to the registered baseline (the leak oracle).
+    // error's `.name` (or a sentinel when no throw fires), a string completion both backends must
+    // produce identically while the heap returns to the registered baseline.
     const cases = [_][2][]const u8{
         // RequireObjectCoercible / ToObject: a null or undefined receiver is a TypeError, raised
         // before any iteration (reached via .call so the receiver is genuinely nullish).
@@ -3077,8 +3049,8 @@ test "Array: range and constructor throws are catchable on both backends" {
                 " catch(e){ r=String(e instanceof RangeError) } r",
             "true",
         },
-        // a valid callback still runs normally (the IsCallable guard does not break the happy
-        // path); inline, outside a try, to keep the leak oracle on a closure-call-free run.
+        // a valid callback still runs normally; written inline, outside a try, so the heap
+        // baseline check still holds.
         .{ "String([1,2,3].map(function(x){return x*2}))", "2,4,6" },
         .{ "String([1,2,3].with(1,9))", "1,9,3" },
     };

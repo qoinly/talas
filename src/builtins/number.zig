@@ -37,8 +37,7 @@ fn this_number(host: *Host, this: Value) ?f64 {
 }
 
 // thisNumberValue or a staged TypeError: a Number.prototype method requires a Number receiver
-// (a primitive or a `new Number(x)` wrapper); a foreign `this` is a TypeError in the spec, now
-// raised natively. The caller threads the null through `orelse return Value.undef`, and the VM
+// (a primitive or a `new Number(x)` wrapper). The caller threads the null through `orelse return Value.undef`, and the VM
 // re-raises the staged error after the native returns.
 fn this_number_or_throw(host: *Host, this: Value) ?f64 {
     return this_number(host, this) orelse {
@@ -47,12 +46,12 @@ fn this_number_or_throw(host: *Host, this: Value) ?f64 {
     };
 }
 
-// Surface an aborted coercion onto the native throw channel. A user valueOf/toString that THREW
+// Surface an aborted coercion onto the native throw channel. A user valueOf/toString that threw
 // leaves its value in the backend's pending_exception, which host.to_primitive already bridged
-// to pending_error - so it is left untouched. The abstract op's OWN "Cannot convert object to
-// primitive value" abort, though, surfaces as a bare error.TypeError (a message, no JS object),
-// so stage that spec TypeError natively when nothing is pending yet. A genuine OOM /
-// determinism error stays unstaged for the VM's fatal path.
+// to pending_error, so it is left untouched. The abstract op's own "Cannot convert object to
+// primitive value" abort surfaces as a bare error.TypeError (a message, no JS object), so stage
+// that spec TypeError when nothing is pending yet. An OOM or resource-bound error stays
+// unstaged for the VM's fatal path.
 fn stage_coercion_abort(host: *Host, e: anyerror) void {
     if (e == error.TypeError and !host.pending_set) {
         host.throw_error(.type_error, "Cannot convert object to primitive value");
@@ -61,11 +60,10 @@ fn stage_coercion_abort(host: *Host, e: anyerror) void {
 
 // Re-entrant ToNumber routed through the shared sec.7.1.4 abstract op: a non-primitive goes through
 // ToPrimitive(number), running a user valueOf/toString in spec order (a throwing one propagates its
-// value), then the primitive is converted - so one correct operation fixes the object/array operand
-// and throwing-coercion edges for every Number coercion at once. The abstract op DEFERS
-// ToNumber(Symbol) to NaN (a documented F1 gap), so a DIRECT Symbol argument is given its spec
-// TypeError here; a Symbol produced by a user valueOf still funnels to NaN, the same gap the op
-// carries. Returns null to ABORT - a staged throw the VM re-raises after the native returns.
+// value), then the primitive is converted. The abstract op maps ToNumber(Symbol) to NaN rather
+// than throwing, so a direct Symbol argument is given its spec TypeError here; a Symbol produced
+// by a user valueOf still becomes NaN. Returns null to abort, with a staged throw the VM
+// re-raises after the native returns.
 fn to_number_arg(host: *Host, v: Value) ?f64 {
     if (v.is(.symbol)) {
         host.throw_error(.type_error, "Cannot convert a Symbol value to a number");
@@ -79,7 +77,7 @@ fn to_number_arg(host: *Host, v: Value) ?f64 {
 
 // Re-entrant ToIntegerOrInfinity routed through the shared sec.7.1.5 abstract op (ToNumber,
 // then NaN -> 0, the infinities pass through, a finite number truncates toward zero), with the same
-// DIRECT-Symbol TypeError guard. The radix of toString and the digit argument of
+// direct-Symbol TypeError guard. The radix of toString and the digit argument of
 // toFixed/toExponential/toPrecision share this.
 fn to_integer_arg(host: *Host, v: Value) ?f64 {
     if (v.is(.symbol)) {
@@ -92,8 +90,8 @@ fn to_integer_arg(host: *Host, v: Value) ?f64 {
     };
 }
 
-// The Number.isX predicates do NOT coerce: a non-number argument is always false. (The
-// bare-global isNaN/isFinite below DO coerce through ToNumber - a separate contract.)
+// The Number.isX predicates do not coerce: a non-number argument is always false. The
+// bare-global isNaN/isFinite below do coerce through ToNumber.
 fn number_is_finite(_: *anyopaque, _: Value, args: []const Value) Value {
     const v = arg_at(args, 0);
     return Value.from_bool(v.is(.number) and std.math.isFinite(v.as_number()));
@@ -181,8 +179,8 @@ fn parse_float_impl(text: []const u8) f64 {
     return std.fmt.parseFloat(f64, s[0..prefix]) catch std.math.nan(f64);
 }
 
-// parseInt(string, radix): ToString(string) FIRST (spec order), then ToIntegerOrInfinity(radix),
-// both routed through the shared abstract ops so an OBJECT argument re-enters valueOf/toString
+// parseInt(string, radix): ToString(string) first (spec order), then ToIntegerOrInfinity(radix),
+// both routed through the shared abstract ops so an object argument re-enters valueOf/toString
 // and a throwing coercion propagates (a staged throw the VM re-raises). The owned coerced string is
 // released after the scan.
 pub fn js_parse_int(ctx: *anyopaque, _: Value, args: []const Value) Value {
@@ -196,7 +194,7 @@ pub fn js_parse_int(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.num(parse_int_impl(str_val.as(value.String).bytes, radix));
 }
 
-// parseFloat(string): ToString(string) routed through the shared abstract op (an OBJECT re-enters
+// parseFloat(string): ToString(string) routed through the shared abstract op (an object re-enters
 // valueOf/toString, a throwing coercion propagates). The owned coerced string is released after.
 pub fn js_parse_float(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
@@ -211,7 +209,7 @@ pub fn js_parse_float(ctx: *anyopaque, _: Value, args: []const Value) Value {
 fn number_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const n = this_number_or_throw(host, this) orelse return Value.undef;
-    return Value.num(n); // a number is an immediate - no refcount to balance
+    return Value.num(n); // a number is an immediate: no refcount to balance
 }
 
 const radix_digits = "0123456789abcdefghijklmnopqrstuvwxyz";
@@ -325,7 +323,7 @@ fn number_to_exponential(ctx: *anyopaque, this: Value, args: []const Value) Valu
     const host: *Host = @ptrCast(@alignCast(ctx));
     const raw_n = this_number_or_throw(host, this) orelse return Value.undef;
     const n = if (raw_n == 0) @as(f64, 0) else raw_n; // -0 prints without a sign (x < 0 is false)
-    // spec step 2: ToIntegerOrInfinity(fractionDigits) runs BEFORE the NaN/Infinity short-circuit,
+    // spec step 2: ToIntegerOrInfinity(fractionDigits) runs before the NaN/Infinity short-circuit,
     // so a Symbol/abrupt fractionDigits throws even on a NaN or Infinity receiver. The coercion is
     // hoisted above the finite check (and re-checked there only to skip the digit count).
     const digits_arg = arg_at(args, 0);
@@ -354,7 +352,7 @@ fn number_to_exponential(ctx: *anyopaque, this: Value, args: []const Value) Valu
 }
 
 // Number.prototype.toLocaleString: this engine carries no locale data, so it formats like
-// toString (base 10) - no digit grouping.
+// toString (base 10), with no digit grouping.
 fn number_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const n = this_number_or_throw(host, this) orelse return Value.undef;
@@ -365,8 +363,8 @@ fn number_to_locale_string(ctx: *anyopaque, this: Value, _: []const Value) Value
 
 // Render finite `x` with exactly `p` significant digits, choosing exponential notation when
 // the decimal exponent e < -6 or e >= p and fixed notation otherwise (the spec's e/p split).
-// Zig's `{e:.[p-1]}` does the p-significant-digit rounding for us; its mantissa digits and
-// exponent ARE the spec's digit run and e, so the rest is pure placement of the decimal point.
+// Zig's `{e:.[p-1]}` does the p-significant-digit rounding; its mantissa digits and exponent
+// are the spec's digit run and e, so the rest is placement of the decimal point.
 fn format_precision(
     arena: std.mem.Allocator,
     x_in: f64,
@@ -426,7 +424,7 @@ fn format_precision(
 
 // Number.prototype.toPrecision(precision): `precision` significant digits, in fixed or
 // exponential form. An absent precision is ToString; NaN/Infinity keep their words; a
-// precision outside [1,100] is a RangeError (now raised natively).
+// precision outside [1,100] is a RangeError.
 fn number_to_precision(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const n = this_number_or_throw(host, this) orelse return Value.undef;
@@ -436,7 +434,7 @@ fn number_to_precision(ctx: *anyopaque, this: Value, args: []const Value) Value 
         const s = value.new_string(host.heap, text) catch return Value.undef;
         return Value.ref(s);
     }
-    // spec step 3: ToInteger(precision) runs BEFORE the NaN/Infinity check and the range check, so
+    // spec step 3: ToInteger(precision) runs before the NaN/Infinity check and the range check, so
     // a present precision's valueOf is observed even on a NaN receiver (an object re-enters).
     const p_f = to_integer_arg(host, prec_arg) orelse return Value.undef;
     if (!std.math.isFinite(n)) { // spec step 4: NaN/Infinity is ToString, after the coercion
@@ -457,9 +455,8 @@ fn number_to_precision(ctx: *anyopaque, this: Value, args: []const Value) Value 
 }
 
 // The `Number` global called as a plain function: Number(x) coerces x to a number through
-// ToNumber; with no argument it is +0. An OBJECT re-enters valueOf/toString, a Symbol or a failed
-// ToPrimitive is a TypeError (staged natively, the native then returns undefined and the VM raises
-// it). A number is an immediate, so nothing is refcounted.
+// ToNumber; with no argument it is +0. An object re-enters valueOf/toString; a Symbol or a failed
+// ToPrimitive is a staged TypeError the VM raises after the native returns undefined. A number is an immediate, so nothing is refcounted.
 fn js_number(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -475,7 +472,7 @@ fn number_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
     const heap = host.heap;
-    // ToNumber(x) FIRST (an object re-enters; a throw aborts before the wrapper is built).
+    // ToNumber(x) first (an object re-enters; a throw aborts before the wrapper is built).
     const n = if (args.len == 0) 0 else (to_number_arg(host, args[0]) orelse return Value.undef);
     const obj = value.new_object(heap) catch return Value.undef; // ref 1, returned to the VM
     if (heap.kind_proto[@intFromEnum(value.Kind.number)]) |p| {
@@ -553,7 +550,7 @@ fn register_number_static_meta(heap: *gc.Heap) gc.Error!void {
 }
 
 // Builds the `Number` namespace object: the static predicates/parsers, the numeric
-// constants, and a `prototype` link to `proto` (which it dups - the kind_proto table owns
+// constants, and a `prototype` link to `proto` (which it dups; the kind_proto table owns
 // the other ref). Structurally like Math, with number-valued properties added.
 pub fn build_number(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     try register_number_static_meta(heap);
@@ -640,7 +637,7 @@ test "Number: static predicates, constants, and parsers match both backends" {
         .{ "String(Number.MIN_VALUE > 0)", "true" },
         .{ "String(Number.NEGATIVE_INFINITY < 0)", "true" },
         .{ "String(Number.POSITIVE_INFINITY > Number.MAX_VALUE)", "true" },
-        // The bare global isNaN / isFinite DO coerce.
+        // The bare global isNaN / isFinite do coerce.
         .{ "String(isNaN(\"abc\"))", "true" },
         .{ "String(isFinite(\"10\"))", "true" },
         // parseInt / parseFloat (Number.* and the bare globals share the same function).
@@ -843,13 +840,13 @@ test "Number: an object argument re-enters ToNumber/ToInteger on both backends" 
     const ta = std.testing.allocator;
     // Number(obj) / new Number(obj) coerce through a re-entrant ToNumber, and the radix of
     // toString plus the digit argument of toFixed/toExponential/toPrecision through a re-entrant
-    // ToInteger - the user's valueOf (then toString) runs via host.call_with_this. A valueOf that
+    // ToInteger: the user's valueOf (then toString) runs via host.call_with_this. A valueOf that
     // yields a non-primitive falls through to toString; an object that yields no primitive, or a
-    // Symbol, is a TypeError staged natively. Each case reduces to a NUMBER (a string match folds
-    // to 0/1), so expect_fn_num compares the completion on BOTH backends and the per-engine deinit
-    // collector is the leak oracle (it reclaims the valueOf closures' prototype cycles).
+    // Symbol, is a TypeError. Each case reduces to a number (a string match folds to 0/1), so
+    // expect_fn_num compares the completion on both backends, and the per-engine deinit catches
+    // leaks (it reclaims the valueOf closures' prototype cycles).
     const cases = [_]struct { src: []const u8, want: f64 }{
-        // Number(obj): ToPrimitive(number) - valueOf wins when it yields a primitive.
+        // Number(obj): ToPrimitive(number); valueOf wins when it yields a primitive.
         .{ .src = "Number({valueOf:function(){return 5;}})", .want = 5 },
         // valueOf yielding a non-primitive falls through to toString (the spec's order).
         .{
@@ -859,7 +856,7 @@ test "Number: an object argument re-enters ToNumber/ToInteger on both backends" 
         },
         // new Number(obj) boxes the coerced primitive.
         .{ .src = "new Number({valueOf:function(){return 7;}}).valueOf()", .want = 7 },
-        // an object whose valueOf AND toString yield non-primitives is a ToPrimitive TypeError.
+        // an object whose valueOf and toString yield non-primitives is a ToPrimitive TypeError.
         .{
             .src = "var r=0; try { Number({valueOf:function(){return {};}," ++
                 "toString:function(){return {};}}) } catch(e){" ++
@@ -880,7 +877,7 @@ test "Number: an object argument re-enters ToNumber/ToInteger on both backends" 
                 "===\"1.23e+2\"?1:0",
             .want = 1,
         },
-        // toPrecision coerces its precision through ToInteger BEFORE the NaN check, so a NaN
+        // toPrecision coerces its precision through ToInteger before the NaN check, so a NaN
         // receiver still observes the argument's valueOf and then returns "NaN".
         .{ .src = "NaN.toPrecision({valueOf:function(){return 5;}})===\"NaN\"?1:0", .want = 1 },
         .{

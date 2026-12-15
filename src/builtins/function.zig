@@ -1,20 +1,20 @@
 //! The intrinsic `Function.prototype` (call/apply/bind/toString), wired into heap.kind_proto for
-//! both the closure and the native kinds so a script closure AND a bare host native resolve these
+//! both the closure and the native kinds so a script closure and a bare host native resolve these
 //! methods through the function-prototype fall-through both VMs share, plus a minimal non-callable
 //! `Function` namespace object carrying that prototype.
 //!
-//! call/apply re-enter the active backend through host.call_with_this - the explicit-this
-//! re-entry sibling of host.call_value - threading the script-supplied thisArg into the
-//! callee's frame. bind returns a BOUND FUNCTION represented WITHOUT a new value-kind: a
-//! plain callable Object (the call_handler bridge makes any object invocable) carrying the
-//! {target, boundThis, boundArgs} in reserved own slots. Its slots are ordinary property
-//! values, so the GC object-children walk reclaims them with no new collector arm.
+//! call/apply re-enter the active backend through host.call_with_this (the explicit-this
+//! sibling of host.call_value), threading the script-supplied thisArg into the callee's frame.
+//! bind returns a bound function without a new value kind: a plain callable Object (the
+//! call_handler bridge makes any object invocable) carrying {target, boundThis, boundArgs} in
+//! reserved own slots. They are ordinary property values, so the GC object-children walk
+//! reclaims them.
 //!
-//! A callee that THROWS leaves its value staged on the host's native-throw channel, so call/apply
+//! A callee that throws leaves its value staged on the host's native-throw channel, so call/apply
 //! and the bound dispatch return and the caller's dispatch rethrows the real value.
 //!
 //! A bound function is callable but not constructable (`new boundF()` does not route to the
-//! target's construct path). It DOES carry the two derived own slots the spec mandates: a
+//! target's construct path). It does carry the two derived own slots the spec mandates: a
 //! `length` of max(0, targetLength - boundArgsCount) and a `name` of "bound " ++ targetName.
 //! These are plain own slots (this subset does not model their non-enumerable descriptor). The
 //! target's length and name are read as properties, so a closure, a native (its registered
@@ -36,7 +36,7 @@ const Host = host_iface.Host;
 const Globals = host_iface.Globals;
 
 // Reserved own keys of a bound function (leading NUL, unreachable from any lexer identifier,
-// like call_handler_key) holding the bind internals. The object OWNS each as a slot value.
+// like call_handler_key) holding the bind internals. The object owns each as a slot value.
 const bound_target_key = "\x00bound_target";
 const bound_this_key = "\x00bound_this";
 const bound_args_key = "\x00bound_args";
@@ -53,8 +53,8 @@ fn is_callable(host: *Host, v: Value) bool {
 }
 
 // Function.prototype.call(thisArg, ...args): invoke `this` (the function) with `thisArg` as
-// its `this` and the trailing arguments. A non-callable receiver is a TypeError (now raised
-// natively). A thrown callee yields undefined (a Value-returning native cannot re-raise it).
+// its `this` and the trailing arguments. A non-callable receiver is a TypeError. A thrown
+// callee yields undefined (a Value-returning native cannot re-raise it).
 fn function_call(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!is_callable(host, this)) {
@@ -68,9 +68,9 @@ fn function_call(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 // Function.prototype.apply(thisArg, argsArray): invoke `this` with `thisArg` and the elements
 // of argsArray: an array or any array-like object (`arguments`, `{ length, 0, 1 }`); null or
-// undefined means no arguments. A non-callable receiver, or a PRIMITIVE argsArray, is a TypeError.
-// An argument list past the call-path bound (call_args_max) is a REAL RangeError - dropping
-// arguments would be a silent lie.
+// undefined means no arguments. A non-callable receiver, or a primitive argsArray, is a TypeError.
+// An argument list past the call-path bound (call_args_max) is a RangeError rather than
+// silently dropping arguments.
 fn function_apply(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!is_callable(host, this)) {
@@ -89,8 +89,8 @@ fn function_apply(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // The bound function's call handler: `this` is the bound-function object itself (the call
 // bridge passes the callable object as `this`), so it reads its own reserved slots and invokes
 // the target with the fixed boundThis and boundArgs ++ callArgs. A combined argument count
-// past call_args_max (the call path's bound) is a REAL RangeError - dropping arguments would
-// be a silent lie.
+// past call_args_max (the call path's bound) is a RangeError rather than silently dropping
+// arguments.
 fn bound_call(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(this.is(.object)); // a bound function is always invoked with its own object as this
@@ -201,7 +201,7 @@ fn make_bound(
 }
 
 // Function.prototype.bind(thisArg, ...boundArgs): a bound function fixing `this`'s receiver to
-// thisArg and prepending boundArgs. A non-callable receiver is a TypeError (now raised natively).
+// thisArg and prepending boundArgs. A non-callable receiver is a TypeError.
 fn function_bind(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!is_callable(host, this)) {
@@ -215,9 +215,8 @@ fn function_bind(ctx: *anyopaque, this: Value, args: []const Value) Value {
 }
 
 // Function.prototype.toString: the native-function rendering (no source is retained for a
-// script function in this subset, so every function reports the [native code] form). It is NOT
-// generic - a non-callable `this` (a primitive, or a plain object with no [[Call]]) is a TypeError,
-// now raised natively.
+// script function in this subset, so every function reports the [native code] form). It is not
+// generic: a non-callable `this` (a primitive, or a plain object with no [[Call]]) is a TypeError.
 fn function_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!is_callable(host, this)) {
@@ -308,13 +307,12 @@ pub fn build_function_proto(heap: *gc.Heap) gc.Error!*Object {
 }
 
 // The `Function` namespace object: it carries only `prototype` (the `new Function(src)`
-// dynamic-code constructor is out of subset), dup'ing proto for its slot - kind_proto owns the
+// dynamic-code constructor is out of subset), dup'ing proto for its slot; kind_proto owns the
 // other ref. Not callable, like the Boolean namespace object.
 //
-// NOTE: the spec's `Function.prototype.constructor === Function` back-link is deliberately NOT
-// wired. This subset cannot mark it non-enumerable, so an enumerable own `constructor` on the
-// shared function prototype leaks into for-in / Object.keys over every function and REGRESSES
-// the conformance corpus - a net loss until the engine models property descriptors (core).
+// The spec's `Function.prototype.constructor === Function` back-link is left out on purpose: it
+// could not be marked non-enumerable here, so an own `constructor` on the shared function
+// prototype would show up in for-in / Object.keys over every function.
 pub fn build_function(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
@@ -327,8 +325,8 @@ pub fn build_function(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     return o;
 }
 
-/// Registers the `Function` global plus Function.prototype, wired into kind_proto for BOTH
-/// .closure and .native so a closure AND a bare native resolve call/apply/bind/toString through
+/// Registers the `Function` global plus Function.prototype, wired into kind_proto for both
+/// .closure and .native so a closure and a bare native resolve call/apply/bind/toString through
 /// the one intrinsic. The prototype is built first and handed to the namespace object's
 /// `prototype` slot and to both kind-table slots (each owns its own ref).
 pub fn register_function(globals: *Globals, heap: *gc.Heap) !void {
@@ -349,9 +347,9 @@ test "Function.prototype call/apply/bind match the oracle on both backends" {
     const ta = std.testing.allocator;
     // The explicit-this re-entry (call/apply), partial application (bind), the no-thisArg
     // (this=undefined) and primitive-thisArg paths, a throwing bound target (its value reaches
-    // the caller's catch), and nested bind. Every case reduces to a number so
-    // the completion compares format-independently; each runs on BOTH backends byte-identically,
-    // and the deinit leak oracle proves the re-entry + bound slots free cleanly.
+    // the caller's catch), and nested bind. Every case reduces to a number so the completion
+    // compares format-independently on both backends; the deinit leak check proves the re-entry
+    // and bound slots free cleanly.
     const f = "function f(a){return this.v+a} var o={v:10}; ";
     const add2 = "function add2(a,b){return this.v+a+b} var o={v:10}; ";
     const cases = [_]struct { src: []const u8, want: f64 }{
@@ -380,11 +378,10 @@ test "Function.prototype.bind derives the name and length own slots on both back
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
     // A bound function carries the spec-derived `name` ("bound " ++ targetName) and `length`
-    // (max(0, targetLength - boundArgsCount)) as own slots. The targets here are NATIVES (no
-    // closure is allocated), so each script is function-free and the heap returns to baseline -
-    // expect_str_method's gc oracle holds. A native reports its registered name and arity
-    // (Math.max: "max", 2), so its bound function is "bound max" / 2; binding the bound function
-    // again reads ITS slots and chains the name. Both backends must agree byte-for-byte.
+    // (max(0, targetLength - boundArgsCount)) as own slots. The targets are natives, so no
+    // closure is allocated and the heap returns to baseline for expect_str_method's gc check. A
+    // native reports its registered name and arity (Math.max: "max", 2); binding the bound
+    // function again reads its slots and chains the name.
     const cases = [_][2][]const u8{
         .{ "Math.max.bind(null).name", "bound max" }, // a native's own name
         .{ "String(Math.max.bind(null).length)", "2" }, // a native's own length: max(0, 2 - 0)
@@ -536,9 +533,8 @@ test "Function.prototype call/apply/bind spec throws surface as catchable errors
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
     // call/apply/bind invoked with a non-callable `this` are TypeErrors, as is apply with a
-    // primitive arguments list. The callees are NATIVES (Math.max), so each script is
-    // function-free and the heap returns to baseline - expect_str_method's gc oracle holds (a
-    // declared closure would persist as a global and trip it). Both backends agree byte-for-byte.
+    // primitive arguments list. The callees are natives (Math.max), so the heap returns to
+    // baseline for expect_str_method's gc check (a declared closure would persist as a global).
     const cases = [_][2][]const u8{
         // a non-callable receiver via the first-class native methods reached through .call.
         .{
@@ -568,7 +564,7 @@ test "Function.prototype call/apply/bind spec throws surface as catchable errors
         .{ "var r=0; try { r = Math.max.apply(null, [4, 2]) } catch(e){ r = -1 } String(r)", "4" },
         .{ "var r=0; try { r = Math.max.call(null, 7, 3) } catch(e){ r = -1 } String(r)", "7" },
         .{ "var r=0; try { r = Math.max.bind(null, 7, 3)() } catch(e){ r = -1 } String(r)", "7" },
-        // Function.prototype.toString is NOT generic: a non-callable `this` is a TypeError.
+        // Function.prototype.toString is not generic: a non-callable `this` is a TypeError.
         .{
             "var r=''; try { Function.prototype.toString.call(undefined) }" ++
                 " catch(e){ r = e.name } r",
@@ -596,8 +592,8 @@ test "Function.prototype call/apply/bind spec throws surface as catchable errors
 }
 
 test "build_function frees every partial allocation and leaks nothing under OOM" {
-    // Sweep an injected allocation failure across the whole build. Each partial build must unwind
-    // to no live user object (the leak oracle: heap.deinit asserts live_count == 0).
+    // Fail each allocation in turn: a partial build must unwind to no live user object
+    // (heap.deinit asserts live_count == 0).
     var fail_index: usize = 0;
     while (fail_index < 64) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(

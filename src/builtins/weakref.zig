@@ -2,15 +2,14 @@
 //! WeakRef instance is a plain object holding its target under a reserved leading-NUL key the lexer
 //! cannot produce, with its prototype set to WeakRef.prototype. Opt-in, like Set/Map.
 //!
-//! A WeakRef target MUST be able to be held weakly (an object-like value or symbol); any other
+//! A WeakRef target must be able to be held weakly (an object-like value or symbol); any other
 //! primitive target makes the constructor throw a TypeError.
 //!
-//! The backing is a STRONG reference (the reserved slot owns the target), so this models the API
+//! The backing is a strong reference (the reserved slot owns the target), so this models the API
 //! surface and the throws, not true weakness: a real WeakRef would let the collector clear the
-//! target and deref then yield undefined. GC-driven clearing needs collector integration and is
-//! deferred, so deref always returns the live target. `WeakRef(...)` without `new` is rejected
-//! (NotCallable) since the constructor carries no call handler - the same core gap Set/Map/Date
-//! have.
+//! target and deref then yield undefined. Clearing needs collector integration and is not done,
+//! so deref always returns the live target. `WeakRef(...)` without `new` is rejected
+//! (NotCallable) since the constructor carries no call handler, like Set and Map.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -134,10 +133,9 @@ pub fn register_weakref(globals: *Globals, heap: *gc.Heap) !void {
 }
 
 test "build_weakref frees every partial allocation and leaks nothing under OOM" {
-    // Sweep an injected allocation failure across the whole build. Each partial build must unwind
-    // to no live user object, and on success the WeakRef <-> prototype.constructor cycle (rooted
-    // only through the dropped builder refs) must be reclaimed by heap.deinit's collection - every
-    // case is the leak oracle (heap.deinit asserts live_count == 0).
+    // Fail each allocation in turn. A partial build must unwind to no live user object; on
+    // success the WeakRef <-> prototype.constructor cycle, rooted only through the dropped builder
+    // refs, must be reclaimed by heap.deinit's collection (which asserts live_count == 0).
     var fail_index: usize = 0;
     while (fail_index < 80) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(

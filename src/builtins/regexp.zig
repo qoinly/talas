@@ -1,5 +1,5 @@
 //! The RegExp constructor and prototype surface. A pattern is parsed and
-//! compiled ONCE at construction (a SyntaxError surfaces there, per spec) into a
+//! compiled once at construction (a SyntaxError surfaces there, per spec) into a
 //! flat NFA program cached on the instance in a hidden byte-buffer slot;
 //! test/exec run it through the Pike VM in src/regexp.zig.
 
@@ -150,8 +150,8 @@ fn compile_and_attach(host: *Host, obj: *Object, pattern: []const u8, flags: []c
     }
     const parse_flags = regexp.flags_from_bytes(flags);
     const prog_bytes = compile_pattern(host, pattern, parse_flags) orelse return false;
-    // The one FULL validation of the program's instructions, as a real runtime
-    // check: every later exec re-reads the buffer through the header-only view.
+    // The only full validation of the program's instructions, as a runtime check:
+    // every later exec re-reads the buffer through the header-only view.
     if (regexp.view(prog_bytes) == null) {
         throw_syntax_error(host, "Invalid regular expression");
         return false;
@@ -633,7 +633,7 @@ fn run_search(
 }
 
 /// RegExpBuiltinExec's shared driver: read lastIndex under g/y, run the Pike VM
-/// from there (sticky anchors it), and write lastIndex back - the match end on a
+/// from there (sticky anchors it), and write lastIndex back: the match end on a
 /// hit, zero on a miss. `scratch` (sized by regexp.scratch_words) lets a global
 /// loop reuse one slab across its runs.
 pub fn run_compiled(host: *Host, re: *Object, input: []const u8, scratch: ?[]u32) RunStatus {
@@ -804,7 +804,7 @@ fn regexp_exec(ctx: *anyopaque, this: Value, args: []const Value) Value {
 
 /// Construct a RegExp instance from a String-method pattern argument (the
 /// "new RegExp(arg)" fallback when the argument is not already one). The
-/// returned Value is OWNED; null means an error is staged (or OOM).
+/// returned Value is owned; null means an error is staged (or OOM).
 pub fn construct_for(host: *Host, pattern_arg: Value) ?Value {
     assert(!host.pending_set);
     const args = [_]Value{pattern_arg};
@@ -1293,7 +1293,7 @@ fn regexp_iter_next(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return iter_result(host.heap, arr, false);
 }
 
-/// The @@matchAll algorithm: iterate a CLONE of `re` (same pattern and flags,
+/// The @@matchAll algorithm: iterate a clone of `re` (same pattern and flags,
 /// lastIndex carried over) so stepping the iterator never mutates the original.
 pub fn match_all_impl(host: *Host, re: *Object, input: []const u8) Value {
     assert(!host.pending_set);
@@ -1640,8 +1640,8 @@ test "String.prototype.matchAll yields a match iterator on both backends" {
 test "RegExp: the pathological nested quantifier returns fast through the builtin" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // The determinism-wedge gate: linear in the Pike VM, exponential under
-    // backtracking. Must return (false), never hang, in every build mode.
+    // Linear in the Pike VM, exponential under backtracking: it must return
+    // false, never hang, in every build mode.
     try engine_mod.expect_str_method(
         ta,
         "String(RegExp('(a+)+$').test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!'))",

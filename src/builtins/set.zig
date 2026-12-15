@@ -5,8 +5,7 @@
 //!
 //! Element identity is SameValueZero (NaN matches NaN, -0 is stored as +0), and insertion order
 //! is preserved (the backing Array). `Set(...)` without `new` is rejected (NotCallable) since
-//! the constructor carries no call handler, and `s instanceof Set` is false (op_instanceof needs
-//! a closure right-hand side) - the same core gaps Date has.
+//! the constructor carries no call handler.
 //!
 
 const std = @import("std");
@@ -103,8 +102,7 @@ fn arr_clear(heap: *gc.Heap, arr: *Array) void {
 }
 
 // Set.prototype.add(value): insert `value` if absent (SameValueZero), preserving insertion order,
-// and return the receiver. A non-Set receiver is undefined (a spec TypeError this subset cannot
-// throw).
+// and return the receiver. A non-Set receiver is a TypeError.
 fn set_add(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const arr = data_array_or_throw(host, this) orelse return Value.undef;
@@ -183,12 +181,6 @@ fn define_data(
     };
 }
 
-// Set.prototype.forEach(cb[, thisArg]): call cb(value, value, set) for each element in insertion
-// order, re-entering the VM through call_with_this. The iterated index re-reads the (possibly
-// mutated) backing store each step, so an element added during iteration is visited and a removed
-// one shifts the cursor - the honest array semantics, identical on both backends. A callback that
-// THROWS stops iteration (the held element ref is released). For Set, the key equals the value, so
-// the second callback argument repeats the first.
 const iter_target_key = "__talas_set_iter_target";
 const iter_index_key = "__talas_set_iter_index";
 const iter_kind_key = "__talas_set_iter_kind";
@@ -280,6 +272,10 @@ fn set_entries(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return make_set_iterator(host.heap, this, iter_kind_entries);
 }
 
+// Set.prototype.forEach(cb[, thisArg]): call cb(value, value, set) for each element in insertion
+// order, re-entering the VM through call_with_this. Each step re-reads the (possibly mutated)
+// backing store by index, so an element added during iteration is visited and a removed one
+// shifts the cursor. A callback that throws stops iteration (the held element ref is released).
 fn set_for_each(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const arr = data_array_or_throw(host, this) orelse return Value.undef;
@@ -384,10 +380,10 @@ fn js_set_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.ref(obj);
 }
 
-// ---- the ES2025 set operations (union/intersection/difference/...) ----
+// The ES2025 set operations (union/intersection/difference/...).
 
 // The spec's GetSetRecord: the argument must be an object exposing a numeric
-// `size`, a callable `has`, and a callable `keys`. Field values are OWNED.
+// `size`, a callable `has`, and a callable `keys`. Field values are owned.
 const SetLike = struct { size: f64, has: Value, keys: Value };
 
 fn get_set_record(host: *Host, other: Value) ?SetLike {
@@ -671,7 +667,7 @@ pub fn build_set_proto(heap: *gc.Heap) gc.Error!*Object {
 
 /// Builds the `Set` constructor object: the reserved construct handler (so `new Set(...)` builds
 /// an instance), a `prototype` property (Set.prototype), and the `prototype.constructor === Set`
-/// back-link (a cycle the collector reclaims). NOT callable: no call handler, so `Set()` without
+/// back-link (a cycle the collector reclaims). Not callable: no call handler, so `Set()` without
 /// `new` is rejected (NotCallable), as the spec's TypeError approximation.
 pub fn build_set(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
@@ -709,10 +705,9 @@ pub fn register_set(globals: *Globals, heap: *gc.Heap) !void {
 }
 
 test "build_set frees every partial allocation and leaks nothing under OOM" {
-    // Sweep an injected allocation failure across the whole build. Each partial build must unwind
-    // to no live user object, and on success the Set <-> prototype.constructor cycle (rooted only
-    // through the dropped builder refs) must be reclaimed by heap.deinit's collection - every case
-    // is the leak oracle (heap.deinit asserts live_count == 0).
+    // Fail each allocation in turn. A partial build must unwind to no live user object; on
+    // success the Set <-> prototype.constructor cycle, rooted only through the dropped builder
+    // refs, must be reclaimed by heap.deinit's collection (which asserts live_count == 0).
     var fail_index: usize = 0;
     while (fail_index < 80) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(
@@ -783,7 +778,6 @@ test "Set: the constructor + core methods match the oracle on both backends" {
         .{ "var s=new Set(); s.add(1); s.delete(1); s.add(1); String(s.has(1))", "true" },
         // add returns the receiver, so the calls chain.
         .{ "String(new Set().add(1).add(2).add(2).size)", "2" },
-        // generic receivers via Function.prototype.call on the now-first-class native methods:
         // a prototype method invoked with an explicit Set `this` (Set.prototype.add.call(s, v)).
         .{ "var s=new Set(); Set.prototype.add.call(s,1); String(s.has(1))", "true" },
         .{ "var s=new Set([1,2,3]); String(Set.prototype.has.call(s,2))", "true" },
@@ -798,9 +792,9 @@ test "Set: the constructor + core methods match the oracle on both backends" {
 test "Set.prototype.forEach matches the stack oracle on both backends" {
     const ta = std.testing.allocator;
     const engine_mod = @import("../engine.zig");
-    // forEach re-enters the VM through call_with_this. Each script ends in a NUMBER so the public
+    // forEach re-enters the VM through call_with_this. Each script ends in a number so
     // expect_fn_num drives both backends and compares the completions; the per-engine deinit's
-    // live_count assert is the leak oracle (a per-run ref leak would fail teardown).
+    // live_count assert catches a per-run ref leak.
     const cases = [_]struct { src: []const u8, want: f64 }{
         // sum 1+2+3 in insertion order -> 6
         .{
@@ -830,8 +824,8 @@ test "Set.prototype.forEach matches the stack oracle on both backends" {
                 "Set.prototype.forEach.call(s,function(v){t=t+v;});t",
             .want = 3,
         },
-        // deleting the current element shifts the cursor past its successor (honest array
-        // semantics): visiting 1 then 2 (which deletes 2) ends iteration -> 3, never reaching 3
+        // deleting the current element shifts the cursor past its successor: visiting 1 then 2
+        // (which deletes 2) ends iteration -> 3, never reaching 3
         .{
             .src = "var s=new Set();s.add(1);s.add(2);s.add(3);var t=0;" ++
                 "s.forEach((v)=>{if(v===2)s.delete(2);t=t+v;});t",

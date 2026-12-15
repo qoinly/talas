@@ -28,7 +28,7 @@ const boolean_data_key = "\x00boolean_data";
 
 // thisBooleanValue: a primitive boolean is itself; a Boolean wrapper object (or Boolean.prototype)
 // unboxes its reserved data slot; anything else has no boolean value (null). The prototype methods
-// coerce through this so they work on a primitive receiver AND on a `new Boolean(x)` wrapper.
+// coerce through this so they work on a primitive receiver and on a `new Boolean(x)` wrapper.
 fn this_boolean(host: *Host, this: Value) ?bool {
     if (this.is(.boolean)) return this.as_bool();
     if (this.is(.object)) {
@@ -39,8 +39,8 @@ fn this_boolean(host: *Host, this: Value) ?bool {
 }
 
 // thisBooleanValue or a staged TypeError: a Boolean.prototype method requires a Boolean receiver
-// (a primitive or a `new Boolean(x)` wrapper); a foreign `this` is a TypeError in the spec, now
-// raised natively. The caller threads the null through `orelse return Value.undef`.
+// (a primitive or a `new Boolean(x)` wrapper). The caller threads the null through
+// `orelse return Value.undef`.
 fn this_boolean_or_throw(host: *Host, this: Value) ?bool {
     return this_boolean(host, this) orelse {
         host.throw_error(.type_error, "Boolean.prototype method called on a non-boolean");
@@ -49,7 +49,7 @@ fn this_boolean_or_throw(host: *Host, this: Value) ?bool {
 }
 
 // Boolean.prototype.toString: "true" / "false" for a boolean receiver (primitive or wrapper). A
-// non-boolean receiver is a TypeError (now raised natively).
+// non-boolean receiver is a TypeError.
 fn boolean_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const b = this_boolean_or_throw(host, this) orelse return Value.undef;
@@ -59,7 +59,7 @@ fn boolean_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
 }
 
 // Boolean.prototype.valueOf: the primitive boolean of the receiver (a primitive returns itself; a
-// wrapper unboxes its data slot). A non-boolean receiver is a TypeError (now raised natively).
+// wrapper unboxes its data slot). A non-boolean receiver is a TypeError.
 fn boolean_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const b = this_boolean_or_throw(host, this) orelse return Value.undef;
@@ -172,10 +172,9 @@ pub fn register_boolean(globals: *Globals, heap: *gc.Heap) !void {
 }
 
 test "build_boolean frees every partial allocation and leaks nothing under OOM" {
-    // Sweep an injected allocation failure across the whole build. Each partial build must unwind
-    // to no live user object, and on success the Boolean <-> prototype.constructor cycle (rooted
-    // only through the dropped builder refs) must be reclaimed by heap.deinit's collection - every
-    // case is the leak oracle (heap.deinit asserts live_count == 0).
+    // Fail each allocation in turn. A partial build must unwind to no live user object; on
+    // success the Boolean <-> prototype.constructor cycle, rooted only through the dropped builder
+    // refs, must be reclaimed by heap.deinit's collection (which asserts live_count == 0).
     var fail_index: usize = 0;
     while (fail_index < 40) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(
@@ -203,10 +202,9 @@ test "build_boolean frees every partial allocation and leaks nothing under OOM" 
 test "Boolean: the callable/constructable/prototype battery matches the oracle on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // Boolean.prototype.toString/valueOf reached through the primitive-boolean get_prop dispatch
-    // AND through wrapper receivers, the `Boolean(x)` ToBoolean coercion, the `new Boolean(x)`
-    // wrapper, generic receivers via call, and the constructor back-link. Every case ends in a
-    // string; both backends must agree byte-for-byte and the heap returns to the baseline.
+    // toString/valueOf through primitive and wrapper receivers, the `Boolean(x)` coercion, the
+    // `new Boolean(x)` wrapper, generic receivers via call, and the constructor back-link. Both
+    // backends must agree byte-for-byte and the heap returns to the baseline.
     const cases = [_][2][]const u8{
         .{ "(true).toString()", "true" },
         .{ "(false).toString()", "false" },

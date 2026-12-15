@@ -1,11 +1,10 @@
 //! The `JSON` namespace global (JSON.stringify / JSON.parse). A native namespace object
-//! like Math. JSON.parse delegates to the audited json.zig parser; JSON.stringify writes here, since
+//! like Math. JSON.parse delegates to the json.zig parser; JSON.stringify writes here, since
 //! it calls back into the script (toJSON, a replacer, getters). Opt-in.
 //!
-//! MISSING CORE HOOK: Host.ErrorKind has no `syntax_error` variant, so Host.throw_error cannot
-//! mint a SyntaxError. JSON.parse therefore mints one locally through the registered `SyntaxError`
-//! global constructor (throw_syntax_error below). Adding `.syntax_error` to Host.ErrorKind (mapping
-//! to the "SyntaxError" global) would let this drop the local workaround for a plain throw_error.
+//! Host.ErrorKind has no `syntax_error` variant, so Host.throw_error cannot mint a SyntaxError.
+//! JSON.parse mints one through the registered `SyntaxError` global constructor instead
+//! (throw_syntax_error below).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -30,7 +29,7 @@ const gap_max = 10;
 // Normalize the `space` argument into the indentation gap (arena bytes, valid for the call):
 // a number is truncated toward zero then clamped to [0, 10] spaces; a string is its first 10
 // code units; anything else (undefined/null/boolean/object/symbol) yields no indentation. A
-// Number/String WRAPPER object is out of subset (no boxed primitives), so it reads as "no gap".
+// Number/String wrapper object is not unwrapped, so it reads as "no gap".
 fn space_gap(arena: std.mem.Allocator, space: Value) []const u8 {
     if (space.is(.number)) {
         const n = space.as_number();
@@ -47,8 +46,8 @@ fn space_gap(arena: std.mem.Allocator, space: Value) []const u8 {
         const s = space.as(value.String).bytes;
         if (s.len <= gap_max) return s; // short indent strings (the common case) pass through
         // Clamp to the first gap_max bytes, then retreat to a UTF-8 codepoint boundary so the
-        // gap is never an invalid fragment (an approximation of the spec's code-unit substring;
-        // exact only for an ASCII indent, which is the only kind any test exercises).
+        // gap is never an invalid fragment (an approximation of the spec's code-unit substring,
+        // exact only for an ASCII indent).
         var cut: usize = gap_max;
         while (cut > 0 and (s[cut] & 0xc0) == 0x80) cut -= 1;
         assert(cut <= gap_max);
@@ -136,7 +135,7 @@ const Key = union(enum) {
     atom: u32,
     index: usize,
 
-    // The key as the string a toJSON, replacer or reviver is passed (OWNED).
+    // The key as the string a toJSON, replacer or reviver is passed (owned).
     fn string(k: Key, host: *Host) error{OutOfMemory}!Value {
         var buf: [24]u8 = undefined;
         const text = switch (k) {
@@ -147,7 +146,7 @@ const Key = union(enum) {
         return Value.ref(value.new_string(host.heap, text) catch return error.OutOfMemory);
     }
 
-    // Get(holder, key), OWNED: an array's element (a hole reads undefined), else the property.
+    // Get(holder, key), owned: an array's element (a hole reads undefined), else the property.
     // `ran_user_code` (when given) is set when the read took the full Get, which may run a getter.
     fn get(k: Key, host: *Host, holder: Value, ran_user_code: ?*bool) error{Thrown}!Value {
         switch (k) {
@@ -218,7 +217,7 @@ const Serializer = struct {
     // An error means the throw is staged on the host channel (or an engine fault left it clear).
     const Error = error{ Thrown, OutOfMemory };
 
-    // SerializeJSONProperty: `v` (OWNED, consumed) after its toJSON and the replacer, written to
+    // SerializeJSONProperty: `v` (owned, consumed) after its toJSON and the replacer, written to
     // out; false when the result has no JSON form, so the caller leaves the member out.
     fn property(s: *Serializer, holder: Value, key: Key, v_in: Value) Error!bool {
         const a = s.gpa;
@@ -253,11 +252,6 @@ const Serializer = struct {
         return true;
     }
 
-    // Whether `v` might have a toJSON to call: false only when no shape on its prototype chain
-    // holds the key - a pure walk with no getter run, which is what saves the full Get for the
-    // plain records that are almost every value written. An accessor sits in a shape too, so a
-    // toJSON getter is still found. Anything else (another kind, an array with own properties,
-    // an overlong chain) answers true and takes the full Get.
     // After user code may have run, forget what it could have changed: the quiet prototypes and
     // the cached shape (a shape it freed could even come back at the same address).
     fn settle_user_code(s: *Serializer) void {
@@ -267,6 +261,10 @@ const Serializer = struct {
         s.user_code_ran = false;
     }
 
+    // Whether `v` might have a toJSON to call: false only when no shape on its prototype chain
+    // holds the key. The walk runs no getter, which saves the full Get for plain records. An
+    // accessor sits in a shape too, so a toJSON getter is still found. Anything else (another
+    // kind, an array with own properties, an overlong chain) answers true and takes the full Get.
     fn may_have_to_json(s: *Serializer, v: Value) bool {
         const heap = s.host.heap;
         s.settle_user_code();
@@ -356,7 +354,7 @@ const Serializer = struct {
         return error.Thrown;
     }
 
-    // The value after its own toJSON, then the function replacer. Consumes `v_in`; OWNED result.
+    // The value after its own toJSON, then the function replacer. Consumes `v_in`; owned result.
     fn transform(s: *Serializer, holder: Value, key: Key, v_in: Value) Error!Value {
         const host = s.host;
         var v = v_in;
@@ -497,8 +495,7 @@ fn is_configurable(obj: *const Object, key: u32) bool {
     return sf.flags & value.attr_configurable != 0;
 }
 
-// Whether `obj` has a [[StringData]] or [[NumberData]] slot (a String or Number object).
-// A Number, String or Boolean object as the primitive JSON writes for it (OWNED): ToNumber,
+// A Number, String or Boolean object as the primitive JSON writes for it (owned): ToNumber,
 // ToString (a user valueOf/toString runs, and may throw), or the [[BooleanData]]; null for any
 // other object.
 fn unbox(s: *Serializer, obj: *Object) error{Thrown}!?Value {
@@ -519,14 +516,15 @@ fn unbox(s: *Serializer, obj: *Object) error{Thrown}!?Value {
     return null;
 }
 
+// Whether `obj` has a [[StringData]] or [[NumberData]] slot (a String or Number object).
 fn is_string_or_number_object(host: *Host, obj: *const Object) bool {
     const atoms = &host.heap.atoms;
     return !obj.get_named(atoms, "\x00string_data").is(.undef) or
         !obj.get_named(atoms, "\x00number_data").is(.undef);
 }
 
-// The holder a replacer or reviver is first called on: the spec's {"": v} (v BORROWED; the
-// holder keeps its own ref). OWNED; null on OOM.
+// The holder a replacer or reviver is first called on: the spec's {"": v} (v borrowed; the
+// holder keeps its own ref). Owned; null on OOM.
 fn wrapper(host: *Host, v: Value) ?Value {
     const obj = value.new_object(host.heap) catch return null;
     const key = host.heap.atoms.intern(host.heap.gpa, "") catch {
@@ -542,12 +540,11 @@ fn wrapper(host: *Host, v: Value) ?Value {
     return Value.ref(obj);
 }
 
-// JSON.parse throws a SyntaxError on malformed text. SyntaxError is NOT one of Host.ErrorKind's
-// variants (a missing core hook - see the module note), so this mints the instance directly
-// through the registered `SyntaxError` global constructor (the exact path Host.make_error takes)
-// and stages it in the native throw channel; the VM drains it after the native returns. A
-// sandboxed host with no SyntaxError global degrades to a cleared channel (an undefined result),
-// exactly as Host.throw_error does when its Error built-ins are absent.
+// JSON.parse throws a SyntaxError on malformed text. SyntaxError is not one of Host.ErrorKind's
+// variants, so this mints the instance through the registered `SyntaxError` global constructor
+// (the path Host.make_error takes) and stages it in the native throw channel; the VM drains it
+// after the native returns. A host with no SyntaxError global leaves the channel clear (an
+// undefined result), as Host.throw_error does when its Error built-ins are absent.
 fn throw_syntax_error(host: *Host, msg: []const u8) void {
     assert(!host.pending_set); // one staged native throw at a time
     const ctor = host.global("SyntaxError") orelse return;
@@ -559,18 +556,16 @@ fn throw_syntax_error(host: *Host, msg: []const u8) void {
     const ctx: *anyopaque = @ptrCast(host);
     const built = handler(ctx, Value.undef, &args);
     if (built.is(.undef)) return; // the build failed (OOM): leave the channel clear
-    host.stage_error(built); // OWNED ref transfers to the channel
+    host.stage_error(built); // the owned ref transfers to the channel
 }
 
-/// JSON.parse(text): the value tree of the JSON text, via the audited json.parse. The argument
-/// is coerced to a string first (so `JSON.parse(-0)` reads "0" -> 0, `JSON.parse(null)` reads
-/// "null" -> null), matching the spec's ToString(text). The coercion routes through the shared
-/// sec.7.1.17 abstract op, so an object argument runs its user toString/valueOf in spec order and
-/// a throwing one PROPAGATES (the old to_primitive_string swallowed it). A Symbol argument is the
-/// spec's ToString TypeError, guarded explicitly here (the abstract op renders a symbol as text
-/// until F4). Malformed text is a SyntaxError (now raised natively); a resource bound
-/// (nesting/object/atom/shape limits) or an OOM stays an undefined result, never a fabricated
-/// SyntaxError, so the determinism bounds hold.
+/// JSON.parse(text): the value tree of the JSON text, via json.parse. The argument is coerced to
+/// a string first (so `JSON.parse(-0)` reads "0" -> 0, `JSON.parse(null)` reads "null" -> null),
+/// matching the spec's ToString(text). The coercion routes through the shared sec.7.1.17
+/// abstract op, so an object argument runs its user toString/valueOf in spec order and a
+/// throwing one propagates. A Symbol argument is the spec's ToString TypeError, checked here
+/// because the abstract op renders a symbol as text. Malformed text is a SyntaxError; an engine
+/// bound (nesting/object/atom/shape limits) is a RangeError, never a SyntaxError.
 pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -635,7 +630,7 @@ pub fn json_parse(ctx: *anyopaque, _: Value, args: []const Value) Value {
     };
 }
 
-// InternalizeJSONProperty: the reviver's value for `v` (OWNED, consumed), `key` of `holder`, after
+// InternalizeJSONProperty: the reviver's value for `v` (owned, consumed), `key` of `holder`, after
 // each of its own members was revived in turn (a member it answers undefined for is removed).
 fn internalize(host: *Host, reviver: Value, holder: Value, key: Key, v: Value, depth: u32) error{ Thrown, OutOfMemory }!Value {
     if (depth > limits.json_depth_max) {
@@ -678,13 +673,13 @@ fn internalize(host: *Host, reviver: Value, holder: Value, key: Key, v: Value, d
     return host.call_with_this(reviver, holder, &.{ k, v }) catch error.Thrown;
 }
 
-/// Builds the `JSON` namespace object (stringify/parse) on the GC heap, like Math: native
-/// functions under named properties, no prototype model.
 fn register_json_meta(heap: *gc.Heap) gc.Error!void {
     try heap.register_native_meta(&json_stringify, "stringify", 3);
     try heap.register_native_meta(&json_parse, "parse", 2);
 }
 
+/// Builds the `JSON` namespace object (stringify/parse) on the GC heap, like Math: native
+/// functions under named properties, no prototype model.
 pub fn build_json(heap: *gc.Heap) gc.Error!*Object {
     try register_json_meta(heap);
     const obj = try value.new_object(heap);
@@ -695,7 +690,7 @@ pub fn build_json(heap: *gc.Heap) gc.Error!*Object {
     return obj;
 }
 
-/// Registers the `JSON` namespace global - a native namespace object like Math: opt-in, so
+/// Registers the `JSON` namespace global, a native namespace object like Math: opt-in, so
 /// a host pays for it only when it asks.
 pub fn register_json(globals: *Globals, heap: *gc.Heap) !void {
     const json_obj = try build_json(heap);

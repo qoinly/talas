@@ -1,7 +1,7 @@
 //! The `Reflect` namespace global: a thin reflective layer over the object model. Each
 //! method forwards to the same value.zig primitives the `Object` statics use (own_atoms,
-//! set_proto, object_proto_lookup), so Reflect adds no new object semantics - only the
-//! method-style surface. Opt-in, like Math/JSON. NOT callable and carries no prototype.
+//! set_proto, object_proto_lookup), so Reflect adds no new object semantics, only the
+//! method-style surface. Opt-in, like Math/JSON. Not callable and carries no prototype.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -17,9 +17,9 @@ const Object = value.Object;
 const Host = host_iface.Host;
 const Globals = host_iface.Globals;
 
-// ToPropertyKey(key_val) resolved to an interned atom for a READ. The shared sec.7.1.19 abstract
+// ToPropertyKey(key_val) resolved to an interned atom for a read. The shared sec.7.1.19 abstract
 // op coerces the key first (so `Reflect.get(o, 0)` reads o["0"] and a key's user toString/valueOf
-// runs, with a throw PROPAGATED), then the string arm is LOOKED UP - never interned - so an
+// runs, with a throw propagated), then the string is looked up, never interned, so an
 // adversarial computed key cannot grow the atom table on a read. Null when the key names no
 // existing atom, when it coerces to a symbol (no string atom in this subset, so it indexes
 // nothing), or when the coercion threw (the staged throw re-raises) / OOM'd.
@@ -37,10 +37,9 @@ fn read_key(host: *Host, key_val: Value) ?u32 {
     return host.heap.atoms.lookup(key.as(value.String).bytes);
 }
 
-// ToPropertyKey(key_val) resolved to an interned atom for a WRITE (set/defineProperty): like
-// read_key, but the coerced string arm is INTERNED, since a write legitimately introduces a new
-// key. Null on a symbol key (unsupported - the caller rejects with false), a thrown coercion, or
-// OOM.
+// ToPropertyKey(key_val) resolved to an interned atom for a write (set/defineProperty): like
+// read_key, but the coerced string is interned, since a write may introduce a new key. Null on a
+// symbol key (unsupported; the caller rejects with false), a thrown coercion, or OOM.
 fn write_key(host: *Host, key_val: Value) ?u32 {
     const key = abstract_ops.to_property_key(host, key_val) catch |e| {
         // A non-coercible key object is the spec's ToPrimitive TypeError; stage it (the host
@@ -54,10 +53,9 @@ fn write_key(host: *Host, key_val: Value) ?u32 {
     return host.heap.atoms.intern_data(host.heap.gpa, key.as(value.String).bytes) catch return null;
 }
 
-// Reflect.get(target, key): the ordinary [[Get]] - own property, else the prototype chain,
-// else undefined. The optional receiver argument only matters for accessors, which this
-// subset does not model, so it is ignored. A non-object target is a TypeError (now raised
-// natively).
+// Reflect.get(target, key): the ordinary [[Get]]: own property, else the prototype chain,
+// else undefined. The optional receiver argument is ignored. A non-object target is a
+// TypeError.
 fn reflect_get(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -68,12 +66,11 @@ fn reflect_get(ctx: *anyopaque, _: Value, args: []const Value) Value {
     if (args.len < 2) return Value.undef;
     const key = read_key(host, args[1]) orelse return Value.undef;
     // OrdinaryGet via the shared sec.7.3.2 abstract op: own slot, prototype chain, and accessor
-    // getters - which the direct slot read here previously skipped, returning the raw accessor
-    // slot instead of invoking the getter. A throwing getter now propagates.
+    // getters (a throwing getter propagates).
     return abstract_ops.get(host, args[0], key) catch return Value.undef;
 }
 
-// The [[Writable]] of `key` as `obj` resolves it - its own slot, else the first holder on the
+// The [[Writable]] of `key` as `obj` resolves it: its own slot, else the first holder on the
 // prototype chain, else (no such property anywhere) the default true. The data-property half of
 // OrdinarySet's ownDesc lookup; accessor descriptors are unmodelled, so every resolved key reads
 // as a data property.
@@ -88,10 +85,10 @@ fn resolved_writable(heap: *gc.Heap, obj: *const Object, key: u32) bool {
 }
 
 // Reflect.set(target, key, value[, receiver]): the ordinary [[Set]] of a data property, returning
-// the boolean success. A non-object target is a TypeError (raised natively); a non-string key is
-// false (no symbol keys here). OrdinarySetWithOwnDescriptor for the data subset: a non-writable
-// resolved property on the target is rejected; otherwise the write lands on the RECEIVER (the 4th
-// argument, defaulting to the target) - a non-object receiver, an existing non-writable own
+// the boolean success. A non-object target is a TypeError; a non-string key is false (no
+// symbol keys here). OrdinarySetWithOwnDescriptor for the data subset: a non-writable resolved
+// property on the target is rejected; otherwise the write lands on the receiver (the 4th
+// argument, defaulting to the target). A non-object receiver, an existing non-writable own
 // property on it, or a new key on a non-extensible receiver each reject (false). Accessor (setter)
 // descriptors are out of subset.
 fn reflect_set(ctx: *anyopaque, _: Value, args: []const Value) Value {
@@ -128,8 +125,8 @@ fn reflect_set(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return Value.from_bool(true);
 }
 
-// Reflect.has(target, key): the `in` operator - own property or anywhere on the prototype
-// chain. A non-object target is a TypeError (now raised natively).
+// Reflect.has(target, key): the `in` operator, own property or anywhere on the prototype
+// chain. A non-object target is a TypeError.
 fn reflect_has(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -161,7 +158,7 @@ fn reflect_delete_property(ctx: *anyopaque, _: Value, args: []const Value) Value
 }
 
 // Drop the first `built` elements of a partly-filled items slice and free it, returning
-// undefined - the OOM unwind for the ownKeys array builder.
+// undefined: the OOM unwind for the ownKeys array builder.
 fn unwind_items(heap: *gc.Heap, items: []Value, built: u32) Value {
     var i: u32 = 0;
     while (i < built) : (i += 1) gc.drop(heap, items[i]);
@@ -176,7 +173,7 @@ fn empty_array(heap: *gc.Heap) Value {
 
 // Reflect.ownKeys(target): the own string keys in insertion order as an array of fresh heap
 // strings. No symbol keys in this subset, so this equals Object.getOwnPropertyNames. A
-// non-object target is a TypeError (now raised natively).
+// non-object target is a TypeError.
 fn reflect_own_keys(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -217,7 +214,7 @@ fn reflect_own_keys(ctx: *anyopaque, _: Value, args: []const Value) Value {
 
 // Reflect.getPrototypeOf(target): a plain object's shape carries no proto (it inherits the
 // intrinsic Object.prototype via the kind table), so a null shape.proto reports that
-// intrinsic. A non-object target is a TypeError (now raised natively).
+// intrinsic. A non-object target is a TypeError.
 fn reflect_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -241,7 +238,7 @@ fn reflect_get_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
 
 // Reflect.setPrototypeOf(target, proto): re-root target's shape chain onto proto (an object
 // or null); returns the boolean success. A non-object target, or a proto that is neither an
-// object nor null, is a TypeError (now raised natively); an OOM is false.
+// object nor null, is a TypeError; an OOM is false.
 fn reflect_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -263,7 +260,7 @@ fn reflect_set_proto(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.undef;
     };
     // Object.prototype is an immutable-prototype exotic object (spec 9.4.7.1): its [[Prototype]] is
-    // null and cannot change. SameValue(V, null) returns true; any other V returns false WITHOUT
+    // null and cannot change. SameValue(V, null) returns true; any other V returns false without
     // re-rooting it (re-rooting forms an intrinsic-fall-through cycle that unbounds later prototype
     // walks). object_set_proto throws here; Reflect.setPrototypeOf returns the boolean.
     const intrinsic_obj_proto = host.heap.kind_proto[@intFromEnum(value.Kind.object)];
@@ -308,18 +305,15 @@ fn reflect_define_property(ctx: *anyopaque, _: Value, args: []const Value) Value
     return Value.from_bool(ok);
 }
 
-// A fresh data-property descriptor {value, writable, enumerable, configurable} for `v` with the
-// three attribute bits read from `flags`, in the spec's FromPropertyDescriptor key order (so
-// Object.getOwnPropertyNames(desc) reads value,writable,enumerable,configurable). Returns ref 1;
-// errdefer unwinds on any allocation failure. Mirrors Object's object_descriptor_of so the two
-// reflective surfaces report a key's attributes identically.
+// A fresh descriptor object for `v` with the attribute bits in `flags` (ref 1), built by the same
+// helper Object uses so the two reflective surfaces report a key's attributes identically.
 fn descriptor_of(host: *Host, v: Value, flags: u8) gc.Error!Value {
     return common.from_property_descriptor(host, v, flags);
 }
 
 // Reflect.getOwnPropertyDescriptor(target, key): for an own data property, a fresh descriptor
 // {value, writable, enumerable, configurable} reporting the key's real attribute bits; undefined
-// when the key is not an own property. A non-object target is a TypeError (raised natively). Only
+// when the key is not an own property. A non-object target is a TypeError. Only
 // own (not inherited) keys, like the spec's [[GetOwnProperty]].
 fn reflect_get_own_descriptor(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
@@ -436,8 +430,8 @@ fn reflect_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     return construct_closure(host, target, new_target, argv);
 }
 
-// Reflect.isExtensible(target): the target's extensibility bit. A non-object target is a TypeError
-// (raised natively); an array is always extensible in this model.
+// Reflect.isExtensible(target): the target's extensibility bit. A non-object target is a
+// TypeError; an array is always extensible in this model.
 fn reflect_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -451,7 +445,7 @@ fn reflect_is_extensible(ctx: *anyopaque, _: Value, args: []const Value) Value {
 }
 
 // Reflect.preventExtensions(target): mark the target non-extensible (its set path then rejects a
-// new key) and return true. A non-object target is a TypeError (raised natively).
+// new key) and return true. A non-object target is a TypeError.
 fn reflect_prevent_extensions(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);

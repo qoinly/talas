@@ -3,13 +3,8 @@
 //! Encode/Decode operations percent-encode the UTF-8 of each code point, so iterating bytes and
 //! escaping the non-unescaped ones reproduces the spec result for well-formed UTF-8 input.
 //!
-//! LIMITATION: a malformed escape (or a reserved byte the strict algorithm rejects) is a
-//! URIError in the spec; a Value-returning native cannot throw in this subset, so those inputs
-//! yield `undefined` instead. The happy path (and the encode/decode round-trip) is exact.
-//!
-//! parseFloat / isNaN / isFinite / parseInt already ship as bare globals from number.zig, so
-//! they are NOT re-registered here. globalThis needs the global object exposed as a Value, which
-//! the host surface does not reach without a core change, so it is deferred (see the report).
+//! parseFloat / isNaN / isFinite / parseInt are registered by number.zig, not here.
+//! globalThis is not registered here: it needs the global object exposed as a Value.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -90,10 +85,9 @@ fn encode_into(
     return true;
 }
 
-// Shared encoder body: ToString(arg 0) via the shared sec.7.1.17 abstract op (so an object
-// argument runs its user toString/valueOf in spec order and a throwing one PROPAGATES, where the
-// old direct value.to_string rendered "[object Object]"), encode, mint a String. On a staged
-// throw or OOM the channel/return degrade to undefined and the VM re-raises any staged error.
+// Shared encoder body: ToString(arg 0) via the shared sec.7.1.17 abstract op (an object runs its
+// user toString/valueOf in spec order, a throwing one propagates), encode, mint a String. On a
+// staged throw or OOM the result is undefined and the VM re-raises any staged error.
 fn do_encode(ctx: *anyopaque, args: []const Value, full_uri: bool) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const str = abstract_ops.to_string(host, arg_at(args, 0)) catch |e| {

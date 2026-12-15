@@ -1,6 +1,5 @@
-//! The sliver of JS coercion logic the `string` and `number` built-ins both reuse:
-//! argument access, ToIntegerOrInfinity, and the ASCII whitespace set. Not a built-in
-//! itself - just the shared helpers, single-sourced so the two files agree exactly.
+//! Helpers the built-ins share: argument access, property descriptors, ToIntegerOrInfinity,
+//! the ASCII whitespace set, string-bound checks and iterator results.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -13,12 +12,12 @@ const limits = @import("../limits.zig");
 const Value = value.Value;
 const Host = host_iface.Host;
 
-/// A property descriptor read from a defineProperty descriptor object. The DATA half: whether it
+/// A property descriptor read from a defineProperty descriptor object. The data half: whether it
 /// carries a `value`, `present` (which of writable/enumerable/configurable it specifies), and
-/// `flags` (the truthiness of those specified bits). The ACCESSOR half records present `get`/`set`
+/// `flags` (the truthiness of those specified bits). The accessor half records present `get`/`set`
 /// values. `to_property_descriptor` returns owned field values the caller drops.
 /// The present/flags split lets a redefine preserve an unspecified attribute instead of clearing
-/// it. A descriptor with any get/set is an ACCESSOR descriptor, mutually exclusive per spec with
+/// it. A descriptor with any get/set is an accessor descriptor, mutually exclusive per spec with
 /// value/writable; the caller enforces that exclusion and get/set callability.
 pub const DataDescriptor = struct {
     has_value: bool,
@@ -42,7 +41,7 @@ const descriptor_names = [_][]const u8{
     "set",
 };
 
-/// Whether `d` is an ACCESSOR descriptor: it specifies a `get` or a `set`. Such a descriptor
+/// Whether `d` is an accessor descriptor: it specifies a `get` or a `set`. Such a descriptor
 /// stores an Accessor cell (attr_accessor) rather than a data value.
 pub fn descriptor_is_accessor(d: DataDescriptor) bool {
     return d.has_get or d.has_set;
@@ -250,10 +249,9 @@ pub fn validate_property_descriptor(host: *Host, d: DataDescriptor) bool {
 /// Apply descriptor `dd` to `obj`'s `key` as a data property, returning whether it was applied.
 /// A new key takes the specified attributes (an unspecified one is false) and the specified value
 /// (else undefined); adding a new key to a non-extensible object is rejected (returns false). A
-/// redefine keeps each UNSPECIFIED attribute and value as they were, overriding only what the
-/// descriptor states - the spec's ValidateAndApplyPropertyDescriptor for data properties (sloppy:
-/// the non-configurable/non-writable redefinition rejections this subset cannot throw are not
-/// enforced here).
+/// redefine keeps each unspecified attribute and value as they were, overriding only what the
+/// descriptor states: the spec's ValidateAndApplyPropertyDescriptor for data properties. The
+/// non-configurable/non-writable rejections are left to validate_and_apply_descriptor.
 pub fn apply_descriptor(
     heap: *gc.Heap,
     obj: *value.Object,
@@ -330,9 +328,9 @@ fn apply_data(
     return true;
 }
 
-/// Apply an ACCESSOR descriptor to `obj`'s `key`: store a fresh Accessor cell (attr_accessor)
+/// Apply an accessor descriptor to `obj`'s `key`: store a fresh Accessor cell (attr_accessor)
 /// holding the getter/setter, with enumerable/configurable from the descriptor (an unspecified one
-/// defaults false on a new key, else preserves the existing). Redefining an accessor MERGES: an
+/// defaults false on a new key, else preserves the existing). Redefining an accessor merges: an
 /// unspecified get/set keeps the old accessor's; converting a data key drops its value. The
 /// Accessor cell owns its own dup'd get/set refs; define drops the old slot value (the old
 /// accessor cell or data value).
@@ -459,7 +457,7 @@ pub fn iter_identity(ctx: *anyopaque, this: Value, _: []const Value) Value {
     return this;
 }
 
-/// An IteratorResult object {value, done} - the shape every iterator's next()
+/// An IteratorResult object {value, done}, the shape every iterator's next()
 /// yields. Takes ownership of `v` (dropped on every failure path).
 pub fn iter_result(heap: *gc.Heap, v: Value, done: bool) Value {
     const o = value.new_object(heap) catch {

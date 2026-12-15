@@ -1,7 +1,7 @@
 //! The `Symbol` primitive surface: the callable `Symbol(desc)` factory, the global registry
 //! (Symbol.for / Symbol.keyFor), the intrinsic `Symbol.prototype` (toString + description),
-//! and the well-known symbol VALUES (Symbol.iterator, ...). The Symbol global is a CALLABLE
-//! host object - an object carrying a reserved native call handler - so `Symbol(d)` invokes
+//! and the well-known symbol values (Symbol.iterator, ...). The Symbol global is a callable
+//! host object (an object carrying a reserved native call handler), so `Symbol(d)` invokes
 //! while `Symbol.for` / `Symbol.iterator` read as ordinary properties. Opt-in, like Math.
 //!
 //! Property keys are still stored as string atoms. Built-in well-known symbols carry a hidden
@@ -25,12 +25,11 @@ const arg_at = common.arg_at;
 
 // Symbol(desc): a fresh unique symbol. An undefined description yields a symbol with no
 // description; any other description is ToString-coerced through the shared sec.7.1.17 abstract op
-// (so an object runs its user toString/valueOf in spec order and a throwing one PROPAGATES, where
-// the old local ToPrimitive swallowed the throw). A Symbol description is the spec's ToString
-// TypeError, guarded explicitly (the abstract op renders a symbol as text until F4). `this` is
-// ignored (Symbol is a plain factory). The returned symbol is a fresh owned reference. NOT
-// constructable: `new Symbol()` is rejected by the VM's new path (a callable object is not a
-// closure -> NotCallable).
+// (so an object runs its user toString/valueOf in spec order and a throwing one propagates). A
+// Symbol description is the spec's ToString TypeError, checked here because the abstract op
+// renders a symbol as text. `this` is ignored (Symbol is a plain factory). The returned symbol is
+// a fresh owned reference. Not constructable: `new Symbol()` is rejected by the VM's new path (a
+// callable object is not a closure, so NotCallable).
 fn js_symbol(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const desc_arg = arg_at(args, 0);
@@ -58,8 +57,7 @@ fn js_symbol(ctx: *anyopaque, _: Value, args: []const Value) Value {
 // Symbol.for(key): the registry's symbol for `key`, registering a fresh one on first use, so
 // Symbol.for(k) === Symbol.for(k). The key is ToString-coerced through the shared sec.7.1.17
 // abstract op (an object runs its user toString/valueOf, a throwing one propagates); a Symbol
-// key is the spec's ToString TypeError, guarded explicitly (the abstract op renders it as text
-// until F4).
+// key is the spec's ToString TypeError, checked here because the abstract op renders it as text.
 fn symbol_for(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const key_arg = arg_at(args, 0);
@@ -105,7 +103,7 @@ fn symbol_key_for(ctx: *anyopaque, _: Value, args: []const Value) Value {
 }
 
 // Symbol.prototype.toString: "Symbol(desc)" for a symbol receiver (value.to_string yields
-// exactly this form). A non-symbol receiver is a TypeError (now raised natively).
+// exactly this form). A non-symbol receiver is a TypeError.
 fn symbol_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!this.is(.symbol)) {
@@ -118,7 +116,7 @@ fn symbol_to_string(ctx: *anyopaque, this: Value, _: []const Value) Value {
 }
 
 // Symbol.prototype.description: the symbol's description string, or undefined if it has none.
-// A METHOD approximation of the spec accessor (the subset models no getters), so it is called
+// A method approximation of the spec accessor (the subset models no getters), so it is called
 // `sym.description()` rather than read `sym.description`. A non-symbol receiver is a TypeError.
 fn symbol_description(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
@@ -132,7 +130,7 @@ fn symbol_description(ctx: *anyopaque, this: Value, _: []const Value) Value {
 }
 
 // Symbol.prototype.valueOf: the symbol primitive itself for a symbol receiver (the boxed-symbol
-// unwrap). A non-symbol receiver is a TypeError (now raised natively).
+// unwrap). A non-symbol receiver is a TypeError.
 fn symbol_value_of(ctx: *anyopaque, this: Value, _: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     if (!this.is(.symbol)) {
@@ -173,7 +171,7 @@ pub fn build_symbol(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     };
     inline for (std.meta.tags(value.WellKnown)) |which| {
         // The heap singleton cell, shared with every intrinsic install site, so
-        // Symbol.iterator here IS the key Array.prototype's methods live under.
+        // Symbol.iterator here is the key Array.prototype's methods live under.
         const sym = try value.well_known_symbol(heap, which);
         const full = which.desc();
         assert(std.mem.startsWith(u8, full, "Symbol."));
@@ -212,8 +210,7 @@ test "Symbol: well-known values and prototype methods match the oracle on both b
     const ta = std.testing.allocator;
     // The well-known symbols read as distinct `symbol` values; the prototype carries toString,
     // valueOf, the description method, and the Symbol back-link. Both backends must agree and the
-    // heap returns to baseline. (`description` is a METHOD approximation - the subset has no
-    // accessors, so it is called `sym.description()` rather than read as a property.)
+    // heap returns to baseline. `description` is a method here, called as `sym.description()`.
     const cases = [_][2][]const u8{
         .{ "typeof Symbol.iterator", "symbol" },
         .{ "typeof Symbol.matchAll", "symbol" },
@@ -245,7 +242,7 @@ test "Symbol: well-known values and prototype methods match the oracle on both b
         // keyFor returns the registry key for a registered symbol, undefined otherwise.
         .{ "Symbol.keyFor(Symbol.for(\"kf\"))", "kf" },
         .{ "String(Symbol.keyFor(Symbol(\"x\")))", "undefined" }, // not a registry symbol
-        // generic receivers via Function.prototype.call on the now-first-class native methods.
+        // generic receivers via Function.prototype.call on the native methods.
         .{ "Symbol.prototype.toString.call(Symbol(\"d\"))", "Symbol(d)" },
         .{ "typeof Symbol.prototype.valueOf.call(Symbol(\"x\"))", "symbol" },
     };

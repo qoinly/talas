@@ -54,17 +54,16 @@ fn wrapper_bytes(host: *Host, o: *Object) ?[]const u8 {
 }
 
 // The method receiver as a byte string: RequireObjectCoercible + ToString (sec.7.2.1 + 7.1.17),
-// routed through the shared abstract operations so the receiver inherits their fixed edges - a
-// plain object coerces through its user toString/valueOf (re-entering the active VM), and a
-// throwing valueOf/toString now PROPAGATES its exact thrown value onto the native channel (rather
-// than collapsing to a generic TypeError). A primitive string borrows its own bytes (the hot
+// routed through the shared abstract operations: a plain object coerces through its user
+// toString/valueOf (re-entering the active VM), and a throwing valueOf/toString propagates its
+// exact thrown value onto the native channel. A primitive string borrows its own bytes (the hot
 // path, no allocation); a String wrapper unboxes its [[StringData]] slot directly (no re-entry).
 // A null or undefined receiver is the RequireObjectCoercible TypeError, and a symbol is the
-// ToString-of-Symbol TypeError (a string.zig spec-correctness kept ahead of the value layer's F4
-// deferral, where ToString(symbol) renders "Symbol(desc)"): each is staged on the host throw
-// channel and `null` is returned, so the caller's `orelse` default returns and the VM re-raises
-// the throw as a catchable exception. Returns null on the OOM scratch path too (channel clear,
-// degrading to the no-receiver default). The coerced bytes live in arena scratch.
+// ToString-of-Symbol TypeError (checked here because the value layer's ToString renders a
+// symbol as "Symbol(desc)"): each is staged on the host throw channel and `null` is returned, so
+// the caller's `orelse` default returns and the VM re-raises the throw as a catchable exception.
+// Returns null on the OOM scratch path too (channel clear). The coerced bytes live in arena
+// scratch.
 fn this_string(host: *Host, this: Value) ?[]const u8 {
     if (this.is(.string)) return this.as(value.String).bytes; // hot path: borrow the bytes
     abstract_ops.require_object_coercible(host, this) catch return null;
@@ -78,15 +77,15 @@ fn this_string(host: *Host, this: Value) ?[]const u8 {
     return coerce_to_bytes(host, this);
 }
 
-// ToString on an ARGUMENT the spec coerces with ToString (a search string, a replacement, a
+// ToString on an argument the spec coerces with ToString (a search string, a replacement, a
 // separator, a fill, ...), routed through sec.7.1.17 so an object argument re-enters its user
 // toString/valueOf (a throwing one propagates its exact thrown value) and an array reduces to its
-// comma join (Array.prototype.toString). A symbol is the spec's ToString-of-Symbol TypeError (kept
-// ahead of the value layer's F4 deferral, where it renders "Symbol(desc)"). A primitive string
-// borrows its own bytes (the hot path - the VM owns the argument for the call). Returns null on a
-// thrown / staged coercion (the caller returns its default and the VM re-raises) or on OOM (channel
-// clear). The coerced bytes live in arena scratch. NOT used by the String()/new String()
-// coercions, where String(symbol) -> "Symbol(desc)" is the valid explicit coercion.
+// comma join (Array.prototype.toString). A symbol is the spec's ToString-of-Symbol TypeError
+// (the value layer would render it "Symbol(desc)"). A primitive string borrows its own bytes (the
+// VM owns the argument for the call). Returns null on a thrown / staged coercion (the caller
+// returns its default and the VM re-raises) or on OOM (channel clear). The coerced bytes live in
+// arena scratch. Not used by the String()/new String() coercions, where String(symbol) ->
+// "Symbol(desc)" is the valid explicit coercion.
 fn arg_string(host: *Host, v: Value) ?[]const u8 {
     if (v.is(.string)) return v.as(value.String).bytes; // hot path: borrow (the VM owns it)
     if (v.is(.symbol)) {
@@ -96,7 +95,7 @@ fn arg_string(host: *Host, v: Value) ?[]const u8 {
     return coerce_to_bytes(host, v);
 }
 
-// The shared ToString-into-arena tail of this_string / arg_string: sec.7.1.17 yields an OWNED heap
+// The shared ToString-into-arena tail of this_string / arg_string: sec.7.1.17 yields an owned heap
 // String; copy its bytes into arena scratch (so they outlive the temporary once the owned ref is
 // released) and map a failure to the null convention. The caller has already rejected a bare
 // symbol, so the only ToString throw reaching here is a re-entrant valueOf/toString fault.
@@ -109,10 +108,10 @@ fn coerce_to_bytes(host: *Host, v: Value) ?[]const u8 {
     return host.arena.dupe(u8, owned.as(value.String).bytes) catch null;
 }
 
-// ToIntegerOrInfinity on an ARGUMENT (a position / count / length), routed through sec.7.1.5: an
+// ToIntegerOrInfinity on an argument (a position / count / length), routed through sec.7.1.5: an
 // object re-enters its user valueOf/toString via ToPrimitive(number) (a throwing one propagates),
 // an array reduces to its comma join, and any other value truncates toward zero. A symbol is the
-// spec's ToNumber-of-Symbol TypeError (ahead of the value layer's F4 deferral, where it NaNs to 0).
+// spec's ToNumber-of-Symbol TypeError (the value layer would map it to NaN, then 0).
 // Returns null (the caller's `orelse` default returns and the VM re-raises) on a thrown / staged
 // coercion.
 fn arg_integer(host: *Host, v: Value) ?f64 {
@@ -126,7 +125,7 @@ fn arg_integer(host: *Host, v: Value) ?f64 {
     };
 }
 
-// ToNumber on an ARGUMENT (the RAW number, NOT truncated - fromCharCode's ToUint16 and
+// ToNumber on an argument (the raw number, not truncated: fromCharCode's ToUint16 and
 // fromCodePoint's integral/range checks need the fractional value), routed through sec.7.1.4: an
 // object re-enters its user valueOf/toString via ToPrimitive(number) (a throwing one propagates).
 // A symbol is the spec's ToNumber-of-Symbol TypeError. Null on a thrown / staged coercion.
@@ -143,11 +142,11 @@ fn arg_number(host: *Host, v: Value) ?f64 {
 
 // Map a re-entrant abstract-operation failure to the native helpers' null convention, ensuring a
 // catchable throw is staged so the caller's `orelse` default + the VM re-raise surface a real
-// exception. error.Thrown already bridged the user's EXACT thrown value onto the host channel
-// (host.to_primitive's stage_thrown), so the channel is set - leave it untouched. A semantic VM
+// exception. error.Thrown already bridged the user's exact thrown value onto the host channel
+// (host.to_primitive's stage_thrown), so the channel is set; leave it untouched. A semantic VM
 // fault (a ToPrimitive that found no primitive valueOf/toString) arrives with the channel still
-// clear, so stage the matching "cannot convert to primitive" TypeError, as the ad-hoc coercion
-// did. OOM degrades silently (channel clear), matching the prior contract.
+// clear, so stage the matching "cannot convert to primitive" TypeError. OOM leaves the channel
+// clear.
 fn coercion_failed(host: *Host, e: anyerror) void {
     if (e == error.OutOfMemory) return;
     if (!host.pending_set)
@@ -348,7 +347,7 @@ fn string_ends_with(ctx: *anyopaque, this: Value, args: []const Value) Value {
 // GetMethod(arg, @@name): the callable hook to delegate a String.prototype
 // method to (RegExp.prototype carries them), null when the argument has none,
 // error.Thrown when the property read throws or the value is not callable (the
-// error is staged). The returned hook is OWNED.
+// error is staged). The returned hook is owned.
 fn pattern_hook(host: *Host, arg: Value, which: value.WellKnown) error{Thrown}!?Value {
     if (!arg.is(.object) and !arg.is(.array) and !arg.is(.closure)) return null;
     const atom = value.well_known_key_lookup(host.heap, which) orelse return null;
@@ -449,9 +448,8 @@ fn string_trim_end(ctx: *anyopaque, this: Value, _: []const Value) Value {
 }
 
 // String.prototype.repeat. A negative or infinite count is the spec's RangeError, staged on the
-// host throw channel (the VM re-raises it). The product is bounded by the source cap so a huge
-// finite count cannot exhaust memory: a finite count whose result would exceed that cap degrades
-// to undefined (an engine limitation - the spec would build the long string, not throw here).
+// host throw channel (the VM re-raises it). A finite count whose result would exceed the
+// engine's string length is the "Invalid string length" RangeError, raised before allocating.
 fn string_repeat(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     const bytes = this_string(host, this) orelse return Value.undef;
@@ -466,7 +464,7 @@ fn string_repeat(ctx: *anyopaque, this: Value, args: []const Value) Value {
         const empty = value.new_string(host.heap, "") catch return Value.undef;
         return Value.ref(empty);
     }
-    // Bound the result against the engine's string length BEFORE the cast or any allocation:
+    // Bound the result against the engine's string length before the cast or any allocation:
     // past it is the RangeError a script can catch (an adversarial count cannot blow up).
     if (count_f * @as(f64, @floatFromInt(bytes.len)) > @as(f64, @floatFromInt(host.heap.string_bytes_max))) {
         _ = common.string_too_long(host, std.math.maxInt(usize));
@@ -657,8 +655,8 @@ fn string_iterator(ctx: *anyopaque, this: Value, _: []const Value) Value {
 }
 
 // String.prototype.localeCompare: this engine carries no locale data, so it orders by raw byte
-// value (a total order that is symmetric and transitive). Returns -1 / 0 / +1 - the sign is the
-// only part the generic tests assert; ToString coerces the comparand.
+// value (a total order that is symmetric and transitive) and returns -1 / 0 / +1. ToString
+// coerces the comparand.
 fn string_locale_compare(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -703,7 +701,7 @@ fn string_from_char_code(ctx: *anyopaque, _: Value, args: []const Value) Value {
 // String.fromCodePoint(...points): build a string from Unicode code points, UTF-8 encoded. Each
 // point is ToNumber'd re-entrant (a symbol throws TypeError; an object coerces via valueOf/
 // toString); a non-integral, negative, or > U+10FFFF point is the spec's RangeError (steps 2b/2c).
-// A code point that cannot be UTF-8 encoded (a lone surrogate) yields undefined - the byte model
+// A code point that cannot be UTF-8 encoded (a lone surrogate) yields undefined: the byte model
 // cannot represent it (an engine limitation, not a spec throw). The buffer lives in gpa so the
 // interleaved re-entrant arena allocations cannot bloat or dangle it.
 fn string_from_code_point(ctx: *anyopaque, _: Value, args: []const Value) Value {
@@ -859,7 +857,7 @@ const Replacement = union(enum) {
 };
 
 // String.prototype.replace: a pattern with an @@replace hook (a RegExp)
-// delegates to it; a string pattern replaces the FIRST literal occurrence with
+// delegates to it; a string pattern replaces the first literal occurrence with
 // $-pattern expansion, or with what a replacement function answers.
 fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
@@ -890,7 +888,7 @@ fn string_replace(ctx: *anyopaque, this: Value, args: []const Value) Value {
 }
 
 // String.prototype.replaceAll: a global-RegExp pattern delegates to @@replace (a
-// non-global one is the spec TypeError); a string pattern replaces EVERY
+// non-global one is the spec TypeError); a string pattern replaces every
 // non-overlapping occurrence. An empty search inserts the replacement between
 // every character and at both ends, matching the spec's empty-pattern splitter.
 // The advance-by-match loop is bounded by the source length.
@@ -1052,7 +1050,7 @@ fn raw_segment(atoms: *const @import("../atom.zig").AtomTable, raw: Value, i: us
 // String.raw(template, ...substitutions): the tag-function form of a template literal. Reads
 // template.raw, then concatenates each raw segment (ToString'd) interleaved with the
 // substitutions (ToString'd, "" past the last). A non-object template or a non-object
-// template.raw is a TypeError in the spec (a native cannot throw), so it yields "".
+// template.raw is a TypeError in the spec; here it yields "".
 fn string_raw(ctx: *anyopaque, _: Value, args: []const Value) Value {
     const host: *Host = @ptrCast(@alignCast(ctx));
     assert(args.len <= limits.call_args_max);
@@ -1093,10 +1091,10 @@ fn string_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
     assert(args.len <= limits.call_args_max);
     const heap = host.heap;
     // The boxed [[StringData]]: ToString(arg) via the shared sec.7.1.17 op so an object argument
-    // re-enters its user toString/valueOf and a throwing one PROPAGATES its exact thrown value onto
-    // the native channel (the old ad-hoc value.to_string rendered "[object Object]" and swallowed
-    // the throw). No argument boxes "". String(symbol) -> "Symbol(desc)" stays the valid explicit
-    // coercion here (to_string renders it, no throw). Returns an OWNED heap String the slot takes.
+    // re-enters its user toString/valueOf and a throwing one propagates its exact thrown value onto
+    // the native channel. No argument boxes "". String(symbol) -> "Symbol(desc)" stays the valid
+    // explicit coercion here (to_string renders it, no throw). The owned heap String goes to the
+    // slot.
     const data = if (args.len == 0)
         value.new_string(heap, "") catch return Value.undef // rc1; the slot owns it
     else
@@ -1137,9 +1135,8 @@ fn string_construct(ctx: *anyopaque, _: Value, args: []const Value) Value {
 
 // Annex B B.2.3 CreateHTML: wrap the receiver string in an HTML element, optionally carrying a
 // single attribute whose value is ToString'd with each '"' escaped to &quot;. The receiver is
-// RequireObjectCoercible + ToString via this_string (a null/undefined receiver is a TypeError in
-// the spec, which a native cannot raise, so it renders "null"/"undefined"); an empty `attribute`
-// omits the attribute clause. The whole document is assembled in arena scratch, then copied to a
+// RequireObjectCoercible + ToString via this_string (a null/undefined receiver is a TypeError);
+// an empty `attribute` omits the attribute clause. The text is built on gpa and adopted as a
 // fresh owned heap string.
 fn string_create_html(
     host: *Host,
@@ -1155,8 +1152,8 @@ fn string_create_html(
     buf.appendSlice(host.heap.gpa, tag) catch return Value.undef;
     if (attribute.len != 0) {
         // ToString(value) via the shared sec.7.1.17 op (an object re-enters its user toString/
-        // valueOf, a throwing one propagates); a symbol still renders "Symbol(desc)" here, as the
-        // ad-hoc value.to_string did. coerce_to_bytes copies the result into arena scratch.
+        // valueOf, a throwing one propagates); a symbol renders "Symbol(desc)" here.
+        // coerce_to_bytes copies the result into arena scratch.
         const v = coerce_to_bytes(host, value_arg) orelse return Value.undef;
         buf.append(host.heap.gpa, ' ') catch return Value.undef;
         buf.appendSlice(host.heap.gpa, attribute) catch return Value.undef;
@@ -1321,7 +1318,7 @@ pub fn build_string_proto(heap: *gc.Heap) gc.Error!*Object {
     try p.set_named(heap, "trim", Value.from_native(&string_trim));
     try p.set_named(heap, "trimStart", Value.from_native(&string_trim_start));
     try p.set_named(heap, "trimEnd", Value.from_native(&string_trim_end));
-    // trimLeft/trimRight (Annex B) ARE the trimStart/trimEnd function objects: a native value is
+    // trimLeft/trimRight (Annex B) are the trimStart/trimEnd function objects: a native value is
     // identified by its function pointer (value.same_value), so registering the same native here
     // makes `String.prototype.trimLeft === String.prototype.trimStart` hold, as the spec requires.
     try p.set_named(heap, "trimLeft", Value.from_native(&string_trim_start));
@@ -1390,11 +1387,10 @@ fn define_string_ctor_data(heap: *gc.Heap, obj: *Object) gc.Error!void {
     gc.drop(heap, Value.ref(name));
 }
 
-// Builds the `String` constructor object: a callable object (the reserved call handler makes
-// `String(x)` a ToString coercion), carrying the static factories and a `prototype` link to the
-// intrinsic string prototype (which it dups - heap.kind_proto owns the other ref). String is
-// not constructable here (a `new String(x)` wrapper needs an internal-slot box this subset does
-// not model), so no construct handler is installed.
+// Builds the `String` constructor object: the reserved call handler makes `String(x)` a ToString
+// coercion and the construct handler builds a `new String(x)` wrapper. It carries the static
+// factories and a `prototype` link to the intrinsic string prototype (which it dups;
+// heap.kind_proto owns the other ref).
 pub fn build_string(heap: *gc.Heap, proto: *Object) gc.Error!*Object {
     const o = try value.new_object(heap);
     errdefer gc.drop(heap, Value.ref(o));
@@ -1429,7 +1425,7 @@ fn register_string_static_meta(heap: *gc.Heap) gc.Error!void {
 
 /// The `String` global called as a plain function (this is undefined): String(x) coerces x
 /// to a primitive string. With no argument it is the empty string. The arguments are
-/// BORROWED (the VM drops them), so the already-a-string fast path DUPs rather than reallocs;
+/// borrowed (the VM drops them), so the already-a-string fast path dups rather than reallocs;
 /// an object re-enters its user toString/valueOf via ToPrimitive(string) (so
 /// `String({toString(){return "x"}})` is "x"); a symbol renders "Symbol(desc)" (the explicit
 /// coercion the spec permits, unlike implicit ToString); every other value coerces through
@@ -1442,9 +1438,9 @@ pub fn js_string(ctx: *anyopaque, _: Value, args: []const Value) Value {
         return Value.ref(s);
     }
     // ToString via the shared sec.7.1.17 abstract operation: an object coerces through
-    // ToPrimitive(string) running a user toString/valueOf, whose thrown value now propagates
-    // (instead of becoming undefined). A symbol still renders as "Symbol(desc)" here, the String
-    // function's deliberate allowance, since the shared ToString uses value.to_string.
+    // ToPrimitive(string) running a user toString/valueOf, whose thrown value propagates. A
+    // symbol renders as "Symbol(desc)" here, which the String function allows, since the shared
+    // ToString uses value.to_string.
     return abstract_ops.to_string(host, args[0]) catch return Value.undef;
 }
 
@@ -1455,7 +1451,7 @@ pub fn register_string_proto(heap: *gc.Heap) !void {
     host_iface.set_kind_proto(heap, .string, try build_string_proto(heap));
 }
 
-/// Registers the `String` global - a callable constructor object: `String(x)` coerces through
+/// Registers the `String` global, a callable constructor object: `String(x)` coerces through
 /// the reserved call handler, `String.prototype` exposes the intrinsic prototype, and the
 /// static factories (fromCharCode/fromCodePoint) hang off it. The intrinsic prototype must
 /// already be wired (register_string_proto, ordered before this in the std bundle); without it
@@ -1569,9 +1565,8 @@ test "String.prototype: the expanded method battery matches the oracle on both b
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
     // Every case ends in a primitive string (numbers/bools are wrapped through String() so the
-    // completion is uniformly a string to compare). Each runs on BOTH backends with a byte-
-    // identical completion and returns the heap to baseline - native correctness + dual-backend
-    // identity + the leak oracle in one pass.
+    // completion is uniformly a string to compare). Each runs on both backends with an identical
+    // completion and returns the heap to baseline.
     const cases = [_][2][]const u8{
         .{ "\"Hello\".toUpperCase()", "HELLO" },
         .{ "\"Hello\".toLowerCase()", "hello" },
@@ -1593,7 +1588,7 @@ test "String.prototype: the expanded method battery matches the oracle on both b
         .{ "\"  hi  \".trim()", "hi" },
         .{ "\"  hi  \".trimStart()", "hi  " },
         .{ "\"  hi  \".trimEnd()", "  hi" },
-        // trim strips the FULL Unicode WhiteSpace + LineTerminator set, not just ASCII: NBSP, the
+        // trim strips the full Unicode WhiteSpace + LineTerminator set, not just ASCII: NBSP, the
         // U+2000-block spaces, the line/paragraph separators, the ideographic space, the BOM. The
         // JS source carries the literal UTF-8 bytes (Zig \u{...}); the engine is byte-oriented, so
         // trim decodes the code points it scans.
@@ -1601,14 +1596,12 @@ test "String.prototype: the expanded method battery matches the oracle on both b
         .{ "\"\u{feff}\u{2003}x\t\".trimStart()", "x\t" },
         .{ "\"\tx\u{205f}\u{1680}\".trimEnd()", "\tx" },
         .{ "\"\u{2028}\u{00a0}\u{3000}\".trim()", "" }, // all-whitespace collapses to empty
-        // a non-whitespace near-space (U+200B ZWSP, U+0085 NEL) is NOT stripped.
+        // a non-whitespace near-space (U+200B ZWSP, U+0085 NEL) is not stripped.
         .{ "\"\u{200b}x\u{0085}\".trim()", "\u{200b}x\u{0085}" },
         .{ "\"ab\".repeat(3)", "ababab" },
         .{ "\"ab\".repeat(0)", "" },
-        // repeat's adversarial bounds: a huge FINITE count (and a finite count whose product
-        // overflows the source cap) degrade to undefined, never a crash - an engine limitation,
-        // not the spec RangeError (covered as a throw in the dedicated throws battery below). The
-        // huge-count case is the @intFromFloat-out-of-range regression.
+        // repeat's bounds: a huge finite count is the string-length RangeError, never a crash
+        // (it must not reach @intFromFloat out of range); an empty receiver stays "".
         .{ "var r='no'; try { \"ab\".repeat(1000000000000000000000) } catch(e){ r=e.name } r", "RangeError" }, // past the string bound
         .{ "String(\"\".repeat(1000000000000000000000))", "" },
         .{ "String(\"abcd\".repeat(20000).length)", "80000" }, // no 64 KiB cap: only the string bound
@@ -1638,7 +1631,7 @@ test "String.prototype: the expanded method battery matches the oracle on both b
 test "String.prototype: replace/replaceAll/split/normalize match the oracle on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // The methods added this round. split returns an array (compared via its comma toString and
+    // split returns an array (compared via its comma toString and
     // length); the rest return strings. Every case runs on both backends with a byte-identical
     // completion and returns the heap to the registered baseline.
     const cases = [_][2][]const u8{
@@ -1699,10 +1692,10 @@ test "String.prototype: replace/replaceAll/split/normalize match the oracle on b
 test "String.prototype: Annex B trim aliases + HTML wrappers match the oracle on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // The Annex B surface: trimLeft/trimRight are the SAME function objects as trimStart/trimEnd
+    // The Annex B surface: trimLeft/trimRight are the same function objects as trimStart/trimEnd
     // (a native is identified by its function pointer), and the CreateHTML wrappers fold the
     // receiver into a single HTML element. Every case ends in a primitive string, runs on both
-    // backends byte-identically, and returns the heap to the registered baseline.
+    // backends identically, and returns the heap to the registered baseline.
     const cases = [_][2][]const u8{
         // trimLeft/trimRight: behavior of, and identity with, trimStart/trimEnd.
         .{ "\"  hi  \".trimLeft()", "hi  " },
@@ -1711,7 +1704,7 @@ test "String.prototype: Annex B trim aliases + HTML wrappers match the oracle on
         .{ "String(String.prototype.trimRight === String.prototype.trimEnd)", "true" },
         // CreateHTML, no attribute: the element name per Annex B (bold -> b, fixed -> tt, etc).
         .{ "\"_\".bold()", "<b>_</b>" },
-        .{ "\"<\".bold()", "<b><</b>" }, // the receiver is NOT escaped, only the attribute value
+        .{ "\"<\".bold()", "<b><</b>" }, // the receiver is not escaped, only the attribute value
         .{ "\"x\".italics()", "<i>x</i>" },
         .{ "\"x\".fixed()", "<tt>x</tt>" },
         .{ "\"x\".big()", "<big>x</big>" },
@@ -1768,7 +1761,7 @@ test "String.prototype: nullish and receiver throws are catchable on both backen
                 " catch(e){ r=e.name } r",
             "TypeError",
         },
-        // String() / new String() still COERCE a symbol, not throw.
+        // String() / new String() coerce a symbol rather than throw.
         .{ "String(Symbol())", "Symbol()" },
         .{ "new String(Symbol()).valueOf()", "Symbol()" },
         // thrown values are real Error subclasses.
@@ -1795,7 +1788,7 @@ test "String.prototype: argument throws are catchable on both backends" {
         .{ "var r='no'; try { \"abc\".normalize(\"BAD\") } catch(e){ r=e.name } r", "RangeError" },
         .{ "var r='no'; try { r = \"abc\".normalize(\"NFC\") } catch(e){ r=e.name } r", "abc" },
         .{ "var r='no'; try { r = \"abc\".normalize() } catch(e){ r=e.name } r", "abc" },
-        // ToString of a Symbol ARGUMENT (a search string / separator / replacement / fill) is a
+        // ToString of a Symbol argument (a search string / separator / replacement / fill) is a
         // TypeError, and ToNumber of a Symbol position/count argument is too.
         .{ "var r='no'; try { \"abc\".indexOf(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
         .{ "var r='no'; try { \"abc\".includes(Symbol()) } catch(e){ r=e.name } r", "TypeError" },
@@ -1826,14 +1819,14 @@ test "String.prototype: argument throws are catchable on both backends" {
 test "String: object arguments + receivers re-enter valueOf/toString on both backends" {
     const engine_mod = @import("../engine.zig");
     const ta = std.testing.allocator;
-    // A String method's object argument / receiver now coerces through the object's user
+    // A String method's object argument / receiver coerces through the object's user
     // valueOf/toString (re-entering the active VM), so the result matches the spec's ToString /
-    // ToInteger. Every case ends in a STRING completion both backends must produce byte-identically
-    // while the heap returns to the registered baseline (the leak oracle).
+    // ToInteger. Every case ends in a string completion both backends must produce identically
+    // while the heap returns to the registered baseline.
     const cases = [_][2][]const u8{
         // A search/position object argument coerces via toString / valueOf.
         .{ "String(\"abcabc\".indexOf({toString:function(){return \"c\"}}))", "2" },
-        // An ARRAY position argument coerces via its comma join.
+        // An array position argument coerces via its comma join.
         .{ "String(\"aaaa\".indexOf(\"aa\", [\"1\"]))", "1" }, // ["1"] -> "1" -> 1
         .{ "String(\"aaaa\".indexOf(\"aa\", [\"2\"]))", "2" },
         .{
@@ -1844,7 +1837,7 @@ test "String: object arguments + receivers re-enter valueOf/toString on both bac
         .{ "String(\"abcdef\".charAt({valueOf:function(){return 2}}))", "c" },
         .{ "String(\"abcde\".includes(\"d\", {valueOf:function(){return 4}}))", "false" },
         // A plain-object receiver ToString's through its user toString (an IIFE keeps `o` a local,
-        // off the persistent global table, so the leak oracle holds).
+        // off the persistent global table, so the heap baseline holds).
         .{
             "(function(){var o={toString:function(){return \"hello\"}};" ++
                 "o.up=String.prototype.toUpperCase; return o.up()})()",
@@ -1854,7 +1847,7 @@ test "String: object arguments + receivers re-enter valueOf/toString on both bac
         .{ "String({toString:function(){return \"x\"}})", "x" },
         // String() uses the string hint: toString is tried before valueOf.
         .{ "String({toString:function(){return \"T\"},valueOf:function(){return 9}})", "T" },
-        // An object whose valueOf AND toString yield non-primitives is the ToPrimitive TypeError.
+        // An object whose valueOf and toString yield non-primitives is the ToPrimitive TypeError.
         .{
             "var r='no'; try { \"ab\".charAt({valueOf:function(){return {}}," ++
                 "toString:function(){return {}}}) } catch(e){ r=e.name } r",
