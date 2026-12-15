@@ -205,7 +205,7 @@ test "base64: btoa and atob follow the HTML spec" {
         .{ "atob(\"YR==\")", "a" },
         .{ "atob(\"\")", "" },
         .{ "atob(\"/+k=\") === \"\\u00ff\\u00e9\" ? \"ok\" : \"no\"", "ok" },
-        .{ "atob(btoa(\"Dover!\"))", "Dover!" },
+        .{ "atob(btoa(\"Hello!\"))", "Hello!" },
         .{ throwing("btoa(\"\\u0100\")"), bad },
         .{ throwing("btoa(\"\\ud800\")"), bad },
         .{ throwing("atob(\"a\")"), bad },
