@@ -34,8 +34,8 @@ const script_gc =
 ;
 
 // The same arithmetic loop as xbench_loop.js, but the counter and accumulator are
-// FUNCTION LOCALS (load_local/store_local) rather than top-level globals. This is
-// the realistic hot path - real loops live in functions - and it is unaffected by
+// function locals (load_local/store_local) rather than top-level globals. This is
+// the realistic hot path (real loops live in functions), and it is unaffected by
 // persistent global scope. The async wrapper runs synchronously (no await) so the
 // 500k local-variable iterations dominate its one-time setup. Pairs with the
 // top-level loop below to make the global-access cost visible, not hidden.

@@ -1,6 +1,6 @@
 //! The REPL host. On an interactive Unix tty it takes raw mode and drives the
-//! line editor (arrow keys, history, in-line editing); everywhere else - piped
-//! input, wasm, windows, a non-ansi terminal - it uses a line-buffered fallback.
+//! line editor (arrow keys, history, in-line editing); everywhere else (piped
+//! input, wasm, windows, a non-ansi terminal) it uses a line-buffered fallback.
 //! The raw-mode termios sits behind a comptime os-tag guard so it never compiles
 //! into a target that cannot run it. Multiline needs an engine incomplete-input
 //! signal, so there is no brace scanner here.
@@ -97,7 +97,7 @@ fn want_raw(init: std.process.Init) bool {
     return !(eql(term, "dumb") or eql(term, "cons25") or eql(term, "emacs"));
 }
 
-// --- the line-buffered fallback (every non-raw path) ---
+// The line-buffered fallback (every non-raw path).
 
 fn buffered_repl(init: std.process.Init, engine: *talas.Engine) u8 {
     const io = init.io;
@@ -123,16 +123,16 @@ fn buffered_repl(init: std.process.Init, engine: *talas.Engine) u8 {
     }
 }
 
-// --- the raw-mode editor (Unix tty only; behind comptime tty_capable) ---
+// The raw-mode editor (Unix tty only; behind comptime tty_capable).
 
 // The active terminal, file-scope so the signal and panic restore paths can
 // reach it (a signal handler takes no context). Set on enable, cleared on
-// restore - so restore runs exactly once per enable.
+// restore, so restore runs exactly once per enable.
 const ActiveTty = struct { fd: std.posix.fd_t, orig: std.posix.termios };
 var active_tty: ?ActiveTty = null;
 
 /// Restores the terminal to cooked mode if raw mode is active. Idempotent. Safe
-/// to call from the panic hook on any target - it is a no-op where termios does
+/// to call from the panic hook on any target: it is a no-op where termios does
 /// not exist.
 pub fn restore_tty() void {
     if (comptime !tty_capable) return;
@@ -235,10 +235,10 @@ fn load_history_file(init: std.process.Init, path: []const u8, editor: *LineEdit
     editor.load_history_lines(data);
 }
 
-// Appends a typed line to the history file BEFORE it is evaluated, so a crash
+// Appends a typed line to the history file before it is evaluated, so a crash
 // mid-eval still records what was typed. Best-effort: any error is skipped, and
 // the open+stat+write is non-atomic, so two REPLs sharing a file may interleave a
-// line - benign for a personal history.
+// line, which is harmless for a personal history.
 fn append_history(io: std.Io, path: []const u8, line: []const u8) void {
     if (line.len == 0) return;
     var file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) catch return;
@@ -248,7 +248,7 @@ fn append_history(io: std.Io, path: []const u8, line: []const u8) void {
     file.writePositionalAll(io, "\n", end + line.len) catch {};
 }
 
-// --- shared per-line evaluation ---
+// Shared per-line evaluation.
 
 // Accumulates typed lines into one source until it is complete. A line that
 // parses to error.UnexpectedEof (an open bracket, a trailing operator) is held
@@ -445,7 +445,7 @@ const sgr_reset = "\x1b[0m";
 
 // Echo the run's completion value as the REPL result line, after the console
 // tail. The engine's bounded inspector renders it (quoted strings, bracketed
-// arrays - never a coercion); an undefined result is dimmed when color is on.
+// arrays, never a coercion); an undefined result is dimmed when color is on.
 fn echo_completion(io: std.Io, engine: *talas.Engine, nl: []const u8, color: bool) void {
     const out = std.Io.File.stdout();
     var buf: [talas.inspect_bytes_max]u8 = undefined;

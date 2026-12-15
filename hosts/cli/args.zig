@@ -1,5 +1,5 @@
 //! Bounded argv parser for the CLI host. It produces exactly one Command and
-//! holds no engine import - a host touches only the `talas` module.
+//! holds no engine import; a host touches only the `talas` module.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -70,7 +70,7 @@ pub fn classify(args: []const []const u8, arena: std.mem.Allocator, stdin_is_tty
     return if (stdin_is_tty) .repl else .stdin_script;
 }
 
-/// Drains the platform argv (skipping argv[0] without asserting it exists - an
+/// Drains the platform argv (skipping argv[0] without asserting it exists; an
 /// empty argv is legal on WASI) into a bounded, arena-owned buffer, then
 /// classifies it. `gpa` drives the cross-platform iterator (wasi/windows
 /// allocate; posix does not); the kept strings live in `arena` for the process.

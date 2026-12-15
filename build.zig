@@ -5,9 +5,9 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     // The backend selector, defaulting to the register VM: true routes the engine through the
-    // register VM (the default backend), false through the stack VM (kept as the always-green
-    // byte-identical oracle). The engine reads it via the `build_options` import and picks the
-    // compiler+VM with a COMPTIME branch, so the unused backend is dead-stripped (the stack VM
+    // register VM (the default backend), false through the stack VM (kept as the
+    // byte-identical reference). The engine reads it via the `build_options` import and picks the
+    // compiler+VM with a comptime branch, so the unused backend is dead-stripped (the stack VM
     // only links into a -Dregister_vm=false build).
     const register_vm = b.option(
         bool,
@@ -91,7 +91,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(args_test).step);
 
     // The line editor's unit tests; it imports the `talas` module for the lexer
-    // oracle the syntax highlighter rides on.
+    // the syntax highlighter rides on.
     const editor_test = b.addTest(.{
         .filters = test_filters,
         .root_module = b.createModule(.{
@@ -151,7 +151,7 @@ pub fn build(b: *std.Build) void {
     // so it imports the `talas` module; `build_options` lets it name the backend.
     // ReleaseFast regardless of the top-level optimize flag (like the bench hosts):
     // it feeds the engine ~53k arbitrary corpus inputs, and the engine's debug
-    // asserts treat out-of-subset input as fatal (e.g. an empty-string property key
+    // asserts treat unsupported input as fatal (e.g. an empty-string property key
     // trips an atom-intern assert), which would abort the run mid-corpus. ReleaseFast
     // compiles those asserts out so the run completes; the categorization depends only
     // on run_script's returned error, so the optimize level does not change a verdict.

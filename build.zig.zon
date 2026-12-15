@@ -6,7 +6,7 @@
     .dependencies = .{},
     // The published package is the engine library only. hosts/, testdata/, and
     // tools/ are dev-only (the CLI/bench/test262 hosts and their fixtures) and are
-    // deliberately excluded - a consumer embeds src/ + root.zig, not the hosts.
+    // excluded: a consumer embeds src/ + root.zig, not the hosts.
     .paths = .{
         "build.zig",
         "build.zig.zon",

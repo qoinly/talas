@@ -1,5 +1,5 @@
 //! test262 conformance runner. Walks the test262 `test/` tree, runs each test
-//! in-process on the default Talas engine (fresh per test), and prints an honest
+//! in-process on the default Talas engine (fresh per test), and prints a
 //! three-bucket scoreboard (PASSED / FAILED / SKIPPED) plus ranked breakdowns.
 //!
 //! Non-obvious points:
@@ -10,10 +10,10 @@
 //! - A SKIPPED parse failure is split by re-parsing the body alone: a body that
 //!   parses but is blocked by the prepended prologue (assert.js + sta.js, which open
 //!   with `function` declarations Talas cannot parse) is `harness-block`; a body that
-//!   fails on its own is `body-syntax`, attributed to a construct by the ENGINE's
-//!   reported error position (ground truth), not by scanning for keywords - Talas
+//!   fails on its own is `body-syntax`, attributed to a construct by the engine's
+//!   reported error position (ground truth), not by scanning for keywords: Talas
 //!   lexes `new`/`throw`/`class` as identifiers, so a keyword scan would misattribute.
-//! - Built ReleaseFast (see build.zig): the engine's debug asserts treat out-of-subset
+//! - Built ReleaseFast (see build.zig): the engine's debug asserts treat unsupported
 //!   input as fatal (an empty-string property key trips one), so a Debug build aborts
 //!   mid-corpus. A verdict depends only on run_script's error, never the optimize level.
 //! - Every test is capped: the engine heap budget (heap_cap_bytes), a cap on all the
@@ -32,7 +32,7 @@ const assert = std.debug.assert;
 // Per-file read ceiling. The engine independently caps runnable source at 64 KiB
 // (reported as too-large); this only bounds the raw file read.
 const file_read_max: usize = 4 * 1024 * 1024;
-// Hard ceiling on tests walked - a backstop against an unbounded tree, far above
+// Hard ceiling on tests walked, a backstop against an unbounded tree, far above
 // the ~53k real corpus.
 const test_walk_max: u64 = 1 << 20;
 // No hardcoded default root: a tracked source file must embed NO machine-specific
@@ -153,14 +153,14 @@ fn watch_end() void {
 // its absence). Drives both bucketing and the skip-reason split.
 const ErrClass = enum {
     ok, // ran to completion, no error
-    syntax, // lexer/parser rejected it - the source did NOT parse
+    syntax, // lexer/parser rejected it: the source did not parse
     compile, // parsed, but the compiler rejected it (a limit or an early error)
     reference, // ReferenceError at runtime
     type_err, // TypeError at runtime
     not_callable, // called a non-callable (a TypeError in JS terms)
     resource, // a runtime resource bound (fuel, stack, object/shape counts)
     resolution, // the module graph could not be linked
-    too_large, // source exceeded the engine's 64 KiB cap - could not tokenize
+    too_large, // source exceeded the engine's 64 KiB cap, so it could not tokenize
     oom, // out of memory (front-end or runtime; rare)
     other, // anything else (e.g. pending jobs)
 };
@@ -260,7 +260,7 @@ fn js_type(err: ?anyerror) ?[]const u8 {
 
 // Whether the engine rejected the source at the parse / early-error phase. True
 // for a lexer/parser syntax error, and for the compiler errors that are JS early
-// errors (a resource-limit compile error is NOT an early error).
+// errors (a resource-limit compile error is not an early error).
 fn is_parse_phase_reject(err: ?anyerror) bool {
     const e = err orelse return false;
     if (class_of(err) == .syntax) return true;
@@ -330,13 +330,13 @@ fn is_resolution_reject(err: ?anyerror) bool {
 
 // The construct buckets for ranking which missing syntax blocks the most body-syntax
 // tests. A test is attributed to the construct AT the engine's reported parse-error
-// position (ground truth - the exact token Talas choked on), never by scanning for a
-// keyword: Talas lexes `new`/`throw`/`try`/bare `class` as IDENTIFIERS (they parse and
+// position (ground truth: the exact token Talas stopped at), never by scanning for a
+// keyword: Talas lexes `new`/`throw`/`try`/bare `class` as identifiers (they parse and
 // fail only at runtime), so a keyword scan would vacuum the universal
 // `throw new Test262Error(...)` idiom into a "new" bucket and hide the real blocker.
-// Every bucket below was verified against the live engine to be a genuine PARSE/LEX
+// Every bucket below was verified against the live engine to be a genuine parse/lex
 // failure (not a runtime failure); `let`/`const`/`new`/`throw`/`try`/bare-`class` were
-// verified to PARSE and are therefore absent. `.other` holds the residue (switch,
+// verified to parse and are therefore absent. `.other` holds the residue (switch,
 // do-while, labels, object methods, the comma operator, and unclassified positions).
 const SynBucket = enum {
     function_decl,
@@ -425,7 +425,7 @@ fn eq(a: []const u8, b: []const u8) bool {
 
 // Classify the construct at the engine's parse-error byte offset. Each arm reflects
 // what Talas actually rejected at that exact spot (the single `<`/`>`/`*`/`&`/etc.
-// that errors here is one Talas cannot lex/parse - a valid comparison or multiply
+// that errors here is one Talas cannot lex/parse; a valid comparison or multiply
 // never reaches this function). `null`/out-of-range positions are `.other`.
 fn classify_at(src: []const u8, off_opt: ?usize) SynBucket {
     const off = off_opt orelse return .other;
@@ -463,7 +463,7 @@ fn classify_at(src: []const u8, off_opt: ?usize) SynBucket {
             return .other;
         },
         '(' => {
-            // A `(` only errors where a call is not valid - a method shorthand
+            // A `(` only errors where a call is not valid: a method shorthand
             // `name(){...}` (or an anonymous `function(`). A valid call never errors.
             const w = word_before(src, off);
             if (eq(w, "function")) return .function_decl;
@@ -483,9 +483,7 @@ fn classify_at(src: []const u8, off_opt: ?usize) SynBucket {
     }
 }
 
-// ----------------------------------------------------------------------------
-// Frontmatter
-// ----------------------------------------------------------------------------
+// Frontmatter.
 
 const Negative = struct { phase: []const u8, type_name: []const u8 };
 
@@ -652,9 +650,7 @@ fn apply_flag(meta: *Meta, flag: []const u8) !void {
     if (std.mem.eql(u8, flag, "noStrict")) meta.no_strict = true;
 }
 
-// ----------------------------------------------------------------------------
-// Counters
-// ----------------------------------------------------------------------------
+// Counters.
 
 // A name -> count tally. Keys are owned by `arena`; the map metadata uses `gpa`.
 const Counter = struct {
@@ -681,9 +677,7 @@ fn pair_gt(_: void, a: Pair, b: Pair) bool {
     return a.count > b.count;
 }
 
-// ----------------------------------------------------------------------------
-// Stats
-// ----------------------------------------------------------------------------
+// Stats.
 
 const Stats = struct {
     total: u64 = 0,
@@ -723,9 +717,7 @@ const Stats = struct {
     }
 };
 
-// ----------------------------------------------------------------------------
-// Engine runs
-// ----------------------------------------------------------------------------
+// Engine runs.
 
 // The outcome of one engine run: the error (null on success) and, for a lex/parse
 // error, the byte offset in `src` the engine reported (ground truth for the
@@ -887,7 +879,7 @@ fn run_module_full(
     return .{ .prologue_err = null, .out = .{ .err = null, .pos = null } };
 }
 
-// Run one source on a FRESH engine (a clean global env per test). `with_std` installs
+// Run one source on a fresh engine (a clean global env per test). `with_std` installs
 // the default host bundle (console, Math, the intrinsic prototypes); the body-alone
 // parse probe runs without it, since only the parse signal is needed there.
 fn run_src(gpa: std.mem.Allocator, src: []const u8, with_std: bool) RunOut {
@@ -937,9 +929,7 @@ fn parse_uint(s: []const u8) ?u32 {
     return if (i == start) null else v;
 }
 
-// ----------------------------------------------------------------------------
-// Harness cache + assembly
-// ----------------------------------------------------------------------------
+// Harness cache and assembly.
 
 const Harness = struct {
     gpa: std.mem.Allocator,
@@ -971,7 +961,7 @@ const Harness = struct {
 };
 
 // Assemble the full non-raw source: the prologue (assert.js + sta.js), then each
-// `includes:` file, then the body - each frontmatter-stripped, in the source order.
+// `includes:` file, then the body, each frontmatter-stripped, in the source order.
 // A missing include is surfaced (not silently dropped): running a test without a
 // required helper would mis-bucket it, so the caller skips the test instead. Caller
 // frees on success.
@@ -990,7 +980,7 @@ fn assemble_full(
     for (meta.includes.items) |inc| {
         const text = harness.include(inc) orelse {
             buf.deinit(gpa);
-            return null; // a required helper could not be read - skip the test
+            return null; // a required helper could not be read: skip the test
         };
         try buf.appendSlice(gpa, text);
         try buf.append(gpa, '\n');
@@ -999,9 +989,7 @@ fn assemble_full(
     return try buf.toOwnedSlice(gpa);
 }
 
-// ----------------------------------------------------------------------------
-// Per-test processing
-// ----------------------------------------------------------------------------
+// Per-test processing.
 
 const Ctx = struct {
     gpa: std.mem.Allocator,
@@ -1014,7 +1002,7 @@ const Ctx = struct {
 
 // The mutually-exclusive skip reason for a non-parsing test, decided from the
 // body-alone probe: its own syntax (body_syntax), the prologue (harness), or size.
-// A body-syntax skip is attributed to a construct by the ENGINE's reported error
+// A body-syntax skip is attributed to a construct by the engine's reported error
 // position (body.pos), so the ranking reflects what Talas actually could not parse.
 fn record_skip_for_body(ctx: *Ctx, body: []const u8, probe: RunOut, meta: *const Meta) void {
     switch (class_of(probe.err)) {
@@ -1254,7 +1242,7 @@ fn classify_outcome(
 ) void {
     if (meta.negative) |neg| {
         if (std.mem.eql(u8, neg.phase, "parse")) {
-            // A parse-phase early error is asserted against the BODY alone (the
+            // A parse-phase early error is asserted against the body alone (the
             // prologue is valid and is not where the early error lives). A miss means
             // Talas accepted source it should have rejected (under-rejection), so it
             // is attributed to the FAILED rankings by area/feature.
@@ -1266,11 +1254,11 @@ fn classify_outcome(
             }
             return;
         }
-        // runtime / resolution phase: the source must actually REACH runtime and
+        // runtime / resolution phase: the source must actually reach runtime and
         // throw the declared type. A parse/too-large failure never reached runtime
-        // (e.g. the prologue did not parse), so it is a skip - never a pass, even
-        // when the declared type happens to be SyntaxError. LIMITATION: an in-process
-        // run cannot prove the thrown type came from the test BODY rather than the
+        // (e.g. the prologue did not parse), so it is a skip, never a pass, even
+        // when the declared type happens to be SyntaxError. Limitation: an in-process
+        // run cannot prove the thrown type came from the test body rather than the
         // prologue/includes; this is moot while the prologue does not parse (no
         // negative-runtime test reaches runtime), but if the prologue parses a
         // prologue-thrown error of the declared type could masquerade as a body pass.
@@ -1301,9 +1289,7 @@ fn classify_outcome(
     }
 }
 
-// ----------------------------------------------------------------------------
-// Output
-// ----------------------------------------------------------------------------
+// Output.
 
 fn out(io: std.Io, comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
@@ -1360,8 +1346,8 @@ fn report(io: std.Io, gpa: std.mem.Allocator, st: *const Stats, harness_parses: 
         pct(st.passed(), parseable), st.passed(), parseable,
     });
     // The nominal rate is dominated by negative-parse passes, which only require
-    // Talas to reject the body's SYNTAX (which it does for any unsupported construct,
-    // not necessarily the early error under test) - so it is not a credible
+    // Talas to reject the body's syntax (which it does for any unsupported construct,
+    // not necessarily the early error under test), so it is not a credible
     // conformance signal. The credible rate counts positive, negative-resolution,
     // and negative-runtime tests, where a pass means real semantics ran correctly.
     const cred_pass = st.pass_positive + st.pass_neg_resolution + st.pass_neg_runtime;
@@ -1400,9 +1386,7 @@ fn report(io: std.Io, gpa: std.mem.Allocator, st: *const Stats, harness_parses: 
     out(io, "====================================================\n", .{});
 }
 
-// ----------------------------------------------------------------------------
-// Walk + main
-// ----------------------------------------------------------------------------
+// Walk and main.
 
 fn is_test_file(name: []const u8) bool {
     if (!std.mem.endsWith(u8, name, ".js")) return false;

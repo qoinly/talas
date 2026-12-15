@@ -1,5 +1,5 @@
 //! The talas CLI host: a file runner, `-e` eval, piped-stdin, and a REPL. It
-//! imports the `talas` module ONLY - it never reaches an engine-core file.
+//! imports only the `talas` module; it never reaches an engine-core file.
 
 const std = @import("std");
 const talas = @import("talas");

@@ -292,7 +292,7 @@ pub const Editor = struct {
         self.write(prompt);
         self.write_line();
         self.write("\x1b[K"); // erase to end of line
-        // Reposition on LOGICAL columns (prompt + pos), never the colorized byte
+        // Reposition on logical columns (prompt + pos), never the colorized byte
         // length: SGR escapes are zero-width, so the cursor math is unchanged.
         self.write("\r");
         self.forward(prompt.len + self.pos);
@@ -301,7 +301,7 @@ pub const Editor = struct {
 
     // Writes the edit buffer, syntax-highlighted when color is on. Best-effort:
     // the span pass never errors, an unrecognized byte is a default-color gap, and
-    // a partial line just colors what lexes - the redraw cannot crash. Allocates
+    // a partial line just colors what lexes, so the redraw cannot crash. Allocates
     // nothing (the span buffer is on the stack).
     fn write_line(self: *Editor) void {
         assert(self.len <= line_max); // every slice below is bounded by this
