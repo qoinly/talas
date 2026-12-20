@@ -1661,7 +1661,7 @@ const Parser = struct {
         } });
         const inner_value = try self.mk_member(try self.mk_ident(step), "value");
         try loop.append(self.arena, .{
-            .expr = try self.new_expr(.{ .yield_ = inner_value }),
+            .expr = try self.new_expr(.{ .yield_delegated = inner_value }),
         });
         const loop_body = try self.arena.create(ast.Stmt);
         loop_body.* = .{ .block = .{ .stmts = loop.items, .scoped = true } };

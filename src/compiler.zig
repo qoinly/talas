@@ -307,7 +307,7 @@ const BoxScan = struct {
                 if (u.key) |k| try self.walk_expr(k, d + 1);
             },
             .func => |func| try self.enter_nested(func.params, func.body, null, false, d + 1),
-            .yield_ => |e| try self.walk_expr(e, d + 1),
+            .yield_, .yield_delegated => |e| try self.walk_expr(e, d + 1),
             .await_ => |e| try self.walk_expr(e, d + 1),
             .sequence => |exprs| for (exprs) |e| try self.walk_expr(e, d + 1),
             .array_rest => |ar| try self.walk_expr(ar.source, d + 1),
@@ -1022,7 +1022,7 @@ fn references_arguments_expr(expr: *const ast.Expr, d: u32) Error!bool {
             (try references_arguments_expr(t.then_, d + 1)) or
             (try references_arguments_expr(t.else_, d + 1)),
         .update => |u| name_is_arguments(u.target),
-        .yield_ => |e| references_arguments_expr(e, d + 1),
+        .yield_, .yield_delegated => |e| references_arguments_expr(e, d + 1),
         .await_ => |e| references_arguments_expr(e, d + 1),
         .sequence => |exprs| blk: {
             for (exprs) |e| if (try references_arguments_expr(e, d + 1)) break :blk true;
@@ -3107,7 +3107,7 @@ const Compiler = struct {
 
             .arrow => |arrow| try self.compile_arrow(arrow.*, depth),
             .func => |func| try self.compile_func(func.*, depth),
-            .yield_ => |operand| {
+            .yield_, .yield_delegated => |operand| {
                 if (!self.in_generator) return error.YieldOutsideGenerator;
                 if (self.try_depth > 0) return error.TryAcrossYield;
                 // The yield op pops the value to the resumer; the resume pushes

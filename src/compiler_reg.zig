@@ -1504,8 +1504,11 @@ const RegCompiler = struct {
             .call => |c| try self.compile_call_to(c, dst, depth),
             .arrow => |arrow| try self.compile_arrow(arrow.*, dst, depth),
             .func => |func| try self.compile_func(func.*, dst, depth),
-            .yield_ => |operand| {
+            .yield_, .yield_delegated => |operand| {
                 if (!self.in_generator) return error.YieldOutsideGenerator;
+                // A yield* step forwards no throw() or return() into its delegate yet, so it
+                // stays out of try regions, where those would reach this frame's handlers.
+                if (e.* == .yield_delegated and self.try_depth > 0) return error.TryAcrossYield;
                 try self.compile_suspend(.r_yield, operand, dst, depth);
                 // generator.return(v) resumes here asking to finish: close the for-of loops open
                 // at this yield and leave every try region around it, running each finally on

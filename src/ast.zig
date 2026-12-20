@@ -42,6 +42,10 @@ pub const Expr = union(enum) {
     // form: a plain function, a generator, or an async function.
     func: *const Func,
     yield_: *Expr,
+    // One step of a `yield* e` the parser lowered to a loop: a plain yield of the delegate's
+    // value. A throw() or return() at it is not forwarded into the delegate, so a compiler
+    // rejects it inside a try region, where it would reach the wrong catch or finally.
+    yield_delegated: *Expr,
     await_: *Expr,
     // A comma/sequence expression `a, b, c`: each operand is evaluated left-to-right for
     // effect, and the last operand's value is the result. Built only where the grammar admits

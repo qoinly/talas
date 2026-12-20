@@ -5817,6 +5817,33 @@ test "exceptions: yield or await inside a try region runs on the register backen
     }
 }
 
+test "exceptions: yield* inside a try region is rejected on the register backend" {
+    const ta = std.testing.allocator;
+    // A yield* step forwards no throw() or return() into its delegate yet, so inside a try a
+    // throw would reach this frame's catch instead of the delegate's, and a return would skip
+    // the delegate's finally. Until it does, the shape is a compile error, as before.
+    const rejected = [_][]const u8{
+        "function* g(){ try { yield 1 } catch (e) { yield 'gc' } } function* n(){ try { yield* g() } catch (e) {} } const it = n(); it.next(); it.throw('NT');",
+        "function* r(d){ try { if (d > 0) yield* r(d - 1); else yield d } finally { console.log('fin', d) } } const it = r(2); it.next(); it.return(0);",
+    };
+    for (rejected) |src| {
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try std.testing.expectError(error.TryAcrossYield, reg.run_register(src));
+    }
+    // Outside a try, and in a catch or finally body, a yield* still compiles.
+    const allowed = [_][]const u8{
+        "function* g(){ yield 1 } function* n(){ yield* g() } const it = n(); it.next();",
+        "function* g(){ yield 1 } function* n(){ try { throw 1 } catch (e) { yield* g() } } n().next();",
+    };
+    for (allowed) |src| {
+        var reg = try Engine.init(ta);
+        defer reg.deinit();
+        try register_std(&reg);
+        try reg.run_register(src);
+    }
+}
+
 // Runs `src` on the register backend, drains its jobs, and checks the console lines it logged.
 fn expect_register_console(ta: std.mem.Allocator, src: []const u8, want: []const []const u8) !void {
     if (!build_options.register_vm) return; // a coroutine resume runs on the build's backend
@@ -5874,7 +5901,7 @@ test "await and yield inside try, catch and finally suspend and resume with thei
         // goes on out of the generator.
         .{ .src = "function* g(){ yield 1; try { yield 2 } finally { yield 3 } yield 4 } const it = g(); it.next(); try { it.throw('x') } catch (e) { console.log('out', e) } console.log(it.next().done);", .want = &.{ "out x", "true" } },
         .{ .src = "function* g(){ try { yield 1 } finally { yield 2 } } const it = g(); it.next(); console.log(it.throw('x').value); try { it.next() } catch (e) { console.log('out', e) }", .want = &.{ "2", "out x" } },
-        // The Postman-style script shape.
+        // The script shape: await inside try/catch.
         .{ .src = "async function something(){ throw new Error('down') } (async () => { try { const r = await something(); console.log('r', r) } catch (e) { console.log('caught', e.message) } })();", .want = &.{"caught down"} },
     };
     for (cases) |c| try expect_register_console(ta, c.src, c.want);
