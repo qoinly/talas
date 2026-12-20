@@ -374,6 +374,23 @@ pub const Host = struct {
         return .{ .value = r.value, .done = r.done };
     }
 
+    /// Throw `thrown` (consumed) into a generator suspended at a yield, on the register
+    /// backend: a try open at that yield catches it or runs its finally, as the spec's
+    /// generator.throw() does. False when the active backend has no throw resume (the stack VM),
+    /// and then nothing is consumed.
+    pub fn throw_generator(self: *Host, coro: *value.Coroutine, thrown: Value) !?ResumeOutcome {
+        const vr = self.vm_reg orelse return null;
+        if (!self.stack_ok()) {
+            gc.drop(self.heap, thrown);
+            return error.Thrown;
+        }
+        const r = vr.resume_coroutine_throw(coro, thrown) catch |e| {
+            self.stage_thrown(e);
+            return e;
+        };
+        return .{ .value = r.value, .done = r.done };
+    }
+
     /// Like call_value, but binds an explicit `this` into the callee's frame (the
     /// Function.prototype.call/apply/bind re-entry) instead of undefined. `this_val` and `args`
     /// are borrowed; the returned Value is owned by the caller. A throw out of the callee is staged

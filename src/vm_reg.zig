@@ -2194,6 +2194,7 @@ pub const VmReg = struct {
         if (self.fuel == 0) return error.FuelExhausted;
         if (self.fp >= limits.call_depth_max) return error.CallDepthExceeded;
         if (self.locals_top + reg_count > limits.locals_total_max) return error.LocalsOverflow;
+        if (self.hp + coro.saved_handlers.len > limits.handler_stack_max) return error.HandlerOverflow;
         const seg: u32 = @intCast(coro.saved_stack.len);
         assert(pc + seg <= reg_count); // saved params + segment + resume slot fit the window
         const base = self.locals_top;
@@ -2223,6 +2224,21 @@ pub const VmReg = struct {
         const entered = &self.frames[self.fp];
         value.enter_arrow(self.heap, coro.closure, &entered.this_val, &entered.this_locked, &entered.this_cell);
         self.fp += 1;
+        // The try regions open at the suspend come back over the frame, keyed to it as the push
+        // keyed them (the frame count at try-entry). Their scratch mark is today's: what the try
+        // left there before the suspend was given back with that run.
+        for (coro.saved_handlers) |h| {
+            self.handlers[self.hp] = .{
+                .fp = self.fp,
+                .catch_pc = h.catch_pc,
+                .catch_reg = h.catch_reg,
+                .scratch = self.host.scratch_mark(),
+            };
+            self.hp += 1;
+        }
+        self.heap.gpa.free(coro.saved_handlers);
+        coro.saved_handlers = &.{};
+        assert(self.hp <= limits.handler_stack_max);
     }
 
     // Resumes a coroutine until it suspends (yield/await) or completes. `send` becomes the
@@ -2231,6 +2247,19 @@ pub const VmReg = struct {
     // first resume (suspended_start, which has no such expression). Returns the
     // yielded/returned value (owned) and whether the generator is done.
     pub fn resume_coroutine(self: *VmReg, coro: *value.Coroutine, send: Value) Error!ResumeOutcome {
+        return self.resume_with(coro, send, false);
+    }
+
+    // Resumes a coroutine parked at a yield or await by throwing `thrown` (owned) at that
+    // point: a generator's throw(), a rejected await. A try region open there catches it (or
+    // runs its finally) as if the suspend expression had thrown; with none, the coroutine
+    // completes and the throw crosses to whoever resumed it.
+    pub fn resume_coroutine_throw(self: *VmReg, coro: *value.Coroutine, thrown: Value) Error!ResumeOutcome {
+        assert(coro.status == .suspended);
+        return self.resume_with(coro, thrown, true);
+    }
+
+    fn resume_with(self: *VmReg, coro: *value.Coroutine, send: Value, throwing: bool) Error!ResumeOutcome {
         if (coro.status == .completed) {
             gc.drop(self.heap, send);
             return .{ .value = Value.undef, .done = true };
@@ -2243,6 +2272,7 @@ pub const VmReg = struct {
         }
         assert(coro.status == .suspended or coro.status == .suspended_start);
         const at_yield = coro.status == .suspended;
+        assert(at_yield or !throwing);
         const base_fp = self.fp;
         const base_top = self.locals_top;
         self.restore_frame_reg(coro) catch |err| {
@@ -2251,7 +2281,16 @@ pub const VmReg = struct {
         };
         coro.status = .running;
         const base = self.frames[self.fp - 1].reg_base;
-        if (at_yield) {
+        if (throwing) {
+            // The suspend expression throws: into the frame's own catch, or out of it.
+            if (!self.unwind_to_handler(send, base_fp)) {
+                self.pending_exception = send;
+                while (self.fp > base_fp) self.pop_frame();
+                self.locals_top = base_top;
+                coro.status = .completed;
+                return error.Thrown;
+            }
+        } else if (at_yield) {
             // Decode the resume register from the suspend op the saved ip points just past.
             const chunk = &coro.closure.proto.chunk;
             assert(coro.ip > 0 and coro.ip <= chunk.reg_code.len);
@@ -2304,8 +2343,23 @@ pub const VmReg = struct {
         assert(a == pc + seg_len); // the operand temp sits exactly above the saved segment
         assert(@as(u32, a) < frame.chunk.reg_count);
         const yielded = self.reg[base + a]; // handed up (== the stack VM's sp-1), not saved
+        // The frame's open try regions (handlers keyed to this frame, on top of the stack) ride
+        // the suspension; a handler of an outer frame stays where it is.
+        var own: u32 = 0;
+        while (own < self.hp and self.handlers[self.hp - 1 - own].fp == self.fp) own += 1;
         // Allocate first: on OOM nothing has moved, so the frame unwinds cleanly.
         const saved = self.heap.gpa.alloc(Value, seg_len) catch return error.OutOfMemory;
+        const saved_h = self.heap.gpa.alloc(value.SavedHandler, own) catch {
+            self.heap.gpa.free(saved);
+            return error.OutOfMemory;
+        };
+        for (saved_h, self.handlers[self.hp - own .. self.hp]) |*dst, h| {
+            assert(h.fp == self.fp);
+            dst.* = .{ .catch_pc = h.catch_pc, .catch_reg = h.catch_reg };
+        }
+        assert(coro.saved_handlers.len == 0);
+        coro.saved_handlers = saved_h;
+        self.hp -= own;
         @memcpy(saved, self.reg[base + pc ..][0..seg_len]);
         coro.saved_stack = saved;
         @memcpy(coro.saved_locals, self.reg[base..][0..pc]); // move the params out

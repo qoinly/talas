@@ -1489,7 +1489,9 @@ pub const Engine = struct {
         is_rejection: bool,
     ) RunError!void {
         assert(coro.status != .running); // a resumed coroutine is suspended, not live
-        if (is_rejection) {
+        // On the register backend a rejected await throws at the await, so a try around it
+        // catches the reason or runs its finally; the stack VM completes the coroutine.
+        if (is_rejection and !(build_options.register_vm and coro.status == .suspended)) {
             coro.status = .completed;
             if (coro.result_promise) |rp| try job.reject(&self.heap, &self.jobs, rp, arg);
             return;
@@ -1513,8 +1515,12 @@ pub const Engine = struct {
             };
             host.vm_reg = &vr;
             defer self.tick_fuel = vr.fuel;
-            gc.dup(arg); // resume_coroutine consumes the sent value
-            const outcome = vr.resume_coroutine(coro, arg) catch |err| {
+            gc.dup(arg); // the resume consumes the sent (or thrown) value
+            const resumed = if (is_rejection)
+                vr.resume_coroutine_throw(coro, arg)
+            else
+                vr.resume_coroutine(coro, arg);
+            const outcome = resumed catch |err| {
                 if (err == error.Thrown) {
                     // The awaited body threw: its result promise rejects with the
                     // carried value; the drain itself continues normally.
@@ -5787,25 +5793,91 @@ test "exceptions: determinism faults stay fatal past a catch even with the Error
     }
 }
 
-test "exceptions: yield or await inside a try region is rejected at compile on both backends" {
+test "exceptions: yield or await inside a try region runs on the register backend, the stack oracle rejects it" {
     const ta = std.testing.allocator;
-    // The coroutine save/restore does not carry the handler stack, so a yield/await whose
-    // suspension could span an open try region is rejected at compile time, with an identical
-    // TryAcrossYield on both backends. A yield in the catch (the try's handler is already
-    // consumed) is allowed, so only the try block is rejected.
-    const rejected = [_][]const u8{
+    // The register VM carries a suspended frame's open try regions with its coroutine. The stack
+    // oracle's save/restore does not, so it still rejects the shape at compile time.
+    const sources = [_][]const u8{
         "function* g(){ try { yield 1 } catch (e) {} } g()",
         "async function f(){ try { await 1 } catch (e) {} } f()",
     };
-    for (rejected) |src| {
-        var oracle = try Engine.init(ta);
-        defer oracle.deinit();
-        try std.testing.expectError(error.TryAcrossYield, oracle.run_script(src));
+    for (sources) |src| {
+        // run_script goes through the build's backend: the register VM by default.
+        var eng = try Engine.init(ta);
+        defer eng.deinit();
+        if (build_options.register_vm) {
+            try eng.run_script(src);
+            try eng.run_pending_jobs();
+        } else {
+            try std.testing.expectError(error.TryAcrossYield, eng.run_script(src));
+        }
         var reg = try Engine.init(ta);
         defer reg.deinit();
-        // run_register surfaces the raw compile error before the comptime-flag run path maps it.
-        try std.testing.expectError(error.TryAcrossYield, reg.run_register(src));
+        try reg.run_register(src); // compiles and starts on the register backend either way
     }
+}
+
+// Runs `src` on the register backend, drains its jobs, and checks the console lines it logged.
+fn expect_register_console(ta: std.mem.Allocator, src: []const u8, want: []const []const u8) !void {
+    if (!build_options.register_vm) return; // a coroutine resume runs on the build's backend
+    var reg = try Engine.init(ta);
+    defer reg.deinit();
+    try register_std(&reg);
+    try reg.run_register(src);
+    try reg.run_pending_jobs();
+    std.testing.expectEqual(want.len, reg.console.items.len) catch |err| {
+        std.debug.print("console on: {s}\n", .{src});
+        for (reg.console.items) |line| std.debug.print("  {s}\n", .{line});
+        return err;
+    };
+    for (want, reg.console.items) |w, got| {
+        std.testing.expectEqualStrings(w, got) catch |err| {
+            std.debug.print("console mismatch on: {s}\n", .{src});
+            return err;
+        };
+    }
+}
+
+test "await and yield inside try, catch and finally suspend and resume with their handlers" {
+    const ta = std.testing.allocator;
+    const Case = struct { src: []const u8, want: []const []const u8 };
+    const cases = [_]Case{
+        // A resume after a yield inside try carries on in the try.
+        .{ .src = "function* g(){ try { const x = yield 1; console.log('got', x) } catch (e) { console.log('caught', e) } } const it = g(); it.next(); it.next(5);", .want = &.{"got 5"} },
+        // throw() at that yield reaches the try's catch; the generator then finishes.
+        .{ .src = "function* g(){ try { yield 1 } catch (e) { console.log('caught', e) } } const it = g(); it.next(); console.log(it.throw('boom').done);", .want = &.{ "caught boom", "true" } },
+        // A catch that yields again hands that value out, and the generator goes on after it.
+        .{ .src = "function* g(){ try { yield 1 } catch (e) { yield 'c:' + e } yield 3 } const it = g(); it.next(); console.log(it.throw('x').value); console.log(it.next().value);", .want = &.{ "c:x", "3" } },
+        // return() at a yield inside try runs the finally, and returns its value.
+        .{ .src = "function* g(){ try { yield 1 } finally { console.log('fin') } } const it = g(); it.next(); console.log(it.return(7).value);", .want = &.{ "fin", "7" } },
+        // Nested: the inner finally runs, then the outer catch gets the throw.
+        .{ .src = "function* g(){ try { try { yield 1 } finally { console.log('inner') } } catch (e) { console.log('outer', e) } } const it = g(); it.next(); it.throw('t');", .want = &.{ "inner", "outer t" } },
+        // A yield in a finally: the in-flight throw goes on after the resume.
+        .{ .src = "function* g(){ try { throw 'e' } finally { yield 'f' } } const it = g(); console.log(it.next().value); try { it.next() } catch (e) { console.log('out', e) }", .want = &.{ "f", "out e" } },
+        // No try at the yield: the throw goes to the caller's catch, whose handler was never
+        // taken with the generator's suspend.
+        .{ .src = "function* g(){ yield 1 } const it = g(); it.next(); try { it.throw('z') } catch (e) { console.log('outer', e) }", .want = &.{"outer z"} },
+        // A yield inside try in a loop: each pass opens and closes its own region.
+        .{ .src = "function* g(){ for (let i = 0; i < 3; i++) { try { yield i } catch (e) { console.log('c', e) } } } const it = g(); it.next(); it.throw(1); it.throw(2); console.log(it.next().done);", .want = &.{ "c 1", "c 2", "true" } },
+        // A rejected await throws at the await: the catch gets the reason, the finally runs.
+        .{ .src = "async function f(){ try { await Promise.reject('no') } catch (e) { console.log('caught', e) } finally { console.log('fin') } return 1 } f().then(v => console.log('v', v));", .want = &.{ "caught no", "fin", "v 1" } },
+        // A return after an await inside try runs the finally before the promise resolves.
+        .{ .src = "async function f(){ try { await 1; return 2 } finally { console.log('fin') } } f().then(v => console.log('v', v));", .want = &.{ "fin", "v 2" } },
+        // A rejection no try catches still rejects the promise, after the finally.
+        .{ .src = "async function f(){ try { await Promise.reject('r') } finally { console.log('fin') } } f().catch(e => console.log('rej', e));", .want = &.{ "fin", "rej r" } },
+        // Several awaits in one try, and a throw after the second resume.
+        .{ .src = "async function f(){ try { const a = await 1; const b = await 2; throw a + b } catch (e) { console.log('sum', e) } } f();", .want = &.{"sum 3"} },
+        // return() while a finally that yields is on the way out: the finally suspends there,
+        // and the next resume finishes it and returns the value return() asked for.
+        .{ .src = "function* g(){ try { yield 1 } finally { yield 'f'; console.log('after f') } } const it = g(); it.next(); console.log(it.return(9).value); const r = it.next(); console.log(r.value, r.done);", .want = &.{ "f", "after f", "9 true" } },
+        // throw() past a try whose finally yields: the finally runs to its yield, then the throw
+        // goes on out of the generator.
+        .{ .src = "function* g(){ yield 1; try { yield 2 } finally { yield 3 } yield 4 } const it = g(); it.next(); try { it.throw('x') } catch (e) { console.log('out', e) } console.log(it.next().done);", .want = &.{ "out x", "true" } },
+        .{ .src = "function* g(){ try { yield 1 } finally { yield 2 } } const it = g(); it.next(); console.log(it.throw('x').value); try { it.next() } catch (e) { console.log('out', e) }", .want = &.{ "2", "out x" } },
+        // The Postman-style script shape.
+        .{ .src = "async function something(){ throw new Error('down') } (async () => { try { const r = await something(); console.log('r', r) } catch (e) { console.log('caught', e.message) } })();", .want = &.{"caught down"} },
+    };
+    for (cases) |c| try expect_register_console(ta, c.src, c.want);
 }
 
 test "register backend: a string-valued property overwrite frees the old string once" {

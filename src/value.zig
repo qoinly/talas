@@ -990,6 +990,9 @@ pub const Coroutine = struct {
     ip: u32 = 0,
     saved_locals: []Value = &.{},
     saved_stack: []Value = &.{},
+    // The try regions open in the frame when it suspended (innermost last), so a throw after the
+    // resume reaches the right catch or finally. Plain data: no references.
+    saved_handlers: []SavedHandler = &.{},
     // For an async function: the promise its call returned, resolved when the
     // coroutine completes and rejected if an awaited promise rejects. Null for a
     // plain generator. The coroutine owns this reference.
@@ -1000,6 +1003,10 @@ pub const Coroutine = struct {
     // The generator object's own named properties, vivified on the first write.
     props: ?*Object = null,
 };
+
+/// One try region a suspended coroutine frame had open: its catch entry and the frame-relative
+/// slot the thrown value lands in.
+pub const SavedHandler = struct { catch_pc: u32, catch_reg: u32 };
 
 pub const CombinatorKind = enum { all, race, all_settled, any };
 
@@ -2357,6 +2364,7 @@ pub fn new_coroutine(heap: *gc.Heap, closure: *Closure, saved_locals: []Value) g
     coro.ip = 0;
     coro.saved_locals = saved_locals;
     coro.saved_stack = &.{};
+    coro.saved_handlers = &.{};
     coro.result_promise = null;
     coro.return_requested = false; // heap.create leaves the cell's memory undefined
     coro.props = null;

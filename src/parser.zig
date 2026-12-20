@@ -2245,8 +2245,8 @@ const Parser = struct {
         loop_body.* = .{ .block = .{ .stmts = loop.items, .scoped = true } };
         // A throw out of the binding or the body closes the iterator, keeping that throw:
         //   counter += 1; try { binding; body } catch (e') { iter_close_abrupt(state); throw e'; }
-        // A body that yields or awaits keeps the bare form: a try region cannot span a
-        // suspension yet (TryAcrossYield), so such a loop still skips the close on a throw.
+        // A body that yields or awaits keeps the bare form: the stack backend's try regions do
+        // not span a suspension (TryAcrossYield), so such a loop still skips the close on a throw.
         if (!body_suspends) {
             assert(loop.items.len >= 2); // the counter bump, then the binding and the body
             const caught = try self.synth_name();

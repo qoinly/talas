@@ -77,8 +77,20 @@ fn generator_throw(ctx: *anyopaque, this: Value, args: []const Value) Value {
         host.throw_error(.type_error, "Generator is already running");
         return Value.undef;
     }
-    coro.status = .completed;
     const v = common.arg_at(args, 0);
+    if (coro.status == .suspended and !coro.closure.proto.is_async) {
+        // Suspended at a yield: the throw happens there, so a try open around that yield
+        // catches it or runs its finally; a catch that yields again hands that value out.
+        gc.dup(v); // the resume consumes one ref
+        const resumed = host.throw_generator(coro, v) catch |e| {
+            if (e == error.CoroutineRunning and !host.pending_set) {
+                host.throw_error(.type_error, "Generator is already running");
+            }
+            return Value.undef;
+        };
+        if (resumed) |out| return common.iter_result(host.heap, out.value, out.done);
+    }
+    coro.status = .completed;
     gc.dup(v); // the throw channel owns the staged value
     host.stage_error(v);
     return Value.undef;

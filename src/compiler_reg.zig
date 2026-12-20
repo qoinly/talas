@@ -324,8 +324,7 @@ const RegCompiler = struct {
     // The body vars hidden while the parameter prologue compiles (see prereserve_var).
     hidden_vars: std.ArrayList(u32) = .empty,
     // Nesting depth of try blocks currently being compiled (not catch/finally bodies). A
-    // yield/await inside an open try region is rejected: the coroutine save/restore does not
-    // carry the handler stack, so an fp-keyed handler cannot span a suspension.
+    // yield/await may sit inside one: the suspend carries the frame's open handlers with it.
     try_depth: u32 = 0,
     // The break-target stack: each pending forward jump emitted by a `break`, to be patched to
     // the end of the nearest enclosing loop or switch. break_depth counts the enclosing
@@ -1507,19 +1506,28 @@ const RegCompiler = struct {
             .func => |func| try self.compile_func(func.*, dst, depth),
             .yield_ => |operand| {
                 if (!self.in_generator) return error.YieldOutsideGenerator;
-                if (self.try_depth > 0) return error.TryAcrossYield;
                 try self.compile_suspend(.r_yield, operand, dst, depth);
                 // generator.return(v) resumes here asking to finish: close the for-of loops open
-                // at this yield (no try can be, so there is no finalizer) and return v.
+                // at this yield and leave every try region around it, running each finally on
+                // the way out, then return v.
                 const resumed: u32 = @intCast(self.code.items.len);
                 try self.emit(.r_gen_return_check, 0, 0, 0);
-                try self.unwind(0, 0);
-                try self.emit(.r_return, 0, dst, 0);
+                if (self.finalizers.items.len > 0) {
+                    // A finally's statements recycle every temp, so v parks in the
+                    // prescan-pinned retval local while they run, as a `return` does.
+                    const slot = self.find_local_any(finally_return_name) orelse
+                        return error.Unimplemented;
+                    try self.emit(.r_mov, slot, dst, 0);
+                    try self.unwind(0, 0);
+                    try self.emit(.r_return, 0, slot, 0);
+                } else {
+                    try self.unwind(0, 0);
+                    try self.emit(.r_return, 0, dst, 0);
+                }
                 self.patch_jump_uncond(resumed);
             },
             .await_ => |operand| {
                 if (!self.in_async) return error.AwaitOutsideAsync;
-                if (self.try_depth > 0) return error.TryAcrossYield;
                 try self.compile_suspend(.r_await, operand, dst, depth);
             },
             .sequence => |exprs| {
@@ -2736,7 +2744,9 @@ const RegCompiler = struct {
         }
     }
 
-    const Finalizer = struct { stmts: []const ast.Stmt, owner_depth: u32 };
+    // hidden: the finalizer is being inlined by an unwind that already left its region, so an
+    // unwind compiled inside it (a yield's return path) skips it and every region inside it.
+    const Finalizer = struct { stmts: []const ast.Stmt, owner_depth: u32, hidden: bool = false };
 
     // A jump that exits try regions discards each armed handler on the way out and runs the
     // region's finalizer right after its pop (innermost first), so `break`/`continue`/`return`
@@ -2764,12 +2774,41 @@ const RegCompiler = struct {
             }
             if (td == target_try_depth) break;
             try self.emit(.r_pop_handler, 0, 0, 0);
+            while (fi > 0 and self.finalizers.items[fi - 1].hidden) fi -= 1;
             while (fi > 0 and self.finalizers.items[fi - 1].owner_depth == td) {
                 fi -= 1;
-                try self.compile_finalizer(self.finalizers.items[fi].stmts, 0);
+                try self.compile_left_finalizer(fi, td);
             }
             td -= 1;
         }
+    }
+
+    // Inlines finalizer `fi` for an unwind that has already popped region `td`'s handler. While
+    // it compiles, the regions from `td` in are left: an unwind inside it (a yield's return path
+    // in a finally) starts outside them and never inlines this finalizer or an inner one again.
+    fn compile_left_finalizer(self: *RegCompiler, fi: usize, td: u32) Error!void {
+        assert(td > 0);
+        assert(self.finalizers.items[fi].owner_depth == td);
+        const saved_depth = self.try_depth;
+        const top = self.finalizers.items.len;
+        // Only the entries this call hides are shown again after it: an enclosing inlining's
+        // stay hidden.
+        const mine = try self.arena.alloc(bool, top);
+        for (self.finalizers.items[0..top], mine) |*f, *m| {
+            m.* = !f.hidden and f.owner_depth >= td;
+            if (m.*) f.hidden = true;
+        }
+        self.try_depth = td - 1;
+        defer {
+            self.try_depth = saved_depth;
+            for (self.finalizers.items[0..top], mine) |*f, m| {
+                if (m) f.hidden = false;
+            }
+        }
+        assert(mine[fi]);
+        try self.compile_finalizer(self.finalizers.items[fi].stmts, 0);
+        // A try inside the finalizer pushed and popped its own entries: the list is back.
+        assert(self.finalizers.items.len == top);
     }
 
     // The load op for a global name: a collected top-level `var` reads

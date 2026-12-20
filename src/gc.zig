@@ -690,6 +690,7 @@ pub const Heap = struct {
                 const coro: *value.Coroutine = parent_of(value.Coroutine, header);
                 self.gpa.free(coro.saved_locals);
                 self.gpa.free(coro.saved_stack);
+                self.gpa.free(coro.saved_handlers);
                 assert(self.bytes_allocated >= @sizeOf(value.Coroutine));
                 self.bytes_allocated -= @sizeOf(value.Coroutine);
                 self.gpa.destroy(coro);
